@@ -2826,7 +2826,7 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 	return installer.remove_cask(c)
 }
 
-remove_formula :: proc(name: string, missing_ok: bool) -> bool {
+remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
     if !package_name_safe(name) {
         fmt.printf("ubrew: refusing to remove unsafe formula name: %s\n", name)
         return false
@@ -2889,11 +2889,9 @@ remove_formula :: proc(name: string, missing_ok: bool) -> bool {
     }
     unlink_formula_opt_links(name)
 
-    if ubrew_owns {
-        h_names, h_entries := history.load(context.allocator)
-        defer history.destroy(&h_names, &h_entries)
-        history.record_uninstall(&h_names, &h_entries, name, ver)
-        history.save(h_names, h_entries)
+    if ubrew_owns && record_history {
+        writer: History_Writer
+        history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = ver})
     }
 
     fmt.printf("==> Removed %s", name)
@@ -2940,13 +2938,13 @@ is_compatible_version_installed :: proc(name, version: string) -> bool {
     return false
 }
 
-install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool) -> Install_Kernel_Result {
+install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true) -> Install_Kernel_Result {
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
         if os.is_dir(keg_dir) {
             if force {
-                if !remove_formula(f.name, true) {
+                if !remove_formula(f.name, true, record_history) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
@@ -2985,52 +2983,11 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
 }
 
 install_formula_by_name :: proc(formula_name: string, build_from_source: bool, force: bool = false, on_request: bool = true) -> bool {
-    if !package_name_safe(formula_name) {
-        fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
-        return false
-    }
-
-    fmt.printf("==> Resolving formula metadata for: %s\n", formula_name)
-
-    f, err := api.fetch_formula(formula_name)
-    if err != nil {
-        fmt.printf("Error: Failed to fetch formula metadata: %v\n", err)
-        return false
-    }
-    defer api.destroy_formula(f)
-    print_formula(f)
-
-    is_upgrade := false
-    old_version := ""
-    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
-    if os.is_dir(cellar_dir) {
-        is_upgrade = true
-        if keg_path, ok := exec_formula_latest_keg(f.name); ok {
-            if idx := strings.last_index(keg_path, "/"); idx >= 0 {
-                old_version = strings.clone(keg_path[idx+1:], context.temp_allocator)
-            }
-        }
-    }
-
-    switch install_formula_kernel(f, build_from_source, force, on_request) {
-    case .Failed:
-        return false
-    case .NoOp:
-        return true
-    case .Success:
-        // fall through to history recording
-    }
-
-    h_names, h_entries := history.load(context.allocator)
-    defer history.destroy(&h_names, &h_entries)
-    if is_upgrade && old_version != "" {
-        history.record_upgrade(&h_names, &h_entries, f.name, f.version, old_version)
-    } else {
-        history.record_install(&h_names, &h_entries, f.name, f.version)
-    }
-    history.save(h_names, h_entries)
-
-    return true
+    // Thin wrapper preserving the historical bool contract (NoOp counts as
+    // success). The full kernel result is available from install_formula_one
+    // (install_one.odin), which also backs the hidden `__install-one`
+    // child-process entrypoint.
+    return install_formula_one(formula_name, build_from_source, force, on_request) != .Failed
 }
 
 install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
@@ -6244,37 +6201,53 @@ run_update :: proc(args: []string) -> bool {
 				})
 			}
 
-			// Fan out the pulls in a bounded concurrency window and reap
-			// each child as its window completes. The window is sized to
-			// saturate the (mostly network-bound) git fetches: hosts with
+			// Fan out the pulls with bounded concurrency. Two backends:
+			// TINA-supervised (default; non-blocking spawn + WNOHANG reap
+			// under an isolate, see tap_pull.odin) or the legacy windowed
+			// fork/wait loop (UBREW_TINA_PULLS=0). Both saturate the
+			// (mostly network-bound) git fetches the same way: hosts with
 			// fewer cores still work fine since the children sleep in
 			// network I/O, and GitHub throttles concurrent fetches to a
 			// handful anyway.
 			pull_concurrency := 16
 			pull_ok := make([]bool, len(pulls), context.temp_allocator)
-			for start := 0; start < len(pulls); start += pull_concurrency {
-				window := min(len(pulls) - start, pull_concurrency)
-				window_pids := make([]posix.pid_t, window, context.temp_allocator)
-				for i in 0 ..< window {
-					window_pids[i] = -1
-					job := pulls[start + i]
-					pid, fork_ok := platform.exec_cmd_async("git", []string{
-						"git",
-						"-c", "http.connectTimeout=10",
-						"-c", "http.lowSpeedLimit=1000",
-						"-c", "http.lowSpeedTime=30",
-						"-c", "core.askPass=true",
-						"-C", job.dest, "pull", "--ff-only", "--quiet",
-					})
-					if fork_ok {
-						window_pids[i] = pid
-					} else {
-						pull_ok[start + i] = false
-					}
+			if tina_pulls_enabled() && len(pulls) > 0 {
+				pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+				for job, i in pulls {
+					pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
 				}
-				for i in 0 ..< window {
-					if window_pids[i] >= 0 {
-						pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
+				tina_pull_results := run_tap_pulls_tina(pull_jobs, pull_concurrency, context.temp_allocator)
+				// Allocator must match the make() inside run_tap_pulls_tina:
+				// plain delete() would free temp-arena memory via the heap.
+				defer delete(tina_pull_results, context.temp_allocator)
+				for ok, i in tina_pull_results {
+					pull_ok[i] = ok
+				}
+			} else {
+				for start := 0; start < len(pulls); start += pull_concurrency {
+					window := min(len(pulls) - start, pull_concurrency)
+					window_pids := make([]posix.pid_t, window, context.temp_allocator)
+					for i in 0 ..< window {
+						window_pids[i] = -1
+						job := pulls[start + i]
+						pid, fork_ok := platform.exec_cmd_async("git", []string{
+							"git",
+							"-c", "http.connectTimeout=10",
+							"-c", "http.lowSpeedLimit=1000",
+							"-c", "http.lowSpeedTime=30",
+							"-c", "core.askPass=true",
+							"-C", job.dest, "pull", "--ff-only", "--quiet",
+						})
+						if fork_ok {
+							window_pids[i] = pid
+						} else {
+							pull_ok[start + i] = false
+						}
+					}
+					for i in 0 ..< window {
+						if window_pids[i] >= 0 {
+							pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
+						}
 					}
 				}
 			}
@@ -9736,6 +9709,15 @@ main :: proc() {
     store.init_paths()
     tap.init_paths()
     history.init_paths()
+
+    // Hidden internal plumbing for Phase-3 child-process installs.
+    // Dispatched before alias expansion (and absent from usage,
+    // completions, and the known-commands list) so it can never be
+    // shadowed or discovered by accident. Always exits.
+    if cmd == "__install-one" {
+        run_install_one(args_slice)
+        return
+    }
 
     // User-defined alias expansion: only read alias file from disk if cmd
     // is not already a built-in command. Built-in commands can never be shadowed.

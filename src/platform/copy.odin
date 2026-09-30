@@ -170,6 +170,22 @@ when ODIN_OS == .Linux {
 
 GLOBAL_DEBUG: bool = false
 
+// reset_child_signals restores default signal state in a forked child before
+// exec. exec resets signal *handlers* but NOT the signal *mask*: a child
+// forked from a thread with blocked signals (e.g. a TINA shard, which blocks
+// SIGTERM/SIGINT/SIGUSR1/SIGUSR2/SIGHUP process-wide, or any thread that
+// masks) would otherwise spawn curl/git/tar children that ignore Ctrl-C.
+// Likewise SIGPIPE may be SIG_IGN (TINA sets that process-wide); exec would
+// preserve the ignore disposition, turning deaths-by-broken-pipe into
+// surprising EPIPE errors. Called only in the pid == 0 branch.
+@(private)
+reset_child_signals :: proc() {
+	empty: posix.sigset_t
+	posix.sigemptyset(&empty)
+	posix.pthread_sigmask(.SETMASK, &empty, nil)
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+}
+
 exec_cmd :: proc(bin: string, args: []string) -> bool {
 	if GLOBAL_DEBUG {
 		fmt.print("+ ")
@@ -192,6 +208,7 @@ exec_cmd :: proc(bin: string, args: []string) -> bool {
 
 	pid := posix.fork()
 	if pid == 0 {
+		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
 		posix.exit(1)
 	} else if pid > 0 {
@@ -217,6 +234,7 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 
 	pid := posix.fork()
 	if pid == 0 {
+		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
 		posix.exit(1)
 	} else if pid > 0 {
@@ -231,6 +249,44 @@ wait_pid_ok :: proc(pid: posix.pid_t) -> bool {
 	status: c.int
 	posix.waitpid(pid, &status, nil)
 	return status == 0
+}
+
+// try_reap_pid polls a child spawned by exec_cmd_async WITHOUT blocking,
+// for timer-driven supervision loops (TINA isolates must never block in a
+// handler). Returns (done, ok): done=false means still running (ok is
+// meaningless); done=true means reaped, with ok = exited status 0.
+// A waitpid error (e.g. ECHILD) counts as reaped-with-failure: the caller
+// treats it as a failed pull, same as a nonzero exit.
+try_reap_pid :: proc(pid: posix.pid_t) -> (done: bool, ok: bool) {
+	reaped, status := try_reap_pid_status(pid)
+	if !reaped do return false, false
+	return true, status == 0
+}
+
+// try_reap_pid_status is try_reap_pid with the raw wait status preserved,
+// for callers that distinguish exit codes (__install-one: 0/2/other).
+// Returns (reaped, status): reaped=false means still running (status is
+// meaningless). A waitpid error yields a nonzero status so the caller maps
+// it to failure, matching try_reap_pid. Decode with posix.WIFEXITED /
+// posix.WEXITSTATUS / posix.WIFSIGNALED.
+try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
+	status = 0
+	res := posix.waitpid(pid, &status, {.NOHANG})
+	if res == 0 {
+		return false, 0
+	}
+	if res != pid {
+		// Interrupted by a caught signal (EINTR), not a state change: the
+		// child is still running, so report not-reaped and let the next
+		// supervision tick retry. Matters on shard threads, where trap and
+		// watchdog signals are caught. Every other error (e.g. ECHILD)
+		// still fails fast. errno is read immediately — no calls in between.
+		if posix.errno() == .EINTR {
+			return false, 0
+		}
+		return true, -1
+	}
+	return true, status
 }
 
 exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool) {
@@ -264,6 +320,7 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 			}
 		}
 
+		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
 		posix.exit(1)
 	} else if pid > 0 {
@@ -324,6 +381,7 @@ exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {
 		if posix.chdir(dir_cstr) != .OK {
 			posix.exit(127)
 		}
+		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
 		posix.exit(1)
 	} else if pid > 0 {

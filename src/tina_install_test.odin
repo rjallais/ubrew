@@ -1,0 +1,135 @@
+// TINA-supervised install tests — Phase 3b.
+//
+// Covers the pure seams without booting the runtime: child argv
+// construction, the outcome→history mapping matrix, and the completion
+// transition on a real graph. The full path (spawn → reap → history) is
+// verified live via multi-package installs, not here: tina_start installs
+// process-wide signal masks and joins threads, which must not run inside
+// the test runner's own thread pool.
+//
+// Run with: odin test src -define:SQLITE3_CUSTOM_FTS5=true
+
+package main
+
+import "core:testing"
+
+@(test)
+test_install_child_argv_basic :: proc(t: ^testing.T) {
+	// NOTE: Install_Job zero value has on_request=false; the parent always
+	// fills it from on_request_flags, so set it explicitly here.
+	job := Install_Job{name = "tree", on_request = true}
+	argv := install_child_argv("/opt/ubrew/ubrew", &job, false, context.allocator)
+	defer delete(argv)
+
+	expected := []string{"/opt/ubrew/ubrew", "__install-one", "--no-history", "tree"}
+	testing.expect_value(t, len(argv), len(expected))
+	for i in 0 ..< min(len(argv), len(expected)) {
+		testing.expect_value(t, argv[i], expected[i])
+	}
+}
+
+@(test)
+test_install_child_argv_full :: proc(t: ^testing.T) {
+	job := Install_Job{name = "gcc", force = true, on_request = false}
+	argv := install_child_argv("/opt/ubrew/ubrew", &job, true, context.allocator)
+	defer delete(argv)
+
+	expected := []string{
+		"/opt/ubrew/ubrew", "__install-one", "--force", "--build-from-source",
+		"--no-history", "--as-dependency", "gcc",
+	}
+	testing.expect_value(t, len(argv), len(expected))
+	for i in 0 ..< min(len(argv), len(expected)) {
+		testing.expect_value(t, argv[i], expected[i])
+	}
+}
+
+@(test)
+test_install_history_ops_matrix :: proc(t: ^testing.T) {
+	// Installed, clean: record Install only.
+	ops := install_history_ops(.Installed, false, false)
+	testing.expect(t, !ops.uninstall && ops.record && !ops.upgrade, "clean install")
+
+	// Installed, forced upgrade: Uninstall + Upgrade.
+	ops = install_history_ops(.Installed, true, true)
+	testing.expect(t, ops.uninstall && ops.record && ops.upgrade, "forced upgrade")
+
+	// Installed, forced fresh: Uninstall + Install (not Upgrade).
+	ops = install_history_ops(.Installed, true, false)
+	testing.expect(t, ops.uninstall && ops.record && !ops.upgrade, "forced fresh install")
+
+	// Failed attempt, forced: Uninstall left behind (mirrors the task,
+	// which records the force-removal before the kernel runs).
+	ops = install_history_ops(.Failed, true, false)
+	testing.expect(t, ops.uninstall && !ops.record, "failed forced attempt")
+
+	// Failed attempt, clean: nothing recorded.
+	ops = install_history_ops(.Failed, false, false)
+	testing.expect(t, !ops.uninstall && !ops.record, "failed clean attempt")
+
+	// NoOp: already installed, nothing recorded — even when forced.
+	ops = install_history_ops(.NoOp, true, true)
+	testing.expect(t, !ops.uninstall && !ops.record, "noop records nothing")
+
+	// Skipped: never attempted, nothing recorded.
+	ops = install_history_ops(.Skipped, true, false)
+	testing.expect(t, !ops.uninstall && !ops.record, "skipped records nothing")
+
+	// Unsettled states: never produce writes (backstop, not a path).
+	ops = install_history_ops(.Pending, true, false)
+	testing.expect(t, !ops.uninstall && !ops.record, "pending records nothing")
+	ops = install_history_ops(.Running, true, false)
+	testing.expect(t, !ops.uninstall && !ops.record, "running records nothing")
+}
+
+@(test)
+test_install_outcome_of_status :: proc(t: ^testing.T) {
+	// Raw wait-status encoding: exit code N is N<<8 when exited normally.
+	testing.expect_value(t, install_outcome_of_status(0), Install_Outcome.Installed)
+	testing.expect_value(t, install_outcome_of_status(2 << 8), Install_Outcome.NoOp)
+	testing.expect_value(t, install_outcome_of_status(1 << 8), Install_Outcome.Failed)
+	testing.expect_value(t, install_outcome_of_status(9), Install_Outcome.Failed) // SIGKILL
+	testing.expect_value(t, install_outcome_of_status(-1), Install_Outcome.Failed) // reap error
+}
+
+@(test)
+test_install_note_completion_propagates :: proc(t: ^testing.T) {
+	// Diamond: 0 <- 1,2 <- 3. Fail the root; the transition must flag and
+	// drain exactly like the pool/simulator path.
+	dep := make([][]int, 4, context.allocator)
+	defer delete(dep)
+	dep[1] = []int{0}
+	dep[2] = []int{0}
+	dep[3] = []int{1, 2}
+
+	graph := dag_graph_build(dep, context.allocator)
+	defer dag_graph_destroy(&graph, context.allocator)
+
+	outcomes := make([]Install_Outcome, 4, context.allocator)
+	defer delete(outcomes)
+	batch := Install_Batch{
+		outcomes   = outcomes,
+		nodes      = graph.nodes,
+		dependents = graph.dependents_flat,
+	}
+
+	install_note_completion(&batch, 0, .Failed, true)
+
+	testing.expect_value(t, outcomes[0], Install_Outcome.Failed)
+	// Direct dependents flagged; counters drained (1->0).
+	testing.expect_value(t, graph.nodes[1].skipped, 1)
+	testing.expect_value(t, graph.nodes[1].dep_remaining, 0)
+	testing.expect_value(t, graph.nodes[2].skipped, 1)
+	testing.expect_value(t, graph.nodes[2].dep_remaining, 0)
+	// Transitive dependent untouched by THIS call (its parents notify it
+	// when they settle as Skipped); only its counter is intact.
+	testing.expect_value(t, graph.nodes[3].dep_remaining, 2)
+	testing.expect_value(t, graph.nodes[3].skipped, 0)
+}
+
+@(test)
+test_run_parallel_install_tina_empty :: proc(t: ^testing.T) {
+	// Empty batch returns without booting TINA (safe in the test runner).
+	ok := run_parallel_install_tina(nil, nil, nil, nil, false)
+	testing.expect(t, ok, "empty batch must succeed without booting")
+}
