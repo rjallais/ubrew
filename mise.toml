@@ -99,8 +99,22 @@ run = "./tests/smoke-test.sh ./ubrew"
 depends = ["build"]
 
 [tasks.test-unit]
-description = "Run Odin unit tests"
+description = "Run offline Odin unit tests"
 run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer"
+depends = ["build-libsqlite"]
+
+[tasks.test-http-live]
+description = "Run live HTTPS integration tests for src/http (requires network)"
+run = "UBREW_LIVE_TESTS=1 odin test src/http"
+
+[tasks.test-asan]
+description = "Run unit tests under AddressSanitizer"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/http -sanitize:address"
+depends = ["build-libsqlite"]
+
+[tasks.test-tsan]
+description = "Run unit tests under ThreadSanitizer (Linux/macOS)"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/http -sanitize:thread"
 depends = ["build-libsqlite"]
 
 [tasks.bench-install]

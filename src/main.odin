@@ -6191,7 +6191,8 @@ run_update :: proc(args: []string) -> bool {
 				TAP_PULL_MAX_AGE :: 300
 				if fi, ferr := os.stat(fmt.tprintf("%s/.git/ubrew_last_pull", dest), context.temp_allocator); ferr == nil {
 					mod_sec := time.time_to_unix(fi.modification_time)
-					if time.time_to_unix(time.now()) - mod_sec < TAP_PULL_MAX_AGE {
+					age := time.time_to_unix(time.now()) - mod_sec
+					if age >= 0 && age < TAP_PULL_MAX_AGE {
 						if verbose {
 							fmt.printf("  [cache] tap %s was pulled recently, skipping pull\n", entry.name)
 						}
@@ -9693,6 +9694,28 @@ run_completions :: proc(args: []string) {
 }
 
 main :: proc() {
+    when ODIN_DEBUG {
+        track: mem.Tracking_Allocator
+        mem.tracking_allocator_init(&track, context.allocator)
+        context.allocator = mem.tracking_allocator(&track)
+
+        defer {
+            if len(track.allocation_map) > 0 {
+                fmt.eprintf("=== %v allocations not freed: ===\n", len(track.allocation_map))
+                for _, entry in track.allocation_map {
+                    fmt.eprintf("- %v bytes @ %v\n", entry.size, entry.location)
+                }
+            }
+            if len(track.bad_free_array) > 0 {
+                fmt.eprintf("=== %v incorrect frees: ===\n", len(track.bad_free_array))
+                for entry in track.bad_free_array {
+                    fmt.eprintf("- %p @ %v\n", entry.memory, entry.location)
+                }
+            }
+            mem.tracking_allocator_destroy(&track)
+        }
+    }
+
     if len(os.args) < 2 || os.args[1] == "--help" || os.args[1] == "-h" {
         print_usage()
         os.exit(0)

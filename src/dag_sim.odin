@@ -96,7 +96,7 @@ dag_simulate :: proc(
 	result.outcomes = make([]DAG_Outcome, n, allocator)
 	result.events = make([dynamic]DAG_Sim_Event, 0, 2 * n, allocator)
 	started := make([]bool, n, allocator)
-	defer delete(started)
+	defer delete(started, allocator)
 
 	ready := make([dynamic]int, 0, n, allocator)
 	defer delete(ready)

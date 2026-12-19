@@ -228,17 +228,23 @@ write_discard_cb :: proc "c" (_buffer: [^]byte, size: c.size_t, nitems: c.size_t
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-build_headers_slist :: proc(api: ^Curl_API, headers: []string) -> ^slist {
+build_headers_slist :: proc(api: ^Curl_API, headers: []string) -> (^slist, bool) {
 	list: ^slist = nil
 	for hdr in headers {
 		cstr, err := strings.clone_to_cstring(hdr, context.allocator)
 		if err != nil {
-			continue
+			if list != nil do api.slist_free_all(list)
+			return nil, false
 		}
-		list = api.slist_append(list, cstr)
+		next := api.slist_append(list, cstr)
 		delete(cstr, context.allocator)
+		if next == nil {
+			if list != nil do api.slist_free_all(list)
+			return nil, false
+		}
+		list = next
 	}
-	return list
+	return list, true
 }
 
 configure_common :: proc(
@@ -264,7 +270,11 @@ configure_common :: proc(
 	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
 	api.easy_setopt(h, .TIMEOUT, timeout)
 
-	list = build_headers_slist(api, headers)
+	hdr_ok: bool
+	list, hdr_ok = build_headers_slist(api, headers)
+	if !hdr_ok {
+		return nil, false
+	}
 	if list != nil {
 		api.easy_setopt(h, .HTTPHEADER, list)
 	}
@@ -339,7 +349,10 @@ fetch_to_file :: proc(
 	if is_http_error(api, h) {
 		return false
 	}
-	_ = os.close(f)
+	if os.close(f) != nil {
+		file_closed = true
+		return false
+	}
 	file_closed = true
 	if os.rename(part_path, out_path) != nil {
 		return false
@@ -446,7 +459,10 @@ fetch_parallel :: proc(
 	}
 	defer api.multi_cleanup(multi)
 
-	shared_headers := build_headers_slist(api, headers)
+	shared_headers, hdr_ok := build_headers_slist(api, headers)
+	if !hdr_ok {
+		return false
+	}
 	defer if shared_headers != nil {
 		api.slist_free_all(shared_headers)
 	}
@@ -455,10 +471,12 @@ fetch_parallel :: proc(
 	// once (matching curl --parallel's default of 50) so large batches never
 	// exhaust the process file-descriptor limit.
 	Parallel_Slot :: struct {
-		handle: ^CURL,
-		file:   ^os.File,
-		sink:   file_sink_state,
-		active: bool,
+		handle:    ^CURL,
+		file:      ^os.File,
+		part_path: string,
+		out_path:  string,
+		sink:      file_sink_state,
+		active:    bool,
 	}
 	window := min(len(urls), MAX_PARALLEL_WINDOW)
 	slots := make([]Parallel_Slot, window, context.allocator)
@@ -472,6 +490,11 @@ fetch_parallel :: proc(
 			if slot.file != nil {
 				_ = os.close(slot.file)
 				slot.file = nil
+			}
+			if len(slot.part_path) > 0 {
+				_ = os.remove(slot.part_path)
+				delete(slot.part_path, context.allocator)
+				slot.part_path = ""
 			}
 		}
 		delete(slots, context.allocator)
@@ -491,25 +514,36 @@ fetch_parallel :: proc(
 		z_file: string,
 		connect_timeout, timeout: c.long,
 	) -> bool {
-		f, ferr := os.create(out_path)
+		stage_dir := "."
+		if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
+			stage_dir = out_path[:slash] if slash > 0 else "/"
+		}
+		f, ferr := os.create_temp_file(stage_dir, ".ubrew_dl_*.part")
 		if ferr != nil {
 			return false
 		}
+		part_path := strings.clone(os.name(f), context.allocator)
 		h := api.easy_init()
 		if h == nil {
 			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
 			return false
 		}
 		url_c, err := strings.clone_to_cstring(url, context.allocator)
 		if err != nil {
 			api.easy_cleanup(h)
 			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
 			return false
 		}
 		api.easy_setopt(h, .URL, url_c)
 		delete(url_c, context.allocator)
 
 		slot.file = f
+		slot.part_path = part_path
+		slot.out_path = out_path
 		slot.sink = file_sink_state{fd = posix.FD(os.fd(f))}
 		slot.handle = h
 		slot.active = true
@@ -538,8 +572,12 @@ fetch_parallel :: proc(
 		if api.multi_add_handle(multi, h) != .OK {
 			api.easy_cleanup(h)
 			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
 			slot.handle = nil
 			slot.file = nil
+			slot.part_path = ""
+			slot.out_path = ""
 			slot.active = false
 			return false
 		}
@@ -590,9 +628,16 @@ fetch_parallel :: proc(
 			}
 			if msg.msg == .DONE {
 				completed += 1
-				if msg.data.result != .E_OK {
-					all_ok = false
-				} else if msg.easy_handle != nil && is_http_error(api, msg.easy_handle) {
+				transfer_ok := msg.data.result == .E_OK
+				status: c.long = 0
+				if transfer_ok && msg.easy_handle != nil {
+					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK || status < 200 || status >= 400 {
+						transfer_ok = false
+					}
+				} else {
+					transfer_ok = false
+				}
+				if !transfer_ok {
 					all_ok = false
 				}
 				for &slot in slots {
@@ -600,9 +645,27 @@ fetch_parallel :: proc(
 						api.multi_remove_handle(multi, slot.handle)
 						api.easy_cleanup(slot.handle)
 						slot.handle = nil
+						close_err: os.Error = nil
 						if slot.file != nil {
-							_ = os.close(slot.file)
+							close_err = os.close(slot.file)
 							slot.file = nil
+						}
+						if len(slot.part_path) > 0 {
+							if transfer_ok && close_err == nil {
+								// Promote fresh bytes; on 304 leave any existing destination untouched.
+								if status == 304 {
+									_ = os.remove(slot.part_path)
+								} else if os.rename(slot.part_path, slot.out_path) != nil {
+									_ = os.remove(slot.part_path)
+									all_ok = false
+								}
+							} else {
+								_ = os.remove(slot.part_path)
+								all_ok = false
+							}
+							delete(slot.part_path, context.allocator)
+							slot.part_path = ""
+							slot.out_path = ""
 						}
 						slot.active = false
 						active_count -= 1
@@ -615,7 +678,7 @@ fetch_parallel :: proc(
 		if completed >= len(urls) {
 			break
 		}
-		if running == 0 && active_count == 0 {
+		if running == 0 && active_count == 0 && next_idx >= len(urls) {
 			break
 		}
 		if api.multi_poll != nil {
@@ -644,6 +707,14 @@ header_sink_state :: struct {
 header_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
 	ss := cast(^header_sink_state)outstream
 	line := buffer[:size * nitems]
+	// Reset stored Content-Length at the start of each HTTP response header
+	// block so a redirect target without Content-Length cannot inherit the
+	// previous hop's value.
+	if len(line) >= 5 && line[0] == 'H' && line[1] == 'T' && line[2] == 'T' && line[3] == 'P' && line[4] == '/' {
+		ss.content_length = 0
+		ss.has_length = false
+		return size * nitems
+	}
 	name_len := 15 // len("content-length:")
 	lit := "content-length:"
 	if len(line) > name_len {
