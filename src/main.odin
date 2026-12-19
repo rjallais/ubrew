@@ -19,6 +19,7 @@ import "installer"
 import "platform"
 import "store"
 import "tap"
+import "http"
 
 // The release pipeline tags calendar-SemVer releases (mise-style, e.g.
 // v2026.8.1) and bakes the version in at build time with
@@ -6102,21 +6103,20 @@ run_update :: proc(args: []string) -> bool {
 			temp_file_upstream = strings.clone(os.name(temp_f3), context.allocator)
 			os.close(temp_f3)
 			upstream_url := "https://raw.githubusercontent.com/rjallais/ubrew/main/registry/upstream.json"
-			upstream_args := make([dynamic]string, context.temp_allocator)
-			defer delete(upstream_args)
-			append(&upstream_args, "curl")
-			append(&upstream_args, "-sfL")
-			append(&upstream_args, "--compressed")
-			append(&upstream_args, "--http2")
-			append(&upstream_args, "--no-progress-meter")
+			z_files := []string{}
 			if os.is_file(db_path) {
-				append(&upstream_args, "-z")
-				append(&upstream_args, db_path)
+				z_files = make([]string, 1, context.temp_allocator)
+				z_files[0] = db_path
 			}
-			append(&upstream_args, "-o")
-			append(&upstream_args, temp_file_upstream)
-			append(&upstream_args, upstream_url)
-			_ = platform.exec_cmd("curl", upstream_args[:])
+			tmp_urls := make([]string, 1, context.temp_allocator)
+			tmp_out := make([]string, 1, context.temp_allocator)
+			tmp_urls[0] = upstream_url
+			tmp_out[0] = temp_file_upstream
+			if !http.fetch_parallel(tmp_urls, tmp_out, nil, z_files) {
+				_ = os.remove(temp_file_upstream)
+				delete(temp_file_upstream)
+				temp_file_upstream = ""
+			}
 		}
 
 		// 4. Add tap Formula_listing.json requests
@@ -6184,6 +6184,19 @@ run_update :: proc(args: []string) -> bool {
 						fmt.printf("  [skip] tap %s has no local clone, skipping pull\n", entry.name)
 					}
 					continue
+				}
+				// Skip redundant git pull + rev-parse when a prior ubrew pull
+				// succeeded recently (< 5 min). Uses a dedicated stamp file so
+				// a failed pull or unrelated `git fetch` never suppresses retry.
+				TAP_PULL_MAX_AGE :: 300
+				if fi, ferr := os.stat(fmt.tprintf("%s/.git/ubrew_last_pull", dest), context.temp_allocator); ferr == nil {
+					mod_sec := time.time_to_unix(fi.modification_time)
+					if time.time_to_unix(time.now()) - mod_sec < TAP_PULL_MAX_AGE {
+						if verbose {
+							fmt.printf("  [cache] tap %s was pulled recently, skipping pull\n", entry.name)
+						}
+						continue
+					}
 				}
 				already_queued := false
 				for p in pulls {
@@ -6254,6 +6267,7 @@ run_update :: proc(args: []string) -> bool {
 
 			for job, i in pulls {
 				if pull_ok[i] {
+					_ = os.write_entire_file(fmt.tprintf("%s/.git/ubrew_last_pull", job.dest), nil)
 					after := git_head_short(job.dest)
 					if len(job.before) > 0 && job.before != after {
 						append(&updated_tap_names, strings.clone(job.name, context.temp_allocator))
@@ -7473,9 +7487,8 @@ run_fetch :: proc(args: []string) {
                 } else {
                     _ = os.make_directory_all(installer.CACHE_DIR, os.perm(0o755))
                     cache_path := fmt.tprintf("%s/%s-%s.bottle.tar.gz", installer.CACHE_DIR, f.name, f.version)
-                    // Single download: progress bar, no --parallel.
-                    args_curl := []string{"curl", "-#", "-fL", f.bottle_url, "-o", cache_path}
-                    if platform.exec_cmd("curl", args_curl) {
+                    // Single download.
+                    if http.fetch_to_file(f.bottle_url, cache_path) {
                         if installer.sha256_matches(cache_path, f.bottle_sha256) {
                             fmt.printf("Downloaded to: %s\n", cache_path)
                         } else {
@@ -11049,8 +11062,7 @@ run_info :: proc(args: []string) {
 				url = fmt.tprintf("https://formulae.brew.sh/api/analytics/%s/homebrew-core/%sd.json", opt_category, opt_days)
 			}
 
-			dl_args := []string{"curl", "-s", "-f", "-L", url, "-o", temp_path}
-			if !platform.exec_cmd("curl", dl_args) {
+			if !http.fetch_to_file(url, temp_path) {
 				fmt.eprintln("Error: Failed to fetch global analytics data from Homebrew API.")
 				os.exit(1)
 			}

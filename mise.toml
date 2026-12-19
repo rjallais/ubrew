@@ -1,5 +1,5 @@
 [tools]
-odin = "dev-2026-08"
+odin = "dev-2026-12"
 
 [env]
 UBREW_TELEMETRY = "0" # Disable telemetry in development environments
@@ -51,6 +51,15 @@ rm -f "$CACHE/sqlite3-fts5.o"
 """
 outputs = ["src/vendor/odin-sqlite3/libsqlite3-fts5.so", "src/vendor/odin-sqlite3/libsqlite3-fts5.dylib"]
 
+[tasks.curl-libs]
+description = "Create unversioned symlink for host libcurl that vendor:curl links against"
+run = """
+mkdir -p build/_libs
+rm -f build/_libs/libmbed*.so
+p=$(ldconfig -p | grep "libcurl.so" | head -1 | awk '{print $NF}')
+if [ -n "$p" ]; then ln -sf "$p" "build/_libs/libcurl.so"; else echo "WARN: libcurl.so not found"; fi
+"""
+
 [tasks.build]
 description = "Build ubrew with aggressive optimizations for the native CPU (fastest dev build, no LTO)"
 run = '''
@@ -91,7 +100,7 @@ depends = ["build"]
 
 [tasks.test-unit]
 description = "Run Odin unit tests"
-run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/installer"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer"
 depends = ["build-libsqlite"]
 
 [tasks.bench-install]
@@ -130,3 +139,4 @@ depends = ["build-libsqlite"]
 [tasks.profile-build]
 description = "Show compile-time stage timings for the current build configuration"
 run = "odin build src -out:ubrew -define:SQLITE3_CUSTOM_FTS5=true -o:aggressive -no-bounds-check -no-type-assert -disable-assert -microarch:native -show-timings"
+depends = ["build-libsqlite"]

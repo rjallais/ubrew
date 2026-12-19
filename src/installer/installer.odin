@@ -16,6 +16,7 @@ import "../formula"
 import "../kernel"
 import "../store"
 import "../platform"
+import "../http"
 
 when ODIN_ARCH == .amd64 {
 	INTERPRETER :: "/lib64/ld-linux-x86-64.so.2"
@@ -1095,8 +1096,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 				return false
 			}
 
-			dl_args := []string{"curl", "-#", "-H", "Authorization: Bearer QQ==", "-L", f.bottle_url, "-o", dl_path}
-			if !platform.exec_cmd("curl", dl_args) {
+			if !http.fetch_to_file(f.bottle_url, dl_path, []string{"Authorization: Bearer QQ=="}) {
 				fmt.println("Error: Download failed.")
 				return false
 			}
@@ -1704,8 +1704,7 @@ download_or_cache :: proc(url: string, sha256: string, dl_path: string) -> bool 
 	}
 
 	fmt.printf("==> Downloading: %s\n", url)
-	dl_args := []string{"curl", "-sfL", url, "-o", dl_path}
-	if !platform.exec_cmd("curl", dl_args) {
+	if !http.fetch_to_file(url, dl_path) {
 		fmt.println("Error: Download failed.")
 		return false
 	}
@@ -3495,31 +3494,8 @@ download_bottles_parallel :: proc(urls, paths: []string) -> bool {
 	// Create cache directory if needed
 	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
 
-	if len(urls) == 1 {
-		fmt.printf("==> Downloading: %s\n", urls[0])
-		args := []string{"curl", "-#", "-L", "--compressed", "-H", "Authorization: Bearer QQ==", "-o", paths[0], urls[0]}
-		return platform.exec_cmd("curl", args)
-	}
-
-	args := make([dynamic]string, context.temp_allocator)
-	defer delete(args)
-	append(&args, "curl")
-	append(&args, "-sL")
-	append(&args, "--compressed")
-	append(&args, "--no-progress-meter")
-	append(&args, "--http2")
-	append(&args, "--parallel")
-	append(&args, "-H")
-	append(&args, "Authorization: Bearer QQ==")
-
-	for i in 0..<len(urls) {
-		append(&args, "-o")
-		append(&args, paths[i])
-		append(&args, urls[i])
-	}
-
-	fmt.printf("==> Downloading %d bottle(s) in parallel...\n", len(urls))
-	return platform.exec_cmd("curl", args[:])
+	fmt.printf("==> Downloading %d bottle(s)...\n", len(urls))
+	return http.fetch_parallel(urls, paths, []string{"Authorization: Bearer QQ=="})
 }
 
 download_casks_parallel :: proc(urls, paths: []string) -> bool {
@@ -3528,27 +3504,6 @@ download_casks_parallel :: proc(urls, paths: []string) -> bool {
 	// Create cache directory if needed
 	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
 
-	if len(urls) == 1 {
-		fmt.printf("==> Downloading: %s\n", urls[0])
-		args := []string{"curl", "-#", "-L", "--compressed", "-o", paths[0], urls[0]}
-		return platform.exec_cmd("curl", args)
-	}
-
-	args := make([dynamic]string, context.temp_allocator)
-	defer delete(args)
-	append(&args, "curl")
-	append(&args, "-sL")
-	append(&args, "--compressed")
-	append(&args, "--no-progress-meter")
-	append(&args, "--http2")
-	append(&args, "--parallel")
-
-	for i in 0..<len(urls) {
-		append(&args, "-o")
-		append(&args, paths[i])
-		append(&args, urls[i])
-	}
-
-	fmt.printf("==> Downloading %d cask/source archive(s) in parallel...\n", len(urls))
-	return platform.exec_cmd("curl", args[:])
+	fmt.printf("==> Downloading %d cask/source archive(s)...\n", len(urls))
+	return http.fetch_parallel(urls, paths)
 }

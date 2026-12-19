@@ -273,8 +273,11 @@ run_parallel_formula_install :: proc(
 			history_writer    = &writer,
 			build_from_source = build_from_source,
 		}
+		// Synchronous fast path: dag_formula_task runs inside this scope, so
+		// the local ctx is valid for the whole call. Cast the address to
+		// rawptr to acknowledge it does not escape (dev-2026-12 escape analysis).
 		t := thread.Task {
-			data = &ctx,
+			data = cast(rawptr)&ctx,
 			user_index = 0,
 		}
 		dag_formula_task(t)

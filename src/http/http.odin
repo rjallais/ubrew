@@ -1,0 +1,740 @@
+package http
+
+import "core:c"
+import "core:dynlib"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
+
+// In-process HTTP client backed by libcurl, loaded lazily on first network
+// call via core:dynlib (dlopen). Non-network commands (`version`, `list`,
+// `info`, `search`, `autoremove`, etc.) pay zero dynamic-linking overhead and
+// never touch libcurl/OpenSSL/LDAP/SSH shared libraries at startup.
+//
+// C callbacks cannot rely on Odin's implicit `context`, so they use `proc "c"`
+// and carry state explicitly through `outstream: rawptr`. File downloads write
+// directly to a POSIX fd (zero per-chunk heap growth); in-memory fetches write
+// into a caller-provided `[]u8` backing buffer.
+
+// ── Minimal libcurl C ABI (mirrors vendor:curl) ──────────────────────────
+
+CURL  :: struct {}
+CURLM :: struct {}
+
+slist :: struct {
+	data: cstring,
+	next: ^slist,
+}
+
+off_t :: i64
+
+code :: enum c.int {
+	E_OK = 0,
+}
+
+Mcode :: enum c.int {
+	CALL_MULTI_PERFORM = -1,
+	OK                 = 0,
+}
+
+MSG :: enum c.int {
+	NONE = 0,
+	DONE = 1,
+}
+
+Msg :: struct {
+	msg:         MSG,
+	easy_handle: ^CURL,
+	data: struct #raw_union {
+		whatever: rawptr,
+		result:   code,
+	},
+}
+
+OPTTYPE_LONG          :: 0
+OPTTYPE_OBJECTPOINT   :: 10000
+OPTTYPE_FUNCTIONPOINT :: 20000
+OPTTYPE_OFF_T         :: 30000
+
+option :: enum c.int {
+	WRITEDATA       = OPTTYPE_OBJECTPOINT   + 1,
+	URL             = OPTTYPE_OBJECTPOINT   + 2,
+	WRITEFUNCTION   = OPTTYPE_FUNCTIONPOINT + 11,
+	TIMEOUT         = OPTTYPE_LONG          + 13,
+	USERAGENT       = OPTTYPE_OBJECTPOINT   + 18,
+	HTTPHEADER      = OPTTYPE_OBJECTPOINT   + 23,
+	HEADERDATA      = OPTTYPE_OBJECTPOINT   + 29,
+	TIMECONDITION   = OPTTYPE_LONG          + 33,
+	NOBODY          = OPTTYPE_LONG          + 44,
+	FOLLOWLOCATION  = OPTTYPE_LONG          + 52,
+	MAXREDIRS       = OPTTYPE_LONG          + 68,
+	CONNECTTIMEOUT  = OPTTYPE_LONG          + 78,
+	HEADERFUNCTION  = OPTTYPE_FUNCTIONPOINT + 79,
+	HTTP_VERSION    = OPTTYPE_LONG          + 84,
+	ACCEPT_ENCODING = OPTTYPE_OBJECTPOINT   + 102,
+	TIMEVALUE_LARGE = OPTTYPE_OFF_T         + 270,
+}
+
+INFO_LONG :: 0x200000
+
+INFO :: enum c.int {
+	RESPONSE_CODE = INFO_LONG + 2,
+}
+
+HTTP_VERSION_2TLS   :: 4
+TIMECOND_IFMODSINCE :: 1
+CURL_GLOBAL_DEFAULT :: c.long(3)
+MAX_PARALLEL_WINDOW :: 50
+
+// ── Lazy libcurl loader ──────────────────────────────────────────────────
+
+Curl_API :: struct {
+	global_init:         proc "c" (flags: c.long) -> code,
+	easy_init:           proc "c" () -> ^CURL,
+	easy_cleanup:        proc "c" (handle: ^CURL),
+	easy_setopt:         proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code,
+	easy_perform:        proc "c" (handle: ^CURL) -> code,
+	easy_getinfo:        proc "c" (handle: ^CURL, info: INFO, #c_vararg args: ..any) -> code,
+	slist_append:        proc "c" (list: ^slist, str: cstring) -> ^slist,
+	slist_free_all:      proc "c" (list: ^slist),
+	multi_init:          proc "c" () -> ^CURLM,
+	multi_cleanup:       proc "c" (multi: ^CURLM) -> Mcode,
+	multi_add_handle:    proc "c" (multi: ^CURLM, easy: ^CURL) -> Mcode,
+	multi_remove_handle: proc "c" (multi: ^CURLM, easy: ^CURL) -> Mcode,
+	multi_perform:       proc "c" (multi: ^CURLM, running: ^c.int) -> Mcode,
+	multi_poll:          proc "c" (multi: ^CURLM, extra_fds: rawptr, extra_nfds: c.uint, timeout_ms: c.int, ret: ^c.int) -> Mcode,
+	multi_info_read:     proc "c" (multi: ^CURLM, msgs_in_queue: ^c.int) -> ^Msg,
+}
+
+@(private)
+g_curl_mu: sync.Mutex
+@(private)
+g_curl_loaded: bool
+@(private)
+g_curl_ok: bool
+@(private)
+g_curl_lib: dynlib.Library
+@(private)
+g_curl: Curl_API
+
+@(private)
+ensure_curl :: proc() -> (^Curl_API, bool) {
+	sync.guard(&g_curl_mu)
+	if g_curl_loaded {
+		return &g_curl, g_curl_ok
+	}
+	defer { g_curl_loaded = true }
+
+	when ODIN_OS == .Darwin {
+		candidates := []string{"libcurl.dylib", "/usr/lib/libcurl.dylib"}
+	} else {
+		candidates := []string{"libcurl.so.4", "libcurl.so"}
+	}
+
+	lib: dynlib.Library
+	loaded := false
+	for name in candidates {
+		if l, ok := dynlib.load_library(name); ok {
+			lib = l
+			loaded = true
+			break
+		}
+	}
+	if !loaded {
+		return nil, false
+	}
+
+	load_sym :: proc(l: dynlib.Library, name: string, $T: typeid) -> (T, bool) {
+		p, ok := dynlib.symbol_address(l, name)
+		if !ok || p == nil {
+			return nil, false
+		}
+		return cast(T)p, true
+	}
+
+	ok: bool
+	if g_curl.global_init, ok         = load_sym(lib, "curl_global_init",         type_of(g_curl.global_init));         !ok do return nil, false
+	if g_curl.easy_init, ok           = load_sym(lib, "curl_easy_init",           type_of(g_curl.easy_init));           !ok do return nil, false
+	if g_curl.easy_cleanup, ok        = load_sym(lib, "curl_easy_cleanup",        type_of(g_curl.easy_cleanup));        !ok do return nil, false
+	if g_curl.easy_setopt, ok         = load_sym(lib, "curl_easy_setopt",         type_of(g_curl.easy_setopt));         !ok do return nil, false
+	if g_curl.easy_perform, ok        = load_sym(lib, "curl_easy_perform",        type_of(g_curl.easy_perform));        !ok do return nil, false
+	if g_curl.easy_getinfo, ok        = load_sym(lib, "curl_easy_getinfo",        type_of(g_curl.easy_getinfo));        !ok do return nil, false
+	if g_curl.slist_append, ok        = load_sym(lib, "curl_slist_append",        type_of(g_curl.slist_append));        !ok do return nil, false
+	if g_curl.slist_free_all, ok      = load_sym(lib, "curl_slist_free_all",      type_of(g_curl.slist_free_all));      !ok do return nil, false
+	if g_curl.multi_init, ok          = load_sym(lib, "curl_multi_init",          type_of(g_curl.multi_init));          !ok do return nil, false
+	if g_curl.multi_cleanup, ok       = load_sym(lib, "curl_multi_cleanup",       type_of(g_curl.multi_cleanup));       !ok do return nil, false
+	if g_curl.multi_add_handle, ok    = load_sym(lib, "curl_multi_add_handle",    type_of(g_curl.multi_add_handle));    !ok do return nil, false
+	if g_curl.multi_remove_handle, ok = load_sym(lib, "curl_multi_remove_handle", type_of(g_curl.multi_remove_handle)); !ok do return nil, false
+	if g_curl.multi_perform, ok       = load_sym(lib, "curl_multi_perform",       type_of(g_curl.multi_perform));       !ok do return nil, false
+	if g_curl.multi_info_read, ok     = load_sym(lib, "curl_multi_info_read",     type_of(g_curl.multi_info_read));     !ok do return nil, false
+	// curl_multi_poll was added in libcurl 7.66.0; keep it optional so older
+	// hosts still support single-file downloads and HEAD requests.
+	if mp, mp_ok := load_sym(lib, "curl_multi_poll", type_of(g_curl.multi_poll)); mp_ok {
+		g_curl.multi_poll = mp
+	}
+
+	if g_curl.global_init(CURL_GLOBAL_DEFAULT) != .E_OK {
+		return nil, false
+	}
+
+	g_curl_lib = lib
+	g_curl_ok = true
+	return &g_curl, true
+}
+
+// ── Streaming callbacks ──────────────────────────────────────────────────
+
+file_sink_state :: struct {
+	fd: posix.FD,
+}
+
+write_to_file_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^file_sink_state)outstream
+	total := size * nitems
+	if total == 0 {
+		return 0
+	}
+	n := posix.write(ss.fd, buffer, uint(total))
+	if n != int(total) {
+		return 0 // short/write error: abort transfer
+	}
+	return total
+}
+
+buffer_sink_state :: struct {
+	buf: []u8,
+	n:   int,
+}
+
+write_to_buffer_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^buffer_sink_state)outstream
+	total := size * nitems
+	if total == 0 {
+		return 0
+	}
+	if ss.n + int(total) > len(ss.buf) {
+		return 0 // buffer too small: abort
+	}
+	copy(ss.buf[ss.n:], buffer[:total])
+	ss.n += int(total)
+	return total
+}
+
+write_discard_cb :: proc "c" (_buffer: [^]byte, size: c.size_t, nitems: c.size_t, _outstream: rawptr) -> c.size_t {
+	return size * nitems
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────
+
+build_headers_slist :: proc(api: ^Curl_API, headers: []string) -> ^slist {
+	list: ^slist = nil
+	for hdr in headers {
+		cstr, err := strings.clone_to_cstring(hdr, context.allocator)
+		if err != nil {
+			continue
+		}
+		list = api.slist_append(list, cstr)
+		delete(cstr, context.allocator)
+	}
+	return list
+}
+
+configure_common :: proc(
+	api: ^Curl_API,
+	h: ^CURL,
+	url: string,
+	headers: []string,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> (list: ^slist, ok: bool) {
+	url_c, err := strings.clone_to_cstring(url, context.allocator)
+	if err != nil {
+		return nil, false
+	}
+	api.easy_setopt(h, .URL, url_c)
+	delete(url_c, context.allocator)
+
+	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
+	api.easy_setopt(h, .MAXREDIRS, c.long(50))
+	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
+	api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+	api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
+	api.easy_setopt(h, .TIMEOUT, timeout)
+
+	list = build_headers_slist(api, headers)
+	if list != nil {
+		api.easy_setopt(h, .HTTPHEADER, list)
+	}
+	return list, true
+}
+
+is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
+	status: c.long
+	if api.easy_getinfo(h, .RESPONSE_CODE, &status) != .E_OK {
+		return true
+	}
+	return status < 200 || status >= 400
+}
+
+// ── Public API ───────────────────────────────────────────────────────────
+
+fetch_to_file :: proc(
+	url, out_path: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> bool {
+	api, aok := ensure_curl()
+	if !aok {
+		return false
+	}
+
+	// Stage to a unique, exclusively created sibling temp file (O_CREAT|O_EXCL
+	// via os.create_temp_file) and rename only after a successful 2xx/3xx
+	// transfer. Prevents both concurrent `.part` collisions and symlink
+	// truncation attacks in shared temp directories.
+	stage_dir := "."
+	if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
+		stage_dir = out_path[:slash] if slash > 0 else "/"
+	}
+	f, ferr := os.create_temp_file(stage_dir, ".ubrew_dl_*.part")
+	if ferr != nil {
+		return false
+	}
+	part_path := strings.clone(os.name(f), context.allocator)
+	defer delete(part_path, context.allocator)
+	file_closed := false
+	defer if !file_closed {
+		_ = os.close(f)
+	}
+	promoted := false
+	defer if !promoted {
+		_ = os.remove(part_path)
+	}
+
+	ss := file_sink_state{fd = posix.FD(os.fd(f))}
+	h := api.easy_init()
+	if h == nil {
+		return false
+	}
+	defer api.easy_cleanup(h)
+
+	list, ok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !ok {
+		return false
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEDATA, &ss)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+
+	if api.easy_perform(h) != .E_OK {
+		return false
+	}
+	if is_http_error(api, h) {
+		return false
+	}
+	_ = os.close(f)
+	file_closed = true
+	if os.rename(part_path, out_path) != nil {
+		return false
+	}
+	promoted = true
+	return true
+}
+
+fetch_buffer :: proc(
+	url: string,
+	buf: []u8,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> (n: int, ok: bool) {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0, false
+	}
+
+	ss := buffer_sink_state{buf = buf}
+	h := api.easy_init()
+	if h == nil {
+		return 0, false
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0, false
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEDATA, &ss)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_buffer_cb)
+
+	if api.easy_perform(h) != .E_OK {
+		return 0, false
+	}
+	if is_http_error(api, h) {
+		return 0, false
+	}
+	return ss.n, true
+}
+
+head_status :: proc(
+	url: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> c.long {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0
+	}
+
+	h := api.easy_init()
+	if h == nil {
+		return 0
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEFUNCTION, write_discard_cb)
+	api.easy_setopt(h, .NOBODY, c.long(1))
+
+	if api.easy_perform(h) != .E_OK {
+		return 0
+	}
+	status: c.long
+	if api.easy_getinfo(h, .RESPONSE_CODE, &status) == .E_OK {
+		return status
+	}
+	return 0
+}
+
+fetch_parallel :: proc(
+	urls, out_files: []string,
+	headers: []string = nil,
+	z_files: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> bool {
+	if len(urls) != len(out_files) || len(urls) == 0 {
+		return false
+	}
+	api, aok := ensure_curl()
+	if !aok {
+		return false
+	}
+
+	multi := api.multi_init()
+	if multi == nil {
+		return false
+	}
+	defer api.multi_cleanup(multi)
+
+	shared_headers := build_headers_slist(api, headers)
+	defer if shared_headers != nil {
+		api.slist_free_all(shared_headers)
+	}
+
+	// Keep at most MAX_PARALLEL_WINDOW active handles + output fds open at
+	// once (matching curl --parallel's default of 50) so large batches never
+	// exhaust the process file-descriptor limit.
+	Parallel_Slot :: struct {
+		handle: ^CURL,
+		file:   ^os.File,
+		sink:   file_sink_state,
+		active: bool,
+	}
+	window := min(len(urls), MAX_PARALLEL_WINDOW)
+	slots := make([]Parallel_Slot, window, context.allocator)
+	defer {
+		for &slot in slots {
+			if slot.handle != nil {
+				api.multi_remove_handle(multi, slot.handle)
+				api.easy_cleanup(slot.handle)
+				slot.handle = nil
+			}
+			if slot.file != nil {
+				_ = os.close(slot.file)
+				slot.file = nil
+			}
+		}
+		delete(slots, context.allocator)
+	}
+
+	next_idx := 0
+	active_count := 0
+	completed := 0
+	all_ok := true
+
+	spawn_slot :: proc(
+		api: ^Curl_API,
+		multi: ^CURLM,
+		slot: ^Parallel_Slot,
+		url, out_path: string,
+		shared_headers: ^slist,
+		z_file: string,
+		connect_timeout, timeout: c.long,
+	) -> bool {
+		f, ferr := os.create(out_path)
+		if ferr != nil {
+			return false
+		}
+		h := api.easy_init()
+		if h == nil {
+			_ = os.close(f)
+			return false
+		}
+		url_c, err := strings.clone_to_cstring(url, context.allocator)
+		if err != nil {
+			api.easy_cleanup(h)
+			_ = os.close(f)
+			return false
+		}
+		api.easy_setopt(h, .URL, url_c)
+		delete(url_c, context.allocator)
+
+		slot.file = f
+		slot.sink = file_sink_state{fd = posix.FD(os.fd(f))}
+		slot.handle = h
+		slot.active = true
+
+		api.easy_setopt(h, .WRITEDATA, &slot.sink)
+		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
+		api.easy_setopt(h, .MAXREDIRS, c.long(50))
+		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
+		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
+		api.easy_setopt(h, .TIMEOUT, timeout)
+		if shared_headers != nil {
+			api.easy_setopt(h, .HTTPHEADER, shared_headers)
+		}
+		if len(z_file) > 0 {
+			if st, serr := os.stat(z_file, context.temp_allocator); serr == nil {
+				secs := time.to_unix_seconds(st.modification_time)
+				if secs > 0 {
+					api.easy_setopt(h, .TIMECONDITION, c.long(TIMECOND_IFMODSINCE))
+					api.easy_setopt(h, .TIMEVALUE_LARGE, off_t(secs))
+				}
+			}
+		}
+		if api.multi_add_handle(multi, h) != .OK {
+			api.easy_cleanup(h)
+			_ = os.close(f)
+			slot.handle = nil
+			slot.file = nil
+			slot.active = false
+			return false
+		}
+		return true
+	}
+
+	fill_window := proc(
+		api: ^Curl_API,
+		multi: ^CURLM,
+		slots: []Parallel_Slot,
+		urls, out_files, z_files: []string,
+		shared_headers: ^slist,
+		connect_timeout, timeout: c.long,
+		next_idx: ^int,
+		active_count: ^int,
+		completed: ^int,
+		all_ok: ^bool,
+	) {
+		for &slot in slots {
+			if slot.active do continue
+			if next_idx^ >= len(urls) do return
+			idx := next_idx^
+			next_idx^ += 1
+			z_file := z_files[idx] if len(z_files) > idx else ""
+			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout) {
+				active_count^ += 1
+			} else {
+				all_ok^ = false
+				completed^ += 1
+			}
+		}
+	}
+
+	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok)
+
+	running: c.int = 0
+	for completed < len(urls) {
+		mc := api.multi_perform(multi, &running)
+		if mc != .OK {
+			all_ok = false
+			break
+		}
+		for {
+			queue: c.int = 0
+			msg := api.multi_info_read(multi, &queue)
+			if msg == nil {
+				break
+			}
+			if msg.msg == .DONE {
+				completed += 1
+				if msg.data.result != .E_OK {
+					all_ok = false
+				} else if msg.easy_handle != nil && is_http_error(api, msg.easy_handle) {
+					all_ok = false
+				}
+				for &slot in slots {
+					if slot.active && slot.handle == msg.easy_handle {
+						api.multi_remove_handle(multi, slot.handle)
+						api.easy_cleanup(slot.handle)
+						slot.handle = nil
+						if slot.file != nil {
+							_ = os.close(slot.file)
+							slot.file = nil
+						}
+						slot.active = false
+						active_count -= 1
+						break
+					}
+				}
+			}
+		}
+		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok)
+		if completed >= len(urls) {
+			break
+		}
+		if running == 0 && active_count == 0 {
+			break
+		}
+		if api.multi_poll != nil {
+			numfds: c.int = 0
+			pmc := api.multi_poll(multi, nil, 0, 1000, &numfds)
+			if pmc != .OK {
+				all_ok = false
+				break
+			}
+		} else {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+
+	if completed != len(urls) {
+		all_ok = false
+	}
+	return all_ok
+}
+
+header_sink_state :: struct {
+	content_length: i64,
+	has_length:     bool,
+}
+
+header_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^header_sink_state)outstream
+	line := buffer[:size * nitems]
+	name_len := 15 // len("content-length:")
+	lit := "content-length:"
+	if len(line) > name_len {
+		ok := true
+		for i in 0..<name_len {
+			ch := line[i]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 32
+			}
+			if ch != lit[i] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			val := line[name_len:]
+			start := 0
+			for start < len(val) && (val[start] == ' ' || val[start] == '\t' || val[start] == '\r' || val[start] == '\n') {
+				start += 1
+			}
+			end := len(val)
+			for end > start && (val[end - 1] == ' ' || val[end - 1] == '\t' || val[end - 1] == '\r' || val[end - 1] == '\n') {
+				end -= 1
+			}
+			val = val[start:end]
+			v: i64 = 0
+			iv := len(val) > 0
+			i := 0
+			neg := false
+			if iv && val[0] == '-' {
+				neg = true
+				i = 1
+			}
+			for i < len(val) {
+				ch := val[i]
+				if ch < '0' || ch > '9' {
+					iv = false
+					break
+				}
+				v = v * 10 + i64(ch - '0')
+				i += 1
+			}
+			if iv {
+				if neg {
+					v = -v
+				}
+				ss.content_length = v
+				ss.has_length = true
+			}
+		}
+	}
+	return size * nitems
+}
+
+head_content_length :: proc(
+	url: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 600,
+) -> i64 {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0
+	}
+
+	ss := header_sink_state{}
+
+	h := api.easy_init()
+	if h == nil {
+		return 0
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .HEADERDATA, &ss)
+	api.easy_setopt(h, .HEADERFUNCTION, header_cb)
+	api.easy_setopt(h, .WRITEFUNCTION, write_discard_cb)
+	api.easy_setopt(h, .NOBODY, c.long(1))
+
+	if api.easy_perform(h) != .E_OK {
+		return 0
+	}
+	if ss.has_length {
+		return ss.content_length
+	}
+	return 0
+}

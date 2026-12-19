@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "../platform"
+import "../http"
 
 // Runtime tap paths. Re-bound by init_paths() after platform.init_paths().
 TAPS_DB_PATH:       string = "/opt/ubrew/db/taps.txt"
@@ -701,17 +702,7 @@ derive_branch_from_url :: proc(url: string) -> string {
 		os.close(temp_f)
 		defer os.remove(temp_file)
 
-		cmd_args := []string{
-			"curl",
-			"-sfL",
-			"--no-progress-meter",
-			"--connect-timeout", "5",
-			"--max-time", "30",
-			"-H", "Accept: application/vnd.github+json",
-			api_url,
-			"-o", temp_file,
-		}
-		if !platform.exec_cmd("curl", cmd_args) do continue
+		if !http.fetch_to_file(api_url, temp_file, []string{"Accept: application/vnd.github+json"}, connect_timeout = 5, timeout = 30) do continue
 
 		data, read_err := os.read_entire_file(temp_file, context.temp_allocator)
 		if read_err != nil || len(data) == 0 do continue
@@ -794,30 +785,10 @@ derive_branches_batch :: proc(urls: []string) -> []string {
 	}
 
 	if len(api_urls) > 0 {
-		args := make([dynamic]string, context.temp_allocator)
-		defer delete(args)
-		append(&args, "curl")
-		append(&args, "-sfL")
-		append(&args, "--compressed")
-		append(&args, "--no-progress-meter")
-		append(&args, "--connect-timeout")
-		append(&args, "5")
-		append(&args, "--max-time")
-		append(&args, "30")
-		append(&args, "--http2")
-		append(&args, "--parallel")
-
-		for i in 0..<len(api_urls) {
-			if len(temp_files[i]) > 0 {
-				append(&args, "-o")
-				append(&args, temp_files[i])
-			}
-			append(&args, api_urls[i])
-		}
-
-		_ = platform.exec_cmd("curl", args[:])
-		// Ignore curl exit code — we parse each response individually;
-		// failed requests just fall back to "main" below.
+		// Fetch all branch manifests in parallel (HTTP/2 multiplexed via
+		// libcurl multi). Exit code is intentionally ignored; each response
+		// is parsed individually and failures fall back to "main" below.
+		_ = http.fetch_parallel(api_urls[:], temp_files[:], []string{"Accept: application/vnd.github+json"}, connect_timeout = 5, timeout = 30)
 	}
 
 	for i in 0..<len(gh_indices) {
@@ -995,15 +966,7 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 	}
 
 	for url in candidates {
-		cmd_args := []string{
-			"curl",
-			"-sfL",
-			"--no-progress-meter",
-			url,
-			"-o", cache_path,
-		}
-		curl_ok := platform.exec_cmd("curl", cmd_args)
-		if !curl_ok {
+		if !http.fetch_to_file(url, cache_path) {
 			continue
 		}
 		data, read_err := os.read_entire_file(cache_path, context.allocator)
@@ -1397,11 +1360,11 @@ fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 		return "", false
 	}
 	tmp_name := strings.clone(os.name(tmp_f), context.allocator)
-	defer {
-		os.close(tmp_f)
-		os.remove(tmp_name)
+	os.close(tmp_f)
+	defer os.remove(tmp_name)
+	if !http.fetch_to_file(url, tmp_name) {
+		return "", false
 	}
-	_ = platform.exec_cmd("curl", []string{"curl", "-fsL", "-o", tmp_name, url})
 	fetched_data, ferr := os.read_entire_file(tmp_name, context.allocator)
 	if ferr != nil || len(fetched_data) == 0 {
 		return "", false
