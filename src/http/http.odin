@@ -83,7 +83,8 @@ option :: enum c.int {
 INFO_LONG :: 0x200000
 
 INFO :: enum c.int {
-	RESPONSE_CODE = INFO_LONG + 2,
+	RESPONSE_CODE   = INFO_LONG + 2,
+	CONDITION_UNMET = INFO_LONG + 35,
 }
 
 HTTP_VERSION_2TLS   :: 4
@@ -711,9 +712,12 @@ fetch_parallel :: proc(
 				completed += 1
 				transfer_ok := msg.data.result == .E_OK
 				status: c.long = 0
+				cond_unmet: c.long = 0
 				if transfer_ok && msg.easy_handle != nil {
 					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK || (status != 0 && (status < 200 || status >= 400)) {
 						transfer_ok = false
+					} else {
+						_ = api.easy_getinfo(msg.easy_handle, .CONDITION_UNMET, &cond_unmet)
 					}
 				} else {
 					transfer_ok = false
@@ -733,8 +737,9 @@ fetch_parallel :: proc(
 						}
 						if len(slot.part_path) > 0 {
 							if transfer_ok && close_err == nil {
-								// Promote fresh bytes; on 304 leave any existing destination untouched.
-								if status == 304 {
+								// Promote fresh bytes; on 304 or unmet time condition (e.g. file://)
+								// leave any existing destination untouched.
+								if status == 304 || cond_unmet != 0 {
 									_ = os.remove(slot.part_path)
 								} else if os.rename(slot.part_path, slot.out_path) != nil {
 									_ = os.remove(slot.part_path)
