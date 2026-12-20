@@ -341,6 +341,13 @@ run_parallel_install_tina :: proc(
 	defer {
 		for v in old_versions do delete(v, context.allocator)
 	}
+	old_linked_versions := make([]string, n, context.allocator)
+	defer delete(old_linked_versions)
+	defer {
+		for lv in old_linked_versions {
+			if len(lv) > 0 do delete(lv, context.allocator)
+		}
+	}
 	lookup_tokens := make([]string, n, context.allocator)
 	defer delete(lookup_tokens)
 	defer {
@@ -360,6 +367,9 @@ run_parallel_install_tina :: proc(
 	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
+		if lv := installer.linked_keg_record_version(formulas[i].name); len(lv) > 0 {
+			old_linked_versions[i] = strings.clone(lv, context.allocator)
+		}
 		if len(formulas[i].tap) > 0 && !strings.has_prefix(formulas[i].tap, "homebrew/") && !strings.contains(formulas[i].name, "/") {
 			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
 		}
@@ -515,10 +525,22 @@ run_parallel_install_tina :: proc(
 						} else {
 							_ = os.remove(marker_path)
 							if ver == jobs[i].old_version || len(jobs[i].old_version) == 0 {
-								bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
-								_ = installer.link_keg_bin(orig_path, bin_dir)
 								_ = installer.write_opt_links(jobs[i].name, ver)
-								_ = installer.write_linked_keg_record(jobs[i].name, ver)
+								bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
+								if old_linked_versions[i] == ver || (len(old_linked_versions[i]) == 0 && len(jobs[i].old_version) == 0 && !formulas[i].keg_only) {
+									_ = installer.link_keg_bin(orig_path, bin_dir)
+									_ = installer.write_linked_keg_record(jobs[i].name, ver)
+								} else if len(old_linked_versions[i]) > 0 {
+									// Relink the previously linked keg version if it exists
+									// so its record and bin symlinks stay consistent.
+									linked_orig_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, old_linked_versions[i])
+									if os.is_dir(linked_orig_path) {
+										_ = installer.link_keg_bin(linked_orig_path, bin_dir)
+										_ = installer.write_linked_keg_record(jobs[i].name, old_linked_versions[i])
+									}
+								} else {
+									installer.remove_linked_keg_record(jobs[i].name)
+								}
 							}
 							restored_backup = true
 						}

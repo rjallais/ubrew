@@ -3489,6 +3489,7 @@ read_install_receipt :: proc(keg_dir: string, allocator := context.allocator) ->
 }
 
 download_bottles_parallel :: proc(urls, paths: []string) -> bool {
+	if len(urls) != len(paths) do return false
 	if len(urls) == 0 do return true
 
 	// Create cache directory if needed
@@ -3502,6 +3503,7 @@ download_bottles_parallel :: proc(urls, paths: []string) -> bool {
 }
 
 download_casks_parallel :: proc(urls, paths: []string) -> bool {
+	if len(urls) != len(paths) do return false
 	if len(urls) == 0 do return true
 
 	// Create cache directory if needed
