@@ -1125,28 +1125,27 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		_ = os.remove_all(keg_dir)
 
 		fmt.printf("==> Unpacking to: %s\n", cellar_dir)
-		// Snapshot the keg directories present before unpacking, so the
-		// post-unpack rename can only ever move the directory this tar
-		// creates — never a pre-existing keg (the Cellar is shared with
-		// Homebrew and holds several versions).
-		existing_kegs := make(map[string]bool, context.allocator)
-		defer delete(existing_kegs)
-		existing_infos, existing_err := os.read_directory_by_path(formula_cellar_dir, -1, context.allocator)
-		if existing_err != nil {
-			fmt.printf("Warning: could not list %s: %v\n", formula_cellar_dir, existing_err)
-		} else {
-			defer os.file_info_slice_delete(existing_infos, context.allocator)
-			for info in existing_infos {
-				if info.type == .Directory {
-					existing_kegs[info.name] = true
+		// Extract into an attempt-owned staging directory under the formula
+		// rack so an interrupted tar/normalize pass can never leave a partial
+		// revisioned keg directory (e.g. 1.2_1) in the shared Cellar where
+		// is_compatible_version_installed would mistake it for installed.
+		stage_dir := fmt.tprintf("%s/.ubrew_stage_%s", formula_cellar_dir, f.version)
+		_ = os.remove_all(stage_dir)
+		defer _ = os.remove_all(stage_dir)
+		stage_ok := false
+		if ensure_dir(stage_dir) {
+			ex_args := []string{"tar", "-xzf", dl_path, "--strip-components=1", "-C", stage_dir}
+			if platform.exec_cmd("tar", ex_args) {
+				empty_kegs := make(map[string]bool, context.allocator)
+				defer delete(empty_kegs)
+				normalize_unpacked_keg_dir(stage_dir, f.version, empty_kegs)
+				staged_keg := fmt.tprintf("%s/%s", stage_dir, f.version)
+				if os.is_dir(staged_keg) && os.rename(staged_keg, keg_dir) == nil {
+					stage_ok = true
 				}
 			}
 		}
-
-		ex_args := []string{"tar", "-xzf", dl_path, "-C", cellar_dir}
-		if platform.exec_cmd("tar", ex_args) {
-			normalize_unpacked_keg_dir(formula_cellar_dir, f.version, existing_kegs)
-		} else {
+		if !stage_ok {
 			if !ensure_dir(keg_dir) {
 				return false
 			}

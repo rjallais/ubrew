@@ -530,6 +530,10 @@ run_parallel_install_tina :: proc(
 								removed_target = true
 							}
 						}
+						stage_dir := fmt.tprintf("%s/.ubrew_stage_%s", cellar_dir, jobs[i].version)
+						if os.is_dir(stage_dir) {
+							_ = os.remove_all(stage_dir)
+						}
 						_ = os.remove(target_marker)
 						// rmdir(2) removes cellar_dir only if it is now empty.
 						_ = os.remove(cellar_dir)

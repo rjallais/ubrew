@@ -712,7 +712,7 @@ fetch_parallel :: proc(
 				transfer_ok := msg.data.result == .E_OK
 				status: c.long = 0
 				if transfer_ok && msg.easy_handle != nil {
-					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK || status < 200 || status >= 400 {
+					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK || (status != 0 && (status < 200 || status >= 400)) {
 						transfer_ok = false
 					}
 				} else {
