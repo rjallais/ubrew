@@ -740,7 +740,9 @@ fetch_parallel :: proc(
 								// Promote fresh bytes; on 304 or unmet time condition (e.g. file://)
 								// leave any existing destination untouched.
 								if status == 304 || cond_unmet != 0 {
-									_ = os.remove(slot.part_path)
+									if os.remove(slot.part_path) != nil {
+										all_ok = false
+									}
 								} else if os.rename(slot.part_path, slot.out_path) != nil {
 									_ = os.remove(slot.part_path)
 									all_ok = false
