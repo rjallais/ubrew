@@ -2940,11 +2940,16 @@ is_compatible_version_installed :: proc(name, version: string) -> bool {
 }
 
 install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true) -> Install_Kernel_Result {
+    has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
         if os.is_dir(keg_dir) {
             if force {
+                if !has_install_url {
+                    fmt.println("Error: No bottle or source URL available for this formula.")
+                    return .Failed
+                }
                 if !remove_formula(f.name, true, record_history) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
@@ -2961,18 +2966,78 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
     }
 
+    // For forced bottle version switches (e.g. foo/1 -> foo/2 or foo/1.2_1 -> foo/1.2),
+    // temporarily park older kegs aside so bottle extraction cannot collide
+    // with a revisioned directory, restoring them intact on failure.
+    // Source builds keep their existing kegs live during compilation (e.g. `make`).
+    is_bottle_install := !build_from_source && len(f.bottle_url) > 0
+    Old_Keg_Backup :: struct {
+        orig_path: string,
+        bak_path:  string,
+    }
+    old_backups := make([dynamic]Old_Keg_Backup, context.allocator)
+    defer {
+        for b in old_backups {
+            delete(b.orig_path, context.allocator)
+            delete(b.bak_path, context.allocator)
+        }
+        delete(old_backups)
+    }
+    if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+            defer os.file_info_slice_delete(infos, context.allocator)
+            for info in infos {
+                if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") {
+                    continue
+                }
+                orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)
+                bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
+                if os.rename(orig, bak) == nil {
+                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak})
+                } else {
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                }
+            }
+        }
+    }
+
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup) {
+        for b in backups {
+            if os.is_dir(b.orig_path) {
+                _ = os.remove_all(b.orig_path)
+            }
+            if rerr := os.rename(b.bak_path, b.orig_path); rerr != nil {
+                fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", b.bak_path, b.orig_path, rerr)
+            }
+        }
+    }
+
     install_ok := false
-    if !build_from_source && len(f.bottle_url) > 0 {
+    if is_bottle_install {
         install_ok = installer.install_bottle(f, installer.PREFIX, on_request)
     } else if len(f.source_url) > 0 {
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
         fmt.println("Error: No bottle or source URL available for this formula.")
+        restore_old_kegs(old_backups[:])
         return .Failed
     }
 
     if !install_ok {
+        restore_old_kegs(old_backups[:])
         return .Failed
+    }
+
+    // Replacement succeeded: unlink symlinks scoped to each old keg (trailing
+    // slash enforces a directory boundary so 1.2 never matches 1.20), then
+    // delete the parked backup directories.
+    for b in old_backups {
+        unlinked, failed := 0, 0
+        orig_dir := fmt.tprintf("%s/", b.orig_path)
+        installer.unlink_keg_files(b.bak_path, installer.PREFIX, orig_dir, false, &unlinked, &failed)
+        _ = os.remove_all(b.bak_path)
     }
 
     binary_path := fmt.tprintf("%s/bin/%s", installer.PREFIX, f.name)

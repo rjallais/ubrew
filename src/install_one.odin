@@ -67,10 +67,6 @@ install_formula_one :: proc(
 		}
 	}
 
-	if force && !record_history && os.is_dir(cellar_dir) {
-		_ = os.remove_all(cellar_dir)
-	}
-
 	switch install_formula_kernel(f, build_from_source, force, on_request, record_history) {
 	case .Failed:
 		return .Failed

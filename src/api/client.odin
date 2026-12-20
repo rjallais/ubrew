@@ -340,6 +340,67 @@ json_field_string_raw :: proc(obj, key: string) -> string {
 	}
 }
 
+// json_field_first_string_raw extracts a string value OR the first string
+// element of a JSON array (used for Homebrew cask `name: ["Friendly Editor"]`).
+// Rejects null, numbers, booleans, and objects.
+json_field_first_string_raw :: proc(obj, key: string) -> string {
+	pattern := fmt.tprintf("\"%s\"", key)
+	start_search := 0
+	for {
+		idx := strings.index(obj[start_search:], pattern)
+		if idx < 0 {
+			return ""
+		}
+		idx += start_search
+		if idx > 0 {
+			prev := obj[idx - 1]
+			if prev != '{' && prev != ',' && prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+				start_search = idx + 1
+				continue
+			}
+		}
+		pos := idx + len(pattern)
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+			pos += 1
+		}
+		if pos >= len(obj) || obj[pos] != ':' {
+			start_search = idx + 1
+			continue
+		}
+		pos += 1
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+			pos += 1
+		}
+		if pos >= len(obj) {
+			return ""
+		}
+		if obj[pos] == '[' {
+			pos += 1
+			for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+				pos += 1
+			}
+		}
+		if pos >= len(obj) || obj[pos] != '"' {
+			return ""
+		}
+		start := pos + 1
+		pos = start
+		escaped := false
+		for pos < len(obj) {
+			c := obj[pos]
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				return obj[start:pos]
+			}
+			pos += 1
+		}
+		return ""
+	}
+}
+
 // json_field_array_as_csv extracts a JSON array field and returns its
 // string elements as a comma-separated value. E.g. for
 // `"executables":["jq","jq.py"]` it returns "jq,jq.py".
@@ -524,7 +585,7 @@ append_api_cask_matches_fast :: proc(data: []u8, out: ^[dynamic]Cask_Search_Resu
 				if token == "" {
 					continue
 				}
-				name := json_field_string_raw(obj, "name")
+				name := json_field_first_string_raw(obj, "name")
 				if name == "" {
 					name = token
 				}
@@ -1997,7 +2058,10 @@ load_api_name_map :: proc(path: string) -> map[string]string {
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name := json_field_string_raw(obj, "name")
+                name := json_field_string_raw(obj, "token")
+                if name == "" {
+                    name = json_field_first_string_raw(obj, "name")
+                }
                 if name != "" {
                     if _, exists := m[name]; !exists {
                         m[strings.clone(name, context.allocator)] = ""
@@ -2068,7 +2132,10 @@ diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: str
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name := json_field_string_raw(obj, "name")
+                name := json_field_string_raw(obj, "token")
+                if name == "" {
+                    name = json_field_first_string_raw(obj, "name")
+                }
                 if name != "" {
                     if _, exists := old_name_map[name]; !exists {
                         desc := json_field_string_raw(obj, "desc")
@@ -3927,7 +3994,7 @@ build_search_db :: proc() -> bool {
 				obj := text_c[obj_start:i+1]
 				token := json_field_string_raw(obj, "token")
 				if token == "" { continue }
-				name := json_field_string_raw(obj, "name")
+				name := json_field_first_string_raw(obj, "name")
 				if name == "" { name = token }
 				desc := json_field_string_raw(obj, "desc")
 				v := json_field_string_raw(obj, "version")
