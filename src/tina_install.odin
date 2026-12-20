@@ -419,16 +419,24 @@ run_parallel_install_tina :: proc(
 	writer: History_Writer
 	failed := false
 	for i in 0 ..< n {
-		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != jobs[i].version
+		// Record the version actually installed in the Cellar rather than the
+		// parent's earlier snapshot (guards against a concurrent `ubrew update`).
+		rec_version := jobs[i].version
+		if outcomes[i] == .Installed {
+			if actual := snapshot_old_version(jobs[i].name, context.temp_allocator); len(actual) > 0 {
+				rec_version = actual
+			}
+		}
+		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
 		ops := install_history_ops(outcomes[i], jobs[i].force, is_upgrade)
 		if ops.uninstall {
-			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = jobs[i].version})
+			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = rec_version})
 		}
 		if ops.record {
 			if ops.upgrade {
-				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = jobs[i].version, old_version = jobs[i].old_version})
+				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = jobs[i].old_version})
 			} else {
-				history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = jobs[i].version})
+				history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version})
 			}
 		}
 		if outcomes[i] == .Failed || outcomes[i] == .Pending || outcomes[i] == .Running {

@@ -312,10 +312,12 @@ json_field_string_raw :: proc(obj, key: string) -> string {
 			continue
 		}
 		pos += 1
-		for pos < len(obj) && obj[pos] != '"' {
+		// Skip JSON whitespace only; reject null/numbers/booleans/objects/arrays
+		// instead of scanning forward to a later field's opening quote.
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
 			pos += 1
 		}
-		if pos >= len(obj) {
+		if pos >= len(obj) || obj[pos] != '"' {
 			return ""
 		}
 
