@@ -3037,6 +3037,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         unlinked, failed := 0, 0
         orig_dir := fmt.tprintf("%s/", b.orig_path)
         installer.unlink_keg_files(b.bak_path, installer.PREFIX, orig_dir, false, &unlinked, &failed)
+        if installer.HOMEBREW_PREFIX != installer.PREFIX {
+            installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
+        }
         _ = os.remove_all(b.bak_path)
     }
 

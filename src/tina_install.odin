@@ -49,11 +49,13 @@ Install_Outcome :: enum u8 {
 }
 
 Install_Job :: struct {
-	name:        string,
-	version:     string, // for the parent-side history record
-	force:       bool,
-	on_request:  bool,
-	old_version: string, // parent snapshot before boot ("")
+	name:         string,
+	lookup_token: string, // optional tap-qualified name (user/repo/name) passed to __install-one
+	version:      string, // parent snapshot fallback for history
+	version_file: string, // optional temp file where child writes actual installed version
+	force:        bool,
+	on_request:   bool,
+	old_version:  string, // parent snapshot before boot ("")
 }
 
 Install_Slot :: struct {
@@ -95,7 +97,15 @@ install_child_argv :: proc(
 	if build_from_source do append(&argv, "--build-from-source")
 	append(&argv, "--no-history")
 	if !job.on_request do append(&argv, "--as-dependency")
-	append(&argv, job.name)
+	if len(job.version_file) > 0 {
+		append(&argv, "--version-file")
+		append(&argv, job.version_file)
+	}
+	if len(job.lookup_token) > 0 {
+		append(&argv, job.lookup_token)
+	} else {
+		append(&argv, job.name)
+	}
 	return argv[:]
 }
 
@@ -325,14 +335,40 @@ run_parallel_install_tina :: proc(
 	defer {
 		for v in old_versions do delete(v, context.allocator)
 	}
+	lookup_tokens := make([]string, n, context.allocator)
+	defer delete(lookup_tokens)
+	defer {
+		for tok in lookup_tokens {
+			if len(tok) > 0 do delete(tok, context.allocator)
+		}
+	}
+	version_files := make([]string, n, context.allocator)
+	defer delete(version_files)
+	defer {
+		for vf in version_files {
+			if len(vf) > 0 {
+				_ = os.remove(vf)
+				delete(vf, context.allocator)
+			}
+		}
+	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
+		if len(formulas[i].tap) > 0 && !strings.contains(formulas[i].name, "/") {
+			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
+		}
+		if vf, vferr := os.create_temp_file("", "ubrew_inst_ver_*"); vferr == nil {
+			version_files[i] = strings.clone(os.name(vf), context.allocator)
+			_ = os.close(vf)
+		}
 		jobs[i] = Install_Job{
-			name        = formulas[i].name,
-			version     = formulas[i].version,
-			force       = force_flags[i],
-			on_request  = on_request_flags[i],
-			old_version = old_versions[i],
+			name         = formulas[i].name,
+			lookup_token = lookup_tokens[i],
+			version      = formulas[i].version,
+			version_file = version_files[i],
+			force        = force_flags[i],
+			on_request   = on_request_flags[i],
+			old_version  = old_versions[i],
 		}
 	}
 
@@ -419,12 +455,40 @@ run_parallel_install_tina :: proc(
 	writer: History_Writer
 	failed := false
 	for i in 0 ..< n {
-		// Record the version actually installed in the Cellar rather than the
-		// parent's earlier snapshot (guards against a concurrent `ubrew update`).
+		// If a forced child was killed while its older keg was parked as
+		// .ubrew_bak_<v>, restore it back to <v> when <v> is absent.
+		if outcomes[i] != .Installed && jobs[i].force && !strings.contains(jobs[i].name, "/") {
+			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
+			if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+				defer os.file_info_slice_delete(infos, context.allocator)
+				prefix :: ".ubrew_bak_"
+				for info in infos {
+					if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
+						continue
+					}
+					ver := info.name[len(prefix):]
+					if len(ver) == 0 do continue
+					bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
+					orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
+					if !os.is_dir(orig_path) {
+						if rerr2 := os.rename(bak_path, orig_path); rerr2 != nil {
+							fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr2)
+						}
+					}
+				}
+			}
+		}
+
+		// Record the exact version reported by the child via version_file
+		// rather than the parent's earlier snapshot or highest keg in Cellar.
 		rec_version := jobs[i].version
-		if outcomes[i] == .Installed {
-			if actual := snapshot_old_version(jobs[i].name, context.temp_allocator); len(actual) > 0 {
-				rec_version = actual
+		if outcomes[i] == .Installed && len(jobs[i].version_file) > 0 {
+			if data, rerr := os.read_entire_file(jobs[i].version_file, context.allocator); rerr == nil {
+				defer delete(data, context.allocator)
+				reported := strings.trim_space(string(data))
+				if len(reported) > 0 {
+					rec_version = strings.clone(reported, context.temp_allocator)
+				}
 			}
 		}
 		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version

@@ -39,6 +39,7 @@ install_formula_one :: proc(
 	force: bool = false,
 	on_request: bool = true,
 	record_history: bool = true,
+	version_file: string = "",
 ) -> Install_Kernel_Result {
 	if !package_name_safe(formula_name) {
 		fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
@@ -76,6 +77,10 @@ install_formula_one :: proc(
 		// fall through to history recording
 	}
 
+	if len(version_file) > 0 && len(f.version) > 0 {
+		_ = os.write_entire_file(version_file, transmute([]u8)f.version)
+	}
+
 	if record_history {
 		writer: History_Writer
 		if is_upgrade && old_version != "" {
@@ -96,6 +101,7 @@ Install_One_Args :: struct {
 	build_from_source: bool,
 	on_request:        bool, // false with --as-dependency (parent knows)
 	record_history:    bool, // false with --no-history (parent-driven mode)
+	version_file:      string,
 }
 
 // parse_install_one_args parses `__install-one` argv. Returns ok=false on
@@ -104,7 +110,8 @@ Install_One_Args :: struct {
 parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok: bool) {
 	parsed = Install_One_Args{on_request = true, record_history = true}
 	positionals := 0
-	for a in args {
+	for i := 0; i < len(args); i += 1 {
+		a := args[i]
 		if strings.has_prefix(a, "-") {
 			switch a {
 			case "--force", "-f":
@@ -115,6 +122,10 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 				parsed.record_history = false
 			case "--as-dependency":
 				parsed.on_request = false
+			case "--version-file":
+				if i + 1 >= len(args) do return parsed, false
+				i += 1
+				parsed.version_file = args[i]
 			case:
 				return parsed, false
 			}
@@ -133,10 +144,10 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 run_install_one :: proc(args: []string) {
 	parsed, ok := parse_install_one_args(args)
 	if !ok || len(parsed.formula) == 0 {
-		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] <formula>")
+		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] <formula>")
 		os.exit(INSTALL_ONE_FAIL)
 	}
-	switch install_formula_one(parsed.formula, parsed.build_from_source, parsed.force, parsed.on_request, parsed.record_history) {
+	switch install_formula_one(parsed.formula, parsed.build_from_source, parsed.force, parsed.on_request, parsed.record_history, parsed.version_file) {
 	case .Success:
 		os.exit(INSTALL_ONE_OK)
 	case .NoOp:
