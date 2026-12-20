@@ -3039,6 +3039,11 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
         if !os.is_dir(target_path) {
+            if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
+                fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
+                restore_old_kegs(old_backups[:])
+                return .Failed
+            }
             marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
             marker_text := fmt.tprintf("%d\n", os.get_pid())
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {

@@ -559,8 +559,8 @@ run_parallel_install_tina :: proc(
 
 			// Repair prefix links only after all backup directories are back in place.
 			if len(restored_ver) > 0 {
-				_ = installer.write_opt_links(jobs[i].name, restored_ver)
 				bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
+				_ = installer.write_opt_links(jobs[i].name, restored_ver)
 				link_ver := ""
 				if old_linked_versions[i] == restored_ver || (len(old_linked_versions[i]) == 0 && len(jobs[i].old_version) == 0 && !formulas[i].keg_only) {
 					link_ver = restored_ver
@@ -572,12 +572,13 @@ run_parallel_install_tina :: proc(
 				} else {
 					installer.remove_linked_keg_record(jobs[i].name)
 				}
+				stage_ver := link_ver if len(link_ver) > 0 else restored_ver
+				_ = installer.link_keg_bin(fmt.tprintf("%s/%s", cellar_dir, stage_ver), bin_dir)
 				if len(link_ver) > 0 {
 					link_orig_path := fmt.tprintf("%s/%s", cellar_dir, link_ver)
-					_ = installer.link_keg_bin(link_orig_path, bin_dir)
 					linked_cnt, deleted_cnt, link_failed := 0, 0, 0
-					link_orig_dir := fmt.tprintf("%s/", link_orig_path)
-					installer.link_keg_files(link_orig_path, installer.HOMEBREW_PREFIX, link_orig_dir, true, false, &linked_cnt, &deleted_cnt, &link_failed)
+					formula_dir := fmt.tprintf("%s/", cellar_dir)
+					installer.link_keg_files(link_orig_path, installer.HOMEBREW_PREFIX, formula_dir, false, false, &linked_cnt, &deleted_cnt, &link_failed)
 					_ = installer.write_linked_keg_record(jobs[i].name, link_ver)
 				}
 			}
