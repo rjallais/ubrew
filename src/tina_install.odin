@@ -55,7 +55,8 @@ Install_Job :: struct {
 	version_file: string, // optional temp file where child writes actual installed version
 	force:        bool,
 	on_request:   bool,
-	old_version:  string, // parent snapshot before boot ("")
+	old_version:  string,      // parent snapshot before boot ("")
+	child_pid:    posix.pid_t, // PID of spawned child (0 if spawn failed / never started)
 }
 
 Install_Slot :: struct {
@@ -266,6 +267,7 @@ install_spawn_wave :: proc(self: ^InstallSupervisor) {
 			install_note_completion(self.batch, i, .Failed, true)
 			self.done_count += 1
 		} else {
+			job.child_pid = pid
 			self.slots[slot_idx] = Install_Slot{pid = pid, job = i, active = true}
 			self.batch.outcomes[i] = .Running
 		}
@@ -354,7 +356,7 @@ run_parallel_install_tina :: proc(
 	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
-		if len(formulas[i].tap) > 0 && !strings.contains(formulas[i].name, "/") {
+		if len(formulas[i].tap) > 0 && !strings.has_prefix(formulas[i].tap, "homebrew/") && !strings.contains(formulas[i].name, "/") {
 			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
 		}
 		if vf, vferr := os.create_temp_file("", "ubrew_inst_ver_*"); vferr == nil {
@@ -456,8 +458,13 @@ run_parallel_install_tina :: proc(
 	failed := false
 	for i in 0 ..< n {
 		// If a forced child was killed while its older keg was parked as
-		// .ubrew_bak_<v>, restore it back to <v> when <v> is absent.
-		if outcomes[i] != .Installed && jobs[i].force && !strings.contains(jobs[i].name, "/") {
+		// .ubrew_bak_<v>, remove any partial recreated orig_path and restore
+		// the intact backup back to <v>.
+		restored_backup := false
+		old_keg_preserved := false
+		old_keg_corrupted := false
+		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && jobs[i].force && !strings.contains(jobs[i].name, "/") {
+			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
 			if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
 				defer os.file_info_slice_delete(infos, context.allocator)
@@ -470,33 +477,86 @@ run_parallel_install_tina :: proc(
 					if len(ver) == 0 do continue
 					bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
 					orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
-					if !os.is_dir(orig_path) {
+					marker_path := fmt.tprintf("%s.active", bak_path)
+					can_restore := !os.is_dir(orig_path)
+					if !can_restore {
+						// Only replace an existing orig_path when the marker
+						// matches this attempt's child PID (prevents stale
+						// markers from interrupted earlier batches from
+						// deleting a repaired keg).
+						marker_matches := false
+						if data, merr := os.read_entire_file(marker_path, context.allocator); merr == nil {
+							defer delete(data, context.allocator)
+							marker_matches = strings.trim_space(string(data)) == expected_pid
+						}
+						if marker_matches {
+							if rem_err := os.remove_all(orig_path); rem_err != nil {
+								fmt.eprintf("Warning: failed to remove partial replacement keg %s: %v\n", orig_path, rem_err)
+								if ver == jobs[i].old_version {
+									old_keg_corrupted = true
+								}
+							} else {
+								can_restore = true
+							}
+						} else if ver == jobs[i].old_version {
+							old_keg_preserved = true
+						}
+					}
+					if can_restore {
 						if rerr2 := os.rename(bak_path, orig_path); rerr2 != nil {
 							fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr2)
+							if ver == jobs[i].old_version {
+								old_keg_corrupted = true
+							}
+						} else {
+							_ = os.remove(marker_path)
+							restored_backup = true
 						}
 					}
 				}
 			}
 		}
 
-		// Record the exact version reported by the child via version_file
-		// rather than the parent's earlier snapshot or highest keg in Cellar.
+		if outcomes[i] == .Failed && !restored_backup && !old_keg_preserved && !old_keg_corrupted {
+			if jobs[i].child_pid <= 0 {
+				// Child never started, so it could not have removed any keg.
+				old_keg_preserved = true
+			} else if len(jobs[i].old_version) > 0 && !strings.contains(jobs[i].name, "/") {
+				old_keg_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].old_version)
+				if os.is_dir(old_keg_path) {
+					old_keg_preserved = true
+				}
+			}
+		}
+
+		// Record the exact version reported by the child via version_file.
+		// If a version_file was configured but the child could not report its
+		// version, do NOT silently fall back to the parent's stale snapshot.
 		rec_version := jobs[i].version
+		have_version := true
 		if outcomes[i] == .Installed && len(jobs[i].version_file) > 0 {
+			have_version = false
 			if data, rerr := os.read_entire_file(jobs[i].version_file, context.allocator); rerr == nil {
 				defer delete(data, context.allocator)
 				reported := strings.trim_space(string(data))
 				if len(reported) > 0 {
 					rec_version = strings.clone(reported, context.temp_allocator)
+					have_version = true
 				}
+			}
+			if !have_version {
+				fmt.eprintf("Warning: child did not report installed version for %s; skipping history record\n", jobs[i].name)
 			}
 		}
 		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
 		ops := install_history_ops(outcomes[i], jobs[i].force, is_upgrade)
-		if ops.uninstall {
-			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = rec_version})
+		if ops.uninstall && !restored_backup && !old_keg_preserved {
+			uninstall_ver := jobs[i].old_version if len(jobs[i].old_version) > 0 else rec_version
+			if have_version || len(jobs[i].old_version) > 0 {
+				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = uninstall_ver})
+			}
 		}
-		if ops.record {
+		if ops.record && have_version {
 			if ops.upgrade {
 				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = jobs[i].old_version})
 			} else {

@@ -2972,16 +2972,30 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Source builds keep their existing kegs live during compilation (e.g. `make`).
     is_bottle_install := !build_from_source && len(f.bottle_url) > 0
     Old_Keg_Backup :: struct {
-        orig_path: string,
-        bak_path:  string,
+        orig_path:   string,
+        bak_path:    string,
+        marker_path: string,
     }
     old_backups := make([dynamic]Old_Keg_Backup, context.allocator)
     defer {
         for b in old_backups {
             delete(b.orig_path, context.allocator)
             delete(b.bak_path, context.allocator)
+            delete(b.marker_path, context.allocator)
         }
         delete(old_backups)
+    }
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup) {
+        for b in backups {
+            if os.is_dir(b.orig_path) {
+                _ = os.remove_all(b.orig_path)
+            }
+            if rerr := os.rename(b.bak_path, b.orig_path); rerr != nil {
+                fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", b.bak_path, b.orig_path, rerr)
+            } else {
+                _ = os.remove(b.marker_path)
+            }
+        }
     }
     if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
@@ -2994,22 +3008,22 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)
                 bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
                 if os.rename(orig, bak) == nil {
-                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak})
+                    marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
+                    marker_text := fmt.tprintf("%d\n", os.get_pid())
+                    if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+                        fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
+                        _ = os.rename(bak, orig)
+                        delete(orig, context.allocator)
+                        delete(bak, context.allocator)
+                        delete(marker, context.allocator)
+                        restore_old_kegs(old_backups[:])
+                        return .Failed
+                    }
+                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak, marker_path = marker})
                 } else {
                     delete(orig, context.allocator)
                     delete(bak, context.allocator)
                 }
-            }
-        }
-    }
-
-    restore_old_kegs :: proc(backups: []Old_Keg_Backup) {
-        for b in backups {
-            if os.is_dir(b.orig_path) {
-                _ = os.remove_all(b.orig_path)
-            }
-            if rerr := os.rename(b.bak_path, b.orig_path); rerr != nil {
-                fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", b.bak_path, b.orig_path, rerr)
             }
         }
     }
@@ -3041,6 +3055,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
         }
         _ = os.remove_all(b.bak_path)
+        _ = os.remove(b.marker_path)
     }
 
     binary_path := fmt.tprintf("%s/bin/%s", installer.PREFIX, f.name)

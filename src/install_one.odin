@@ -78,7 +78,9 @@ install_formula_one :: proc(
 	}
 
 	if len(version_file) > 0 && len(f.version) > 0 {
-		_ = os.write_entire_file(version_file, transmute([]u8)f.version)
+		if werr := os.write_entire_file(version_file, transmute([]u8)f.version); werr != nil {
+			fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", version_file, werr)
+		}
 	}
 
 	if record_history {
