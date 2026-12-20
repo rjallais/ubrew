@@ -102,6 +102,10 @@ install_child_argv :: proc(
 		append(&argv, "--version-file")
 		append(&argv, job.version_file)
 	}
+	if len(job.version) > 0 {
+		append(&argv, "--expected-version")
+		append(&argv, job.version)
+	}
 	if len(job.lookup_token) > 0 {
 		append(&argv, job.lookup_token)
 	} else {
@@ -510,6 +514,12 @@ run_parallel_install_tina :: proc(
 							}
 						} else {
 							_ = os.remove(marker_path)
+							if ver == jobs[i].old_version || len(jobs[i].old_version) == 0 {
+								bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
+								_ = installer.link_keg_bin(orig_path, bin_dir)
+								_ = installer.write_opt_links(jobs[i].name, ver)
+								_ = installer.write_linked_keg_record(jobs[i].name, ver)
+							}
 							restored_backup = true
 						}
 					}

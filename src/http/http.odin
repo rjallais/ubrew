@@ -66,15 +66,18 @@ option :: enum c.int {
 	USERAGENT       = OPTTYPE_OBJECTPOINT   + 18,
 	HTTPHEADER      = OPTTYPE_OBJECTPOINT   + 23,
 	HEADERDATA      = OPTTYPE_OBJECTPOINT   + 29,
-	TIMECONDITION   = OPTTYPE_LONG          + 33,
-	NOBODY          = OPTTYPE_LONG          + 44,
-	FOLLOWLOCATION  = OPTTYPE_LONG          + 52,
-	MAXREDIRS       = OPTTYPE_LONG          + 68,
-	CONNECTTIMEOUT  = OPTTYPE_LONG          + 78,
-	HEADERFUNCTION  = OPTTYPE_FUNCTIONPOINT + 79,
-	HTTP_VERSION    = OPTTYPE_LONG          + 84,
-	ACCEPT_ENCODING = OPTTYPE_OBJECTPOINT   + 102,
-	TIMEVALUE_LARGE = OPTTYPE_OFF_T         + 270,
+	TIMECONDITION    = OPTTYPE_LONG          + 33,
+	NOPROGRESS       = OPTTYPE_LONG          + 43,
+	NOBODY           = OPTTYPE_LONG          + 44,
+	FOLLOWLOCATION   = OPTTYPE_LONG          + 52,
+	XFERINFODATA     = OPTTYPE_OBJECTPOINT   + 57,
+	MAXREDIRS        = OPTTYPE_LONG          + 68,
+	CONNECTTIMEOUT   = OPTTYPE_LONG          + 78,
+	HEADERFUNCTION   = OPTTYPE_FUNCTIONPOINT + 79,
+	HTTP_VERSION     = OPTTYPE_LONG          + 84,
+	ACCEPT_ENCODING  = OPTTYPE_OBJECTPOINT   + 102,
+	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
+	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
 }
 
 INFO_LONG :: 0x200000
@@ -254,6 +257,7 @@ configure_common :: proc(
 	headers: []string,
 	connect_timeout: c.long = 30,
 	timeout: c.long = 600,
+	accept_encoding: bool = true,
 ) -> (list: ^slist, ok: bool) {
 	url_c, err := strings.clone_to_cstring(url, context.allocator)
 	if err != nil {
@@ -265,7 +269,9 @@ configure_common :: proc(
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 	api.easy_setopt(h, .MAXREDIRS, c.long(50))
 	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
-	api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+	if accept_encoding {
+		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+	}
 	api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
 	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
 	api.easy_setopt(h, .TIMEOUT, timeout)
@@ -291,11 +297,65 @@ is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 
 // ── Public API ───────────────────────────────────────────────────────────
 
+// progress_state tracks single-download stderr hash-bar output without
+// requiring Odin's implicit context inside libcurl's C callback.
+progress_state :: struct {
+	last_pct: int,
+	printed:  bool,
+}
+
+@(private)
+progress_cb :: proc "c" (clientp: rawptr, dltotal, dlnow, ultotal, ulnow: off_t) -> c.int {
+	if clientp == nil || dltotal <= 0 {
+		return 0
+	}
+	ps := (^progress_state)(clientp)
+	pct := int((dlnow * 100) / dltotal)
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	if ps.printed && pct != 100 && pct < ps.last_pct + 2 {
+		return 0
+	}
+	ps.last_pct = pct
+	ps.printed = true
+
+	BAR_WIDTH :: 40
+	filled := (pct * BAR_WIDTH) / 100
+	buf: [64]u8
+	pos := 0
+	buf[pos] = '\r'; pos += 1
+	buf[pos] = '[';  pos += 1
+	for i in 0 ..< BAR_WIDTH {
+		buf[pos] = '#' if i < filled else ' '
+		pos += 1
+	}
+	buf[pos] = ']'; pos += 1
+	buf[pos] = ' '; pos += 1
+	if pct >= 100 {
+		buf[pos] = '1'; pos += 1
+		buf[pos] = '0'; pos += 1
+		buf[pos] = '0'; pos += 1
+	} else {
+		buf[pos] = ' '; pos += 1
+		buf[pos] = u8('0' + (pct / 10)) if pct >= 10 else ' '
+		pos += 1
+		buf[pos] = u8('0' + (pct % 10)); pos += 1
+	}
+	buf[pos] = '%'; pos += 1
+	_ = posix.write(posix.STDERR_FILENO, raw_data(buf[:pos]), c.size_t(pos))
+	return 0
+}
+
 fetch_to_file :: proc(
 	url, out_path: string,
 	headers: []string = nil,
 	connect_timeout: c.long = 30,
 	timeout: c.long = 600,
+	show_progress: bool = false,
+	accept_encoding: bool = true,
 ) -> bool {
 	api, aok := ensure_curl()
 	if !aok {
@@ -332,7 +392,7 @@ fetch_to_file :: proc(
 	}
 	defer api.easy_cleanup(h)
 
-	list, ok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	list, ok := configure_common(api, h, url, headers, connect_timeout, timeout, accept_encoding)
 	if !ok {
 		return false
 	}
@@ -343,7 +403,19 @@ fetch_to_file :: proc(
 	api.easy_setopt(h, .WRITEDATA, &ss)
 	api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 
-	if api.easy_perform(h) != .E_OK {
+	ps := progress_state{last_pct = -100}
+	if show_progress {
+		api.easy_setopt(h, .NOPROGRESS, c.long(0))
+		api.easy_setopt(h, .XFERINFODATA, &ps)
+		api.easy_setopt(h, .XFERINFOFUNCTION, progress_cb)
+	}
+
+	perf_code := api.easy_perform(h)
+	if ps.printed {
+		nl := [1]u8{'\n'}
+		_ = posix.write(posix.STDERR_FILENO, raw_data(nl[:]), 1)
+	}
+	if perf_code != .E_OK {
 		return false
 	}
 	if is_http_error(api, h) {
@@ -444,6 +516,7 @@ fetch_parallel :: proc(
 	z_files: []string = nil,
 	connect_timeout: c.long = 30,
 	timeout: c.long = 600,
+	accept_encoding: bool = true,
 ) -> bool {
 	if len(urls) != len(out_files) || len(urls) == 0 {
 		return false
@@ -513,6 +586,7 @@ fetch_parallel :: proc(
 		shared_headers: ^slist,
 		z_file: string,
 		connect_timeout, timeout: c.long,
+		accept_encoding: bool,
 	) -> bool {
 		stage_dir := "."
 		if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
@@ -553,7 +627,9 @@ fetch_parallel :: proc(
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 		api.easy_setopt(h, .MAXREDIRS, c.long(50))
 		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
-		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+		if accept_encoding {
+			api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+		}
 		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
 		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
 		api.easy_setopt(h, .TIMEOUT, timeout)
@@ -595,6 +671,7 @@ fetch_parallel :: proc(
 		active_count: ^int,
 		completed: ^int,
 		all_ok: ^bool,
+		accept_encoding: bool,
 	) {
 		for &slot in slots {
 			if slot.active do continue
@@ -602,7 +679,7 @@ fetch_parallel :: proc(
 			idx := next_idx^
 			next_idx^ += 1
 			z_file := z_files[idx] if len(z_files) > idx else ""
-			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout) {
+			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout, accept_encoding) {
 				active_count^ += 1
 			} else {
 				all_ok^ = false
@@ -611,7 +688,7 @@ fetch_parallel :: proc(
 		}
 	}
 
-	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok)
+	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
 
 	running: c.int = 0
 	for completed < len(urls) {
@@ -674,7 +751,7 @@ fetch_parallel :: proc(
 				}
 			}
 		}
-		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok)
+		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
 		if completed >= len(urls) {
 			break
 		}

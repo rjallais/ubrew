@@ -40,6 +40,7 @@ install_formula_one :: proc(
 	on_request: bool = true,
 	record_history: bool = true,
 	version_file: string = "",
+	expected_version: string = "",
 ) -> Install_Kernel_Result {
 	if !package_name_safe(formula_name) {
 		fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
@@ -54,6 +55,10 @@ install_formula_one :: proc(
 		return .Failed
 	}
 	defer api.destroy_formula(f)
+	if len(expected_version) > 0 && f.version != expected_version {
+		fmt.eprintf("Error: %s metadata changed during install (expected %s, got %s); aborting\n", formula_name, expected_version, f.version)
+		return .Failed
+	}
 	print_formula(f)
 
 	is_upgrade := false
@@ -104,6 +109,7 @@ Install_One_Args :: struct {
 	on_request:        bool, // false with --as-dependency (parent knows)
 	record_history:    bool, // false with --no-history (parent-driven mode)
 	version_file:      string,
+	expected_version:  string,
 }
 
 // parse_install_one_args parses `__install-one` argv. Returns ok=false on
@@ -128,6 +134,10 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 				if i + 1 >= len(args) do return parsed, false
 				i += 1
 				parsed.version_file = args[i]
+			case "--expected-version":
+				if i + 1 >= len(args) do return parsed, false
+				i += 1
+				parsed.expected_version = args[i]
 			case:
 				return parsed, false
 			}
@@ -146,10 +156,10 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 run_install_one :: proc(args: []string) {
 	parsed, ok := parse_install_one_args(args)
 	if !ok || len(parsed.formula) == 0 {
-		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] <formula>")
+		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] <formula>")
 		os.exit(INSTALL_ONE_FAIL)
 	}
-	switch install_formula_one(parsed.formula, parsed.build_from_source, parsed.force, parsed.on_request, parsed.record_history, parsed.version_file) {
+	switch install_formula_one(parsed.formula, parsed.build_from_source, parsed.force, parsed.on_request, parsed.record_history, parsed.version_file, parsed.expected_version) {
 	case .Success:
 		os.exit(INSTALL_ONE_OK)
 	case .NoOp:

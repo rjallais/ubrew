@@ -14,6 +14,7 @@ package main
 import "core:nbio"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import "platform"
@@ -27,6 +28,37 @@ PULL_TICK_DURATION :: 20 * time.Millisecond
 // SIGKILLed (no lock-holding orphans) and marked failed — partial results,
 // never a hang.
 PULL_DEADLINE :: 10 * time.Minute
+
+// Global list of git child PIDs that remained unreaped past the 2-second
+// cleanup grace window (e.g. stuck in uninterruptible I/O). Drained
+// non-blockingly on subsequent pull batches so they don't stay zombies.
+@(private)
+deferred_pull_reap_mu: sync.Mutex
+@(private)
+deferred_pull_reap_pids: [dynamic]posix.pid_t
+
+@(private)
+defer_pull_reap_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&deferred_pull_reap_mu)
+	defer sync.mutex_unlock(&deferred_pull_reap_mu)
+	append(&deferred_pull_reap_pids, pid)
+}
+
+@(private)
+drain_deferred_pull_reaps :: proc() {
+	sync.mutex_lock(&deferred_pull_reap_mu)
+	defer sync.mutex_unlock(&deferred_pull_reap_mu)
+	i := 0
+	for i < len(deferred_pull_reap_pids) {
+		reaped, _ := platform.try_reap_pid(deferred_pull_reap_pids[i])
+		if reaped {
+			unordered_remove(&deferred_pull_reap_pids, i)
+		} else {
+			i += 1
+		}
+	}
+}
 
 // Pull_Job is caller-owned and read-only during the batch.
 Pull_Job :: struct {
@@ -162,6 +194,7 @@ tina_pulls_enabled :: proc() -> bool {
 // Empty jobs return immediately without acquiring an event loop.
 run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := context.allocator) -> []bool {
 	results := make([]bool, len(jobs), allocator)
+	drain_deferred_pull_reaps()
 	if len(jobs) == 0 do return results
 
 	if nbio.acquire_thread_event_loop() != nil {
@@ -220,6 +253,7 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 		}
 		for &slot in sup.slots {
 			if !slot.active do continue
+			defer_pull_reap_pid(slot.pid)
 			results[slot.job] = false
 			sup.done_count += 1
 			slot.active = false

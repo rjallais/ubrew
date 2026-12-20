@@ -2012,6 +2012,108 @@ New_List_Entry :: struct {
     desc: string,
 }
 
+// json_obj_has_escaped_key reports whether any JSON object key in obj contains
+// a backslash escape (e.g. "\u006eame"). Fast byte scan with zero allocations.
+@(private)
+json_obj_has_escaped_key :: proc(obj: string) -> bool {
+    in_string := false
+    escaped := false
+    for i := 0; i < len(obj); i += 1 {
+        c := obj[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if c == '"' {
+            // Check whether this string is followed by ':' (a member name).
+            start := i + 1
+            has_esc := false
+            j := start
+            e := false
+            for j < len(obj) {
+                ch := obj[j]
+                if e {
+                    e = false
+                } else if ch == '\\' {
+                    has_esc = true
+                    e = true
+                } else if ch == '"' {
+                    break
+                }
+                j += 1
+            }
+            if has_esc && j < len(obj) {
+                k := j + 1
+                for k < len(obj) && (obj[k] == ' ' || obj[k] == '\t' || obj[k] == '\r' || obj[k] == '\n') {
+                    k += 1
+                }
+                if k < len(obj) && obj[k] == ':' {
+                    return true
+                }
+            }
+            i = j
+        }
+    }
+    return false
+}
+
+// extract_api_entry_key_and_desc extracts the entry key (token, else name —
+// string or first array element) and optional desc from a JSON object string,
+// falling back to json.parse when any member name contains escape sequences.
+@(private)
+extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool) -> (name: string, desc: string) {
+    if json_obj_has_escaped_key(obj) {
+        val, perr := json.parse(transmute([]u8)obj)
+        if perr != nil {
+            return "", ""
+        }
+        defer json.destroy_value(val)
+        root, is_obj := val.(json.Object)
+        if !is_obj {
+            return "", ""
+        }
+        if tv, has_tok := root["token"]; has_tok {
+            if ts, ok := tv.(json.String); ok && len(ts) > 0 {
+                name = strings.clone(ts, context.temp_allocator)
+            }
+        }
+        if name == "" {
+            if nv, has_name := root["name"]; has_name {
+                if ns, ok := nv.(json.String); ok && len(ns) > 0 {
+                    name = strings.clone(ns, context.temp_allocator)
+                } else if arr, is_arr := nv.(json.Array); is_arr && len(arr) > 0 {
+                    if first, ok2 := arr[0].(json.String); ok2 && len(first) > 0 {
+                        name = strings.clone(first, context.temp_allocator)
+                    }
+                }
+            }
+        }
+        if need_desc && name != "" {
+            if dv, has_desc := root["desc"]; has_desc {
+                if ds, ok := dv.(json.String); ok {
+                    desc = strings.clone(ds, context.temp_allocator)
+                }
+            }
+        }
+        return name, desc
+    }
+
+    name = json_field_string_raw(obj, "token")
+    if name == "" {
+        name = json_field_first_string_raw(obj, "name")
+    }
+    if need_desc && name != "" {
+        desc = json_field_string_raw(obj, "desc")
+    }
+    return name, desc
+}
+
 // load_api_name_map scans a formula.json / cask.json array file into a map of
 // name -> "" (only keys are consulted by diff_api_list_new_entries), avoiding
 // full json.parse DOM allocation on 30+ MB API dumps. Callers pair with
@@ -2058,10 +2160,7 @@ load_api_name_map :: proc(path: string) -> map[string]string {
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name := json_field_string_raw(obj, "token")
-                if name == "" {
-                    name = json_field_first_string_raw(obj, "name")
-                }
+                name, _ := extract_api_entry_key_and_desc(obj, false)
                 if name != "" {
                     if _, exists := m[name]; !exists {
                         m[strings.clone(name, context.allocator)] = ""
@@ -2132,13 +2231,9 @@ diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: str
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name := json_field_string_raw(obj, "token")
-                if name == "" {
-                    name = json_field_first_string_raw(obj, "name")
-                }
+                name, desc := extract_api_entry_key_and_desc(obj, true)
                 if name != "" {
                     if _, exists := old_name_map[name]; !exists {
-                        desc := json_field_string_raw(obj, "desc")
                         append(&result, New_List_Entry{
                             name = strings.clone(name, allocator),
                             desc = strings.clone(desc, allocator),

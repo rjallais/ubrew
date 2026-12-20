@@ -1096,7 +1096,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 				return false
 			}
 
-			if !http.fetch_to_file(f.bottle_url, dl_path, []string{"Authorization: Bearer QQ=="}) {
+			if !http.fetch_to_file(f.bottle_url, dl_path, []string{"Authorization: Bearer QQ=="}, show_progress = true, accept_encoding = false) {
 				fmt.println("Error: Download failed.")
 				return false
 			}
@@ -3495,7 +3495,10 @@ download_bottles_parallel :: proc(urls, paths: []string) -> bool {
 	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
 
 	fmt.printf("==> Downloading %d bottle(s)...\n", len(urls))
-	return http.fetch_parallel(urls, paths, []string{"Authorization: Bearer QQ=="})
+	if len(urls) == 1 {
+		return http.fetch_to_file(urls[0], paths[0], []string{"Authorization: Bearer QQ=="}, show_progress = true, accept_encoding = false)
+	}
+	return http.fetch_parallel(urls, paths, []string{"Authorization: Bearer QQ=="}, accept_encoding = false)
 }
 
 download_casks_parallel :: proc(urls, paths: []string) -> bool {
@@ -3505,5 +3508,8 @@ download_casks_parallel :: proc(urls, paths: []string) -> bool {
 	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
 
 	fmt.printf("==> Downloading %d cask/source archive(s)...\n", len(urls))
-	return http.fetch_parallel(urls, paths)
+	if len(urls) == 1 {
+		return http.fetch_to_file(urls[0], paths[0], show_progress = true, accept_encoding = false)
+	}
+	return http.fetch_parallel(urls, paths, accept_encoding = false)
 }
