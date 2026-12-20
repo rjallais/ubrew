@@ -3029,20 +3029,35 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
 
     target_marker := ""
+    created_cellar_dir := false
+    target_rack_dir := ""
     defer {
         if len(target_marker) > 0 {
             _ = os.remove(target_marker)
             delete(target_marker, context.allocator)
+        }
+        if created_cellar_dir && len(target_rack_dir) > 0 {
+            // os.remove on a directory calls rmdir(2), which only removes it
+            // when empty — safe for racks containing existing kegs.
+            _ = os.remove(target_rack_dir)
+        }
+        if len(target_rack_dir) > 0 {
+            delete(target_rack_dir, context.allocator)
         }
     }
     if is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
         if !os.is_dir(target_path) {
+            had_cellar := os.is_dir(cellar_dir)
             if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
                 fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
                 restore_old_kegs(old_backups[:])
                 return .Failed
+            }
+            if !had_cellar {
+                created_cellar_dir = true
+                target_rack_dir = strings.clone(cellar_dir, context.allocator)
             }
             marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
             marker_text := fmt.tprintf("%d\n", os.get_pid())
