@@ -477,13 +477,14 @@ run_parallel_install_tina :: proc(
 		restored_backup := false
 		old_keg_preserved := false
 		old_keg_corrupted := false
-		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && jobs[i].force && !strings.contains(jobs[i].name, "/") {
+		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
 
 			// First remove an incomplete target keg created by this attempt
-			// (only when its ownership marker matches this child's PID), so
-			// the next non-forced install never mistakes it for a completed keg.
+			// (only when its ownership marker matches this child's PID), for
+			// both forced and non-forced bottle installs, so the next retry
+			// never mistakes it for a completed keg.
 			if len(jobs[i].version) > 0 {
 				target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, jobs[i].version)
 				if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
@@ -501,57 +502,59 @@ run_parallel_install_tina :: proc(
 				}
 			}
 
-			// Restore all parked backup directories first so link repair
-			// never depends on directory enumeration order.
+			// Restore all parked backup directories first (forced installs only)
+			// so link repair never depends on directory enumeration order.
 			restored_ver := ""
-			if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
-				defer os.file_info_slice_delete(infos, context.allocator)
-				prefix :: ".ubrew_bak_"
-				for info in infos {
-					if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
-						continue
-					}
-					ver := info.name[len(prefix):]
-					if len(ver) == 0 do continue
-					bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
-					orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
-					marker_path := fmt.tprintf("%s.active", bak_path)
-					can_restore := !os.is_dir(orig_path)
-					if !can_restore {
-						// Only replace an existing orig_path when the marker
-						// matches this attempt's child PID (prevents stale
-						// markers from interrupted earlier batches from
-						// deleting a repaired keg).
-						marker_matches := false
-						if data, merr := os.read_entire_file(marker_path, context.allocator); merr == nil {
-							defer delete(data, context.allocator)
-							marker_matches = strings.trim_space(string(data)) == expected_pid
+			if jobs[i].force {
+				if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+					defer os.file_info_slice_delete(infos, context.allocator)
+					prefix :: ".ubrew_bak_"
+					for info in infos {
+						if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
+							continue
 						}
-						if marker_matches {
-							if rem_err := os.remove_all(orig_path); rem_err != nil {
-								fmt.eprintf("Warning: failed to remove partial replacement keg %s: %v\n", orig_path, rem_err)
+						ver := info.name[len(prefix):]
+						if len(ver) == 0 do continue
+						bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
+						orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
+						marker_path := fmt.tprintf("%s.active", bak_path)
+						can_restore := !os.is_dir(orig_path)
+						if !can_restore {
+							// Only replace an existing orig_path when the marker
+							// matches this attempt's child PID (prevents stale
+							// markers from interrupted earlier batches from
+							// deleting a repaired keg).
+							marker_matches := false
+							if data, merr := os.read_entire_file(marker_path, context.allocator); merr == nil {
+								defer delete(data, context.allocator)
+								marker_matches = strings.trim_space(string(data)) == expected_pid
+							}
+							if marker_matches {
+								if rem_err := os.remove_all(orig_path); rem_err != nil {
+									fmt.eprintf("Warning: failed to remove partial replacement keg %s: %v\n", orig_path, rem_err)
+									if ver == jobs[i].old_version {
+										old_keg_corrupted = true
+									}
+								} else {
+									can_restore = true
+								}
+							} else if ver == jobs[i].old_version {
+								old_keg_preserved = true
+							}
+						}
+						if can_restore {
+							if rerr2 := os.rename(bak_path, orig_path); rerr2 != nil {
+								fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr2)
 								if ver == jobs[i].old_version {
 									old_keg_corrupted = true
 								}
 							} else {
-								can_restore = true
+								_ = os.remove(marker_path)
+								if ver == jobs[i].old_version || (len(jobs[i].old_version) == 0 && len(restored_ver) == 0) {
+									restored_ver = strings.clone(ver, context.temp_allocator)
+								}
+								restored_backup = true
 							}
-						} else if ver == jobs[i].old_version {
-							old_keg_preserved = true
-						}
-					}
-					if can_restore {
-						if rerr2 := os.rename(bak_path, orig_path); rerr2 != nil {
-							fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr2)
-							if ver == jobs[i].old_version {
-								old_keg_corrupted = true
-							}
-						} else {
-							_ = os.remove(marker_path)
-							if ver == jobs[i].old_version || (len(jobs[i].old_version) == 0 && len(restored_ver) == 0) {
-								restored_ver = strings.clone(ver, context.temp_allocator)
-							}
-							restored_backup = true
 						}
 					}
 				}

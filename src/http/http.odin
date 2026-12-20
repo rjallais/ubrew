@@ -292,6 +292,10 @@ is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 	if api.easy_getinfo(h, .RESPONSE_CODE, &status) != .E_OK {
 		return true
 	}
+	if status == 0 {
+		// Non-HTTP schemes (e.g. file://) complete easy_perform with .E_OK and no HTTP status.
+		return false
+	}
 	return status < 200 || status >= 400
 }
 

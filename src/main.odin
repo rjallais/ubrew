@@ -3035,7 +3035,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             delete(target_marker, context.allocator)
         }
     }
-    if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+    if is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
         if !os.is_dir(target_path) {
