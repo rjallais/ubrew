@@ -480,6 +480,30 @@ run_parallel_install_tina :: proc(
 		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && jobs[i].force && !strings.contains(jobs[i].name, "/") {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
+
+			// First remove an incomplete target keg created by this attempt
+			// (only when its ownership marker matches this child's PID), so
+			// the next non-forced install never mistakes it for a completed keg.
+			if len(jobs[i].version) > 0 {
+				target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, jobs[i].version)
+				if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+					matches := strings.trim_space(string(tdata)) == expected_pid
+					delete(tdata, context.allocator)
+					if matches {
+						target_path := fmt.tprintf("%s/%s", cellar_dir, jobs[i].version)
+						if os.is_dir(target_path) {
+							if rem_err := os.remove_all(target_path); rem_err != nil {
+								fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
+							}
+						}
+						_ = os.remove(target_marker)
+					}
+				}
+			}
+
+			// Restore all parked backup directories first so link repair
+			// never depends on directory enumeration order.
+			restored_ver := ""
 			if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
 				defer os.file_info_slice_delete(infos, context.allocator)
 				prefix :: ".ubrew_bak_"
@@ -524,27 +548,37 @@ run_parallel_install_tina :: proc(
 							}
 						} else {
 							_ = os.remove(marker_path)
-							if ver == jobs[i].old_version || len(jobs[i].old_version) == 0 {
-								_ = installer.write_opt_links(jobs[i].name, ver)
-								bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
-								if old_linked_versions[i] == ver || (len(old_linked_versions[i]) == 0 && len(jobs[i].old_version) == 0 && !formulas[i].keg_only) {
-									_ = installer.link_keg_bin(orig_path, bin_dir)
-									_ = installer.write_linked_keg_record(jobs[i].name, ver)
-								} else if len(old_linked_versions[i]) > 0 {
-									// Relink the previously linked keg version if it exists
-									// so its record and bin symlinks stay consistent.
-									linked_orig_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, old_linked_versions[i])
-									if os.is_dir(linked_orig_path) {
-										_ = installer.link_keg_bin(linked_orig_path, bin_dir)
-										_ = installer.write_linked_keg_record(jobs[i].name, old_linked_versions[i])
-									}
-								} else {
-									installer.remove_linked_keg_record(jobs[i].name)
-								}
+							if ver == jobs[i].old_version || (len(jobs[i].old_version) == 0 && len(restored_ver) == 0) {
+								restored_ver = strings.clone(ver, context.temp_allocator)
 							}
 							restored_backup = true
 						}
 					}
+				}
+			}
+
+			// Repair prefix links only after all backup directories are back in place.
+			if len(restored_ver) > 0 {
+				_ = installer.write_opt_links(jobs[i].name, restored_ver)
+				bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
+				link_ver := ""
+				if old_linked_versions[i] == restored_ver || (len(old_linked_versions[i]) == 0 && len(jobs[i].old_version) == 0 && !formulas[i].keg_only) {
+					link_ver = restored_ver
+				} else if len(old_linked_versions[i]) > 0 {
+					linked_orig_path := fmt.tprintf("%s/%s", cellar_dir, old_linked_versions[i])
+					if os.is_dir(linked_orig_path) {
+						link_ver = old_linked_versions[i]
+					}
+				} else {
+					installer.remove_linked_keg_record(jobs[i].name)
+				}
+				if len(link_ver) > 0 {
+					link_orig_path := fmt.tprintf("%s/%s", cellar_dir, link_ver)
+					_ = installer.link_keg_bin(link_orig_path, bin_dir)
+					linked_cnt, deleted_cnt, link_failed := 0, 0, 0
+					link_orig_dir := fmt.tprintf("%s/", link_orig_path)
+					installer.link_keg_files(link_orig_path, installer.HOMEBREW_PREFIX, link_orig_dir, true, false, &linked_cnt, &deleted_cnt, &link_failed)
+					_ = installer.write_linked_keg_record(jobs[i].name, link_ver)
 				}
 			}
 		}
@@ -573,6 +607,16 @@ run_parallel_install_tina :: proc(
 				reported := strings.trim_space(string(data))
 				if len(reported) > 0 {
 					rec_version = strings.clone(reported, context.temp_allocator)
+					have_version = true
+				}
+			}
+			if !have_version && len(jobs[i].version) > 0 && !strings.contains(jobs[i].name, "/") {
+				// Child enforces --expected-version before installing; if the
+				// report write failed (e.g. full tmpfs), recover only when the
+				// validated target keg directory exists in the Cellar.
+				validated_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].version)
+				if os.is_dir(validated_keg) {
+					rec_version = jobs[i].version
 					have_version = true
 				}
 			}

@@ -3028,6 +3028,29 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
     }
 
+    target_marker := ""
+    defer {
+        if len(target_marker) > 0 {
+            _ = os.remove(target_marker)
+            delete(target_marker, context.allocator)
+        }
+    }
+    if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
+        if !os.is_dir(target_path) {
+            marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
+            marker_text := fmt.tprintf("%d\n", os.get_pid())
+            if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+                fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
+                delete(marker, context.allocator)
+                restore_old_kegs(old_backups[:])
+                return .Failed
+            }
+            target_marker = marker
+        }
+    }
+
     install_ok := false
     if is_bottle_install {
         install_ok = installer.install_bottle(f, installer.PREFIX, on_request)
@@ -7572,7 +7595,7 @@ run_fetch :: proc(args: []string) {
                     _ = os.make_directory_all(installer.CACHE_DIR, os.perm(0o755))
                     cache_path := fmt.tprintf("%s/%s-%s.bottle.tar.gz", installer.CACHE_DIR, f.name, f.version)
                     // Single download.
-                    if http.fetch_to_file(f.bottle_url, cache_path) {
+                    if http.fetch_to_file(f.bottle_url, cache_path, show_progress = true, accept_encoding = false) {
                         if installer.sha256_matches(cache_path, f.bottle_sha256) {
                             fmt.printf("Downloaded to: %s\n", cache_path)
                         } else {

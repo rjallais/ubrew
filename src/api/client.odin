@@ -2104,12 +2104,98 @@ extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool) -> (name: s
         return name, desc
     }
 
-    name = json_field_string_raw(obj, "token")
-    if name == "" {
-        name = json_field_first_string_raw(obj, "name")
+    // Single-pass top-level member scan (depth == 1 only) so nested objects
+    // such as {"requirements":[{"name":"xcode"}],"name":"foo"} can never
+    // shadow root token/name/desc.
+    token_val := ""
+    name_val := ""
+    desc_val := ""
+    obj_depth := 0
+    arr_depth := 0
+    expect_key := false
+    for i := 0; i < len(obj); i += 1 {
+        c := obj[i]
+        switch c {
+        case ' ', '\t', '\r', '\n':
+        case '{':
+            obj_depth += 1
+            if obj_depth == 1 && arr_depth == 0 {
+                expect_key = true
+            }
+        case '}':
+            if obj_depth > 0 do obj_depth -= 1
+            if obj_depth == 0 do expect_key = false
+        case '[':
+            arr_depth += 1
+        case ']':
+            if arr_depth > 0 do arr_depth -= 1
+        case ',':
+            if obj_depth == 1 && arr_depth == 0 {
+                expect_key = true
+            }
+        case '"':
+            // Scan string literal ending quote.
+            kstart := i + 1
+            j := kstart
+            esc := false
+            for j < len(obj) {
+                ch := obj[j]
+                if esc { esc = false }
+                else if ch == '\\' { esc = true }
+                else if ch == '"' { break }
+                j += 1
+            }
+            if j >= len(obj) do break
+            sval := obj[kstart:j]
+            i = j
+            if obj_depth == 1 && arr_depth == 0 && expect_key {
+                expect_key = false
+                if sval == "token" || sval == "name" || (need_desc && sval == "desc") {
+                    p := j + 1
+                    for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                        p += 1
+                    }
+                    if p >= len(obj) || obj[p] != ':' do continue
+                    p += 1
+                    for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                        p += 1
+                    }
+                    if p >= len(obj) do continue
+                    if sval == "name" && obj[p] == '[' {
+                        p += 1
+                        for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                            p += 1
+                        }
+                    }
+                    if p >= len(obj) || obj[p] != '"' do continue
+                    vstart := p + 1
+                    vp := vstart
+                    vesc := false
+                    for vp < len(obj) {
+                        ch := obj[vp]
+                        if vesc { vesc = false }
+                        else if ch == '\\' { vesc = true }
+                        else if ch == '"' { break }
+                        vp += 1
+                    }
+                    if vp >= len(obj) do break
+                    extracted := obj[vstart:vp]
+                    if sval == "token" {
+                        token_val = extracted
+                    } else if sval == "name" {
+                        name_val = extracted
+                    } else if sval == "desc" {
+                        desc_val = extracted
+                    }
+                    i = vp
+                }
+            }
+        }
     }
+
+    name = token_val if len(token_val) > 0 else name_val
     if need_desc && name != "" {
-        desc = json_field_string_raw(obj, "desc")
+        desc = desc_val
     }
     return name, desc
 }

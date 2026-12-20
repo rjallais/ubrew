@@ -1704,7 +1704,7 @@ download_or_cache :: proc(url: string, sha256: string, dl_path: string) -> bool 
 	}
 
 	fmt.printf("==> Downloading: %s\n", url)
-	if !http.fetch_to_file(url, dl_path) {
+	if !http.fetch_to_file(url, dl_path, accept_encoding = false) {
 		fmt.println("Error: Download failed.")
 		return false
 	}
