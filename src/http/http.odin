@@ -137,7 +137,7 @@ ensure_curl :: proc() -> (^Curl_API, bool) {
 
 	when ODIN_OS == .Darwin {
 		// ponytail: restrict lookup to trusted system/Homebrew paths; add other trusted absolute prefixes here rather than a bare name that searches the working directory.
-		candidates := []string{"/usr/lib/libcurl.dylib", "/opt/homebrew/lib/libcurl.dylib", "/usr/local/lib/libcurl.dylib"}
+		candidates := []string{"/usr/lib/libcurl.4.dylib", "/opt/homebrew/lib/libcurl.dylib", "/usr/local/lib/libcurl.dylib"}
 	} else {
 		candidates := []string{"libcurl.so.4", "libcurl.so"}
 	}

@@ -3066,10 +3066,22 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         delete(old_backups)
     }
-    restore_old_kegs :: proc(backups: []Old_Keg_Backup) -> bool {
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup, expected_owner_pid: string) -> bool {
         restored := false
         for b in backups {
-            if os.is_dir(b.orig_path) {
+            // Only restore backups owned by this process, and only when
+            // nobody replaced the destination while the keg was parked.
+            marker, merr := os.read_entire_file(b.marker_path, context.allocator)
+            if merr != nil {
+                delete(marker, context.allocator)
+                continue
+            }
+            del := strings.trim_space(string(marker)) != expected_owner_pid
+            delete(marker, context.allocator)
+            if del {
+                continue
+            }
+            if os.exists(b.orig_path) {
                 _ = os.remove_all(b.orig_path)
             }
             if rerr := os.rename(b.bak_path, b.orig_path); rerr != nil {
@@ -3100,7 +3112,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                         delete(orig, context.allocator)
                         delete(bak, context.allocator)
                         delete(marker, context.allocator)
-                        if restore_old_kegs(old_backups[:]) {
+                        if restore_old_kegs(old_backups[:], owner_pid) {
                             rep.rollback = true
                         }
                         return .Failed
@@ -3119,7 +3131,15 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     target_rack_dir := ""
     defer {
         if len(target_marker) > 0 {
-            _ = os.remove(target_marker)
+            // Remove the marker only while it still belongs to this attempt;
+            // a concurrent install may have re-created it.
+            if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+                owned := strings.trim_space(string(tdata)) == owner_pid
+                delete(tdata, context.allocator)
+                if owned {
+                    _ = os.remove(target_marker)
+                }
+            }
             delete(target_marker, context.allocator)
         }
         if created_cellar_dir && len(target_rack_dir) > 0 {
@@ -3138,7 +3158,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             had_cellar := os.is_dir(cellar_dir)
             if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
                 fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
-                if restore_old_kegs(old_backups[:]) {
+                if restore_old_kegs(old_backups[:], owner_pid) {
                     rep.rollback = true
                 }
                 return .Failed
@@ -3152,7 +3172,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                 fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
                 delete(marker, context.allocator)
-                if restore_old_kegs(old_backups[:]) {
+                if restore_old_kegs(old_backups[:], owner_pid) {
                     rep.rollback = true
                 }
                 return .Failed
@@ -3168,7 +3188,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
         fmt.println("Error: No bottle or source URL available for this formula.")
-        if restore_old_kegs(old_backups[:]) {
+        if restore_old_kegs(old_backups[:], owner_pid) {
             rep.rollback = true
         }
         cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
@@ -3176,7 +3196,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
 
     if !install_ok {
-        if restore_old_kegs(old_backups[:]) {
+        if restore_old_kegs(old_backups[:], owner_pid) {
             rep.rollback = true
         }
         cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)

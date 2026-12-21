@@ -89,17 +89,36 @@ restore_opt_snapshot :: proc(
 		}
 		absent = true
 	}
-	if absent && !allow_absent {
-		return // external unlink or never-created link
+	if absent {
+		if !allow_absent {
+			return // external unlink or never-created link
+		}
+		// A removal without a known owner cannot be distinguished from a
+		// concurrent unlink, so preserve it rather than recreate the link.
+		if len(snapshot_target) == 0 {
+			return
+		}
+		abs := installer.resolve_link_absolute(link_path, snapshot_target)
+		if !os.exists(abs) {
+			return
+		}
+		tmp_link := fmt.tprintf("%s/.ubrew-restore-%s", opt_dir, name)
+		_ = os.remove(tmp_link)
+		if serr := os.symlink(snapshot_target, tmp_link); serr != nil {
+			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
+			return
+		}
+		if rerr := os.rename(tmp_link, link_path); rerr != nil {
+			_ = os.remove(tmp_link)
+			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, rerr)
+		}
+		return
 	}
 	if !absent {
 		if len(failed_keg_path) == 0 || !installer.link_points_to_keg(link_path, failed_keg_path) {
 			return // still valid or externally changed
 		}
-		// A check followed by unlink/replace can delete an entry another
-		// process installed after the check. Leave the failed link in place;
-		// only absent paths can be safely restored with atomic symlink(EEXIST).
-		return
+		return // do not replace an existing link, even if it points at the failed keg
 	}
 
 	snapshot_valid := false

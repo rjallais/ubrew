@@ -1327,16 +1327,10 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		// entire formula directory — the Cellar is shared with Homebrew and
 		// other version kegs must be preserved.
 		keg_dir := fmt.tprintf("%s/%s", formula_cellar_dir, f.version)
-		_ = os.remove_all(keg_dir)
-
-		fmt.printf("==> Unpacking to: %s\n", cellar_dir)
-		// Extract into an attempt-owned staging directory under the formula
-		// rack so an interrupted tar/normalize pass can never leave a partial
-		// revisioned keg directory (e.g. 1.2_1) in the shared Cellar where
-		// is_compatible_version_installed would mistake it for installed.
-		stage_dir := fmt.tprintf("%s/.ubrew_stage_%s", formula_cellar_dir, f.version)
+		stage_dir := fmt.tprintf("%s/.ubrew_stage_%s_%d_%d", formula_cellar_dir, f.version, os.get_pid(), u32(time.time_to_unix(time.now())))
 		_ = os.remove_all(stage_dir)
 		defer _ = os.remove_all(stage_dir)
+		fmt.printf("==> Unpacking to: %s\n", cellar_dir)
 		stage_ok := false
 		if ensure_dir(stage_dir) {
 			ex_args := []string{"tar", "-xzf", dl_path, "-C", stage_dir}
@@ -1345,11 +1339,13 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 			}
 		}
 		if !stage_ok {
-			if !ensure_dir(keg_dir) {
-				return false
+			fallback_dir := fmt.tprintf("%s/.ubrew_stage_%s", formula_cellar_dir, fmt.tprintf("%s_fallback_%d_%d", f.version, os.get_pid(), u32(time.time_to_unix(time.now()))))
+			_ = os.remove_all(fallback_dir)
+			defer _ = os.remove_all(fallback_dir)
+			if ensure_dir(fallback_dir) && platform.exec_cmd("tar", []string{"tar", "-xzf", dl_path, "--strip-components=2", "-C", fallback_dir}) {
+				stage_ok = promote_staged_bottle_keg(fallback_dir, f.name, f.version, keg_dir)
 			}
-			ex_fallback_args := []string{"tar", "-xzf", dl_path, "--strip-components=2", "-C", keg_dir}
-			if !platform.exec_cmd("tar", ex_fallback_args) {
+			if !stage_ok {
 				fmt.println("Error: Extraction failed.")
 				return false
 			}
