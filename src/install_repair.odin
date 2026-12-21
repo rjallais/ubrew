@@ -60,6 +60,51 @@ destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := c
 	snap^ = Keg_Repair_Snapshots{}
 }
 
+Parked_Keg_Restore :: enum {
+	Restored,  // backup renamed back to orig_path, marker removed
+	Occupied,  // orig_path was recreated by someone else; backup+marker retained
+	Failed,    // rename failed; backup+marker retained
+	Not_Owned, // marker missing or owned by another attempt; untouched
+}
+
+// restore_parked_keg renames a parked .ubrew_bak_<version> keg back to its
+// original path, but only when this attempt owns the backup (marker PID
+// match) AND the destination is still absent. The marker proves ownership
+// of the backup, not of whatever now sits at orig_path: parked versions are
+// never the install target, so an occupied destination was recreated by
+// another installer while this attempt ran and must be preserved. On
+// Occupied/Failed the backup and marker are retained and named in a warning
+// so the parked keg is recoverable instead of silently deleted or orphaned.
+// The exists-check narrows but cannot eliminate the race with a concurrent
+// recreation (rename onto an empty directory would replace it); there is no
+// portable rename-no-replace across Linux/macOS in core:os.
+restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string) -> Parked_Keg_Restore {
+	data, merr := os.read_entire_file(marker_path, context.allocator)
+	if merr != nil {
+		return .Not_Owned
+	}
+	owned := strings.trim_space(string(data)) == expected_pid
+	delete(data, context.allocator)
+	if !owned {
+		return .Not_Owned
+	}
+	if fi, lerr := os.lstat(orig_path, context.temp_allocator); lerr == nil {
+		os.file_info_delete(fi, context.temp_allocator)
+		fmt.eprintf(
+			"Warning: %s was recreated during install; keeping parked keg at %s instead of overwriting it\n",
+			orig_path,
+			bak_path,
+		)
+		return .Occupied
+	}
+	if rerr := os.rename(bak_path, orig_path); rerr != nil {
+		fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr)
+		return .Failed
+	}
+	_ = os.remove(marker_path)
+	return .Restored
+}
+
 @(private)
 raw_target_version :: proc(target: string) -> string {
 	trimmed := strings.trim_right(target, "/")
@@ -102,34 +147,18 @@ restore_opt_snapshot :: proc(
 		if !os.exists(abs) {
 			return
 		}
+		if merr := os.make_directory_all(opt_dir, os.perm(0o755)); merr != nil && merr != .Exist {
+			fmt.eprintf("Warning: failed to create opt dir %s: %v\n", opt_dir, merr)
+			return
+		}
 		// symlink fails with Exist if another process selects a target first.
 		if serr := os.symlink(snapshot_target, link_path); serr != nil && serr != .Exist {
 			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
 		}
 		return
 	}
-	if !absent {
-		if len(failed_keg_path) == 0 || !installer.link_points_to_keg(link_path, failed_keg_path) {
-			return // still valid or externally changed
-		}
-		return // do not replace an existing link, even if it points at the failed keg
-	}
-
-	snapshot_valid := false
-	if len(snapshot_target) > 0 {
-		abs := installer.resolve_link_absolute(link_path, snapshot_target)
-		snapshot_valid = os.exists(abs)
-	}
-	if snapshot_valid {
-		if merr := os.make_directory_all(opt_dir, os.perm(0o755)); merr != nil && merr != .Exist {
-			fmt.eprintf("Warning: failed to create opt dir %s: %v\n", opt_dir, merr)
-			return
-		}
-		if serr := os.symlink(snapshot_target, link_path); serr != nil {
-			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
-		}
-		return
-	}
+	// Present (valid, externally changed, or pointing at the failed keg):
+	// never replace an existing link.
 }
 
 // repair_prefix_links_after_failure restores the previous link selection

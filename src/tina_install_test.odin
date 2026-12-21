@@ -232,3 +232,17 @@ test_install_child_argv_marks_empty_macos_snapshot :: proc(t: ^testing.T) {
 	for arg in argv do if arg == "--expected-no-macos-dependencies" do found = true
 	testing.expect(t, found, "empty macOS dependency snapshot is explicit")
 }
+
+@(test)
+test_install_outcome_failed_matrix :: proc(t: ^testing.T) {
+	testing.expect(t, !install_outcome_failed(.Installed, false), "installed is success")
+	testing.expect(t, !install_outcome_failed(.NoOp, false), "no-op is success")
+	// Skipped means the formula never ran (dependency failed or cycle); a
+	// pure cycle has no Failed job, so Skipped itself must fail the batch.
+	testing.expect(t, install_outcome_failed(.Skipped, false), "skipped fails the batch")
+	testing.expect(t, install_outcome_failed(.Failed, false), "failed fails the batch")
+	testing.expect(t, install_outcome_failed(.Pending, false), "pending fails the batch")
+	testing.expect(t, install_outcome_failed(.Running, false), "running fails the batch")
+	testing.expect(t, install_outcome_failed(.Installed, true), "protocol failure fails even when installed")
+	testing.expect(t, install_outcome_failed(.NoOp, true), "protocol failure fails even on no-op")
+}

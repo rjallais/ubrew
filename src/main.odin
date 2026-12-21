@@ -3070,24 +3070,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         restored := false
         for b in backups {
             // Only restore backups owned by this process, and only when
-            // nobody replaced the destination while the keg was parked.
-            marker, merr := os.read_entire_file(b.marker_path, context.allocator)
-            if merr != nil {
-                delete(marker, context.allocator)
-                continue
-            }
-            del := strings.trim_space(string(marker)) != expected_owner_pid
-            delete(marker, context.allocator)
-            if del {
-                continue
-            }
-            if os.exists(b.orig_path) {
-                _ = os.remove_all(b.orig_path)
-            }
-            if rerr := os.rename(b.bak_path, b.orig_path); rerr != nil {
-                fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", b.bak_path, b.orig_path, rerr)
-            } else {
-                _ = os.remove(b.marker_path)
+            // nobody replaced the destination while the keg was parked;
+            // restore_parked_keg retains both kegs on a conflict.
+            if restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, expected_owner_pid) == .Restored {
                 restored = true
             }
         }

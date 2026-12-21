@@ -209,10 +209,9 @@ forward_sigint_to_children :: proc() {
 	defer sync.mutex_unlock(&active_child_pids_mu)
 	for pid in active_child_pids {
 		if pid > 0 {
-			// Send SIGINT to the process group; fall back to direct PID.
-			if posix.killpg(pid, posix.Signal(2)) != .OK {
-				_ = posix.kill(pid, posix.Signal(2))
-			}
+			// Group only: a registered PID may already have been reaped and
+			// reused, so never signal the numeric PID here.
+			_ = posix.killpg(pid, posix.Signal(2))
 		}
 	}
 }
@@ -289,8 +288,8 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 		posix.exit(1)
 	} else if pid > 0 {
 		// Also set it from the parent to close the race where cleanup fires
-		// before the child reaches setpgid. If both calls fail, fall back to
-		// signaling the direct child PID in kill_process_group.
+		// before the child reaches setpgid. If both calls fail, the live-child
+		// cleanup path falls back to signaling the direct child PID.
 		pgid_ok := posix.setpgid(pid, pid) == .OK
 		_ = pgid_ok // Recorded for potential future diagnostics
 		register_active_child_pid(pid)
@@ -299,22 +298,30 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 	return -1, false
 }
 
-// kill_process_group signals only the isolated process group created by
-// exec_cmd_async. It never falls back to a numeric PID, which could be reused
-// after the group leader has been reaped.
-kill_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
+// kill_live_process_group signals the isolated process group created by
+// exec_cmd_async while the leader is still unreaped. An unreaped PID cannot
+// have been reused, so when killpg fails (both setpgid calls in
+// exec_cmd_async failed and no group was formed) it falls back to signaling
+// the direct child. Callers must not use this after reaping the leader.
+kill_live_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
 	if pid <= 0 {
 		return false
 	}
 	if posix.killpg(pid, sig) == .OK {
 		return true
 	}
-	// Fall back to signaling the direct child if killpg fails. This can
-	// happen if the child never established its own process group (e.g.
-	// both setpgid calls in exec_cmd_async failed) or if the group leader
-	// was already reaped and the PID was reused. Returning true here means
-	// "attempted to signal", not "guaranteed signaled".
 	return posix.kill(pid, sig) == .OK
+}
+
+// kill_orphaned_process_group cleans up descendants after the group leader
+// has been reaped. It signals the group only and never the numeric PID,
+// which may already have been reused by an unrelated process. Returns false
+// when no group members remain.
+kill_orphaned_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	return posix.killpg(pid, sig) == .OK
 }
 
 // wait_pid_ok reaps a pid spawned by exec_cmd_async and reports whether it
@@ -322,6 +329,7 @@ kill_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bo
 wait_pid_ok :: proc(pid: posix.pid_t) -> bool {
 	status: c.int
 	posix.waitpid(pid, &status, nil)
+	unregister_active_child_pid(pid)
 	return status == 0
 }
 
@@ -358,8 +366,10 @@ try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 		if posix.errno() == .EINTR {
 			return false, 0
 		}
+		unregister_active_child_pid(pid)
 		return true, -1
 	}
+	unregister_active_child_pid(pid)
 	return true, status
 }
 

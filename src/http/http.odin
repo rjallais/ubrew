@@ -927,7 +927,12 @@ head_content_length :: proc(
 	if api.easy_perform(h) != .E_OK {
 		return 0
 	}
-	if ss.has_length {
+	// An error response's Content-Length is the error page's size, not the
+	// artifact's; report unknown (0) like every other failure path here.
+	if is_http_error(api, h) {
+		return 0
+	}
+	if ss.has_length && ss.content_length > 0 {
 		return ss.content_length
 	}
 	return 0

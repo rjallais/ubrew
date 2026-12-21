@@ -44,21 +44,100 @@ test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
 }
 
 @(private)
-serve_not_modified_once :: proc(data: rawptr) {
-	listener := (^net.TCP_Socket)(data)^
-	client, _, aerr := net.accept_tcp(listener)
-	if aerr != nil do return
-	defer net.close(client)
-	request: [4096]u8
-	n := 0
-	for n < len(request) {
-		got, rerr := net.recv_tcp(client, request[n:])
-		if rerr != nil || got == 0 do break
-		n += got
-		if strings.contains(string(request[:n]), "\r\n\r\n") do break
+Serve_Responses :: struct {
+	listener:       net.TCP_Socket,
+	responses:      []string,
+	accept_timeout: time.Duration,
+}
+
+// accept_bounded waits at most timeout for one connection. SO_RCVTIMEO does
+// not bound accept() on macOS/BSD, so poll a non-blocking listener instead;
+// otherwise a client that never connects hangs thread.join forever there.
+@(private)
+accept_bounded :: proc(listener: net.TCP_Socket, timeout: time.Duration) -> (net.TCP_Socket, bool) {
+	start := time.tick_now()
+	for {
+		client, _, aerr := net.accept_tcp(listener)
+		if aerr == nil {
+			// Accepted sockets may inherit O_NONBLOCK (Darwin); the recv
+			// loop below wants blocking-with-timeout semantics everywhere.
+			_ = net.set_blocking(client, true)
+			_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
+			return client, true
+		}
+		if aerr != .Would_Block && aerr != .Interrupted {
+			return {}, false
+		}
+		if time.tick_since(start) >= timeout {
+			return {}, false
+		}
+		time.sleep(10 * time.Millisecond)
 	}
-	response := "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-	_, _ = net.send_tcp(client, transmute([]u8)response)
+}
+
+@(private)
+serve_responses :: proc(data: rawptr) {
+	req := (^Serve_Responses)(data)
+	for response in req.responses {
+		client, ok := accept_bounded(req.listener, req.accept_timeout)
+		if !ok do return
+		request: [4096]u8
+		n := 0
+		for n < len(request) {
+			got, rerr := net.recv_tcp(client, request[n:])
+			if rerr != nil || got == 0 do break
+			n += got
+			if strings.contains(string(request[:n]), "\r\n\r\n") do break
+		}
+		_, _ = net.send_tcp(client, transmute([]u8)response)
+		net.close(client)
+	}
+}
+
+// start_loopback_server serves each canned response to one connection, in
+// order. The accept deadline exceeds the client timeouts used below so a
+// slow-but-working fetch cannot lose the race, while still bounding join.
+@(private)
+start_loopback_server :: proc(
+	t: ^testing.T,
+	responses: []string,
+	accept_timeout := 15 * time.Second,
+) -> (port: int, server: ^thread.Thread, state: ^Serve_Responses, ok: bool) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil, "loopback listener should start")
+	if lerr != nil do return 0, nil, nil, false
+	if berr := net.set_blocking(listener, false); berr != nil {
+		testing.expect(t, false, "listener should switch to non-blocking")
+		net.close(listener)
+		return 0, nil, nil, false
+	}
+	endpoint, eerr := net.bound_endpoint(listener)
+	testing.expect(t, eerr == nil, "listener endpoint should resolve")
+	if eerr != nil {
+		net.close(listener)
+		return 0, nil, nil, false
+	}
+	state = new(Serve_Responses)
+	state^ = Serve_Responses{listener = listener, responses = responses, accept_timeout = accept_timeout}
+	server = thread.create_and_start_with_data(state, serve_responses)
+	return endpoint.port, server, state, true
+}
+
+@(private)
+stop_loopback_server :: proc(server: ^thread.Thread, state: ^Serve_Responses) {
+	thread.join(server)
+	thread.destroy(server)
+	net.close(state.listener)
+	free(state)
+}
+
+@(test)
+test_loopback_server_returns_without_client :: proc(t: ^testing.T) {
+	_, server, state, ok := start_loopback_server(t, []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}, 200 * time.Millisecond)
+	if !ok do return
+	start := time.tick_now()
+	stop_loopback_server(server, state)
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "server join must be bounded when no client connects")
 }
 
 // A 304 (here forced with a caller-supplied conditional header) carries no
@@ -79,21 +158,14 @@ test_fetch_to_file_keeps_destination_on_304 :: proc(t: ^testing.T) {
 	defer delete(out_path)
 	testing.expect(t, os.write_entire_file_from_string(out_path, "cached") == nil, "seed cache file")
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	testing.expect(t, lerr == nil, "loopback listener should start")
-	if lerr != nil do return
-	defer net.close(listener)
-	_ = net.set_option(listener, .Receive_Timeout, 5 * time.Second)
-	endpoint, eerr := net.bound_endpoint(listener)
-	testing.expect(t, eerr == nil, "listener endpoint should resolve")
-	if eerr != nil do return
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"},
+	)
+	if !sok do return
+	defer stop_loopback_server(server, state)
 
-	listener_copy := listener
-	server := thread.create_and_start_with_data(&listener_copy, serve_not_modified_once)
-	defer thread.destroy(server)
-	defer thread.join(server)
-
-	url := fmt.tprintf("http://127.0.0.1:%d/cached.json", endpoint.port)
+	url := fmt.tprintf("http://127.0.0.1:%d/cached.json", port)
 	ok := fetch_to_file(url, out_path, []string{"If-None-Match: \"abc\""}, connect_timeout = 5, timeout = 10)
 	testing.expect(t, ok, "304 is a successful conditional fetch")
 
@@ -171,6 +243,36 @@ test_fetch_parallel_downloads :: proc(t: ^testing.T) {
 		st, err := os.stat(out_path, context.allocator)
 		testing.expect(t, err == nil, "stat should succeed")
 		testing.expect(t, st.size > 100000, "each file should be substantial")
+	}
+}
+
+@(test)
+test_head_content_length_offline :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+
+	cases := []struct {
+		responses: []string,
+		expected:  i64,
+	}{
+		{[]string{"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1234\r\n\r\n"}, 1234},
+		// Error pages carry their own Content-Length; it is not the artifact size.
+		{[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 1234\r\n\r\n"}, 0},
+		{[]string{"HTTP/1.1 500 Server Error\r\nConnection: close\r\nContent-Length: 99\r\n\r\n"}, 0},
+		{
+			[]string{
+				"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /gone\r\nContent-Length: 0\r\n\r\n",
+				"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4321\r\n\r\n",
+			},
+			0,
+		},
+	}
+	for c in cases {
+		port, server, state, sok := start_loopback_server(t, c.responses)
+		if !sok do continue
+		url := fmt.tprintf("http://127.0.0.1:%d/artifact.tar.gz", port)
+		n := head_content_length(url, connect_timeout = 5, timeout = 10)
+		stop_loopback_server(server, state)
+		testing.expect_value(t, n, c.expected)
 	}
 }
 

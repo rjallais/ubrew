@@ -45,3 +45,52 @@ test_restore_opt_snapshot_does_not_replace_existing_link :: proc(t: ^testing.T) 
 	testing.expect_value(t, target, "../Cellar/foo/1.0")
 	testing.expect(t, os.is_dir(scratch), "existing scratch entry should remain")
 }
+
+@(test)
+test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parked-keg-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	rack := fmt.tprintf("%s/Cellar/foo", base)
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", rack)
+	orig := fmt.tprintf("%s/1.0", rack)
+	marker := fmt.tprintf("%s.active", bak)
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/parked", bak), transmute([]u8)string("old"))
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+
+	// Wrong owner: untouched.
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "9999"), Parked_Keg_Restore.Not_Owned)
+	testing.expect(t, os.is_dir(bak), "backup retained for wrong owner")
+
+	// Destination recreated by another installer: both kegs preserved.
+	_ = os.make_directory_all(orig, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/recreated", orig), transmute([]u8)string("new"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	testing.expect(t, os.exists(fmt.tprintf("%s/recreated", orig)), "recreated keg must survive rollback")
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", bak)), "parked keg retained on conflict")
+	testing.expect(t, os.exists(marker), "marker retained on conflict")
+
+	// A regular file / dangling symlink at the destination also counts.
+	_ = os.remove_all(orig)
+	_ = os.write_entire_file(orig, transmute([]u8)string("file"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	_ = os.remove(orig)
+	_ = os.symlink("nowhere", orig)
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	_ = os.remove(orig)
+
+	// Absent destination: restored, marker removed.
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Restored)
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", orig)), "parked keg restored")
+	testing.expect(t, !os.exists(bak), "backup moved")
+	testing.expect(t, !os.exists(marker), "marker removed after restore")
+}

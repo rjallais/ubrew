@@ -164,7 +164,7 @@ pull_reap_ready :: proc(self: ^PullSupervisor) {
 		done, ok := platform.try_reap_pid(slot.pid)
 		if !done do continue
 		if !ok {
-			platform.kill_process_group(slot.pid, .SIGKILL)
+			platform.kill_orphaned_process_group(slot.pid, .SIGKILL)
 		}
 		self.results[slot.job] = ok
 		self.done_count += 1
@@ -229,7 +229,7 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 	any_active := false
 	for &slot in sup.slots {
 		if !slot.active do continue
-		platform.kill_process_group(slot.pid, .SIGTERM)
+		platform.kill_live_process_group(slot.pid, .SIGTERM)
 		any_active = true
 	}
 	if any_active {
@@ -253,7 +253,7 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 		}
 		for &slot in sup.slots {
 			if slot.active {
-				platform.kill_process_group(slot.pid, .SIGKILL)
+				platform.kill_live_process_group(slot.pid, .SIGKILL)
 			}
 		}
 		reap_start := time.tick_now()

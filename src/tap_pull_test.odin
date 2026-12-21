@@ -4,6 +4,7 @@
 
 package main
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -39,7 +40,7 @@ test_pid_running :: proc(pid: int) -> bool {
 }
 
 @(test)
-test_kill_process_group_terminates_descendant :: proc(t: ^testing.T) {
+test_kill_orphaned_process_group_terminates_descendant :: proc(t: ^testing.T) {
 	tmp_file, ferr := os.create_temp_file("", "ubrew_pg_*.pid")
 	if ferr != nil {
 		testing.fail_now(t, "create_temp_file failed")
@@ -70,7 +71,7 @@ test_kill_process_group_terminates_descendant :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, desc_pid > 0, "descendant pid should be recorded, got %d", desc_pid)
 	if desc_pid <= 0 {
-		platform.kill_process_group(pid, .SIGKILL)
+		platform.kill_live_process_group(pid, .SIGKILL)
 		for _ in 0 ..< 1000 {
 			if done, _ := platform.try_reap_pid(pid); done do break
 			time.sleep(1 * time.Millisecond)
@@ -93,7 +94,7 @@ test_kill_process_group_terminates_descendant :: proc(t: ^testing.T) {
 	time.sleep(20 * time.Millisecond)
 	testing.expect(t, test_pid_running(desc_pid), "descendant must survive direct-child kill")
 
-	testing.expect(t, platform.kill_process_group(pid, .SIGKILL), "kill_process_group should report success")
+	testing.expect(t, platform.kill_orphaned_process_group(pid, .SIGKILL), "orphaned group kill should report success")
 	terminated := false
 	for _ in 0 ..< 2000 {
 		if !test_pid_running(desc_pid) {
@@ -166,4 +167,30 @@ test_run_tap_pulls_empty_no_boot :: proc(t: ^testing.T) {
 	results, _ := run_tap_pulls_tina(jobs, 16, context.allocator)
 	defer delete(results)
 	testing.expect_value(t, len(results), 0)
+}
+
+@(test)
+test_kill_orphaned_process_group_never_signals_numeric_pid :: proc(t: ^testing.T) {
+	// Fork a sleeper WITHOUT its own process group (plain fork, unlike
+	// exec_cmd_async): no group is named by its PID, so the orphaned-group
+	// cleanup must report false and leave the process alive. The old
+	// killpg-then-kill fallback would SIGKILL it via the numeric PID, which
+	// is exactly the reused-PID hazard after a leader is reaped.
+	pid := posix.fork()
+	testing.expect(t, pid >= 0, "fork must succeed")
+	if pid < 0 do return
+	if pid == 0 {
+		argv := []cstring{"sleep", "30", nil}
+		posix.execvp("sleep", &argv[0])
+		posix.exit(1)
+	}
+	defer {
+		_ = posix.kill(pid, .SIGKILL)
+		status: c.int
+		posix.waitpid(pid, &status, nil)
+	}
+	// Give exec a moment; the child is in our process group either way.
+	time.sleep(20 * time.Millisecond)
+	testing.expect(t, !platform.kill_orphaned_process_group(pid, .SIGKILL), "no group named by pid: must not signal")
+	testing.expect(t, test_pid_running(int(pid)), "sleeper must survive orphaned-group cleanup")
 }
