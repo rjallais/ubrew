@@ -24,9 +24,13 @@ import "installer"
 //   0 — installed (parent records Install/Upgrade via its History_Writer)
 //   2 — no-op, already installed (parent records nothing)
 //   1 — failure: resolve error, install failure, bad usage
+//   3 — result report write failed, no completed removal
+//   4 — result report write failed after a completed removal
 INSTALL_ONE_OK   :: 0
 INSTALL_ONE_FAIL :: 1
 INSTALL_ONE_NOOP :: 2
+INSTALL_ONE_REPORT_FAILED :: 3
+INSTALL_ONE_REPORT_FAILED_REMOVED :: 4
 
 // Install_Kernel_Report carries facts about what the kernel actually changed
 // (as opposed to the install outcome): whether a pre-existing installed keg
@@ -62,16 +66,18 @@ dependencies_match :: proc(expected, actual: []string) -> bool {
 // write_install_result_file persists the kernel report for the parent
 // supervisor. Always writes both keys so a present-but-zero report is
 // distinguishable from an empty/unsaved temp file.
-write_install_result_file :: proc(path: string, report: Install_Kernel_Report) {
+write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -> bool {
 	if len(path) == 0 {
-		return
+		return true
 	}
 	removed_val := "1" if report.removed_existing else "0"
 	rollback_val := "1" if report.rollback else "0"
 	content := fmt.tprintf("removed_existing=%s\nrollback=%s\n", removed_val, rollback_val)
 	if werr := os.write_entire_file_from_string(path, content); werr != nil {
-		fmt.eprintf("Warning: failed to write install result report to %s: %v\n", path, werr)
+		fmt.eprintf("Error: failed to write install result report to %s: %v\n", path, werr)
+		return false
 	}
+	return true
 }
 
 // parse_install_result_file reads a report written by the child. Missing,
@@ -360,8 +366,11 @@ run_install_one :: proc(args: []string) {
 		parsed.expected_macos_dependencies,
 		parsed.macos_dependencies_pinned,
 	)
-	write_install_result_file(parsed.result_file, report)
+	report_written := write_install_result_file(parsed.result_file, report)
 	destroy_install_one_args(&parsed)
+	if !report_written {
+		os.exit(INSTALL_ONE_REPORT_FAILED_REMOVED if report.removed_existing else INSTALL_ONE_REPORT_FAILED)
+	}
 	switch outcome {
 	case .Success:
 		os.exit(INSTALL_ONE_OK)

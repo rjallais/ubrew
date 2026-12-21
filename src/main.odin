@@ -2961,10 +2961,10 @@ cleanup_kernel_failed_attempt :: proc(
             installer.cleanup_failed_keg_links(target_path, f.name, f.version)
             _ = os.remove_all(target_path)
         }
-        stage_dir := fmt.tprintf("%s/%s/.ubrew_stage_%s", installer.CELLAR_DIR, f.name, f.version)
-        if os.is_dir(stage_dir) {
-            _ = os.remove_all(stage_dir)
-        }
+    }
+    if f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid)
     }
     repair_prefix_links_after_failure(snap)
 }
@@ -3098,7 +3098,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
             defer os.file_info_slice_delete(infos, context.allocator)
             for info in infos {
-                if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") {
+                if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
+                    strings.has_prefix(info.name, ".ubrew_stage_") {
                     continue
                 }
                 orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)

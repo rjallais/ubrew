@@ -436,3 +436,28 @@ test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: pro
 	testing.expect(t, promote_staged_bottle_keg(stage, "2026", "2026", dest), "formula rack should be selected")
 	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted formula/version keg contains binary")
 }
+
+
+@(test)
+test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {
+	base := test_cellar(t, "stage-cleanup")
+	defer os.remove_all(base)
+	owned := []string{".ubrew_stage_1.2_42_123", ".ubrew_stage_1.2_fallback_42_124"}
+	other := []string{".ubrew_stage_1.2_420_123", ".ubrew_stage_1.2_fallback_420_124", ".ubrew_stage_1.2_42_123_extra", ".ubrew_stage_1.2_1_42_123", "1.2"}
+	groups := [][]string{owned, other}
+	for group in groups {
+		for name in group {
+			dir := fmt.tprintf("%s/%s/bin", base, name)
+			mkdir_p(t, dir)
+			testing.expect(t, os.write_entire_file_from_string(fmt.tprintf("%s/tool", dir), "data") == nil)
+		}
+	}
+
+	cleanup_bottle_stages(base, "1.2", "42")
+	for name in owned {
+		testing.expect(t, !os.exists(fmt.tprintf("%s/%s", base, name)), "owned stage and contents removed")
+	}
+	for name in other {
+		testing.expect(t, os.is_file(fmt.tprintf("%s/%s/bin/tool", base, name)), "unrelated contents preserved")
+	}
+}

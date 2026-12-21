@@ -1256,6 +1256,40 @@ link_formula_keg :: proc(name, version: string, keg_only: bool = false) -> bool 
 	return write_opt_links(name, version)
 }
 
+@(private)
+bottle_stage_prefix :: proc(version, pid: string, fallback: bool) -> string {
+	return fmt.tprintf(".ubrew_stage_%s_%s%s_", version, "fallback_" if fallback else "", pid)
+}
+
+// Remove extraction stages left by this attempt, including a partially
+// unpacked archive. Match the whole name so other attempts and kegs survive.
+cleanup_bottle_stages :: proc(rack, version, pid: string) {
+	if len(version) == 0 || len(pid) == 0 do return
+	infos, err := os.read_directory_by_path(rack, -1, context.allocator)
+	if err != nil do return
+	defer os.file_info_slice_delete(infos, context.allocator)
+	prefixes := [2]string{bottle_stage_prefix(version, pid, false), bottle_stage_prefix(version, pid, true)}
+	for info in infos {
+		if info.type != .Directory do continue
+		for prefix in prefixes {
+			if !strings.has_prefix(info.name, prefix) || len(info.name) == len(prefix) do continue
+			timestamp := info.name[len(prefix):]
+			digits_only := true
+			for ch in timestamp {
+				if ch < '0' || ch > '9' {
+					digits_only = false
+					break
+				}
+			}
+			if !digits_only do continue
+			if rem_err := os.remove_all(info.fullpath); rem_err != nil {
+				fmt.eprintf("Warning: failed to remove extraction stage %s: %v\n", info.fullpath, rem_err)
+			}
+			break
+		}
+	}
+}
+
 install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> bool {
 	fmt.printf("==> Installing bottle: %s %s\n", f.name, f.version)
 
@@ -1327,7 +1361,8 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		// entire formula directory — the Cellar is shared with Homebrew and
 		// other version kegs must be preserved.
 		keg_dir := fmt.tprintf("%s/%s", formula_cellar_dir, f.version)
-		stage_dir := fmt.tprintf("%s/.ubrew_stage_%s_%d_%d", formula_cellar_dir, f.version, os.get_pid(), u32(time.time_to_unix(time.now())))
+		stage_pid := fmt.tprintf("%d", os.get_pid())
+		stage_dir := fmt.tprintf("%s/%s%d", formula_cellar_dir, bottle_stage_prefix(f.version, stage_pid, false), u32(time.time_to_unix(time.now())))
 		_ = os.remove_all(stage_dir)
 		defer _ = os.remove_all(stage_dir)
 		fmt.printf("==> Unpacking to: %s\n", cellar_dir)
@@ -1339,7 +1374,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 			}
 		}
 		if !stage_ok {
-			fallback_dir := fmt.tprintf("%s/.ubrew_stage_%s", formula_cellar_dir, fmt.tprintf("%s_fallback_%d_%d", f.version, os.get_pid(), u32(time.time_to_unix(time.now()))))
+			fallback_dir := fmt.tprintf("%s/%s%d", formula_cellar_dir, bottle_stage_prefix(f.version, stage_pid, true), u32(time.time_to_unix(time.now())))
 			_ = os.remove_all(fallback_dir)
 			defer _ = os.remove_all(fallback_dir)
 			if ensure_dir(fallback_dir) && platform.exec_cmd("tar", []string{"tar", "-xzf", dl_path, "--strip-components=2", "-C", fallback_dir}) {

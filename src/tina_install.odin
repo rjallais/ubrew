@@ -62,6 +62,7 @@ Install_Job :: struct {
 	on_request:          bool,
 	old_version:         string,      // parent snapshot before boot ("")
 	child_pid:           posix.pid_t, // PID of spawned child (0 if spawn failed / never started)
+	child_status:        c.int,       // raw wait status for result-report recovery
 }
 
 Install_Slot :: struct {
@@ -199,13 +200,27 @@ install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, i
 install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
-		case 0:
+		case INSTALL_ONE_OK:
 			return .Installed
-		case 2:
+		case INSTALL_ONE_NOOP:
 			return .NoOp
 		}
 	}
 	return .Failed
+}
+
+// A protocol failure makes any report bytes untrustworthy (the write may
+// have been partial). The exit status carries the kernel removal fact.
+install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, present: bool) -> (removed, protocol_failed: bool) {
+	if posix.WIFEXITED(status) {
+		switch posix.WEXITSTATUS(status) {
+		case INSTALL_ONE_REPORT_FAILED_REMOVED:
+			return true, true
+		case INSTALL_ONE_REPORT_FAILED:
+			return false, true
+		}
+	}
+	return present && report.removed_existing, false
 }
 
 install_note_completion :: proc(
@@ -289,6 +304,7 @@ install_reap_ready :: proc(self: ^InstallSupervisor) {
 		if !slot.active do continue
 		reaped, status := platform.try_reap_pid_status(slot.pid)
 		if !reaped do continue
+		self.batch.jobs[slot.job].child_status = status
 		outcome := install_outcome_of_status(status)
 		if outcome == .Failed {
 			platform.kill_process_group(slot.pid, .SIGKILL)
@@ -454,6 +470,9 @@ run_parallel_install_tina :: proc(
 		if rf, rferr := os.create_temp_file("", "ubrew_inst_result_*"); rferr == nil {
 			result_files[i] = strings.clone(os.name(rf), context.allocator)
 			_ = os.close(rf)
+		} else {
+			fmt.eprintf("Error: failed to prepare install result report for %s: %v\n", formulas[i].name, rferr)
+			return false
 		}
 		jobs[i] = Install_Job{
 			name                = formulas[i].name,
@@ -520,8 +539,9 @@ run_parallel_install_tina :: proc(
 			remaining := false
 			for &slot in sup.slots {
 				if !slot.active do continue
-				reaped, _ := platform.try_reap_pid_status(slot.pid)
+				reaped, status := platform.try_reap_pid_status(slot.pid)
 				if reaped {
+					batch.jobs[slot.job].child_status = status
 					install_note_completion(&batch, slot.job, .Failed, true)
 					sup.done_count += 1
 					slot.active = false
@@ -561,9 +581,14 @@ run_parallel_install_tina :: proc(
 		restored_old_version := false
 		old_keg_preserved := false
 		old_keg_corrupted := false
-		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
+		child_report, report_present := parse_install_result_file(jobs[i].result_file)
+		removed_completed, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
+		// A report write failure happens after the kernel has finished its
+		// cleanup. Repairing here could undo links for a completed replacement.
+		if outcomes[i] == .Failed && !protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
+			installer.cleanup_bottle_stages(cellar_dir, jobs[i].version, expected_pid)
 
 			// First remove an incomplete target keg created by this attempt
 			// (only when its ownership marker matches this child's PID), for
@@ -611,10 +636,6 @@ run_parallel_install_tina :: proc(
 							} else {
 								removed_target = true
 							}
-						}
-						stage_dir := fmt.tprintf("%s/.ubrew_stage_%s", cellar_dir, jobs[i].version)
-						if os.is_dir(stage_dir) {
-							_ = os.remove_all(stage_dir)
 						}
 						if !os.is_dir(target_path) {
 							_ = os.remove(target_marker)
@@ -696,7 +717,9 @@ run_parallel_install_tina :: proc(
 			}
 		}
 
-		if outcomes[i] == .Failed && !restored_backup && !old_keg_preserved && !old_keg_corrupted {
+		// After a report write failure with completed removal, an existing
+		// same-version keg may be the replacement, not the original.
+		if outcomes[i] == .Failed && !restored_backup && !old_keg_preserved && !old_keg_corrupted && !protocol_failed {
 			if jobs[i].child_pid <= 0 {
 				// Child never started, so it could not have removed any keg.
 				old_keg_preserved = true
@@ -738,8 +761,6 @@ run_parallel_install_tina :: proc(
 			}
 		}
 		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
-		child_report, report_present := parse_install_result_file(jobs[i].result_file)
-		removed_completed := report_present && child_report.removed_existing
 		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade)
 		if ops.uninstall && !restored_old_version && !old_keg_preserved {
 			uninstall_ver := jobs[i].old_version if len(jobs[i].old_version) > 0 else rec_version

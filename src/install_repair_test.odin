@@ -34,4 +34,14 @@ test_restore_opt_snapshot_does_not_replace_existing_link :: proc(t: ^testing.T) 
 	target, err := os.read_link(link, context.temp_allocator)
 	testing.expect(t, err == nil, "existing opt symlink should remain")
 	testing.expect_value(t, target, "../Cellar/foo/2.0")
+
+	// Restoring a missing link must not depend on a shared scratch path.
+	_ = os.remove(link)
+	scratch := fmt.tprintf("%s/.ubrew-restore-foo/keep", opt_dir)
+	_ = os.make_directory_all(scratch, os.perm(0o755))
+	restore_opt_snapshot(opt_dir, "foo", "../Cellar/foo/1.0", failed_keg, true)
+	target, err = os.read_link(link, context.temp_allocator)
+	testing.expect(t, err == nil, "missing opt link should be restored")
+	testing.expect_value(t, target, "../Cellar/foo/1.0")
+	testing.expect(t, os.is_dir(scratch), "existing scratch entry should remain")
 }

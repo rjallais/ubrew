@@ -102,15 +102,9 @@ restore_opt_snapshot :: proc(
 		if !os.exists(abs) {
 			return
 		}
-		tmp_link := fmt.tprintf("%s/.ubrew-restore-%s", opt_dir, name)
-		_ = os.remove(tmp_link)
-		if serr := os.symlink(snapshot_target, tmp_link); serr != nil {
+		// symlink fails with Exist if another process selects a target first.
+		if serr := os.symlink(snapshot_target, link_path); serr != nil && serr != .Exist {
 			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
-			return
-		}
-		if rerr := os.rename(tmp_link, link_path); rerr != nil {
-			_ = os.remove(tmp_link)
-			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, rerr)
 		}
 		return
 	}

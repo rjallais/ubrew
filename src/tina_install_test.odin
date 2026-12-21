@@ -92,6 +92,24 @@ test_install_outcome_of_status :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_install_report_failure_preserves_removal_for_history :: proc(t: ^testing.T) {
+	status := i32(INSTALL_ONE_REPORT_FAILED_REMOVED << 8)
+	removed, protocol_failed := install_result_removal(status, {}, false)
+	outcome := install_outcome_of_status(status)
+	ops := install_history_ops(outcome, removed, false)
+	testing.expect(t, protocol_failed && ops.uninstall && !ops.record, "missing report still records completed removal")
+
+	status = INSTALL_ONE_REPORT_FAILED << 8
+	removed, protocol_failed = install_result_removal(status, {removed_existing = true}, true)
+	outcome = install_outcome_of_status(status)
+	ops = install_history_ops(outcome, removed, false)
+	testing.expect(t, protocol_failed && !ops.uninstall && !ops.record, "failed write overrides any report contents")
+
+	removed, protocol_failed = install_result_removal(INSTALL_ONE_FAIL << 8, {removed_existing = true}, true)
+	testing.expect(t, !protocol_failed && removed, "ordinary failure still uses its report")
+}
+
+@(test)
 test_install_note_completion_propagates :: proc(t: ^testing.T) {
 	// Diamond: 0 <- 1,2 <- 3. Fail the root; the transition must flag and
 	// drain exactly like the pool/simulator path.
