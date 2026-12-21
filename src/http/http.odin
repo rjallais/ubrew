@@ -206,9 +206,15 @@ write_to_file_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t,
 	if total == 0 {
 		return 0
 	}
-	n := posix.write(ss.fd, buffer, uint(total))
-	if n != int(total) {
-		return 0 // short/write error: abort transfer
+	remaining := total
+	ptr := buffer
+	for remaining > 0 {
+		n := posix.write(ss.fd, ptr, c.size_t(remaining))
+		if n < 0 {
+			return 0 // write error: abort transfer
+		}
+		remaining -= uint(n)
+		ptr = ptr[n:]
 	}
 	return total
 }
@@ -716,7 +722,7 @@ fetch_parallel :: proc(
 	running: c.int = 0
 	for completed < len(urls) {
 		mc := api.multi_perform(multi, &running)
-		if mc != .OK {
+		if mc != .OK && mc != .CALL_MULTI_PERFORM {
 			all_ok = false
 			break
 		}

@@ -163,7 +163,7 @@ test_try_reap_pid_failure :: proc(t: ^testing.T) {
 test_run_tap_pulls_empty_no_boot :: proc(t: ^testing.T) {
 	jobs := make([]Pull_Job, 0, context.allocator)
 	defer delete(jobs)
-	results := run_tap_pulls_tina(jobs, 16, context.allocator)
+	results, _ := run_tap_pulls_tina(jobs, 16, context.allocator)
 	defer delete(results)
 	testing.expect_value(t, len(results), 0)
 }

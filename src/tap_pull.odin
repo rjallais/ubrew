@@ -97,18 +97,17 @@ pull_nbio_tick_cb :: proc(op: ^nbio.Operation) {
 	if self == nil do return
 
 	pull_reap_ready(self)
-	pull_spawn_wave(self)
 
 	if self.done_count >= len(self.jobs) {
 		self.done = true
 		return
 	}
 	if time.tick_since(self.start_tick) >= PULL_DEADLINE {
-		// Leave active slots intact so the post-loop cleanup block owns
-		// SIGKILL + waitpid reaping for every deadline-killed child.
+		// Deadline expired: no new pulls; cleanup will SIGKILL active ones.
 		self.done = true
 		return
 	}
+	pull_spawn_wave(self)
 
 	pull_schedule_tick(self)
 }
@@ -195,14 +194,14 @@ tina_pulls_enabled :: proc() -> bool {
 // in flight, supervised by a core:nbio event loop (io_uring on Linux).
 // Returns per-job success flags in job order; the caller owns the slice.
 // Empty jobs return immediately without acquiring an event loop.
-run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := context.allocator) -> []bool {
-	results := make([]bool, len(jobs), allocator)
+run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := context.allocator) -> (results: []bool, tina_active: bool) {
+	results = make([]bool, len(jobs), allocator)
 	drain_deferred_pull_reaps()
-	if len(jobs) == 0 do return results
+	if len(jobs) == 0 do return results, false
 
 	if nbio.acquire_thread_event_loop() != nil {
-		// Fall back cleanly: mark failed rather than crashing.
-		return results
+		// Acquisition failed: caller should use the legacy fork/wait path instead.
+		return results, false
 	}
 	defer nbio.release_thread_event_loop()
 
@@ -218,7 +217,7 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 
 	pull_spawn_wave(&sup)
 	if sup.done_count >= len(sup.jobs) {
-		return results
+		return results, true
 	}
 
 	pull_schedule_tick(&sup)
@@ -289,5 +288,6 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 	for i in sup.next_job ..< len(sup.jobs) {
 		results[i] = false
 	}
-	return results
+	return results, true
 }
+
