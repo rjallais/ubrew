@@ -5,7 +5,7 @@ tap "justrach/nanobrew", trusted: true
 tap "kcl-lang/tap", trusted: true
 tap "nijaru/tap", trusted: true
 tap "pkgxdev/made", trusted: true
-tap "projectbluefin/tap"
+tap "projectbluefin/tap", trusted: true
 tap "rjallais/ubrew", trusted: true
 tap "ublue-os/experimental-tap", trusted: true
 tap "ublue-os/homebrew-experimental-tap", trusted: true
@@ -223,7 +223,7 @@ cask "aurora-wallpapers"
 cask "bazzite-wallpapers"
 cask "bluefin-wallpapers"
 cask "bluefin-wallpapers-extra"
-cask "chairlift"
+cask "projectbluefin/chairlift"
 cask "devin-cli"
 cask "font-source-code-pro"
 cask "framework-wallpapers"
