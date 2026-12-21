@@ -1,0 +1,46 @@
+package platform
+
+import "core:c"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+@(test)
+test_ignore_sigxfsz_write_returns_error :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-sigxfsz-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+	_ = os.close(tmp)
+
+	// Fork: the child caps file size, ignores SIGXFSZ, and writes past the
+	// cap. With the ignore it sees a short/error write and exits 0; without
+	// it, SIGXFSZ kills the child. Async-signal-safe calls only post-fork.
+	path_cstr := strings.clone_to_cstring(path, context.temp_allocator)
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		ignore_sigxfsz()
+		limit := posix.rlimit{rlim_cur = 1024, rlim_max = 1024}
+		if posix.setrlimit(.FSIZE, &limit) != .OK {
+			posix._exit(2)
+		}
+		fd := posix.open(path_cstr, {.WRONLY, .TRUNC})
+		if fd < 0 {
+			posix._exit(3)
+		}
+		buf: [4096]u8
+		n := posix.write(fd, &buf[0], len(buf))
+		// Short write (<= cap) or error both prove survival.
+		posix._exit(0 if n <= 1024 else 4)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expect(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "child survived SIGXFSZ")
+}

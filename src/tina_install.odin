@@ -119,15 +119,148 @@ defer_install_reap_pid :: proc(pid: posix.pid_t, name, version: string) {
 	append(&deferred_install_reaps, entry)
 }
 
+
+// Marker_Recovery reports what marker-owned recovery did, plus the
+// attempt-ownership evidence it found (markers matching the child PID).
+Marker_Recovery :: struct {
+	removed_target:      bool,
+	restored_backup:     bool,
+	restored_old_version: bool,
+	old_keg_preserved:   bool,
+	old_keg_corrupted:   bool,
+	target_marker_owned: bool,
+	parked_marker_owned: bool,
+}
+
+// recover_marker_owned_kegs removes the incomplete target keg and restores
+// parked backups owned by expected_pid. Caller must hold the formula
+// install lock. Shared by parent recovery after a failed child and by the
+// deferred-reap drain, where a child that outlived the kill grace finally
+// dies: without the drain pass, its parked old keg would stay hidden.
+@(private)
+recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: string, force: bool) -> (rec: Marker_Recovery) {
+	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+	// First remove an incomplete target keg created by this attempt
+	// (only when its ownership marker matches this child's PID), for
+	// both forced and non-forced bottle installs, so the next retry
+	// never mistakes it for a completed keg.
+
+	if len(version) > 0 {
+		target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version)
+		if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+			matches := strings.trim_space(string(tdata)) == expected_pid
+			rec.target_marker_owned = matches
+			delete(tdata, context.allocator)
+			if matches {
+				target_path := fmt.tprintf("%s/%s", cellar_dir, version)
+				if os.is_dir(target_path) {
+					// Remove any links created by the failed target
+					// before deleting it (important for fresh installs
+					// and upgrades alike).
+					unlinked, ufailed := 0, 0
+					target_dir_prefix := fmt.tprintf("%s/", target_path)
+					installer.unlink_keg_files(target_path, installer.PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
+					if installer.HOMEBREW_PREFIX != installer.PREFIX {
+						installer.unlink_keg_files(target_path, installer.HOMEBREW_PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
+					}
+					// Remove opt links that point at this owned failed target
+					// for fresh installs and upgrades before restoring snapshot state.
+					opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, name)
+					if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
+						if installer.link_points_to_keg(opt_link, target_path) {
+							_ = os.remove(opt_link)
+						}
+					}
+					if installer.HOMEBREW_PREFIX != installer.PREFIX {
+						hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, name)
+						if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
+							if installer.link_points_to_keg(hb_opt_link, target_path) {
+								_ = os.remove(hb_opt_link)
+							}
+						}
+					}
+					if installer.linked_keg_record_version(name) == version {
+						installer.remove_linked_keg_record(name)
+					}
+					if rem_err := os.remove_all(target_path); rem_err != nil {
+						fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
+					} else {
+						rec.removed_target = true
+					}
+				}
+				if !os.is_dir(target_path) {
+					_ = os.remove(target_marker)
+				}
+				// rmdir(2) removes cellar_dir only if it is now empty.
+				_ = os.remove(cellar_dir)
+			}
+		}
+	}
+
+	// Restore all parked backup directories first (forced installs only)
+	// so link repair never depends on directory enumeration order.
+	if force {
+		if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+			defer os.file_info_slice_delete(infos, context.allocator)
+			prefix :: ".ubrew_bak_"
+			for info in infos {
+				if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
+					continue
+				}
+				ver := info.name[len(prefix):]
+				if len(ver) == 0 do continue
+				bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
+				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
+				marker_path := fmt.tprintf("%s.active", bak_path)
+				// Only restore backups owned by this attempt's child PID,
+				// and never delete a keg recreated at orig_path meanwhile:
+				// the marker proves ownership of the backup, not of the
+				// destination (parked versions are never the target).
+				outcome := restore_parked_keg(bak_path, orig_path, marker_path, expected_pid)
+				if outcome != .Not_Owned {
+					rec.parked_marker_owned = true
+				}
+				switch outcome {
+				case .Not_Owned:
+					if os.is_dir(orig_path) && ver == old_version {
+						rec.old_keg_preserved = true
+					}
+				case .Occupied:
+					// A keg of this version exists again; do not record
+					// an Uninstall for it. Backup stays parked (warned).
+					if ver == old_version {
+						rec.old_keg_preserved = true
+					}
+				case .Failed:
+					if ver == old_version {
+						rec.old_keg_corrupted = true
+					}
+				case .Restored:
+					if ver == old_version {
+						rec.restored_old_version = true
+					}
+					rec.restored_backup = true
+				}
+			}
+		}
+	}
+
+	return rec
+}
+
 @(private)
 drain_deferred_install_reaps :: proc() {
-	reaped_entries := make([dynamic]Deferred_Install_Reap, context.temp_allocator)
+	Reaped :: struct {
+		entry:  Deferred_Install_Reap,
+		status: c.int,
+	}
+	reaped_entries := make([dynamic]Reaped, context.temp_allocator)
 	sync.mutex_lock(&deferred_install_reap_mu)
 	i := 0
 	for i < len(deferred_install_reaps) {
-		reaped, _ := platform.try_reap_pid_status(deferred_install_reaps[i].pid)
+		reaped, status := platform.try_reap_pid_status(deferred_install_reaps[i].pid)
 		if reaped {
-			append(&reaped_entries, deferred_install_reaps[i])
+			append(&reaped_entries, Reaped{entry = deferred_install_reaps[i], status = status})
 			unordered_remove(&deferred_install_reaps, i)
 		} else {
 			i += 1
@@ -135,7 +268,8 @@ drain_deferred_install_reaps :: proc() {
 	}
 	sync.mutex_unlock(&deferred_install_reap_mu)
 	// Outside the lock: descendant cleanup + stage removal can do real I/O.
-	for entry in reaped_entries {
+	for reaped in reaped_entries {
+		entry := reaped.entry
 		platform.kill_orphaned_process_group(entry.pid, .SIGKILL)
 		if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
 			installer.cleanup_bottle_stages(
@@ -143,6 +277,23 @@ drain_deferred_install_reaps :: proc() {
 				entry.version,
 				fmt.tprintf("%d", entry.pid),
 			)
+		}
+		// The child held the formula lock when parent recovery ran, so
+		// recovery was skipped then; retry the marker-owned part now that
+		// it is dead, or a parked old keg stays hidden forever. A zombie
+		// that actually exited Installed/NoOp needs no recovery. If a
+		// competitor holds the lock now, re-queue for the next drain
+		// instead of dropping the recovery.
+		if install_outcome_of_status(reaped.status) == .Failed && !strings.contains(entry.name, "/") {
+			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
+			if !lock_acquired {
+				sync.mutex_lock(&deferred_install_reap_mu)
+				append(&deferred_install_reaps, entry)
+				sync.mutex_unlock(&deferred_install_reap_mu)
+				continue
+			}
+			_ = recover_marker_owned_kegs(entry.name, entry.version, "", fmt.tprintf("%d", entry.pid), true)
+			posix.close(lock_fd)
 		}
 		delete(entry.name, context.allocator)
 		delete(entry.version, context.allocator)
@@ -510,6 +661,7 @@ run_parallel_install_tina :: proc(
 		for rf in result_files {
 			if len(rf) > 0 {
 				_ = os.remove(rf)
+				_ = os.remove(fmt.tprintf("%s.tmp", rf))
 				delete(rf, context.allocator)
 			}
 		}
@@ -670,118 +822,31 @@ run_parallel_install_tina :: proc(
 			// above is PID-scoped and stays outside the lock.
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(jobs[i].name)
 			if !lock_acquired {
-				fmt.eprintf("Warning: skipping recovery for %s: another ubrew process holds its install lock; incomplete keg/backup left in %s\n", jobs[i].name, cellar_dir)
+				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s until the holder exits\n", jobs[i].name, cellar_dir)
 			} else {
 
-				// First remove an incomplete target keg created by this attempt
-				// (only when its ownership marker matches this child's PID), for
-				// both forced and non-forced bottle installs, so the next retry
-				// never mistakes it for a completed keg.
-				removed_target := false
-				if len(jobs[i].version) > 0 {
-					target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, jobs[i].version)
-					if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
-						matches := strings.trim_space(string(tdata)) == expected_pid
-						delete(tdata, context.allocator)
-						if matches {
-							target_path := fmt.tprintf("%s/%s", cellar_dir, jobs[i].version)
-							if os.is_dir(target_path) {
-								// Remove any links created by the failed target
-								// before deleting it (important for fresh installs
-								// and upgrades alike).
-								unlinked, ufailed := 0, 0
-								target_dir_prefix := fmt.tprintf("%s/", target_path)
-								installer.unlink_keg_files(target_path, installer.PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
-								if installer.HOMEBREW_PREFIX != installer.PREFIX {
-									installer.unlink_keg_files(target_path, installer.HOMEBREW_PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
-								}
-								// Remove opt links that point at this owned failed target
-								// for fresh installs and upgrades before restoring snapshot state.
-								opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, jobs[i].name)
-								if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
-									if installer.link_points_to_keg(opt_link, target_path) {
-										_ = os.remove(opt_link)
-									}
-								}
-								if installer.HOMEBREW_PREFIX != installer.PREFIX {
-									hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, jobs[i].name)
-									if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
-										if installer.link_points_to_keg(hb_opt_link, target_path) {
-											_ = os.remove(hb_opt_link)
-										}
-									}
-								}
-								if installer.linked_keg_record_version(jobs[i].name) == jobs[i].version {
-									installer.remove_linked_keg_record(jobs[i].name)
-								}
-								if rem_err := os.remove_all(target_path); rem_err != nil {
-									fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
-								} else {
-									removed_target = true
-								}
-							}
-							if !os.is_dir(target_path) {
-								_ = os.remove(target_marker)
-							}
-							// rmdir(2) removes cellar_dir only if it is now empty.
-							_ = os.remove(cellar_dir)
-						}
-					}
-				}
+				rec := recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)
+				restored_backup = rec.restored_backup
+				restored_old_version = rec.restored_old_version
+				old_keg_preserved = rec.old_keg_preserved
+				old_keg_corrupted = rec.old_keg_corrupted
 
-				// Restore all parked backup directories first (forced installs only)
-				// so link repair never depends on directory enumeration order.
-				restored_ver := ""
-				if jobs[i].force {
-					if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
-						defer os.file_info_slice_delete(infos, context.allocator)
-						prefix :: ".ubrew_bak_"
-						for info in infos {
-							if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
-								continue
-							}
-							ver := info.name[len(prefix):]
-							if len(ver) == 0 do continue
-							bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
-							orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
-							marker_path := fmt.tprintf("%s.active", bak_path)
-							// Only restore backups owned by this attempt's child PID,
-							// and never delete a keg recreated at orig_path meanwhile:
-							// the marker proves ownership of the backup, not of the
-							// destination (parked versions are never the target).
-							switch restore_parked_keg(bak_path, orig_path, marker_path, expected_pid) {
-							case .Not_Owned:
-								if os.is_dir(orig_path) && ver == jobs[i].old_version {
-									old_keg_preserved = true
-								}
-							case .Occupied:
-								// A keg of this version exists again; do not record
-								// an Uninstall for it. Backup stays parked (warned).
-								if ver == jobs[i].old_version {
-									old_keg_preserved = true
-								}
-							case .Failed:
-								if ver == jobs[i].old_version {
-									old_keg_corrupted = true
-								}
-							case .Restored:
-								if ver == jobs[i].old_version || (len(jobs[i].old_version) == 0 && len(restored_ver) == 0) {
-									restored_ver = strings.clone(ver, context.temp_allocator)
-								}
-								if ver == jobs[i].old_version {
-									restored_old_version = true
-								}
-								restored_backup = true
-							}
-						}
-					}
-				}
-
-				// Repair prefix links after all backup directories are back in place.
-				// Also runs when the child already restored its own backups or when
-				// a non-forced failed target was removed over a pre-existing keg;
-				// repair_prefix_links_after_failure preserves external changes.
-				if restored_backup || removed_target || len(jobs[i].old_version) > 0 || len(repair_snapshots[i].old_linked_version) > 0 {
+				// Repair prefix links only with attempt-owned mutation
+				// evidence: the parent snapshot predates the batch and is
+				// taken without the lock, so replaying it for a child that
+				// never mutated anything (fetch error, metadata drift)
+				// could resurrect links or flip them back from a newer
+				// external selection. Markers, removal/rollback report
+				// facts, and recovery actions all prove this attempt
+				// touched the rack.
+				attempt_mutated :=
+					rec.removed_target ||
+					rec.restored_backup ||
+					rec.target_marker_owned ||
+					rec.parked_marker_owned ||
+					child_report.removed_existing ||
+					child_report.rollback
+				if attempt_mutated {
 					repair_prefix_links_after_failure(repair_snapshots[i])
 				}
 				posix.close(lock_fd)

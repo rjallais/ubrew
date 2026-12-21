@@ -83,8 +83,21 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	removed_val := "1" if report.removed_existing else "0"
 	rollback_val := "1" if report.rollback else "0"
 	content := fmt.tprintf("removed_existing=%s\nrollback=%s\n", removed_val, rollback_val)
-	if werr := os.write_entire_file_from_string(path, content); werr != nil {
+	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
+	// killed mid-write (deadline SIGKILL) would destroy the early
+	// removed_existing evidence this report exists to preserve. The result
+	// path is unique per job with a single sequential writer, so a
+	// deterministic .tmp sibling is safe. Parent cleanup removes a stale
+	// .tmp left by a kill between write and rename.
+	tmp := fmt.tprintf("%s.tmp", path)
+	if werr := os.write_entire_file_from_string(tmp, content, os.perm(0o600)); werr != nil {
+		_ = os.remove(tmp)
 		fmt.eprintf("Error: failed to write install result report to %s: %v\n", path, werr)
+		return false
+	}
+	if rerr := os.rename(tmp, path); rerr != nil {
+		_ = os.remove(tmp)
+		fmt.eprintf("Error: failed to write install result report to %s: %v\n", path, rerr)
 		return false
 	}
 	return true

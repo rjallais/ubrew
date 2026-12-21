@@ -223,13 +223,24 @@ forward_sigint_to_children :: proc() {
 // masks) would otherwise spawn curl/git/tar children that ignore Ctrl-C.
 // Likewise SIGPIPE may be SIG_IGN (TINA sets that process-wide); exec would
 // preserve the ignore disposition, turning deaths-by-broken-pipe into
-// surprising EPIPE errors. Called only in the pid == 0 branch.
+// surprising EPIPE errors. SIGXFSZ is ignored by ubrew itself (see main) so
+// in-process writes return EFBIG; children keep the default limit behavior.
+// Called only in the pid == 0 branch.
+// ignore_sigxfsz makes writes past RLIMIT_FSIZE return EFBIG instead of
+// terminating the process, so in-process writers can clean up and report
+// the error. Called once at startup; forked children reset the disposition
+// in reset_child_signals.
+ignore_sigxfsz :: proc() {
+	posix.signal(.SIGXFSZ, auto_cast posix.SIG_IGN)
+}
+
 @(private)
 reset_child_signals :: proc() {
 	empty: posix.sigset_t
 	posix.sigemptyset(&empty)
 	posix.pthread_sigmask(.SETMASK, &empty, nil)
 	posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+	posix.signal(.SIGXFSZ, auto_cast posix.SIG_DFL)
 }
 
 exec_cmd :: proc(bin: string, args: []string) -> bool {

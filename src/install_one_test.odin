@@ -113,6 +113,15 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, present, "early report must be present")
 	testing.expect(t, parsed.removed_existing, "early report must record removal")
 
+	// Atomic replace: no temp sibling remains, and a stale garbage .tmp
+	// (kill between temp write and rename) never shadows the evidence.
+	tmp_path := strings.concatenate({path, ".tmp"}, context.temp_allocator)
+	testing.expect(t, !os.exists(tmp_path), "temp sibling renamed away")
+	_ = os.write_entire_file_from_string(tmp_path, "garbage")
+	defer os.remove(tmp_path)
+	parsed2, present2 := parse_install_result_file(path)
+	testing.expect(t, present2 && parsed2.removed_existing, "evidence survives stale temp")
+
 	// No result file configured: in-memory only, no crash.
 	rep2: Install_Kernel_Report
 	mark_removed_existing(&rep2)

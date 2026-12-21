@@ -822,7 +822,10 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 	for cand in candidates {
 		if len(cand) == 0 do continue
 		dir := fmt.tprintf("%s/%s", caskroom_dir, cand)
-		if os.is_dir(dir) {
+		// An empty leftover directory from an interrupted install is not
+		// an installed cask; require real contents (version dir or
+		// metadata caskfile), matching bundle check's listing.
+		if cask_dir_is_installed(dir, cand) {
 			return dir
 		}
 	}
@@ -3312,7 +3315,12 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
 // Empty leftover dirs and stray .metadata shells from failed installs do not
 // count as installed.
 cask_is_installed :: proc(flat: string) -> bool {
-	dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
+	return cask_dir_is_installed(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat), flat)
+}
+
+// cask_dir_is_installed is cask_is_installed against an explicit Caskroom
+// entry directory, so bundle candidate probing can validate each name form.
+cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 	if !os.is_dir(dir) {
 		return false
 	}
@@ -9999,6 +10007,12 @@ run_completions :: proc(args: []string) {
 }
 
 main :: proc() {
+    // Ignore SIGXFSZ so a write past RLIMIT_FSIZE returns EFBIG instead of
+    // terminating ubrew: in-process writers (libcurl download callback,
+    // report/history writes) handle write errors and clean up their stage
+    // files, which a signal death would skip. Forked children reset it to
+    // the default in platform.reset_child_signals.
+    platform.ignore_sigxfsz()
     when ODIN_DEBUG {
         track: mem.Tracking_Allocator
         mem.tracking_allocator_init(&track, context.allocator)

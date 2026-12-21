@@ -32,6 +32,13 @@ test_cask_entry_installed_dir :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(base, os.perm(0o755))
 
 	testing.expect_value(t, cask_entry_installed_dir(base, "projectbluefin/chairlift"), "")
+	// An empty leftover directory is not an installed cask.
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift"}, context.temp_allocator), os.perm(0o755))
-	testing.expect(t, cask_entry_installed_dir(base, "projectbluefin/chairlift") != "", "basename dir found")
+	testing.expect_value(t, cask_entry_installed_dir(base, "projectbluefin/chairlift"), "")
+	// Empty basename falls through to a real flattened install.
+	_ = os.make_directory_all(strings.concatenate({base, "/projectbluefin-chairlift/2.0"}, context.temp_allocator), os.perm(0o755))
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "projectbluefin-chairlift"), "flattened dir found")
+	// A version subdir makes the basename form count.
+	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "/chairlift"), "basename dir found")
 }
