@@ -87,8 +87,67 @@ test_install_outcome_of_status :: proc(t: ^testing.T) {
 	testing.expect_value(t, install_outcome_of_status(0), Install_Outcome.Installed)
 	testing.expect_value(t, install_outcome_of_status(2 << 8), Install_Outcome.NoOp)
 	testing.expect_value(t, install_outcome_of_status(1 << 8), Install_Outcome.Failed)
+	testing.expect_value(t, install_outcome_of_status(INSTALL_ONE_REPORT_FAILED_INSTALLED << 8), Install_Outcome.Installed)
+	testing.expect_value(t, install_outcome_of_status(INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED << 8), Install_Outcome.Installed)
+	testing.expect_value(t, install_outcome_of_status(INSTALL_ONE_REPORT_FAILED_NOOP << 8), Install_Outcome.NoOp)
+	testing.expect_value(t, install_outcome_of_status(INSTALL_ONE_REPORT_FAILED << 8), Install_Outcome.Failed)
+	testing.expect_value(t, install_outcome_of_status(INSTALL_ONE_REPORT_FAILED_REMOVED << 8), Install_Outcome.Failed)
 	testing.expect_value(t, install_outcome_of_status(9), Install_Outcome.Failed) // SIGKILL
 	testing.expect_value(t, install_outcome_of_status(-1), Install_Outcome.Failed) // reap error
+}
+
+@(test)
+test_install_report_failure_removal_statuses :: proc(t: ^testing.T) {
+	cases := []struct {
+		code: int,
+		removed: bool,
+	}{
+		{INSTALL_ONE_REPORT_FAILED, false},
+		{INSTALL_ONE_REPORT_FAILED_REMOVED, true},
+		{INSTALL_ONE_REPORT_FAILED_INSTALLED, false},
+		{INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, true},
+		{INSTALL_ONE_REPORT_FAILED_NOOP, false},
+	}
+	for tc in cases {
+		removed, protocol_failed := install_result_removal(i32(tc.code) << 8, {removed_existing = !tc.removed}, true)
+		testing.expect_value(t, removed, tc.removed)
+		testing.expect_value(t, protocol_failed, true)
+	}
+}
+
+@(test)
+test_install_report_failure_preserves_install_for_history :: proc(t: ^testing.T) {
+	codes := []int{INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED}
+	for code in codes {
+		status := i32(code) << 8
+		removed, protocol_failed := install_result_removal(status, {}, false)
+		ops := install_history_ops(install_outcome_of_status(status), removed, false)
+		testing.expect_value(t, protocol_failed, true)
+		testing.expect_value(t, ops.record, true)
+		testing.expect_value(t, ops.uninstall, code == INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED)
+	}
+}
+
+@(test)
+test_install_one_report_failure_code :: proc(t: ^testing.T) {
+	cases := []struct {
+		outcome: Install_Kernel_Result,
+		removed: bool,
+		code: int,
+		expected: Install_Outcome,
+	}{
+		{.Success, false, INSTALL_ONE_REPORT_FAILED_INSTALLED, .Installed},
+		{.Success, true, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, .Installed},
+		{.NoOp, false, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
+		{.NoOp, true, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
+		{.Failed, false, INSTALL_ONE_REPORT_FAILED, .Failed},
+		{.Failed, true, INSTALL_ONE_REPORT_FAILED_REMOVED, .Failed},
+	}
+	for tc in cases {
+		code := install_one_report_failure_code(tc.outcome, tc.removed)
+		testing.expect_value(t, code, tc.code)
+		testing.expect_value(t, install_outcome_of_status(i32(code) << 8), tc.expected)
+	}
 }
 
 @(test)

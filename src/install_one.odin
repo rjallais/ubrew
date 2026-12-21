@@ -24,13 +24,19 @@ import "installer"
 //   0 — installed (parent records Install/Upgrade via its History_Writer)
 //   2 — no-op, already installed (parent records nothing)
 //   1 — failure: resolve error, install failure, bad usage
-//   3 — result report write failed, no completed removal
-//   4 — result report write failed after a completed removal
+//   3 — result report write failed after a failed install, no completed removal
+//   4 — result report write failed after a failed install and completed removal
+//   5 — result report write failed after a successful install, no completed removal
+//   6 — result report write failed after a successful install and completed removal
+//   7 — result report write failed after a no-op
 INSTALL_ONE_OK   :: 0
 INSTALL_ONE_FAIL :: 1
 INSTALL_ONE_NOOP :: 2
 INSTALL_ONE_REPORT_FAILED :: 3
 INSTALL_ONE_REPORT_FAILED_REMOVED :: 4
+INSTALL_ONE_REPORT_FAILED_INSTALLED :: 5
+INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED :: 6
+INSTALL_ONE_REPORT_FAILED_NOOP :: 7
 
 // Install_Kernel_Report carries facts about what the kernel actually changed
 // (as opposed to the install outcome): whether a pre-existing installed keg
@@ -78,6 +84,21 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 		return false
 	}
 	return true
+}
+
+// install_one_report_failure_code encodes the underlying install outcome and
+// completed-removal fact in the exit status used when the result report
+// cannot be written, so the parent never mistakes a completed install for a failed one.
+install_one_report_failure_code :: proc(outcome: Install_Kernel_Result, removed: bool) -> int {
+	switch outcome {
+	case .Success:
+		return INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED if removed else INSTALL_ONE_REPORT_FAILED_INSTALLED
+	case .NoOp:
+		return INSTALL_ONE_REPORT_FAILED_NOOP
+	case .Failed:
+		return INSTALL_ONE_REPORT_FAILED_REMOVED if removed else INSTALL_ONE_REPORT_FAILED
+	}
+	return INSTALL_ONE_REPORT_FAILED
 }
 
 // parse_install_result_file reads a report written by the child. Missing,
@@ -369,7 +390,7 @@ run_install_one :: proc(args: []string) {
 	report_written := write_install_result_file(parsed.result_file, report)
 	destroy_install_one_args(&parsed)
 	if !report_written {
-		os.exit(INSTALL_ONE_REPORT_FAILED_REMOVED if report.removed_existing else INSTALL_ONE_REPORT_FAILED)
+		os.exit(install_one_report_failure_code(outcome, report.removed_existing))
 	}
 	switch outcome {
 	case .Success:

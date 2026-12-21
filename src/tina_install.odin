@@ -12,9 +12,9 @@
 // Children never touch history.json, so the single-writer invariant spans
 // processes with no file locking.
 //
-// Outcome encoding mirrors install_one.odin: exit 0 = Installed, 2 = NoOp,
-// anything else = Failed. Jobs never attempted (dependency failed, or cycle)
-// are Skipped.
+// Outcome encoding mirrors install_one.odin: exits 0/5/6 = Installed, 2/7 = NoOp,
+// anything else (including 3/4) = Failed. Report-failure statuses 3–7 still fail
+// the batch. Jobs never attempted (dependency failed, or cycle) are Skipped.
 
 package main
 
@@ -200,9 +200,9 @@ install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, i
 install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
-		case INSTALL_ONE_OK:
+		case INSTALL_ONE_OK, INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED:
 			return .Installed
-		case INSTALL_ONE_NOOP:
+		case INSTALL_ONE_NOOP, INSTALL_ONE_REPORT_FAILED_NOOP:
 			return .NoOp
 		}
 	}
@@ -214,9 +214,9 @@ install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, present: bool) -> (removed, protocol_failed: bool) {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
-		case INSTALL_ONE_REPORT_FAILED_REMOVED:
+		case INSTALL_ONE_REPORT_FAILED_REMOVED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED:
 			return true, true
-		case INSTALL_ONE_REPORT_FAILED:
+		case INSTALL_ONE_REPORT_FAILED, INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_NOOP:
 			return false, true
 		}
 	}
@@ -775,7 +775,7 @@ run_parallel_install_tina :: proc(
 				history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version})
 			}
 		}
-		if outcomes[i] == .Failed || outcomes[i] == .Pending || outcomes[i] == .Running {
+		if protocol_failed || outcomes[i] == .Failed || outcomes[i] == .Pending || outcomes[i] == .Running {
 			failed = true
 		}
 	}
