@@ -68,6 +68,15 @@ try_file_lock :: proc(path: string) -> (fd: posix.FD, acquired: bool, ok: bool) 
 	return fd, true, true
 }
 
+// try_acquire_formula_lock is the non-blocking form for parent-side
+// recovery: it must never wait on a competitor (or a still-alive deferred
+// child) while holding up batch return. acquired=false means another
+// process holds the lock; ok=false means the lock file itself failed.
+// Either way the caller must not mutate the rack.
+try_acquire_formula_lock :: proc(name: string) -> (fd: posix.FD, acquired: bool, ok: bool) {
+	return try_file_lock(formula_lock_path(name))
+}
+
 // acquire_formula_lock blocks until this process holds the formula's install
 // lock. Closing the returned fd releases it. ok=false means the lock file
 // could not be opened/locked at all; the caller must not install unlocked.

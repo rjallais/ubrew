@@ -791,6 +791,44 @@ print_bundle_usage :: proc() {
 	fmt.println("  --tap                      (list/remove/add) Apply to taps")
 }
 
+// cask_entry_matches_installed reports whether an installed Caskroom
+// directory name satisfies a Brewfile cask entry. Entries keep their
+// qualified token (e.g. "projectbluefin/chairlift", needed for tap
+// lookup), but installed directories are basenames whose form depends on
+// the fetch path: tap installs land in "chairlift", registry installs in
+// flattened "projectbluefin-chairlift". Accept both; a bare entry only
+// matches its exact name (suffix matching would cross taps).
+cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool {
+	if entry_name == installed_name {
+		return true
+	}
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		if installed_name == entry_name[idx + 1:] {
+			return true
+		}
+		return installed_name == installer.flatten_token(entry_name)
+	}
+	return false
+}
+
+// cask_entry_installed_dir returns the existing Caskroom directory for a
+// Brewfile cask entry under any of its installed name forms, or "".
+cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
+	candidates := [3]string{entry_name, "", ""}
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		candidates[1] = entry_name[idx + 1:]
+		candidates[2] = installer.flatten_token(entry_name)
+	}
+	for cand in candidates {
+		if len(cand) == 0 do continue
+		dir := fmt.tprintf("%s/%s", caskroom_dir, cand)
+		if os.is_dir(dir) {
+			return dir
+		}
+	}
+	return ""
+}
+
 bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	satisfied := true
 
@@ -848,7 +886,7 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 		} else if e.kind == "cask" {
 			found := false
 			for c in installed_casks {
-				if c.name == e.name {
+				if cask_entry_matches_installed(e.name, c.name) {
 					found = true
 					break
 				}
@@ -902,8 +940,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 				}
 			}
 		} else if e.kind == "cask" {
-			caskroom_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, e.name)
-			if !os.is_dir(caskroom_dir) {
+			if cask_entry_installed_dir(installer.CASKROOM_DIR, e.name) == "" {
 				fmt.printf("Installing cask %s...\n", e.name)
 				if !install_cask_by_token(e.name) {
 					fmt.printf("Error: Failed to install cask %s\n", e.name)
@@ -956,7 +993,7 @@ write_brewfile_lock :: proc(brewfile_path: string, entries: []Brewfile_Entry) {
 					if latest != "" do ver = latest
 				}
 			} else if e.kind == "cask" {
-				cask_dir := fmt.tprintf("%s/%s", platform.get_caskroom_dir(), e.name)
+				cask_dir := cask_entry_installed_dir(platform.get_caskroom_dir(), e.name)
 				allocator := context.allocator
 				if infos, err := os.read_directory_by_path(cask_dir, -1, allocator); err == nil {
 					defer os.file_info_slice_delete(infos, allocator)
@@ -1346,7 +1383,14 @@ run_bundle :: proc(args: []string) {
 			} else if e.kind == "brew" {
 				kept_formulae[e.name] = true
 			} else if e.kind == "cask" {
+				// Installed dirs are basenames/flattened forms of the
+				// qualified entry; keep every form so cleanup never
+				// uninstalls a listed cask.
 				kept_casks[e.name] = true
+				if idx := strings.last_index_byte(e.name, '/'); idx >= 0 {
+					kept_casks[e.name[idx + 1:]] = true
+					kept_casks[installer.flatten_token(e.name)] = true
+				}
 			}
 		}
 
@@ -6097,14 +6141,7 @@ git_pull_ff_only :: proc(dir: string) -> bool {
 	// cap the connect phase, and never fall back to an interactive
 	// credential prompt — the `true` ask-pass helper reports no
 	// credentials instead of hanging on the terminal.
-	args := []string{
-		"git",
-		"-c", "http.connectTimeout=10",
-		"-c", "http.lowSpeedLimit=1000",
-		"-c", "http.lowSpeedTime=30",
-		"-c", "core.askPass=true",
-		"-C", dir, "pull", "--ff-only", "--quiet",
-	}
+	args := tap_pull_argv(dir)
 	return platform.exec_cmd("git", args[:])
 }
 
@@ -6489,14 +6526,8 @@ run_update :: proc(args: []string) -> bool {
 						for i in 0 ..< window {
 							window_pids[i] = -1
 							job := pulls[start + i]
-							pid, fork_ok := platform.exec_cmd_async("git", []string{
-								"git",
-								"-c", "http.connectTimeout=10",
-								"-c", "http.lowSpeedLimit=1000",
-								"-c", "http.lowSpeedTime=30",
-								"-c", "core.askPass=true",
-								"-C", job.dest, "pull", "--ff-only", "--quiet",
-							})
+							argv := tap_pull_argv(job.dest)
+							pid, fork_ok := platform.exec_cmd_async("git", argv[:])
 							if fork_ok {
 								window_pids[i] = pid
 							} else {
@@ -6524,14 +6555,8 @@ run_update :: proc(args: []string) -> bool {
 					for i in 0 ..< window {
 						window_pids[i] = -1
 						job := pulls[start + i]
-						pid, fork_ok := platform.exec_cmd_async("git", []string{
-							"git",
-							"-c", "http.connectTimeout=10",
-							"-c", "http.lowSpeedLimit=1000",
-							"-c", "http.lowSpeedTime=30",
-							"-c", "core.askPass=true",
-							"-C", job.dest, "pull", "--ff-only", "--quiet",
-						})
+						argv := tap_pull_argv(job.dest)
+						pid, fork_ok := platform.exec_cmd_async("git", argv[:])
 						if fork_ok {
 							window_pids[i] = pid
 						} else {

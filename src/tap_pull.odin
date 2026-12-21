@@ -124,6 +124,29 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 	return -1
 }
 
+// tap_pull_argv builds the non-interactive git pull argv shared by the
+// TINA supervisor, the legacy fan-out, and git_pull_ff_only. Supervised
+// children run in their own process group: an ssh passphrase/host-key
+// prompt on /dev/tty would SIGTTIN-stop the child with no way to answer
+// (core.askPass only covers git's HTTPS credential prompts), hanging the
+// legacy path forever. BatchMode makes ssh fail fast instead. This
+// overrides any core.sshCommand in gitconfig (~/.ssh/config still
+// applies); GIT_SSH_COMMAND still takes precedence over it.
+tap_pull_argv :: proc(dest: string) -> [16]string {
+	return {
+		"git",
+		"-c", "http.connectTimeout=10",
+		"-c", "http.lowSpeedLimit=1000",
+		"-c", "http.lowSpeedTime=30",
+		"-c", "core.askPass=true",
+		"-c", "core.sshCommand=ssh -o BatchMode=yes",
+		"-C", dest,
+		"pull",
+		"--ff-only",
+		"--quiet",
+	}
+}
+
 // pull_spawn_wave forks pulls for queued jobs while slots are free.
 // Fork failures mark the job failed immediately.
 @(private)
@@ -133,17 +156,7 @@ pull_spawn_wave :: proc(self: ^PullSupervisor) {
 		if slot_idx < 0 do return
 		job := &self.jobs[self.next_job]
 
-		argv := [14]string{
-			"git",
-			"-c", "http.connectTimeout=10",
-			"-c", "http.lowSpeedLimit=1000",
-			"-c", "http.lowSpeedTime=30",
-			"-c", "core.askPass=true",
-			"-C", job.dest,
-			"pull",
-			"--ff-only",
-			"--quiet",
-		}
+		argv := tap_pull_argv(job.dest)
 
 		pid, fork_ok := platform.exec_cmd_async("git", argv[:])
 		if !fork_ok {

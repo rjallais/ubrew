@@ -194,3 +194,19 @@ test_kill_orphaned_process_group_never_signals_numeric_pid :: proc(t: ^testing.T
 	testing.expect(t, !platform.kill_orphaned_process_group(pid, .SIGKILL), "no group named by pid: must not signal")
 	testing.expect(t, test_pid_running(int(pid)), "sleeper must survive orphaned-group cleanup")
 }
+
+@(test)
+test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
+	argv := tap_pull_argv("/tmp/tap")
+	testing.expect_value(t, argv[0], "git")
+	testing.expect_value(t, argv[14], "--ff-only")
+	// ssh must fail fast instead of prompting on /dev/tty: supervised
+	// children are in a background process group and would SIGTTIN-stop.
+	found := false
+	for i in 0 ..< len(argv) - 1 {
+		if argv[i] == "-c" && argv[i + 1] == "core.sshCommand=ssh -o BatchMode=yes" {
+			found = true
+		}
+	}
+	testing.expect(t, found, "pull argv must set ssh BatchMode")
+}
