@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:sync"
 
 when ODIN_OS == .Darwin {
 	foreign import libsystem "system:System"
@@ -170,6 +171,52 @@ when ODIN_OS == .Linux {
 
 GLOBAL_DEBUG: bool = false
 
+// Global list of active child PIDs for SIGINT forwarding.
+// When the parent receives SIGINT (Ctrl-C), it forwards to all active child
+// process groups so they don't outlive the parent.
+@(private)
+active_child_pids_mu: sync.Mutex
+@(private)
+active_child_pids: [dynamic]posix.pid_t
+
+@(private)
+register_active_child_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&active_child_pids_mu)
+	defer sync.mutex_unlock(&active_child_pids_mu)
+	append(&active_child_pids, pid)
+}
+
+@(private)
+unregister_active_child_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&active_child_pids_mu)
+	defer sync.mutex_unlock(&active_child_pids_mu)
+	i := 0
+	for i < len(active_child_pids) {
+		if active_child_pids[i] == pid {
+			unordered_remove(&active_child_pids, i)
+			return
+		}
+		i += 1
+	}
+}
+
+// Forward SIGINT to all active child process groups.
+@(private)
+forward_sigint_to_children :: proc() {
+	sync.mutex_lock(&active_child_pids_mu)
+	defer sync.mutex_unlock(&active_child_pids_mu)
+	for pid in active_child_pids {
+		if pid > 0 {
+			// Send SIGINT to the process group; fall back to direct PID.
+			if posix.killpg(pid, posix.Signal(2)) != .OK {
+				_ = posix.kill(pid, posix.Signal(2))
+			}
+		}
+	}
+}
+
 // reset_child_signals restores default signal state in a forked child before
 // exec. exec resets signal *handlers* but NOT the signal *mask*: a child
 // forked from a thread with blocked signals (e.g. a TINA shard, which blocks
@@ -242,8 +289,11 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 		posix.exit(1)
 	} else if pid > 0 {
 		// Also set it from the parent to close the race where cleanup fires
-		// before the child reaches setpgid. Either call succeeding is enough.
-		_ = posix.setpgid(pid, pid)
+		// before the child reaches setpgid. If both calls fail, fall back to
+		// signaling the direct child PID in kill_process_group.
+		pgid_ok := posix.setpgid(pid, pid) == .OK
+		_ = pgid_ok // Recorded for potential future diagnostics
+		register_active_child_pid(pid)
 		return pid, true
 	}
 	return -1, false
@@ -259,7 +309,12 @@ kill_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bo
 	if posix.killpg(pid, sig) == .OK {
 		return true
 	}
-	return false
+	// Fall back to signaling the direct child if killpg fails. This can
+	// happen if the child never established its own process group (e.g.
+	// both setpgid calls in exec_cmd_async failed) or if the group leader
+	// was already reaped and the PID was reused. Returning true here means
+	// "attempted to signal", not "guaranteed signaled".
+	return posix.kill(pid, sig) == .OK
 }
 
 // wait_pid_ok reaps a pid spawned by exec_cmd_async and reports whether it
