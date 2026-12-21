@@ -437,6 +437,49 @@ test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: pro
 	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted formula/version keg contains binary")
 }
 
+@(test)
+test_promote_staged_bottle_normalizes_wrong_named_version_dir :: proc(t: ^testing.T) {
+	base := test_cellar(t, "wrong-named-version")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/foo/1.2.3", base)
+	mkdir_p(t, fmt.tprintf("%s/foo/1.2.3_1/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/foo/1.2.3_1/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "foo", "1.2.3", dest), "single keg-like inner directory should be normalized")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "normalized keg exposes its binary")
+}
+
+@(test)
+test_promote_staged_bottle_rejects_nested_rack_as_keg :: proc(t: ^testing.T) {
+	base := test_cellar(t, "wrapper-rack-layout")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/foo/1.2.3", base)
+	mkdir_p(t, fmt.tprintf("%s/wrapper/foo/1.2.3/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/wrapper/foo/1.2.3/bin/tool", stage), "tool")
+	testing.expect(t, !promote_staged_bottle_keg(stage, "foo", "1.2.3", dest), "a rack holding only version dirs is not a keg root")
+	testing.expect(t, !os.exists(dest), "no keg is promoted from a nested rack")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/wrapper/foo/1.2.3/bin/tool", stage)), "staged contents are left intact for the fallback extraction")
+}
+
+@(test)
+test_holds_only_version_dirs :: proc(t: ^testing.T) {
+	base := test_cellar(t, "holds-only-version-dirs")
+	defer os.remove_all(base)
+	rack := fmt.tprintf("%s/rack", base)
+	mkdir_p(t, fmt.tprintf("%s/1.2.3", rack))
+	mkdir_p(t, fmt.tprintf("%s/v2.0", rack))
+	mkdir_p(t, fmt.tprintf("%s/.hidden", rack))
+	testing.expect(t, holds_only_version_dirs(rack), "version-named dirs (hidden ignored) form a rack")
+
+	mkdir_p(t, fmt.tprintf("%s/bin", rack))
+	testing.expect(t, !holds_only_version_dirs(rack), "a keg-style dir means this is not a rack")
+
+	empty := fmt.tprintf("%s/empty", base)
+	mkdir_p(t, empty)
+	testing.expect(t, !holds_only_version_dirs(empty), "an empty directory is not a rack")
+}
+
 
 @(test)
 test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {

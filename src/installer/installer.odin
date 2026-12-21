@@ -629,6 +629,38 @@ promote_staged_keg :: proc(stage_path, keg_path, stage_dir: string) -> bool {
 	return os.rename(stage_path, keg_path) == nil
 }
 
+// holds_only_version_dirs reports whether dir looks like a formula rack: it
+// has at least one visible subdirectory and every one of them is named like a
+// version. A keg root holds bin/, lib/, share/, etc., so it never matches.
+holds_only_version_dirs :: proc(dir: string) -> bool {
+	infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
+	if rerr != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	version_dirs := 0
+	for info in infos {
+		if info.type != .Directory || strings.has_prefix(info.name, ".") {
+			continue
+		}
+		if !name_looks_like_version(info.name) {
+			return false
+		}
+		version_dirs += 1
+	}
+	return version_dirs > 0
+}
+
+name_looks_like_version :: proc(name: string) -> bool {
+	if len(name) == 0 {
+		return false
+	}
+	if name[0] >= '0' && name[0] <= '9' {
+		return true
+	}
+	return (name[0] == 'v' || name[0] == 'V') && len(name) > 1 && name[1] >= '0' && name[1] <= '9'
+}
+
 // promote_staged_bottle_keg locates the extracted keg inside stage_dir and
 // moves it to keg_dir. Bottle archives normally contain
 // <formula>/<version>/... (optionally prefixed with "./"), but some use
@@ -699,6 +731,11 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 			inner_path = info.fullpath
 		}
 		if inner_count != 1 {
+			return false
+		}
+		// A wrapper/<formula>/<version>/... archive leaves a rack here, not a
+		// keg root; renaming it would nest the real keg one level too deep.
+		if holds_only_version_dirs(inner_path) {
 			return false
 		}
 		if os.rename(inner_path, version_dir) != nil {
