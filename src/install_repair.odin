@@ -78,6 +78,7 @@ raw_target_version :: proc(target: string) -> string {
 @(private)
 restore_opt_snapshot :: proc(
 	opt_dir, name, snapshot_target, failed_keg_path: string,
+	allow_absent := false,
 ) {
 	link_path := fmt.tprintf("%s/%s", opt_dir, name)
 	_, lerr := os.read_link(link_path, context.temp_allocator)
@@ -87,6 +88,9 @@ restore_opt_snapshot :: proc(
 			return // non-symlink entry: external state
 		}
 		absent = true
+	}
+	if absent && !allow_absent {
+		return // external unlink or never-created link
 	}
 	if !absent {
 		if len(failed_keg_path) == 0 || !installer.link_points_to_keg(link_path, failed_keg_path) {
@@ -134,6 +138,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 		snap.name,
 		snap.old_prefix_opt_target,
 		failed_keg_path,
+		len(snap.old_prefix_opt_target) > 0,
 	)
 	if installer.HOMEBREW_PREFIX != installer.PREFIX {
 		restore_opt_snapshot(
@@ -141,6 +146,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 			snap.name,
 			snap.old_hb_opt_target,
 			failed_keg_path,
+			len(snap.old_hb_opt_target) > 0,
 		)
 	}
 
