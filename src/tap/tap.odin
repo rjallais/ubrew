@@ -724,7 +724,7 @@ derive_branch_from_url :: proc(url: string) -> string {
 	return strings.clone("main", context.allocator)
 }
 
-// derive_branches_batch fires a single curl --parallel for all GitHub URLs
+// derive_branches_batch fetches all GitHub URLs using ubrew’s in-process libcurl client
 // and returns a slice of branch names, one per input URL. Non-GitHub URLs
 // get "main" immediately.
 //

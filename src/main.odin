@@ -6484,12 +6484,42 @@ run_update :: proc(args: []string) -> bool {
 				for job, i in pulls {
 					pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
 				}
-				tina_pull_results := run_tap_pulls_tina(pull_jobs, pull_concurrency, context.temp_allocator)
-				// Allocator must match the make() inside run_tap_pulls_tina:
-				// plain delete() would free temp-arena memory via the heap.
-				defer delete(tina_pull_results, context.temp_allocator)
-				for ok, i in tina_pull_results {
-					pull_ok[i] = ok
+				tina_pull_results, tina_active := run_tap_pulls_tina(pull_jobs, pull_concurrency, context.temp_allocator)
+				if !tina_active {
+					// TINA event loop acquisition fell back; use legacy fork/wait for all pulls.
+					for start := 0; start < len(pulls); start += pull_concurrency {
+						window := min(len(pulls) - start, pull_concurrency)
+						window_pids := make([]posix.pid_t, window, context.temp_allocator)
+						for i in 0 ..< window {
+							window_pids[i] = -1
+							job := pulls[start + i]
+							pid, fork_ok := platform.exec_cmd_async("git", []string{
+								"git",
+								"-c", "http.connectTimeout=10",
+								"-c", "http.lowSpeedLimit=1000",
+								"-c", "http.lowSpeedTime=30",
+								"-c", "core.askPass=true",
+								"-C", job.dest, "pull", "--ff-only", "--quiet",
+							})
+							if fork_ok {
+								window_pids[i] = pid
+							} else {
+								pull_ok[start + i] = false
+							}
+						}
+						for i in 0 ..< window {
+							if window_pids[i] >= 0 {
+								pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
+							}
+						}
+					}
+				} else {
+					// Allocator must match the make() inside run_tap_pulls_tina:
+					// plain delete() would free temp-arena memory via the heap.
+					defer delete(tina_pull_results, context.temp_allocator)
+					for ok, i in tina_pull_results {
+						pull_ok[i] = ok
+					}
 				}
 			} else {
 				for start := 0; start < len(pulls); start += pull_concurrency {

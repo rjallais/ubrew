@@ -342,7 +342,7 @@ run_install_one :: proc(args: []string) {
 	parsed, ok := parse_install_one_args(args)
 	if !ok || len(parsed.formula) == 0 {
 		destroy_install_one_args(&parsed)
-		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] [--result-file <path>] [--expected-dependency <name>]... [--expected-no-dependencies] <formula>")
+		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] [--result-file <path>] [--expected-dependency <name>]... [--expected-macos-dependency <name>]... [--expected-no-dependencies] [--expected-no-macos-dependencies] <formula>")
 		os.exit(INSTALL_ONE_FAIL)
 	}
 	report: Install_Kernel_Report
