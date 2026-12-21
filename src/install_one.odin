@@ -123,6 +123,8 @@ install_formula_one :: proc(
 	report: ^Install_Kernel_Report = nil,
 	dependencies_pinned: bool = false,
 	expected_dependencies: []string = nil,
+	expected_macos_dependencies: []string = nil,
+	macos_dependencies_pinned: bool = false,
 ) -> Install_Kernel_Result {
 	local_report: Install_Kernel_Report
 	rep := report
@@ -148,7 +150,7 @@ install_formula_one :: proc(
 		fmt.eprintf("Error: %s metadata changed during install (expected %s, got %s); aborting\n", formula_name, expected_version, f.version)
 		return .Failed
 	}
-	if dependencies_pinned && !dependencies_match(expected_dependencies, f.dependencies) {
+	if dependencies_pinned && !dependencies_match(expected_dependencies, f.dependencies) || macos_dependencies_pinned && !dependencies_match(expected_macos_dependencies, f.uses_from_macos) {
 		fmt.eprintf("Error: %s dependencies changed during install; aborting\n", formula_name)
 		return .Failed
 	}
@@ -192,7 +194,15 @@ install_formula_one :: proc(
 
 	if record_history {
 		writer: History_Writer
-		if is_upgrade && old_version != "" && old_version != f.version {
+		// A forced replacement records the completed removal, then records the
+		// newly installed formula as Install (not Upgrade from the removed keg).
+		if force && rep.removed_existing {
+			uninstall_ver := old_version if len(old_version) > 0 else f.version
+			if len(uninstall_ver) > 0 {
+				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+			}
+		}
+		if is_upgrade && old_version != "" && old_version != f.version && !(force && rep.removed_existing) {
 			history_writer_submit(&writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
 		} else {
 			history_writer_submit(&writer, History_Op{kind = .Install, name = f.name, version = f.version})
@@ -215,6 +225,8 @@ Install_One_Args :: struct {
 	result_file:           string,
 	dependencies_pinned:   bool,
 	expected_dependencies: []string,
+	expected_macos_dependencies: []string,
+	macos_dependencies_pinned: bool,
 }
 
 // destroy_install_one_args frees the parser-owned dependency snapshot slice.
@@ -222,7 +234,11 @@ destroy_install_one_args :: proc(parsed: ^Install_One_Args, allocator := context
 	if parsed.expected_dependencies != nil {
 		delete(parsed.expected_dependencies, allocator)
 	}
+	if parsed.expected_macos_dependencies != nil {
+		delete(parsed.expected_macos_dependencies, allocator)
+	}
 	parsed.expected_dependencies = nil
+	parsed.expected_macos_dependencies = nil
 }
 
 // parse_install_one_args parses `__install-one` argv. Returns ok=false on
@@ -231,6 +247,7 @@ destroy_install_one_args :: proc(parsed: ^Install_One_Args, allocator := context
 parse_install_one_args :: proc(args: []string, allocator := context.allocator) -> (parsed: Install_One_Args, ok: bool) {
 	parsed = Install_One_Args{on_request = true, record_history = true}
 	deps := make([dynamic]string, allocator)
+	macos_deps := make([dynamic]string, allocator)
 	positionals := 0
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
@@ -247,6 +264,7 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 			case "--version-file":
 				if i + 1 >= len(args) {
 					delete(deps)
+					delete(macos_deps)
 					return parsed, false
 				}
 				i += 1
@@ -254,6 +272,7 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 			case "--expected-version":
 				if i + 1 >= len(args) {
 					delete(deps)
+					delete(macos_deps)
 					return parsed, false
 				}
 				i += 1
@@ -261,6 +280,7 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 			case "--result-file":
 				if i + 1 >= len(args) {
 					delete(deps)
+					delete(macos_deps)
 					return parsed, false
 				}
 				i += 1
@@ -268,21 +288,35 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 			case "--expected-dependency":
 				if i + 1 >= len(args) {
 					delete(deps)
+					delete(macos_deps)
 					return parsed, false
 				}
 				i += 1
 				parsed.dependencies_pinned = true
 				append(&deps, args[i])
+			case "--expected-no-macos-dependencies":
+				parsed.macos_dependencies_pinned = true
+			case "--expected-macos-dependency":
+				if i + 1 >= len(args) {
+					delete(deps)
+					delete(macos_deps)
+					return parsed, false
+				}
+				i += 1
+				parsed.macos_dependencies_pinned = true
+				append(&macos_deps, args[i])
 			case "--expected-no-dependencies":
 				parsed.dependencies_pinned = true
 			case:
 				delete(deps)
+				delete(macos_deps)
 				return parsed, false
 			}
 		} else {
 			positionals += 1
 			if positionals > 1 {
 				delete(deps)
+				delete(macos_deps)
 				return parsed, false
 			}
 			parsed.formula = a
@@ -292,6 +326,11 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 		parsed.expected_dependencies = deps[:]
 	} else {
 		delete(deps)
+	}
+	if len(macos_deps) > 0 {
+		parsed.expected_macos_dependencies = macos_deps[:]
+	} else {
+		delete(macos_deps)
 	}
 	return parsed, true
 }
@@ -318,6 +357,8 @@ run_install_one :: proc(args: []string) {
 		&report,
 		parsed.dependencies_pinned,
 		parsed.expected_dependencies,
+		parsed.expected_macos_dependencies,
+		parsed.macos_dependencies_pinned,
 	)
 	write_install_result_file(parsed.result_file, report)
 	destroy_install_one_args(&parsed)

@@ -56,6 +56,7 @@ Install_Job :: struct {
 	version_file:        string, // optional temp file where child writes actual installed version
 	result_file:         string, // optional temp file where child writes kernel report
 	dependencies:        []string, // parent dependency snapshot for metadata drift check
+	macos_dependencies:  []string, // Linux uses_from_macos snapshot
 	dependencies_pinned: bool,     // pass expected dependency snapshot to child
 	force:               bool,
 	on_request:          bool,
@@ -127,8 +128,8 @@ install_child_argv :: proc(
 	allocator := context.allocator,
 ) -> []string {
 	capacity := 8
-	if job.dependencies_pinned && len(job.dependencies) > 0 {
-		capacity += len(job.dependencies) * 2
+	if job.dependencies_pinned {
+		capacity += (len(job.dependencies) + len(job.macos_dependencies)) * 2
 	}
 	argv := make([dynamic]string, 0, capacity, allocator)
 	append(&argv, exe)
@@ -155,6 +156,14 @@ install_child_argv :: proc(
 		} else {
 			for dep in job.dependencies {
 				append(&argv, "--expected-dependency")
+				append(&argv, dep)
+			}
+		}
+		if len(job.macos_dependencies) == 0 {
+			append(&argv, "--expected-no-macos-dependencies")
+		} else {
+			for dep in job.macos_dependencies {
+				append(&argv, "--expected-macos-dependency")
 				append(&argv, dep)
 			}
 		}
@@ -453,6 +462,7 @@ run_parallel_install_tina :: proc(
 			version_file        = version_files[i],
 			result_file         = result_files[i],
 			dependencies        = formulas[i].dependencies,
+			macos_dependencies  = formulas[i].uses_from_macos,
 			dependencies_pinned = true,
 			force               = force_flags[i],
 			on_request          = on_request_flags[i],
@@ -577,26 +587,24 @@ run_parallel_install_tina :: proc(
 							if installer.HOMEBREW_PREFIX != installer.PREFIX {
 								installer.unlink_keg_files(target_path, installer.HOMEBREW_PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
 							}
-							if len(jobs[i].old_version) == 0 && len(repair_snapshots[i].old_linked_version) == 0 {
-								// Only remove opt links and linked-keg records that
-								// actually point at this failed attempt's target version.
-								opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, jobs[i].name)
-								if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
-									if strings.has_suffix(lt, fmt.tprintf("/%s", jobs[i].version)) || strings.contains(lt, target_dir_prefix) {
-										_ = os.remove(opt_link)
+							// Remove opt links that point at this owned failed target
+							// for fresh installs and upgrades before restoring snapshot state.
+							opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, jobs[i].name)
+							if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
+								if installer.link_points_to_keg(opt_link, target_path) {
+									_ = os.remove(opt_link)
+								}
+							}
+							if installer.HOMEBREW_PREFIX != installer.PREFIX {
+								hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, jobs[i].name)
+								if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
+									if installer.link_points_to_keg(hb_opt_link, target_path) {
+										_ = os.remove(hb_opt_link)
 									}
 								}
-								if installer.HOMEBREW_PREFIX != installer.PREFIX {
-									hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, jobs[i].name)
-									if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
-										if strings.has_suffix(lt, fmt.tprintf("/%s", jobs[i].version)) || strings.contains(lt, target_dir_prefix) {
-											_ = os.remove(hb_opt_link)
-										}
-									}
-								}
-								if installer.linked_keg_record_version(jobs[i].name) == jobs[i].version {
-									installer.remove_linked_keg_record(jobs[i].name)
-								}
+							}
+							if installer.linked_keg_record_version(jobs[i].name) == jobs[i].version {
+								installer.remove_linked_keg_record(jobs[i].name)
 							}
 							if rem_err := os.remove_all(target_path); rem_err != nil {
 								fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)

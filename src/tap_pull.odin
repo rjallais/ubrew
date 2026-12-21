@@ -253,8 +253,9 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 			time.sleep(10 * time.Millisecond)
 		}
 		for &slot in sup.slots {
-			if !slot.active do continue
-			platform.kill_process_group(slot.pid, .SIGKILL)
+			if slot.active {
+				platform.kill_process_group(slot.pid, .SIGKILL)
+			}
 		}
 		reap_start := time.tick_now()
 		for {

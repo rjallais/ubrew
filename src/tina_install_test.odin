@@ -133,3 +133,25 @@ test_run_parallel_install_tina_empty :: proc(t: ^testing.T) {
 	ok := run_parallel_install_tina(nil, nil, nil, nil, false)
 	testing.expect(t, ok, "empty batch must succeed without booting")
 }
+
+@(test)
+test_install_child_argv_macos_dependencies :: proc(t: ^testing.T) {
+	job := Install_Job{name = "foo", on_request = true, dependencies_pinned = true, macos_dependencies = []string{"gettext"}}
+	argv := install_child_argv("ubrew", &job, false, context.allocator)
+	defer delete(argv)
+	found := false
+	for i in 0 ..< len(argv) - 1 {
+		if argv[i] == "--expected-macos-dependency" && argv[i + 1] == "gettext" do found = true
+	}
+	testing.expect(t, found, "macOS dependency snapshot reaches child")
+}
+
+@(test)
+test_install_child_argv_marks_empty_macos_snapshot :: proc(t: ^testing.T) {
+	job := Install_Job{name = "foo", on_request = true, dependencies_pinned = true, dependencies = []string{"zlib"}}
+	argv := install_child_argv("ubrew", &job, false, context.allocator)
+	defer delete(argv)
+	found := false
+	for arg in argv do if arg == "--expected-no-macos-dependencies" do found = true
+	testing.expect(t, found, "empty macOS dependency snapshot is explicit")
+}

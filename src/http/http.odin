@@ -136,7 +136,8 @@ ensure_curl :: proc() -> (^Curl_API, bool) {
 	defer { g_curl_loaded = true }
 
 	when ODIN_OS == .Darwin {
-		candidates := []string{"libcurl.dylib", "/usr/lib/libcurl.dylib"}
+		// ponytail: restrict lookup to trusted system/Homebrew paths; add other trusted absolute prefixes here rather than a bare name that searches the working directory.
+		candidates := []string{"/usr/lib/libcurl.dylib", "/opt/homebrew/lib/libcurl.dylib", "/usr/local/lib/libcurl.dylib"}
 	} else {
 		candidates := []string{"libcurl.so.4", "libcurl.so"}
 	}
@@ -649,7 +650,12 @@ fetch_parallel :: proc(
 		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
 		api.easy_setopt(h, .NOSIGNAL, c.long(1))
 		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
-		api.easy_setopt(h, .TIMEOUT, timeout)
+		if timeout > 0 {
+			api.easy_setopt(h, .TIMEOUT, timeout)
+		} else {
+			api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
+			api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
+		}
 		if shared_headers != nil {
 			api.easy_setopt(h, .HTTPHEADER, shared_headers)
 		}

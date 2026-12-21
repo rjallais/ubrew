@@ -59,9 +59,27 @@ test_parse_install_one_rejects :: proc(t: ^testing.T) {
 
 @(test)
 test_parse_install_one_missing_option_values_rejected :: proc(t: ^testing.T) {
-	flags := []string{"--version-file", "--expected-version", "--result-file", "--expected-dependency"}
+	flags := []string{"--version-file", "--expected-version", "--result-file", "--expected-dependency", "--expected-macos-dependency"}
 	for flag in flags {
 		_, ok := parse_install_one_args([]string{"--expected-dependency", "zlib", flag})
 		testing.expect(t, !ok, "option requiring a value rejects missing value")
 	}
+}
+
+@(test)
+test_parse_install_one_macos_dependency_snapshot :: proc(t: ^testing.T) {
+	parsed, ok := parse_install_one_args([]string{"--expected-dependency", "zlib", "--expected-macos-dependency", "gettext", "--expected-version", "1.2", "tree"})
+	defer destroy_install_one_args(&parsed)
+	testing.expect(t, ok, "dependency snapshots parse")
+	testing.expect(t, parsed.dependencies_pinned, "dependency snapshot is pinned")
+	testing.expect_value(t, parsed.expected_dependencies[0], "zlib")
+	testing.expect_value(t, parsed.expected_macos_dependencies[0], "gettext")
+}
+
+@(test)
+test_parse_install_one_empty_macos_snapshot :: proc(t: ^testing.T) {
+	parsed, ok := parse_install_one_args([]string{"--expected-dependency", "zlib", "--expected-no-macos-dependencies", "tree"})
+	defer destroy_install_one_args(&parsed)
+	testing.expect(t, ok && parsed.dependencies_pinned && parsed.macos_dependencies_pinned, "both snapshots are pinned")
+	testing.expect_value(t, len(parsed.expected_macos_dependencies), 0)
 }

@@ -198,7 +198,19 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 			if merr := os.make_directory_all(bin_dir, os.perm(0o755)); merr != nil && merr != .Exist {
 				fmt.eprintf("Warning: failed to create staging bin dir %s: %v\n", bin_dir, merr)
 			} else {
-				_ = installer.link_keg_bin(old_keg_path, bin_dir)
+				// Repair only missing destinations; never replace a binary or
+				// link selected by another formula or process.
+				if infos, rerr := os.read_directory_by_path(fmt.tprintf("%s/bin", old_keg_path), -1, context.allocator); rerr == nil {
+					defer os.file_info_slice_delete(infos, context.allocator)
+					for info in infos {
+						if info.type != .Regular && info.type != .Symlink do continue
+						dst := fmt.tprintf("%s/%s", bin_dir, info.name)
+						if os.exists(dst) do continue
+						if serr := os.symlink(info.fullpath, dst); serr != nil && serr != .Exist {
+							fmt.eprintf("Warning: failed to restore staging bin link %s: %v\n", dst, serr)
+						}
+					}
+				}
 			}
 		}
 	}

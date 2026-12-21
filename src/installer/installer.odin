@@ -675,6 +675,13 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 
 	version_dir := fmt.tprintf("%s/%s", rack, version)
 	if !os.is_dir(version_dir) {
+		// Direct stage/<version>/ layout, after the formula-rack check so a
+		// formula named like its version cannot add an extra nesting level.
+		direct := fmt.tprintf("%s/%s", stage_dir, version)
+		if rack != preferred && os.is_dir(direct) {
+			return promote_staged_keg(direct, keg_dir, stage_dir)
+		}
+
 		// Normalize a wrong-named inner version directory when there is a
 		// single candidate directory inside the rack.
 		infos, rerr := os.read_directory_by_path(rack, -1, context.allocator)
