@@ -22,16 +22,31 @@ test_formula_lock_excludes_other_processes :: proc(t: ^testing.T) {
 	if !acquired do return
 
 	// A second process must not acquire the lock while we hold it (fcntl
-	// locks are per-process, so this needs a real fork).
+	// locks are per-process, so this needs a real fork). The test runner
+	// is threaded, so the child sticks to async-signal-safe calls on a
+	// path prepared before the fork: no allocation, no runtime helpers.
+	path_cstr := strings.clone_to_cstring(path, context.temp_allocator)
 	pid := posix.fork()
-	testing.expect(t, pid >= 0, "fork must succeed")
+	if pid < 0 {
+		testing.expect(t, false, "fork must succeed")
+		posix.close(fd)
+		return
+	}
 	if pid == 0 {
-		_, child_acquired, child_ok := try_file_lock(path)
-		posix.exit(0 if child_ok && !child_acquired else 1)
+		child_fd := posix.open(path_cstr, {.RDWR}, {})
+		if child_fd == -1 {
+			posix.exit(2)
+		}
+		fl := lock_flock()
+		// Exit 0 only when the lock is correctly refused.
+		posix.exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
 	}
 	status: c.int
-	posix.waitpid(pid, &status, nil)
-	testing.expect_value(t, status, c.int(0))
+	if posix.waitpid(pid, &status, nil) != pid {
+		testing.expect(t, false, "waitpid must reap the lock child")
+	} else {
+		testing.expect_value(t, status, c.int(0))
+	}
 
 	posix.close(fd)
 	fd2, acquired2, ok2 := try_file_lock(path)

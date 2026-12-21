@@ -22,8 +22,13 @@ test_rename_no_replace_preserves_existing_destination :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(src, os.perm(0o755))
 	_ = os.write_entire_file(fmt.tprintf("%s/keep", src), transmute([]u8)string("x"))
 
-	// Absent destination: renames.
-	testing.expect_value(t, rename_no_replace(src, dst), Rename_No_Replace_Result.Ok)
+	// Absent destination: renames (or the primitive is unavailable on this
+	// kernel/filesystem, in which case callers use their fallback).
+	first := rename_no_replace(src, dst)
+	if first == .Unsupported {
+		return
+	}
+	testing.expect_value(t, first, Rename_No_Replace_Result.Ok)
 	testing.expect(t, os.exists(fmt.tprintf("%s/keep", dst)), "tree moved")
 
 	// Existing empty destination: plain rename would replace it; the
