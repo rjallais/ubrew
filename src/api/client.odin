@@ -282,6 +282,119 @@ fetch_cached_api_list :: proc(url, cache_path: string) -> (data: []u8, err: os.E
 	return payload, nil
 }
 
+// json_hex4 parses four hexadecimal digits at offset into a UTF-16 code unit.
+@(private)
+json_hex4 :: proc(s: string, offset: int) -> (u16, bool) {
+	if offset < 0 || offset + 4 > len(s) {
+		return 0, false
+	}
+	val: u32 = 0
+	for i in 0 ..< 4 {
+		c := s[offset + i]
+		d: u32
+		switch {
+		case c >= '0' && c <= '9':
+			d = u32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = u32(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			d = u32(c - 'A' + 10)
+		case:
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return u16(val), true
+}
+
+// json_unescape_string_raw decodes JSON string escapes (including \uXXXX and
+// UTF-16 surrogate pairs) in a raw string literal slice from a JSON document.
+// When no escapes are present it returns the input slice unchanged (no
+// allocation); otherwise the decoded string is allocated with
+// context.temp_allocator and must be cloned by callers that retain it past the
+// current temporary-allocator scope.
+@(private)
+json_unescape_string_raw :: proc(raw: string) -> string {
+	needs_decode := false
+	for i in 0 ..< len(raw) {
+		if raw[i] == '\\' {
+			needs_decode = true
+			break
+		}
+	}
+	if !needs_decode {
+		return raw
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	i := 0
+	for i < len(raw) {
+		c := raw[i]
+		if c != '\\' {
+			strings.write_byte(&b, c)
+			i += 1
+			continue
+		}
+		i += 1
+		if i >= len(raw) {
+			strings.write_byte(&b, '\\')
+			break
+		}
+		esc := raw[i]
+		i += 1
+		switch esc {
+		case '"':
+			strings.write_byte(&b, '"')
+		case '\\':
+			strings.write_byte(&b, '\\')
+		case '/':
+			strings.write_byte(&b, '/')
+		case 'b':
+			strings.write_byte(&b, 0x08)
+		case 'f':
+			strings.write_byte(&b, 0x0c)
+		case 'n':
+			strings.write_byte(&b, '\n')
+		case 'r':
+			strings.write_byte(&b, '\r')
+		case 't':
+			strings.write_byte(&b, '\t')
+		case 'u':
+			code, ok := json_hex4(raw, i)
+			if !ok {
+				strings.write_byte(&b, '\\')
+				strings.write_byte(&b, 'u')
+				continue
+			}
+			i += 4
+			r := rune(code)
+			if code >= 0xD800 && code <= 0xDBFF {
+				// High surrogate: combine with an immediately following low
+				// surrogate escape when present, else emit U+FFFD.
+				paired := false
+				if i + 6 <= len(raw) && raw[i] == '\\' && raw[i + 1] == 'u' {
+					low, low_ok := json_hex4(raw, i + 2)
+					if low_ok && low >= 0xDC00 && low <= 0xDFFF {
+						i += 6
+						r = rune(0x10000 + (u32(code - 0xD800) << 10) + u32(low - 0xDC00))
+						paired = true
+					}
+				}
+				if !paired {
+					r = rune(0xfffd)
+				}
+			} else if code >= 0xDC00 && code <= 0xDFFF {
+				r = rune(0xfffd)
+			}
+			strings.write_rune(&b, r)
+		case:
+			// Unknown escape: preserve the escaped character literally.
+			strings.write_byte(&b, esc)
+		}
+	}
+	return strings.to_string(b)
+}
+
 json_field_string_raw :: proc(obj, key: string) -> string {
 	pattern := fmt.tprintf("\"%s\"", key)
 	start_search := 0
@@ -331,7 +444,7 @@ json_field_string_raw :: proc(obj, key: string) -> string {
 			} else if c == '\\' {
 				escaped = true
 			} else if c == '"' {
-				return obj[start:pos]
+				return json_unescape_string_raw(obj[start:pos])
 			}
 			pos += 1
 		}
@@ -393,7 +506,7 @@ json_field_first_string_raw :: proc(obj, key: string) -> string {
 			} else if c == '\\' {
 				escaped = true
 			} else if c == '"' {
-				return obj[start:pos]
+				return json_unescape_string_raw(obj[start:pos])
 			}
 			pos += 1
 		}
@@ -2063,11 +2176,13 @@ json_obj_has_escaped_key :: proc(obj: string) -> bool {
     return false
 }
 
-// extract_api_entry_key_and_desc extracts the entry key (token, else name —
-// string or first array element) and optional desc from a JSON object string,
-// falling back to json.parse when any member name contains escape sequences.
+// extract_api_entry_key_and_desc extracts the entry key and optional desc
+// from a JSON object string. Casks are keyed by `token` (falling back to
+// `name` — string or first array element); formulae are keyed by `name`.
+// String values are JSON-unescaped before return. Falls back to json.parse
+// when any member name contains escape sequences.
 @(private)
-extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool) -> (name: string, desc: string) {
+extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool, is_cask: bool) -> (name: string, desc: string) {
     if json_obj_has_escaped_key(obj) {
         val, perr := json.parse(transmute([]u8)obj)
         if perr != nil {
@@ -2078,9 +2193,11 @@ extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool) -> (name: s
         if !is_obj {
             return "", ""
         }
-        if tv, has_tok := root["token"]; has_tok {
-            if ts, ok := tv.(json.String); ok && len(ts) > 0 {
-                name = strings.clone(ts, context.temp_allocator)
+        if is_cask {
+            if tv, has_tok := root["token"]; has_tok {
+                if ts, ok := tv.(json.String); ok && len(ts) > 0 {
+                    name = strings.clone(ts, context.temp_allocator)
+                }
             }
         }
         if name == "" {
@@ -2193,18 +2310,23 @@ extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool) -> (name: s
         }
     }
 
-    name = token_val if len(token_val) > 0 else name_val
+    if is_cask && len(token_val) > 0 {
+        name = json_unescape_string_raw(token_val)
+    } else {
+        name = json_unescape_string_raw(name_val)
+    }
     if need_desc && name != "" {
-        desc = desc_val
+        desc = json_unescape_string_raw(desc_val)
     }
     return name, desc
 }
 
 // load_api_name_map scans a formula.json / cask.json array file into a map of
-// name -> "" (only keys are consulted by diff_api_list_new_entries), avoiding
-// full json.parse DOM allocation on 30+ MB API dumps. Callers pair with
+// key -> "" (only keys are consulted by diff_api_list_new_entries), avoiding
+// full json.parse DOM allocation on 30+ MB API dumps. Formulae are keyed by
+// `name`, casks by `token` (set is_cask for cask.json). Callers pair with
 // destroy_api_name_map.
-load_api_name_map :: proc(path: string) -> map[string]string {
+load_api_name_map :: proc(path: string, is_cask: bool) -> map[string]string {
     m := make(map[string]string, context.allocator)
     if !os.is_file(path) {
         return m
@@ -2246,7 +2368,7 @@ load_api_name_map :: proc(path: string) -> map[string]string {
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name, _ := extract_api_entry_key_and_desc(obj, false)
+                name, _ := extract_api_entry_key_and_desc(obj, false, is_cask)
                 if name != "" {
                     if _, exists := m[name]; !exists {
                         m[strings.clone(name, context.allocator)] = ""
@@ -2273,9 +2395,10 @@ destroy_api_name_map :: proc(m: map[string]string) {
 }
 
 // diff_api_list_new_entries scans new_path without building a json.Value DOM
-// and returns entries absent from old_name_map. Strings are cloned with the
+// and returns entries absent from old_name_map. is_cask selects token-keyed
+// cask entries vs name-keyed formula entries. Strings are cloned with the
 // given allocator.
-diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: string, allocator := context.allocator) -> [dynamic]New_List_Entry {
+diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: string, allocator := context.allocator, is_cask := false) -> [dynamic]New_List_Entry {
     result := make([dynamic]New_List_Entry, allocator)
     if !os.is_file(new_path) {
         return result
@@ -2317,7 +2440,7 @@ diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: str
             depth -= 1
             if depth == 0 {
                 obj := text[obj_start:i+1]
-                name, desc := extract_api_entry_key_and_desc(obj, true)
+                name, desc := extract_api_entry_key_and_desc(obj, true, is_cask)
                 if name != "" {
                     if _, exists := old_name_map[name]; !exists {
                         append(&result, New_List_Entry{

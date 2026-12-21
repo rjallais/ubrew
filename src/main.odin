@@ -2939,8 +2939,83 @@ is_compatible_version_installed :: proc(name, version: string) -> bool {
     return false
 }
 
-install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true) -> Install_Kernel_Result {
+@(private)
+kernel_marker_pid_matches :: proc(marker_path, expected_pid: string) -> bool {
+    data, rerr := os.read_entire_file(marker_path, context.allocator)
+    if rerr != nil {
+        return false
+    }
+    defer delete(data, context.allocator)
+    return strings.trim_space(string(data)) == expected_pid
+}
+
+@(private)
+cleanup_kernel_failed_attempt :: proc(
+    f: formula.Formula,
+    snap: Keg_Repair_Snapshots,
+    target_marker, expected_pid: string,
+) {
+    if len(target_marker) > 0 && kernel_marker_pid_matches(target_marker, expected_pid) {
+        target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
+        if os.is_dir(target_path) {
+            installer.cleanup_failed_keg_links(target_path, f.name, f.version)
+            _ = os.remove_all(target_path)
+        }
+        stage_dir := fmt.tprintf("%s/%s/.ubrew_stage_%s", installer.CELLAR_DIR, f.name, f.version)
+        if os.is_dir(stage_dir) {
+            _ = os.remove_all(stage_dir)
+        }
+    }
+    repair_prefix_links_after_failure(snap)
+}
+
+// cleanup_source_old_kegs removes every other version keg in the rack after a
+// successful forced source install, unlinking everything that still points at
+// those old kegs first. Returns true when at least one old keg was removed.
+@(private)
+cleanup_source_old_kegs :: proc(name, keep_version: string) -> bool {
+    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+    infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
+    if rerr != nil {
+        return false
+    }
+    defer os.file_info_slice_delete(infos, context.allocator)
+
+    removed := false
+    for info in infos {
+        if info.type != .Directory || !is_version_dir(info.name) || info.name == keep_version {
+            continue
+        }
+        installer.cleanup_failed_keg_links(info.fullpath, name, info.name)
+        if err := os.remove_all(info.fullpath); err != nil {
+            fmt.eprintf("Warning: failed to remove old keg %s: %v\n", info.fullpath, err)
+        } else {
+            removed = true
+        }
+    }
+    return removed
+}
+
+install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true, report: ^Install_Kernel_Report = nil) -> Install_Kernel_Result {
+    caller_report := report
+    local_report: Install_Kernel_Report
+    rep := report
+    if rep == nil {
+        rep = &local_report
+    }
+
     has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0
+
+    old_version := snapshot_old_version(f.name, context.allocator)
+    defer if len(old_version) > 0 {
+        delete(old_version, context.allocator)
+    }
+    keg_snap := snapshot_keg_repair(f.name, f.version, old_version, context.allocator)
+    defer destroy_keg_repair_snapshots(&keg_snap, context.allocator)
+
+    owner_pid := fmt.aprintf("%d", os.get_pid(), allocator = context.allocator)
+    defer delete(owner_pid, context.allocator)
+
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
@@ -2950,10 +3025,11 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.println("Error: No bottle or source URL available for this formula.")
                     return .Failed
                 }
-                if !remove_formula(f.name, true, record_history) {
+                if !remove_formula(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
+                rep.removed_existing = true
             } else {
                 fmt.printf("==> %s %s is already installed\n", f.name, f.version)
                 return .NoOp
@@ -2964,6 +3040,11 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             fmt.printf("==> %s %s is already installed (compatible revision present)\n", f.name, f.version)
             return .NoOp
         }
+    }
+
+    if !has_install_url {
+        fmt.println("Error: No bottle or source URL available for this formula.")
+        return .Failed
     }
 
     // For forced bottle version switches (e.g. foo/1 -> foo/2 or foo/1.2_1 -> foo/1.2),
@@ -2985,7 +3066,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         delete(old_backups)
     }
-    restore_old_kegs :: proc(backups: []Old_Keg_Backup) {
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup) -> bool {
+        restored := false
         for b in backups {
             if os.is_dir(b.orig_path) {
                 _ = os.remove_all(b.orig_path)
@@ -2994,8 +3076,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", b.bak_path, b.orig_path, rerr)
             } else {
                 _ = os.remove(b.marker_path)
+                restored = true
             }
         }
+        return restored
     }
     if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
@@ -3009,14 +3093,16 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
                 if os.rename(orig, bak) == nil {
                     marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
-                    marker_text := fmt.tprintf("%d\n", os.get_pid())
+                    marker_text := fmt.tprintf("%s\n", owner_pid)
                     if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                         fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
                         _ = os.rename(bak, orig)
                         delete(orig, context.allocator)
                         delete(bak, context.allocator)
                         delete(marker, context.allocator)
-                        restore_old_kegs(old_backups[:])
+                        if restore_old_kegs(old_backups[:]) {
+                            rep.rollback = true
+                        }
                         return .Failed
                     }
                     append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak, marker_path = marker})
@@ -3045,14 +3131,16 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             delete(target_rack_dir, context.allocator)
         }
     }
-    if is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+    if f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
         if !os.is_dir(target_path) {
             had_cellar := os.is_dir(cellar_dir)
             if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
                 fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
-                restore_old_kegs(old_backups[:])
+                if restore_old_kegs(old_backups[:]) {
+                    rep.rollback = true
+                }
                 return .Failed
             }
             if !had_cellar {
@@ -3060,11 +3148,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 target_rack_dir = strings.clone(cellar_dir, context.allocator)
             }
             marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
-            marker_text := fmt.tprintf("%d\n", os.get_pid())
+            marker_text := fmt.tprintf("%s\n", owner_pid)
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                 fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
                 delete(marker, context.allocator)
-                restore_old_kegs(old_backups[:])
+                if restore_old_kegs(old_backups[:]) {
+                    rep.rollback = true
+                }
                 return .Failed
             }
             target_marker = marker
@@ -3078,12 +3168,18 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
         fmt.println("Error: No bottle or source URL available for this formula.")
-        restore_old_kegs(old_backups[:])
+        if restore_old_kegs(old_backups[:]) {
+            rep.rollback = true
+        }
+        cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
         return .Failed
     }
 
     if !install_ok {
-        restore_old_kegs(old_backups[:])
+        if restore_old_kegs(old_backups[:]) {
+            rep.rollback = true
+        }
+        cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
         return .Failed
     }
 
@@ -3097,8 +3193,20 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if installer.HOMEBREW_PREFIX != installer.PREFIX {
             installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
         }
-        _ = os.remove_all(b.bak_path)
+        if rerr := os.remove_all(b.bak_path); rerr != nil {
+            fmt.eprintf("Warning: failed to remove parked keg %s: %v\n", b.bak_path, rerr)
+        } else {
+            rep.removed_existing = true
+        }
         _ = os.remove(b.marker_path)
+    }
+
+    // Forced source installs into a version whose target directory did not
+    // previously exist leave older kegs behind unless cleaned up explicitly.
+    if force && !is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+        if cleanup_source_old_kegs(f.name, f.version) {
+            rep.removed_existing = true
+        }
     }
 
     binary_path := fmt.tprintf("%s/bin/%s", installer.PREFIX, f.name)
@@ -6318,7 +6426,7 @@ run_update :: proc(args: []string) -> bool {
 				if fi, ferr := os.stat(fmt.tprintf("%s/.git/ubrew_last_pull", dest), context.temp_allocator); ferr == nil {
 					mod_sec := time.time_to_unix(fi.modification_time)
 					age := time.time_to_unix(time.now()) - mod_sec
-					if age >= 0 && age < TAP_PULL_MAX_AGE {
+					if age >= 0 && age < TAP_PULL_MAX_AGE && !force {
 						if verbose {
 							fmt.printf("  [cache] tap %s was pulled recently, skipping pull\n", entry.name)
 						}
@@ -6531,13 +6639,13 @@ run_update :: proc(args: []string) -> bool {
 			cask_dirty = true
 		}
 		if formula_payload_ok && formula_dirty && os.is_file(api.FORMULA_LIST_CACHE) {
-			old_f := api.load_api_name_map(api.FORMULA_LIST_CACHE)
-			new_formulae = api.diff_api_list_new_entries(old_f, temp_file_formula, context.temp_allocator)
+			old_f := api.load_api_name_map(api.FORMULA_LIST_CACHE, false)
+			new_formulae = api.diff_api_list_new_entries(old_f, temp_file_formula, context.temp_allocator, false)
 			api.destroy_api_name_map(old_f)
 		}
 		if cask_payload_ok && cask_dirty && os.is_file(api.CASK_LIST_CACHE) {
-			old_c := api.load_api_name_map(api.CASK_LIST_CACHE)
-			new_casks = api.diff_api_list_new_entries(old_c, temp_file_cask, context.temp_allocator)
+			old_c := api.load_api_name_map(api.CASK_LIST_CACHE, true)
+			new_casks = api.diff_api_list_new_entries(old_c, temp_file_cask, context.temp_allocator, true)
 			api.destroy_api_name_map(old_c)
 		}
 

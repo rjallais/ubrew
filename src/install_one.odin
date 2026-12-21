@@ -28,6 +28,85 @@ INSTALL_ONE_OK   :: 0
 INSTALL_ONE_FAIL :: 1
 INSTALL_ONE_NOOP :: 2
 
+// Install_Kernel_Report carries facts about what the kernel actually changed
+// (as opposed to the install outcome): whether a pre-existing installed keg
+// was removed, and whether parked backups were rolled back on failure.
+Install_Kernel_Report :: struct {
+	removed_existing: bool,
+	rollback:         bool,
+}
+
+// dependencies_match compares two dependency lists as order-insensitive
+// multisets (duplicates matter).
+dependencies_match :: proc(expected, actual: []string) -> bool {
+	if len(expected) != len(actual) {
+		return false
+	}
+	used := make([]bool, len(actual), context.temp_allocator)
+	for e in expected {
+		found := false
+		for a, idx in actual {
+			if !used[idx] && a == e {
+				used[idx] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// write_install_result_file persists the kernel report for the parent
+// supervisor. Always writes both keys so a present-but-zero report is
+// distinguishable from an empty/unsaved temp file.
+write_install_result_file :: proc(path: string, report: Install_Kernel_Report) {
+	if len(path) == 0 {
+		return
+	}
+	removed_val := "1" if report.removed_existing else "0"
+	rollback_val := "1" if report.rollback else "0"
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\n", removed_val, rollback_val)
+	if werr := os.write_entire_file_from_string(path, content); werr != nil {
+		fmt.eprintf("Warning: failed to write install result report to %s: %v\n", path, werr)
+	}
+}
+
+// parse_install_result_file reads a report written by the child. Missing,
+// empty, or unrecognized files are reported as not present so callers can
+// apply their fallback logic instead of mistaking an unwritten temp file for
+// a completed no-removal report.
+parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Report, present: bool) {
+	if len(path) == 0 {
+		return report, false
+	}
+	data, rerr := os.read_entire_file(path, context.allocator)
+	if rerr != nil {
+		return report, false
+	}
+	defer delete(data, context.allocator)
+	if len(data) == 0 {
+		return report, false
+	}
+	text := string(data)
+	for raw_line in strings.split_lines_iterator(&text) {
+		line := strings.trim_space(raw_line)
+		if len(line) == 0 {
+			continue
+		}
+		if strings.has_prefix(line, "removed_existing=") {
+			report.removed_existing = line[len("removed_existing="):] == "1"
+			present = true
+		} else if strings.has_prefix(line, "rollback=") {
+			report.rollback = line[len("rollback="):] == "1"
+			present = true
+		}
+	}
+	return report, present
+}
+
 // install_formula_one resolves, installs, and (unless record_history is
 // false) records history for one formula. record_history=false is the
 // future parent-driven mode: the parent applies Install/Uninstall ops
@@ -41,7 +120,17 @@ install_formula_one :: proc(
 	record_history: bool = true,
 	version_file: string = "",
 	expected_version: string = "",
+	report: ^Install_Kernel_Report = nil,
+	dependencies_pinned: bool = false,
+	expected_dependencies: []string = nil,
 ) -> Install_Kernel_Result {
+	local_report: Install_Kernel_Report
+	rep := report
+	if rep == nil {
+		rep = &local_report
+	}
+	rep^ = Install_Kernel_Report{}
+
 	if !package_name_safe(formula_name) {
 		fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
 		return .Failed
@@ -59,6 +148,10 @@ install_formula_one :: proc(
 		fmt.eprintf("Error: %s metadata changed during install (expected %s, got %s); aborting\n", formula_name, expected_version, f.version)
 		return .Failed
 	}
+	if dependencies_pinned && !dependencies_match(expected_dependencies, f.dependencies) {
+		fmt.eprintf("Error: %s dependencies changed during install; aborting\n", formula_name)
+		return .Failed
+	}
 	print_formula(f)
 
 	is_upgrade := false
@@ -73,8 +166,17 @@ install_formula_one :: proc(
 		}
 	}
 
-	switch install_formula_kernel(f, build_from_source, force, on_request, record_history) {
+	outcome := install_formula_kernel(f, build_from_source, force, on_request, record_history, rep)
+
+	switch outcome {
 	case .Failed:
+		if record_history && force && rep.removed_existing {
+			uninstall_ver := old_version if len(old_version) > 0 else f.version
+			if len(uninstall_ver) > 0 {
+				writer: History_Writer
+				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+			}
+		}
 		return .Failed
 	case .NoOp:
 		return .NoOp
@@ -90,7 +192,7 @@ install_formula_one :: proc(
 
 	if record_history {
 		writer: History_Writer
-		if is_upgrade && old_version != "" {
+		if is_upgrade && old_version != "" && old_version != f.version {
 			history_writer_submit(&writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
 		} else {
 			history_writer_submit(&writer, History_Op{kind = .Install, name = f.name, version = f.version})
@@ -103,20 +205,32 @@ install_formula_one :: proc(
 // ── CLI plumbing (hidden) ────────────────────────────────────────────────
 
 Install_One_Args :: struct {
-	formula:           string,
-	force:             bool,
-	build_from_source: bool,
-	on_request:        bool, // false with --as-dependency (parent knows)
-	record_history:    bool, // false with --no-history (parent-driven mode)
-	version_file:      string,
-	expected_version:  string,
+	formula:               string,
+	force:                 bool,
+	build_from_source:     bool,
+	on_request:            bool, // false with --as-dependency (parent knows)
+	record_history:        bool, // false with --no-history (parent-driven mode)
+	version_file:          string,
+	expected_version:      string,
+	result_file:           string,
+	dependencies_pinned:   bool,
+	expected_dependencies: []string,
+}
+
+// destroy_install_one_args frees the parser-owned dependency snapshot slice.
+destroy_install_one_args :: proc(parsed: ^Install_One_Args, allocator := context.allocator) {
+	if parsed.expected_dependencies != nil {
+		delete(parsed.expected_dependencies, allocator)
+	}
+	parsed.expected_dependencies = nil
 }
 
 // parse_install_one_args parses `__install-one` argv. Returns ok=false on
 // unknown flags or more than one positional. An empty formula is left for
 // the caller to reject (usage error, exit 1).
-parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok: bool) {
+parse_install_one_args :: proc(args: []string, allocator := context.allocator) -> (parsed: Install_One_Args, ok: bool) {
 	parsed = Install_One_Args{on_request = true, record_history = true}
+	deps := make([dynamic]string, allocator)
 	positionals := 0
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
@@ -138,14 +252,34 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 				if i + 1 >= len(args) do return parsed, false
 				i += 1
 				parsed.expected_version = args[i]
+			case "--result-file":
+				if i + 1 >= len(args) do return parsed, false
+				i += 1
+				parsed.result_file = args[i]
+			case "--expected-dependency":
+				if i + 1 >= len(args) do return parsed, false
+				i += 1
+				parsed.dependencies_pinned = true
+				append(&deps, args[i])
+			case "--expected-no-dependencies":
+				parsed.dependencies_pinned = true
 			case:
+				delete(deps)
 				return parsed, false
 			}
 		} else {
 			positionals += 1
-			if positionals > 1 do return parsed, false
+			if positionals > 1 {
+				delete(deps)
+				return parsed, false
+			}
 			parsed.formula = a
 		}
+	}
+	if len(deps) > 0 {
+		parsed.expected_dependencies = deps[:]
+	} else {
+		delete(deps)
 	}
 	return parsed, true
 }
@@ -156,10 +290,26 @@ parse_install_one_args :: proc(args: []string) -> (parsed: Install_One_Args, ok:
 run_install_one :: proc(args: []string) {
 	parsed, ok := parse_install_one_args(args)
 	if !ok || len(parsed.formula) == 0 {
-		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] <formula>")
+		destroy_install_one_args(&parsed)
+		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] [--result-file <path>] [--expected-dependency <name>]... [--expected-no-dependencies] <formula>")
 		os.exit(INSTALL_ONE_FAIL)
 	}
-	switch install_formula_one(parsed.formula, parsed.build_from_source, parsed.force, parsed.on_request, parsed.record_history, parsed.version_file, parsed.expected_version) {
+	report: Install_Kernel_Report
+	outcome := install_formula_one(
+		parsed.formula,
+		parsed.build_from_source,
+		parsed.force,
+		parsed.on_request,
+		parsed.record_history,
+		parsed.version_file,
+		parsed.expected_version,
+		&report,
+		parsed.dependencies_pinned,
+		parsed.expected_dependencies,
+	)
+	write_install_result_file(parsed.result_file, report)
+	destroy_install_one_args(&parsed)
+	switch outcome {
 	case .Success:
 		os.exit(INSTALL_ONE_OK)
 	case .NoOp:

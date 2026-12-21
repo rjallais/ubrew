@@ -599,6 +599,89 @@ normalize_unpacked_keg_dir :: proc(formula_cellar_dir: string, version: string, 
 	}
 }
 
+// promote_staged_bottle_keg locates the extracted keg inside stage_dir and
+// moves it to keg_dir. Bottle archives normally contain
+// <formula>/<version>/... (optionally prefixed with "./"), but some use
+// another top-level rack name, a wrong-named inner version directory, or
+// place <version>/ directly at the archive root. Extraction runs without
+// --strip-components so a leading "./" cannot leave an extra nesting level.
+promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: string) -> bool {
+	if len(stage_dir) == 0 || len(version) == 0 || len(keg_dir) == 0 {
+		return false
+	}
+
+	// Direct stage/<version>/ layout (e.g. archive rooted at "1.2/...").
+	direct := fmt.tprintf("%s/%s", stage_dir, version)
+	if os.is_dir(direct) {
+		if !ensure_dir(dir_name(keg_dir)) {
+			return false
+		}
+		_ = os.remove_all(keg_dir)
+		return os.rename(direct, keg_dir) == nil
+	}
+
+	// Locate the formula rack: stage/<formula_name> when present, otherwise a
+	// sole top-level directory (some third-party bottles use another name).
+	rack := ""
+	preferred := fmt.tprintf("%s/%s", stage_dir, formula_name)
+	if os.is_dir(preferred) {
+		rack = preferred
+	} else {
+		infos, rerr := os.read_directory_by_path(stage_dir, -1, context.allocator)
+		if rerr != nil {
+			return false
+		}
+		defer os.file_info_slice_delete(infos, context.allocator)
+		dir_count := 0
+		sole := ""
+		for info in infos {
+			if info.type != .Directory {
+				continue
+			}
+			dir_count += 1
+			sole = info.fullpath
+		}
+		if dir_count != 1 {
+			return false
+		}
+		rack = strings.clone(sole, context.temp_allocator)
+	}
+
+	version_dir := fmt.tprintf("%s/%s", rack, version)
+	if !os.is_dir(version_dir) {
+		// Normalize a wrong-named inner version directory when there is a
+		// single candidate directory inside the rack.
+		infos, rerr := os.read_directory_by_path(rack, -1, context.allocator)
+		if rerr != nil {
+			return false
+		}
+		defer os.file_info_slice_delete(infos, context.allocator)
+		inner_count := 0
+		inner_path := ""
+		for info in infos {
+			if info.type != .Directory || strings.has_prefix(info.name, ".") {
+				continue
+			}
+			inner_count += 1
+			inner_path = info.fullpath
+		}
+		if inner_count != 1 {
+			return false
+		}
+		if os.rename(inner_path, version_dir) != nil {
+			return false
+		}
+	}
+	if !os.is_dir(version_dir) {
+		return false
+	}
+	if !ensure_dir(dir_name(keg_dir)) {
+		return false
+	}
+	_ = os.remove_all(keg_dir)
+	return os.rename(version_dir, keg_dir) == nil
+}
+
 // ── brew-parity formula linking ─────────────────────────────────────────
 // ubrew shares Homebrew's Cellar, so after a keg lands there Homebrew's
 // own symlink state must point at it — otherwise `brew upgrade`,
@@ -671,6 +754,99 @@ link_belongs_to_formula :: proc(link_path, formula_dir: string) -> bool {
 	defer posix.free(canon_c)
 	canon_dir := fmt.tprintf("%s/", string(canon_c))
 	return strings.has_prefix(abs, canon_dir)
+}
+
+// link_targets_keg reports whether an absolute, cleaned symlink target
+// belongs to the exact keg dir, matching either the configured spelling or
+// the canonical one.
+link_targets_keg :: proc(abs_target, keg_dir: string) -> bool {
+	if len(abs_target) == 0 || len(keg_dir) == 0 {
+		return false
+	}
+	trimmed_keg := strings.trim_right(keg_dir, "/")
+	dir := fmt.tprintf("%s/", trimmed_keg)
+	if abs_target == trimmed_keg || strings.has_prefix(abs_target, dir) {
+		return true
+	}
+	if canon_c := canonical_realpath(keg_dir); canon_c != nil {
+		defer posix.free(canon_c)
+		canon_trimmed := strings.trim_right(string(canon_c), "/")
+		canon_dir := fmt.tprintf("%s/", canon_trimmed)
+		return abs_target == canon_trimmed || strings.has_prefix(abs_target, canon_dir)
+	}
+	return false
+}
+
+// link_points_to_keg reports whether the symlink at link_path resolves into
+// the exact keg dir (spelling-agnostic).
+link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
+	target, lerr := os.read_link(link_path, context.temp_allocator)
+	if lerr != nil {
+		return false
+	}
+	abs := resolve_link_absolute(link_path, target)
+	return link_targets_keg(abs, keg_dir)
+}
+
+// unlink_keg_bin_links removes staging bin symlinks that point at keg_dir.
+unlink_keg_bin_links :: proc(keg_dir, bin_dir: string) -> int {
+	keg_bin := fmt.tprintf("%s/bin", keg_dir)
+	infos, err := os.read_directory_by_path(keg_bin, -1, context.allocator)
+	if err != nil {
+		return 0
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+
+	removed := 0
+	for info in infos {
+		if info.type != .Regular && info.type != .Symlink {
+			continue
+		}
+		dst := fmt.tprintf("%s/%s", bin_dir, info.name)
+		if link_points_to_keg(dst, keg_dir) {
+			if os.remove(dst) == nil {
+				removed += 1
+			}
+		}
+	}
+	return removed
+}
+
+// cleanup_failed_keg_links removes only the links created from a failed keg
+// attempt: staging bins, shared-prefix file links, opt links, and the
+// linked-keg record, each guarded by an exact target check against keg_dir.
+// The failed keg directory must still exist for the file-list walk.
+cleanup_failed_keg_links :: proc(keg_dir, name, version: string) {
+	if len(keg_dir) == 0 || len(name) == 0 {
+		return
+	}
+	_ = unlink_keg_bin_links(keg_dir, fmt.tprintf("%s/bin", PREFIX))
+
+	keg_prefix := fmt.tprintf("%s/", keg_dir)
+	if os.is_dir(keg_dir) {
+		unlinked, failed := 0, 0
+		unlink_keg_files(keg_dir, HOMEBREW_PREFIX, keg_prefix, false, &unlinked, &failed)
+		if PREFIX != HOMEBREW_PREFIX {
+			unlinked, failed = 0, 0
+			unlink_keg_files(keg_dir, PREFIX, keg_prefix, false, &unlinked, &failed)
+		}
+	}
+
+	opt_dirs := [2]string{
+		fmt.tprintf("%s/opt", PREFIX),
+		fmt.tprintf("%s/opt", HOMEBREW_PREFIX),
+	}
+	for opt_dir in opt_dirs {
+		link_path := fmt.tprintf("%s/%s", opt_dir, name)
+		if link_points_to_keg(link_path, keg_dir) {
+			_ = os.remove(link_path)
+		}
+	}
+
+	record_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
+	if link_points_to_keg(record_path, keg_dir) {
+		_ = os.remove(record_path)
+	}
 }
 
 // should_skip_top_level reports whether a top-level keg entry should be
@@ -1134,15 +1310,9 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		defer _ = os.remove_all(stage_dir)
 		stage_ok := false
 		if ensure_dir(stage_dir) {
-			ex_args := []string{"tar", "-xzf", dl_path, "--strip-components=1", "-C", stage_dir}
+			ex_args := []string{"tar", "-xzf", dl_path, "-C", stage_dir}
 			if platform.exec_cmd("tar", ex_args) {
-				empty_kegs := make(map[string]bool, context.allocator)
-				defer delete(empty_kegs)
-				normalize_unpacked_keg_dir(stage_dir, f.version, empty_kegs)
-				staged_keg := fmt.tprintf("%s/%s", stage_dir, f.version)
-				if os.is_dir(staged_keg) && os.rename(staged_keg, keg_dir) == nil {
-					stage_ok = true
-				}
+				stage_ok = promote_staged_bottle_keg(stage_dir, f.name, f.version, keg_dir)
 			}
 		}
 		if !stage_ok {
@@ -1177,6 +1347,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	}
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
+		cleanup_failed_keg_links(keg_dir, f.name, f.version)
 		_ = os.remove_all(keg_dir)
 		return false
 	}
@@ -1453,6 +1624,7 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	}
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
+		cleanup_failed_keg_links(keg_dir, f.name, f.version)
 		_ = os.remove_all(keg_dir)
 		return false
 	}

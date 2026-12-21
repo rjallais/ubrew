@@ -2,6 +2,7 @@ package http
 
 import "core:c"
 import "core:dynlib"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -63,8 +64,10 @@ option :: enum c.int {
 	URL             = OPTTYPE_OBJECTPOINT   + 2,
 	WRITEFUNCTION   = OPTTYPE_FUNCTIONPOINT + 11,
 	TIMEOUT         = OPTTYPE_LONG          + 13,
-	USERAGENT       = OPTTYPE_OBJECTPOINT   + 18,
-	HTTPHEADER      = OPTTYPE_OBJECTPOINT   + 23,
+	USERAGENT        = OPTTYPE_OBJECTPOINT   + 18,
+	LOW_SPEED_LIMIT  = OPTTYPE_LONG          + 19,
+	LOW_SPEED_TIME   = OPTTYPE_LONG          + 20,
+	HTTPHEADER       = OPTTYPE_OBJECTPOINT   + 23,
 	HEADERDATA      = OPTTYPE_OBJECTPOINT   + 29,
 	TIMECONDITION    = OPTTYPE_LONG          + 33,
 	NOPROGRESS       = OPTTYPE_LONG          + 43,
@@ -75,6 +78,7 @@ option :: enum c.int {
 	CONNECTTIMEOUT   = OPTTYPE_LONG          + 78,
 	HEADERFUNCTION   = OPTTYPE_FUNCTIONPOINT + 79,
 	HTTP_VERSION     = OPTTYPE_LONG          + 84,
+	NOSIGNAL         = OPTTYPE_LONG          + 99,
 	ACCEPT_ENCODING  = OPTTYPE_OBJECTPOINT   + 102,
 	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
 	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
@@ -147,6 +151,7 @@ ensure_curl :: proc() -> (^Curl_API, bool) {
 		}
 	}
 	if !loaded {
+		fmt.eprintf("Error: failed to load libcurl: %s\n", dynlib.last_error())
 		return nil, false
 	}
 
@@ -257,7 +262,7 @@ configure_common :: proc(
 	url: string,
 	headers: []string,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 	accept_encoding: bool = true,
 ) -> (list: ^slist, ok: bool) {
 	url_c, err := strings.clone_to_cstring(url, context.allocator)
@@ -274,8 +279,14 @@ configure_common :: proc(
 		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
 	}
 	api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+	api.easy_setopt(h, .NOSIGNAL, c.long(1))
 	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
-	api.easy_setopt(h, .TIMEOUT, timeout)
+	if timeout > 0 {
+		api.easy_setopt(h, .TIMEOUT, timeout)
+	} else {
+		api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
+		api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
+	}
 
 	hdr_ok: bool
 	list, hdr_ok = build_headers_slist(api, headers)
@@ -358,7 +369,7 @@ fetch_to_file :: proc(
 	url, out_path: string,
 	headers: []string = nil,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 	show_progress: bool = false,
 	accept_encoding: bool = true,
 ) -> bool {
@@ -443,7 +454,7 @@ fetch_buffer :: proc(
 	buf: []u8,
 	headers: []string = nil,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 ) -> (n: int, ok: bool) {
 	api, aok := ensure_curl()
 	if !aok {
@@ -481,7 +492,7 @@ head_status :: proc(
 	url: string,
 	headers: []string = nil,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 ) -> c.long {
 	api, aok := ensure_curl()
 	if !aok {
@@ -520,7 +531,7 @@ fetch_parallel :: proc(
 	headers: []string = nil,
 	z_files: []string = nil,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 	accept_encoding: bool = true,
 ) -> bool {
 	if len(urls) != len(out_files) || len(urls) == 0 {
@@ -636,6 +647,7 @@ fetch_parallel :: proc(
 			api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
 		}
 		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+		api.easy_setopt(h, .NOSIGNAL, c.long(1))
 		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
 		api.easy_setopt(h, .TIMEOUT, timeout)
 		if shared_headers != nil {
@@ -861,7 +873,7 @@ head_content_length :: proc(
 	url: string,
 	headers: []string = nil,
 	connect_timeout: c.long = 30,
-	timeout: c.long = 600,
+	timeout: c.long = 0,
 ) -> i64 {
 	api, aok := ensure_curl()
 	if !aok {

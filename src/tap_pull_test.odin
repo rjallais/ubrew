@@ -4,9 +4,109 @@
 
 package main
 
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import "platform"
+
+@(private)
+test_pid_running :: proc(pid: int) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	if posix.kill(posix.pid_t(pid), .NONE) != .OK {
+		return false
+	}
+	when ODIN_OS == .Linux {
+		stat_path := fmt.tprintf("/proc/%d/stat", pid)
+		data, err := os.read_entire_file(stat_path, context.allocator)
+		if err != nil {
+			return false
+		}
+		defer delete(data, context.allocator)
+		text := string(data)
+		if idx := strings.last_index(text, ")"); idx >= 0 && idx + 2 < len(text) {
+			if text[idx + 2] == 'Z' {
+				return false // zombie: terminated, awaiting reap by its parent
+			}
+		}
+	}
+	return true
+}
+
+@(test)
+test_kill_process_group_terminates_descendant :: proc(t: ^testing.T) {
+	tmp_file, ferr := os.create_temp_file("", "ubrew_pg_*.pid")
+	if ferr != nil {
+		testing.fail_now(t, "create_temp_file failed")
+	}
+	pid_file := strings.clone(os.name(tmp_file), context.allocator)
+	defer delete(pid_file)
+	_ = os.close(tmp_file)
+	_ = os.remove(pid_file)
+	defer os.remove(pid_file)
+
+	script := `sleep 30 & echo $! > "$1"; wait`
+	pid, fork_ok := platform.exec_cmd_async("sh", []string{"sh", "-c", script, "sh", pid_file})
+	testing.expect(t, fork_ok, "fork of sh must succeed")
+	if !fork_ok do return
+
+	desc_pid := 0
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil && len(data) > 0 {
+			trimmed := strings.trim_space(string(data))
+			if parsed, ok := strconv.parse_int(trimmed); ok && parsed > 0 {
+				desc_pid = int(parsed)
+				delete(data, context.allocator)
+				break
+			}
+			delete(data, context.allocator)
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expectf(t, desc_pid > 0, "descendant pid should be recorded, got %d", desc_pid)
+	if desc_pid <= 0 {
+		platform.kill_process_group(pid, .SIGKILL)
+		for _ in 0 ..< 1000 {
+			if done, _ := platform.try_reap_pid(pid); done do break
+			time.sleep(1 * time.Millisecond)
+		}
+		return
+	}
+
+	// Kill only the direct child and reap it. The background descendant must
+	// remain alive, proving a direct-child kill alone is insufficient.
+	_ = posix.kill(pid, .SIGKILL)
+	reaped := false
+	for _ in 0 ..< 1000 {
+		if done, _ := platform.try_reap_pid(pid); done {
+			reaped = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, reaped, "direct child must be reaped")
+	time.sleep(20 * time.Millisecond)
+	testing.expect(t, test_pid_running(desc_pid), "descendant must survive direct-child kill")
+
+	testing.expect(t, platform.kill_process_group(pid, .SIGKILL), "kill_process_group should report success")
+	terminated := false
+	for _ in 0 ..< 2000 {
+		if !test_pid_running(desc_pid) {
+			terminated = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	if !terminated {
+		_ = posix.kill(posix.pid_t(desc_pid), .SIGKILL)
+	}
+	testing.expect(t, terminated, "process-group kill must terminate descendant")
+}
 
 @(test)
 test_pull_supervisor_slot_limits :: proc(t: ^testing.T) {

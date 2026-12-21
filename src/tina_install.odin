@@ -23,6 +23,7 @@ import "core:fmt"
 import "core:nbio"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import "formula"
@@ -49,14 +50,17 @@ Install_Outcome :: enum u8 {
 }
 
 Install_Job :: struct {
-	name:         string,
-	lookup_token: string, // optional tap-qualified name (user/repo/name) passed to __install-one
-	version:      string, // parent snapshot fallback for history
-	version_file: string, // optional temp file where child writes actual installed version
-	force:        bool,
-	on_request:   bool,
-	old_version:  string,      // parent snapshot before boot ("")
-	child_pid:    posix.pid_t, // PID of spawned child (0 if spawn failed / never started)
+	name:                string,
+	lookup_token:        string, // optional tap-qualified name (user/repo/name) passed to __install-one
+	version:             string, // parent snapshot fallback for history
+	version_file:        string, // optional temp file where child writes actual installed version
+	result_file:         string, // optional temp file where child writes kernel report
+	dependencies:        []string, // parent dependency snapshot for metadata drift check
+	dependencies_pinned: bool,     // pass expected dependency snapshot to child
+	force:               bool,
+	on_request:          bool,
+	old_version:         string,      // parent snapshot before boot ("")
+	child_pid:           posix.pid_t, // PID of spawned child (0 if spawn failed / never started)
 }
 
 Install_Slot :: struct {
@@ -83,6 +87,37 @@ InstallSupervisor :: struct {
 	done:       bool,
 }
 
+// Global list of installer child PIDs that remained unreaped past the 2-second
+// cleanup grace window (e.g. stuck in uninterruptible I/O). Drained
+// non-blockingly on subsequent install batches so they don't stay zombies.
+@(private)
+deferred_install_reap_mu: sync.Mutex
+@(private)
+deferred_install_reap_pids: [dynamic]posix.pid_t
+
+@(private)
+defer_install_reap_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&deferred_install_reap_mu)
+	defer sync.mutex_unlock(&deferred_install_reap_mu)
+	append(&deferred_install_reap_pids, pid)
+}
+
+@(private)
+drain_deferred_install_reaps :: proc() {
+	sync.mutex_lock(&deferred_install_reap_mu)
+	defer sync.mutex_unlock(&deferred_install_reap_mu)
+	i := 0
+	for i < len(deferred_install_reap_pids) {
+		reaped, _ := platform.try_reap_pid_status(deferred_install_reap_pids[i])
+		if reaped {
+			unordered_remove(&deferred_install_reap_pids, i)
+		} else {
+			i += 1
+		}
+	}
+}
+
 // ── Pure helpers (unit-tested) ───────────────────────────────────────────
 
 install_child_argv :: proc(
@@ -91,7 +126,11 @@ install_child_argv :: proc(
 	build_from_source: bool,
 	allocator := context.allocator,
 ) -> []string {
-	argv := make([dynamic]string, 0, 8, allocator)
+	capacity := 8
+	if job.dependencies_pinned && len(job.dependencies) > 0 {
+		capacity += len(job.dependencies) * 2
+	}
+	argv := make([dynamic]string, 0, capacity, allocator)
 	append(&argv, exe)
 	append(&argv, "__install-one")
 	if job.force do append(&argv, "--force")
@@ -106,6 +145,20 @@ install_child_argv :: proc(
 		append(&argv, "--expected-version")
 		append(&argv, job.version)
 	}
+	if len(job.result_file) > 0 {
+		append(&argv, "--result-file")
+		append(&argv, job.result_file)
+	}
+	if job.dependencies_pinned {
+		if len(job.dependencies) == 0 {
+			append(&argv, "--expected-no-dependencies")
+		} else {
+			for dep in job.dependencies {
+				append(&argv, "--expected-dependency")
+				append(&argv, dep)
+			}
+		}
+	}
 	if len(job.lookup_token) > 0 {
 		append(&argv, job.lookup_token)
 	} else {
@@ -115,20 +168,20 @@ install_child_argv :: proc(
 }
 
 Install_History_Ops :: struct {
-	uninstall: bool, // record Uninstall (forced attempt was made)
+	uninstall: bool, // record Uninstall (forced removal completed)
 	record:    bool, // record Install/Upgrade below
 	upgrade:   bool, // record Upgrade (else Install)
 }
 
-install_history_ops :: proc(outcome: Install_Outcome, force: bool, is_upgrade: bool) -> Install_History_Ops {
+install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, is_upgrade: bool) -> Install_History_Ops {
 	ops: Install_History_Ops
 	switch outcome {
 	case .Installed:
-		ops.uninstall = force
+		ops.uninstall = removed_completed
 		ops.record = true
 		ops.upgrade = is_upgrade
 	case .Failed:
-		ops.uninstall = force
+		ops.uninstall = removed_completed
 	case .NoOp, .Skipped, .Pending, .Running:
 	}
 	return ops
@@ -228,6 +281,9 @@ install_reap_ready :: proc(self: ^InstallSupervisor) {
 		reaped, status := platform.try_reap_pid_status(slot.pid)
 		if !reaped do continue
 		outcome := install_outcome_of_status(status)
+		if outcome == .Failed {
+			platform.kill_process_group(slot.pid, .SIGKILL)
+		}
 		install_note_completion(self.batch, slot.job, outcome, outcome == .Failed)
 		self.done_count += 1
 		slot.active = false
@@ -322,6 +378,7 @@ run_parallel_install_tina :: proc(
 	build_from_source: bool,
 ) -> bool {
 	n := len(formulas)
+	drain_deferred_install_reaps()
 	if n == 0 do return true
 
 	if nbio.acquire_thread_event_loop() != nil {
@@ -341,12 +398,12 @@ run_parallel_install_tina :: proc(
 	defer {
 		for v in old_versions do delete(v, context.allocator)
 	}
-	old_linked_versions := make([]string, n, context.allocator)
-	defer delete(old_linked_versions)
+	repair_snapshots := make([]Keg_Repair_Snapshots, n, context.allocator)
 	defer {
-		for lv in old_linked_versions {
-			if len(lv) > 0 do delete(lv, context.allocator)
+		for i in 0 ..< n {
+			destroy_keg_repair_snapshots(&repair_snapshots[i], context.allocator)
 		}
+		delete(repair_snapshots, context.allocator)
 	}
 	lookup_tokens := make([]string, n, context.allocator)
 	defer delete(lookup_tokens)
@@ -365,11 +422,19 @@ run_parallel_install_tina :: proc(
 			}
 		}
 	}
+	result_files := make([]string, n, context.allocator)
+	defer delete(result_files)
+	defer {
+		for rf in result_files {
+			if len(rf) > 0 {
+				_ = os.remove(rf)
+				delete(rf, context.allocator)
+			}
+		}
+	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
-		if lv := installer.linked_keg_record_version(formulas[i].name); len(lv) > 0 {
-			old_linked_versions[i] = strings.clone(lv, context.allocator)
-		}
+		repair_snapshots[i] = snapshot_keg_repair(formulas[i].name, formulas[i].version, old_versions[i], context.allocator)
 		if len(formulas[i].tap) > 0 && !strings.has_prefix(formulas[i].tap, "homebrew/") && !strings.contains(formulas[i].name, "/") {
 			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
 		}
@@ -377,14 +442,21 @@ run_parallel_install_tina :: proc(
 			version_files[i] = strings.clone(os.name(vf), context.allocator)
 			_ = os.close(vf)
 		}
+		if rf, rferr := os.create_temp_file("", "ubrew_inst_result_*"); rferr == nil {
+			result_files[i] = strings.clone(os.name(rf), context.allocator)
+			_ = os.close(rf)
+		}
 		jobs[i] = Install_Job{
-			name         = formulas[i].name,
-			lookup_token = lookup_tokens[i],
-			version      = formulas[i].version,
-			version_file = version_files[i],
-			force        = force_flags[i],
-			on_request   = on_request_flags[i],
-			old_version  = old_versions[i],
+			name                = formulas[i].name,
+			lookup_token        = lookup_tokens[i],
+			version             = formulas[i].version,
+			version_file        = version_files[i],
+			result_file         = result_files[i],
+			dependencies        = formulas[i].dependencies,
+			dependencies_pinned = true,
+			force               = force_flags[i],
+			on_request          = on_request_flags[i],
+			old_version         = old_versions[i],
 		}
 	}
 
@@ -429,7 +501,7 @@ run_parallel_install_tina :: proc(
 	any_active := false
 	for &slot in sup.slots {
 		if !slot.active do continue
-		_ = posix.kill(slot.pid, .SIGKILL)
+		platform.kill_process_group(slot.pid, .SIGKILL)
 		any_active = true
 	}
 	if any_active {
@@ -455,6 +527,7 @@ run_parallel_install_tina :: proc(
 		}
 		for &slot in sup.slots {
 			if !slot.active do continue
+			defer_install_reap_pid(slot.pid)
 			install_note_completion(&batch, slot.job, .Failed, true)
 			sup.done_count += 1
 			slot.active = false
@@ -475,6 +548,7 @@ run_parallel_install_tina :: proc(
 		// .ubrew_bak_<v>, remove any partial recreated orig_path and restore
 		// the intact backup back to <v>.
 		restored_backup := false
+		restored_old_version := false
 		old_keg_preserved := false
 		old_keg_corrupted := false
 		if outcomes[i] == .Failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
@@ -503,7 +577,7 @@ run_parallel_install_tina :: proc(
 							if installer.HOMEBREW_PREFIX != installer.PREFIX {
 								installer.unlink_keg_files(target_path, installer.HOMEBREW_PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
 							}
-							if len(jobs[i].old_version) == 0 && len(old_linked_versions[i]) == 0 {
+							if len(jobs[i].old_version) == 0 && len(repair_snapshots[i].old_linked_version) == 0 {
 								// Only remove opt links and linked-keg records that
 								// actually point at this failed attempt's target version.
 								opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, jobs[i].name)
@@ -534,7 +608,9 @@ run_parallel_install_tina :: proc(
 						if os.is_dir(stage_dir) {
 							_ = os.remove_all(stage_dir)
 						}
-						_ = os.remove(target_marker)
+						if !os.is_dir(target_path) {
+							_ = os.remove(target_marker)
+						}
 						// rmdir(2) removes cellar_dir only if it is now empty.
 						_ = os.remove(cellar_dir)
 					}
@@ -557,28 +633,29 @@ run_parallel_install_tina :: proc(
 						bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
 						orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
 						marker_path := fmt.tprintf("%s.active", bak_path)
+						// Only restore backups owned by this attempt's child PID
+						// (prevents overlapping installs or stale markers from
+						// clobbering another attempt's backup or repaired keg).
+						marker_matches := false
+						if data, merr := os.read_entire_file(marker_path, context.allocator); merr == nil {
+							defer delete(data, context.allocator)
+							marker_matches = strings.trim_space(string(data)) == expected_pid
+						}
+						if !marker_matches {
+							if os.is_dir(orig_path) && ver == jobs[i].old_version {
+								old_keg_preserved = true
+							}
+							continue
+						}
 						can_restore := !os.is_dir(orig_path)
 						if !can_restore {
-							// Only replace an existing orig_path when the marker
-							// matches this attempt's child PID (prevents stale
-							// markers from interrupted earlier batches from
-							// deleting a repaired keg).
-							marker_matches := false
-							if data, merr := os.read_entire_file(marker_path, context.allocator); merr == nil {
-								defer delete(data, context.allocator)
-								marker_matches = strings.trim_space(string(data)) == expected_pid
-							}
-							if marker_matches {
-								if rem_err := os.remove_all(orig_path); rem_err != nil {
-									fmt.eprintf("Warning: failed to remove partial replacement keg %s: %v\n", orig_path, rem_err)
-									if ver == jobs[i].old_version {
-										old_keg_corrupted = true
-									}
-								} else {
-									can_restore = true
+							if rem_err := os.remove_all(orig_path); rem_err != nil {
+								fmt.eprintf("Warning: failed to remove partial replacement keg %s: %v\n", orig_path, rem_err)
+								if ver == jobs[i].old_version {
+									old_keg_corrupted = true
 								}
-							} else if ver == jobs[i].old_version {
-								old_keg_preserved = true
+							} else {
+								can_restore = true
 							}
 						}
 						if can_restore {
@@ -592,6 +669,9 @@ run_parallel_install_tina :: proc(
 								if ver == jobs[i].old_version || (len(jobs[i].old_version) == 0 && len(restored_ver) == 0) {
 									restored_ver = strings.clone(ver, context.temp_allocator)
 								}
+								if ver == jobs[i].old_version {
+									restored_old_version = true
+								}
 								restored_backup = true
 							}
 						}
@@ -599,45 +679,12 @@ run_parallel_install_tina :: proc(
 				}
 			}
 
-			// Repair prefix links after all backup directories are back in place
-			// (also runs when a non-forced failed target was removed over a
-			// pre-existing keg, unless another process changed the linked
-			// version after the batch snapshot).
-			repair_ver := restored_ver
-			if len(repair_ver) == 0 && removed_target && len(jobs[i].old_version) > 0 {
-				cur_linked := installer.linked_keg_record_version(jobs[i].name)
-				changed_externally := len(cur_linked) > 0 && cur_linked != jobs[i].version && cur_linked != old_linked_versions[i]
-				if !changed_externally && os.is_dir(fmt.tprintf("%s/%s", cellar_dir, jobs[i].old_version)) {
-					repair_ver = jobs[i].old_version
-				}
-			}
-			if len(repair_ver) > 0 {
-				bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
-				opt_ver := repair_ver
-				if len(old_linked_versions[i]) > 0 && os.is_dir(fmt.tprintf("%s/%s", cellar_dir, old_linked_versions[i])) {
-					opt_ver = old_linked_versions[i]
-				}
-				_ = installer.write_opt_links(jobs[i].name, opt_ver)
-				link_ver := ""
-				if old_linked_versions[i] == repair_ver || (len(old_linked_versions[i]) == 0 && len(jobs[i].old_version) == 0 && !formulas[i].keg_only) {
-					link_ver = repair_ver
-				} else if len(old_linked_versions[i]) > 0 {
-					linked_orig_path := fmt.tprintf("%s/%s", cellar_dir, old_linked_versions[i])
-					if os.is_dir(linked_orig_path) {
-						link_ver = old_linked_versions[i]
-					}
-				} else {
-					installer.remove_linked_keg_record(jobs[i].name)
-				}
-				stage_ver := link_ver if len(link_ver) > 0 else repair_ver
-				_ = installer.link_keg_bin(fmt.tprintf("%s/%s", cellar_dir, stage_ver), bin_dir)
-				if len(link_ver) > 0 {
-					link_orig_path := fmt.tprintf("%s/%s", cellar_dir, link_ver)
-					linked_cnt, deleted_cnt, link_failed := 0, 0, 0
-					formula_dir := fmt.tprintf("%s/", cellar_dir)
-					installer.link_keg_files(link_orig_path, installer.HOMEBREW_PREFIX, formula_dir, false, false, &linked_cnt, &deleted_cnt, &link_failed)
-					_ = installer.write_linked_keg_record(jobs[i].name, link_ver)
-				}
+			// Repair prefix links after all backup directories are back in place.
+			// Also runs when the child already restored its own backups or when
+			// a non-forced failed target was removed over a pre-existing keg;
+			// repair_prefix_links_after_failure preserves external changes.
+			if restored_backup || removed_target || len(jobs[i].old_version) > 0 || len(repair_snapshots[i].old_linked_version) > 0 {
+				repair_prefix_links_after_failure(repair_snapshots[i])
 			}
 		}
 
@@ -684,7 +731,7 @@ run_parallel_install_tina :: proc(
 		}
 		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
 		ops := install_history_ops(outcomes[i], jobs[i].force, is_upgrade)
-		if ops.uninstall && !restored_backup && !old_keg_preserved {
+		if ops.uninstall && !restored_old_version && !old_keg_preserved {
 			uninstall_ver := jobs[i].old_version if len(jobs[i].old_version) > 0 else rec_version
 			if have_version || len(jobs[i].old_version) > 0 {
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = uninstall_ver})
