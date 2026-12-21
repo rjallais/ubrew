@@ -99,7 +99,7 @@ run = "./tests/smoke-test.sh ./ubrew"
 depends = ["build"]
 
 [tasks.test-unit]
-description = "Run offline Odin unit tests"
+description = "Run Odin unit tests (live HTTPS tests excluded; the first run downloads SQLite via build-libsqlite)"
 run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer"
 depends = ["build-libsqlite"]
 
