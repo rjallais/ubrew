@@ -406,3 +406,21 @@ test_clear_desktop_mime_defaults_custom_xdg :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(s4, "app.desktop"), "app.desktop removed from data_kde")
 	delete(d4, context.temp_allocator)
 }
+
+@(test)
+test_promote_staged_keg_restores_existing_keg_on_failed_rename :: proc(t: ^testing.T) {
+	base := test_cellar(t, "promotion-rollback")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	stage := fmt.tprintf("%s/.ubrew_stage_1.0", fmt.tprintf("%s/Cellar/foo", base))
+	mkdir_p(t, keg)
+	marker := fmt.tprintf("%s/old-marker", keg)
+	_ = os.write_entire_file_from_string(marker, "old")
+
+	// Missing stage path forces the second rename to fail after the old keg
+	// has been parked. The old directory and contents must be restored.
+	ok := promote_staged_keg(fmt.tprintf("%s/missing", stage), keg, stage)
+	testing.expect(t, !ok, "promotion should fail when staged source is missing")
+	testing.expect(t, os.is_dir(keg), "previous keg should be restored")
+	testing.expect(t, os.is_file(marker), "previous keg contents should survive")
+}

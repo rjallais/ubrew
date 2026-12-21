@@ -70,10 +70,11 @@ raw_target_version :: proc(target: string) -> string {
 }
 
 // restore_opt_snapshot restores one opt symlink independently. It only acts
-// when the link is absent or still points at the failed keg, so a concurrent
-// external change is never clobbered. The raw pre-install target spelling is
-// preserved; a snapshot whose target no longer exists is skipped (except
-// that a stale link to the failed keg is removed).
+// when the link is absent. A link still pointing at the failed keg is left
+// untouched because unlink-then-create cannot safely guard against a
+// concurrent replacement. The raw pre-install target spelling is
+// preserved; a snapshot whose target no longer exists is skipped. A failed-keg
+// symlink is left in place rather than risking removal of a racing replacement.
 @(private)
 restore_opt_snapshot :: proc(
 	opt_dir, name, snapshot_target, failed_keg_path: string,
@@ -91,6 +92,10 @@ restore_opt_snapshot :: proc(
 		if len(failed_keg_path) == 0 || !installer.link_points_to_keg(link_path, failed_keg_path) {
 			return // still valid or externally changed
 		}
+		// A check followed by unlink/replace can delete an entry another
+		// process installed after the check. Leave the failed link in place;
+		// only absent paths can be safely restored with atomic symlink(EEXIST).
+		return
 	}
 
 	snapshot_valid := false
@@ -103,14 +108,10 @@ restore_opt_snapshot :: proc(
 			fmt.eprintf("Warning: failed to create opt dir %s: %v\n", opt_dir, merr)
 			return
 		}
-		_ = os.remove(link_path)
 		if serr := os.symlink(snapshot_target, link_path); serr != nil {
 			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
 		}
 		return
-	}
-	if !absent {
-		_ = os.remove(link_path)
 	}
 }
 

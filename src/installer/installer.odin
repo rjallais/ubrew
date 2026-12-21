@@ -599,6 +599,36 @@ normalize_unpacked_keg_dir :: proc(formula_cellar_dir: string, version: string, 
 	}
 }
 
+// promote_staged_keg preserves an existing keg until the replacement rename
+// succeeds. The backup stays beside the destination so rename remains on the
+// same filesystem; a failed promotion restores the previous directory.
+promote_staged_keg :: proc(stage_path, keg_path, stage_dir: string) -> bool {
+	if !ensure_dir(dir_name(keg_path)) {
+		return false
+	}
+	backup := fmt.tprintf("%s/.ubrew-backup-%s", dir_name(keg_path), os.base(stage_dir))
+	if os.exists(backup) {
+		fmt.eprintf("Warning: refusing bottle promotion with existing backup %s\n", backup)
+		return false
+	}
+	if os.exists(keg_path) {
+		if os.rename(keg_path, backup) != nil {
+			return false
+		}
+		if os.rename(stage_path, keg_path) != nil {
+			if os.rename(backup, keg_path) != nil {
+				fmt.eprintf("Error: failed to restore prior keg %s from %s\n", keg_path, backup)
+			}
+			return false
+		}
+		if os.remove_all(backup) != nil {
+			fmt.eprintf("Warning: promoted bottle but could not remove prior keg backup %s\n", backup)
+		}
+		return true
+	}
+	return os.rename(stage_path, keg_path) == nil
+}
+
 // promote_staged_bottle_keg locates the extracted keg inside stage_dir and
 // moves it to keg_dir. Bottle archives normally contain
 // <formula>/<version>/... (optionally prefixed with "./"), but some use
@@ -613,11 +643,7 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 	// Direct stage/<version>/ layout (e.g. archive rooted at "1.2/...").
 	direct := fmt.tprintf("%s/%s", stage_dir, version)
 	if os.is_dir(direct) {
-		if !ensure_dir(dir_name(keg_dir)) {
-			return false
-		}
-		_ = os.remove_all(keg_dir)
-		return os.rename(direct, keg_dir) == nil
+		return promote_staged_keg(direct, keg_dir, stage_dir)
 	}
 
 	// Locate the formula rack: stage/<formula_name> when present, otherwise a
@@ -675,11 +701,7 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 	if !os.is_dir(version_dir) {
 		return false
 	}
-	if !ensure_dir(dir_name(keg_dir)) {
-		return false
-	}
-	_ = os.remove_all(keg_dir)
-	return os.rename(version_dir, keg_dir) == nil
+	return promote_staged_keg(version_dir, keg_dir, stage_dir)
 }
 
 // ── brew-parity formula linking ─────────────────────────────────────────

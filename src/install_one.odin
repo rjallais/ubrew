@@ -245,19 +245,31 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 			case "--as-dependency":
 				parsed.on_request = false
 			case "--version-file":
-				if i + 1 >= len(args) do return parsed, false
+				if i + 1 >= len(args) {
+					delete(deps)
+					return parsed, false
+				}
 				i += 1
 				parsed.version_file = args[i]
 			case "--expected-version":
-				if i + 1 >= len(args) do return parsed, false
+				if i + 1 >= len(args) {
+					delete(deps)
+					return parsed, false
+				}
 				i += 1
 				parsed.expected_version = args[i]
 			case "--result-file":
-				if i + 1 >= len(args) do return parsed, false
+				if i + 1 >= len(args) {
+					delete(deps)
+					return parsed, false
+				}
 				i += 1
 				parsed.result_file = args[i]
 			case "--expected-dependency":
-				if i + 1 >= len(args) do return parsed, false
+				if i + 1 >= len(args) {
+					delete(deps)
+					return parsed, false
+				}
 				i += 1
 				parsed.dependencies_pinned = true
 				append(&deps, args[i])

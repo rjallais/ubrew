@@ -55,3 +55,13 @@ test_parse_install_one_rejects :: proc(t: ^testing.T) {
 	testing.expect(t, ok_empty, "empty argv parses (caller rejects empty formula)")
 	testing.expect_value(t, parsed.formula, "")
 }
+
+
+@(test)
+test_parse_install_one_missing_option_values_rejected :: proc(t: ^testing.T) {
+	flags := []string{"--version-file", "--expected-version", "--result-file", "--expected-dependency"}
+	for flag in flags {
+		_, ok := parse_install_one_args([]string{"--expected-dependency", "zlib", flag})
+		testing.expect(t, !ok, "option requiring a value rejects missing value")
+	}
+}
