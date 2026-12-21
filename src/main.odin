@@ -3006,6 +3006,16 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
 
     has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0
 
+    // Serialize installs of this formula across processes before taking any
+    // snapshot: marker/backup/link ownership proofs below are only sound
+    // while no other process can mutate the same rack concurrently.
+    lock_fd, lock_ok := acquire_formula_lock(f.name)
+    if !lock_ok {
+        fmt.eprintf("Error: could not acquire install lock for %s\n", f.name)
+        return .Failed
+    }
+    defer posix.close(lock_fd)
+
     old_version := snapshot_old_version(f.name, context.allocator)
     defer if len(old_version) > 0 {
         delete(old_version, context.allocator)
@@ -3029,7 +3039,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
-                rep.removed_existing = true
+                mark_removed_existing(rep)
             } else {
                 fmt.printf("==> %s %s is already installed\n", f.name, f.version)
                 return .NoOp
@@ -3202,7 +3212,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if rerr := os.remove_all(b.bak_path); rerr != nil {
             fmt.eprintf("Warning: failed to remove parked keg %s: %v\n", b.bak_path, rerr)
         } else {
-            rep.removed_existing = true
+            mark_removed_existing(rep)
         }
         _ = os.remove(b.marker_path)
     }
@@ -3211,7 +3221,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // previously exist leave older kegs behind unless cleaned up explicitly.
     if force && !is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         if cleanup_source_old_kegs(f.name, f.version) {
-            rep.removed_existing = true
+            mark_removed_existing(rep)
         }
     }
 

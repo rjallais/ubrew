@@ -44,6 +44,10 @@ INSTALL_ONE_REPORT_FAILED_NOOP :: 7
 Install_Kernel_Report :: struct {
 	removed_existing: bool,
 	rollback:         bool,
+	// result_file, when set, is where removal evidence is persisted the
+	// moment it becomes true (see mark_removed_existing), so a child killed
+	// mid-install still leaves the parent proof of the completed removal.
+	result_file: string,
 }
 
 // dependencies_match compares two dependency lists as order-insensitive
@@ -84,6 +88,18 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 		return false
 	}
 	return true
+}
+
+// mark_removed_existing records a completed keg removal and, when a result
+// file is configured, persists the report immediately. The final write in
+// run_install_one overwrites with the same content; the early write is what
+// survives a deadline SIGKILL during extraction. A failed early write is
+// ignored: graceful completion still reports via the final write/exit code.
+mark_removed_existing :: proc(rep: ^Install_Kernel_Report) {
+	rep.removed_existing = true
+	if len(rep.result_file) > 0 {
+		_ = write_install_result_file(rep.result_file, rep^)
+	}
 }
 
 // install_one_report_failure_code encodes the underlying install outcome and
@@ -148,6 +164,8 @@ install_formula_one :: proc(
 	version_file: string = "",
 	expected_version: string = "",
 	report: ^Install_Kernel_Report = nil,
+	expected_name: string = "",
+	result_file: string = "",
 	dependencies_pinned: bool = false,
 	expected_dependencies: []string = nil,
 	expected_macos_dependencies: []string = nil,
@@ -158,7 +176,7 @@ install_formula_one :: proc(
 	if rep == nil {
 		rep = &local_report
 	}
-	rep^ = Install_Kernel_Report{}
+	rep^ = Install_Kernel_Report{result_file = result_file}
 
 	if !package_name_safe(formula_name) {
 		fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
@@ -173,6 +191,14 @@ install_formula_one :: proc(
 		return .Failed
 	}
 	defer api.destroy_formula(f)
+	// Pin the canonical name like version/deps: alias resolution can return
+	// a renamed formula, and the parent snapshots/history/repair are all
+	// scoped to the name it resolved. Standalone installs pass "" and keep
+	// intentional alias behavior (history there uses f.name).
+	if len(expected_name) > 0 && f.name != expected_name {
+		fmt.eprintf("Error: %s metadata changed during install (expected name %s, got %s); aborting\n", formula_name, expected_name, f.name)
+		return .Failed
+	}
 	if len(expected_version) > 0 && f.version != expected_version {
 		fmt.eprintf("Error: %s metadata changed during install (expected %s, got %s); aborting\n", formula_name, expected_version, f.version)
 		return .Failed
@@ -249,6 +275,7 @@ Install_One_Args :: struct {
 	record_history:        bool, // false with --no-history (parent-driven mode)
 	version_file:          string,
 	expected_version:      string,
+	expected_name:         string,
 	result_file:           string,
 	dependencies_pinned:   bool,
 	expected_dependencies: []string,
@@ -304,7 +331,15 @@ parse_install_one_args :: proc(args: []string, allocator := context.allocator) -
 				}
 				i += 1
 				parsed.expected_version = args[i]
-			case "--result-file":
+			case "--expected-name":
+			if i + 1 >= len(args) {
+				delete(deps)
+				delete(macos_deps)
+				return parsed, false
+			}
+			i += 1
+			parsed.expected_name = args[i]
+		case "--result-file":
 				if i + 1 >= len(args) {
 					delete(deps)
 					delete(macos_deps)
@@ -369,7 +404,7 @@ run_install_one :: proc(args: []string) {
 	parsed, ok := parse_install_one_args(args)
 	if !ok || len(parsed.formula) == 0 {
 		destroy_install_one_args(&parsed)
-		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] [--result-file <path>] [--expected-dependency <name>]... [--expected-macos-dependency <name>]... [--expected-no-dependencies] [--expected-no-macos-dependencies] <formula>")
+		fmt.println("Usage: ubrew __install-one [--force] [--build-from-source] [--no-history] [--as-dependency] [--version-file <path>] [--expected-version <ver>] [--expected-name <name>] [--result-file <path>] [--expected-dependency <name>]... [--expected-macos-dependency <name>]... [--expected-no-dependencies] [--expected-no-macos-dependencies] <formula>")
 		os.exit(INSTALL_ONE_FAIL)
 	}
 	report: Install_Kernel_Report
@@ -382,6 +417,8 @@ run_install_one :: proc(args: []string) {
 		parsed.version_file,
 		parsed.expected_version,
 		&report,
+		parsed.expected_name,
+		parsed.result_file,
 		parsed.dependencies_pinned,
 		parsed.expected_dependencies,
 		parsed.expected_macos_dependencies,

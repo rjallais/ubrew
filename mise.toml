@@ -100,7 +100,7 @@ depends = ["build"]
 
 [tasks.test-unit]
 description = "Run Odin unit tests (live HTTPS tests excluded; the first run downloads SQLite via build-libsqlite)"
-run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer && odin test src/platform"
 depends = ["build-libsqlite"]
 
 [tasks.test-http-live]
@@ -109,12 +109,12 @@ run = "UBREW_LIVE_TESTS=1 odin test src/http"
 
 [tasks.test-asan]
 description = "Run unit tests under AddressSanitizer"
-run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/tap -sanitize:address && odin test src/formula -sanitize:address && odin test src/history -sanitize:address && odin test src/store -sanitize:address && odin test src/http -sanitize:address && odin test src/installer -sanitize:address"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/tap -sanitize:address && odin test src/formula -sanitize:address && odin test src/history -sanitize:address && odin test src/store -sanitize:address && odin test src/http -sanitize:address && odin test src/installer -sanitize:address && odin test src/platform -sanitize:address"
 depends = ["build-libsqlite"]
 
 [tasks.test-tsan]
 description = "Run unit tests under ThreadSanitizer (Linux/macOS)"
-run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/tap -sanitize:thread && odin test src/formula -sanitize:thread && odin test src/history -sanitize:thread && odin test src/store -sanitize:thread && odin test src/http -sanitize:thread && odin test src/installer -sanitize:thread"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/tap -sanitize:thread && odin test src/formula -sanitize:thread && odin test src/history -sanitize:thread && odin test src/store -sanitize:thread && odin test src/http -sanitize:thread && odin test src/installer -sanitize:thread && odin test src/platform -sanitize:thread"
 depends = ["build-libsqlite"]
 
 [tasks.bench-install]

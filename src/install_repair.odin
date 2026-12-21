@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "installer"
+import "platform"
 
 Keg_Repair_Snapshots :: struct {
 	name:                 string,
@@ -75,9 +76,9 @@ Parked_Keg_Restore :: enum {
 // another installer while this attempt ran and must be preserved. On
 // Occupied/Failed the backup and marker are retained and named in a warning
 // so the parked keg is recoverable instead of silently deleted or orphaned.
-// The exists-check narrows but cannot eliminate the race with a concurrent
-// recreation (rename onto an empty directory would replace it); there is no
-// portable rename-no-replace across Linux/macOS in core:os.
+// The rename itself is no-replace (renameat2/renameatx_np via platform),
+// so a destination recreated after the exists-check is preserved too; the
+// check is only an early exit for the common occupied case.
 restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string) -> Parked_Keg_Restore {
 	data, merr := os.read_entire_file(marker_path, context.allocator)
 	if merr != nil {
@@ -97,8 +98,25 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		)
 		return .Occupied
 	}
-	if rerr := os.rename(bak_path, orig_path); rerr != nil {
-		fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr)
+	switch platform.rename_no_replace(bak_path, orig_path) {
+	case .Ok:
+		// restored below
+	case .Exists:
+		fmt.eprintf(
+			"Warning: %s was recreated during install; keeping parked keg at %s instead of overwriting it\n",
+			orig_path,
+			bak_path,
+		)
+		return .Occupied
+	case .Unsupported:
+		// No atomic primitive on this OS/filesystem: fall back to plain
+		// rename (the exists-check above already ran).
+		if rerr := os.rename(bak_path, orig_path); rerr != nil {
+			fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr)
+			return .Failed
+		}
+	case .Failed:
+		fmt.eprintf("Warning: failed to restore backup keg %s -> %s\n", bak_path, orig_path)
 		return .Failed
 	}
 	_ = os.remove(marker_path)
@@ -161,6 +179,21 @@ restore_opt_snapshot :: proc(
 	// never replace an existing link.
 }
 
+// linked_record_repair_allowed reports whether the linked-keg record still
+// points at a state this repair owns: absent, the failed version, or the
+// pre-install linked version. Anything else is an external selection made
+// after the snapshot and must be preserved.
+@(private)
+linked_record_repair_allowed :: proc(cur_linked, failed_version, old_linked_version: string) -> bool {
+	if len(cur_linked) == 0 {
+		return true
+	}
+	if len(failed_version) > 0 && cur_linked == failed_version {
+		return true
+	}
+	return len(old_linked_version) > 0 && cur_linked == old_linked_version
+}
+
 // repair_prefix_links_after_failure restores the previous link selection
 // after a failed install. Opt links are restored independently from the
 // linked-keg record. Shared-prefix and staging-bin links are only rewritten
@@ -193,11 +226,8 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 	}
 
 	cur_linked := installer.linked_keg_record_version(snap.name)
-	is_failed_linked := len(snap.failed_version) > 0 && cur_linked == snap.failed_version
-	is_old_linked := len(snap.old_linked_version) > 0 && cur_linked == snap.old_linked_version
-	changed_externally := len(cur_linked) > 0 && !is_failed_linked && !is_old_linked
-	if changed_externally {
-		return
+	if !linked_record_repair_allowed(cur_linked, snap.failed_version, snap.old_linked_version) {
+		return // record now points at a third version: external selection
 	}
 
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, snap.name)
@@ -219,12 +249,28 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 				&deleted_cnt,
 				&failed,
 			)
-			_ = installer.write_linked_keg_record(snap.name, snap.old_linked_version)
+			// Recheck immediately before mutating: link_keg_files above is
+			// a long window in which a concurrent install/link (or brew,
+			// sharing the prefix) may have selected a third version.
+			// Preserve that selection instead of overwriting it.
+			if linked_record_repair_allowed(
+				installer.linked_keg_record_version(snap.name),
+				snap.failed_version,
+				snap.old_linked_version,
+			) {
+				_ = installer.write_linked_keg_record(snap.name, snap.old_linked_version)
+			}
 		}
 	}
 
 	if !old_linked_keg_exists {
-		if len(cur_linked) == 0 || is_failed_linked || is_old_linked {
+		// Same recheck before removal: only drop a record that still
+		// points at the failed/old version (or is already absent).
+		if linked_record_repair_allowed(
+			installer.linked_keg_record_version(snap.name),
+			snap.failed_version,
+			snap.old_linked_version,
+		) {
 			installer.remove_linked_keg_record(snap.name)
 		}
 	}

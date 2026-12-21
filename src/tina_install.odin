@@ -176,6 +176,10 @@ install_child_argv :: proc(
 		append(&argv, "--expected-version")
 		append(&argv, job.version)
 	}
+	// Pin the canonical name the parent snapshotted; the lookup token may be
+	// a tap-qualified alias that resolves to a different f.name in the child.
+	append(&argv, "--expected-name")
+	append(&argv, job.name)
 	if len(job.result_file) > 0 {
 		append(&argv, "--result-file")
 		append(&argv, job.result_file)
@@ -336,18 +340,28 @@ install_mark_stuck :: proc(self: ^InstallSupervisor) {
 	}
 }
 
+// install_note_reaped records a reaped child's decoded outcome. Shared by
+// the supervision loop and deadline cleanup: a child that exited 0 after
+// the last poll is a zombie whose status SIGKILL cannot change, so cleanup
+// must decode it exactly like a normal reap instead of forcing .Failed
+// (which would record Uninstall but omit the completed Install).
+@(private)
+install_note_reaped :: proc(batch: ^Install_Batch, job_idx: int, pid: posix.pid_t, status: c.int) {
+	batch.jobs[job_idx].child_status = status
+	outcome := install_outcome_of_status(status)
+	if outcome == .Failed {
+		platform.kill_orphaned_process_group(pid, .SIGKILL)
+	}
+	install_note_completion(batch, job_idx, outcome, outcome == .Failed)
+}
+
 @(private)
 install_reap_ready :: proc(self: ^InstallSupervisor) {
 	for &slot in self.slots {
 		if !slot.active do continue
 		reaped, status := platform.try_reap_pid_status(slot.pid)
 		if !reaped do continue
-		self.batch.jobs[slot.job].child_status = status
-		outcome := install_outcome_of_status(status)
-		if outcome == .Failed {
-			platform.kill_orphaned_process_group(slot.pid, .SIGKILL)
-		}
-		install_note_completion(self.batch, slot.job, outcome, outcome == .Failed)
+		install_note_reaped(self.batch, slot.job, slot.pid, status)
 		self.done_count += 1
 		slot.active = false
 		slot.job = -1
@@ -586,8 +600,10 @@ run_parallel_install_tina :: proc(
 				if !slot.active do continue
 				reaped, status := platform.try_reap_pid_status(slot.pid)
 				if reaped {
-					batch.jobs[slot.job].child_status = status
-					install_note_completion(&batch, slot.job, .Failed, true)
+					// Decode, don't force .Failed: the child may have
+					// exited successfully after the last poll (zombie
+					// status is unaffected by the SIGKILL above).
+					install_note_reaped(&batch, slot.job, slot.pid, status)
 					sup.done_count += 1
 					slot.active = false
 					slot.job = -1

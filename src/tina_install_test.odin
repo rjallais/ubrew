@@ -23,7 +23,7 @@ test_install_child_argv_basic :: proc(t: ^testing.T) {
 	argv := install_child_argv("/opt/ubrew/ubrew", &job, false, context.allocator)
 	defer delete(argv)
 
-	expected := []string{"/opt/ubrew/ubrew", "__install-one", "--no-history", "tree"}
+	expected := []string{"/opt/ubrew/ubrew", "__install-one", "--no-history", "--expected-name", "tree", "tree"}
 	testing.expect_value(t, len(argv), len(expected))
 	for i in 0 ..< min(len(argv), len(expected)) {
 		testing.expect_value(t, argv[i], expected[i])
@@ -38,7 +38,7 @@ test_install_child_argv_full :: proc(t: ^testing.T) {
 
 	expected := []string{
 		"/opt/ubrew/ubrew", "__install-one", "--force", "--build-from-source",
-		"--no-history", "--as-dependency", "gcc",
+		"--no-history", "--as-dependency", "--expected-name", "gcc", "gcc",
 	}
 	testing.expect_value(t, len(argv), len(expected))
 	for i in 0 ..< min(len(argv), len(expected)) {
@@ -264,4 +264,46 @@ test_legacy_pool_cycle_fails_batch :: proc(t: ^testing.T) {
 	deps := [][]int{{1}, {0}}
 	ok := run_parallel_formula_install(formulas, []bool{false, false}, []bool{true, true}, deps, false)
 	testing.expect(t, !ok, "cyclic batch must fail on the legacy pool")
+}
+
+@(test)
+test_install_note_reaped_decodes_status :: proc(t: ^testing.T) {
+	// Deadline cleanup reaps through install_note_reaped: a child that
+	// exited 0 after the last poll must count as Installed (dependent not
+	// skipped), a SIGKILLed child as Failed (dependent skipped).
+	make_batch :: proc() -> (Install_Batch, DAG_Graph) {
+		graph := dag_graph_build([][]int{{}, {0}}, context.allocator)
+		batch := Install_Batch{
+			jobs     = make([]Install_Job, 2, context.allocator),
+			outcomes = make([]Install_Outcome, 2, context.allocator),
+			nodes    = graph.nodes,
+			dependents = graph.dependents_flat,
+		}
+		batch.outcomes[0] = .Running
+		batch.outcomes[1] = .Pending
+		return batch, graph
+	}
+	free_batch :: proc(batch: ^Install_Batch, graph: ^DAG_Graph) {
+		delete(batch.jobs, context.allocator)
+		delete(batch.outcomes, context.allocator)
+		dag_graph_destroy(graph, context.allocator)
+	}
+
+	batch, graph := make_batch()
+	install_note_reaped(&batch, 0, 0, 0)
+	testing.expect_value(t, batch.outcomes[0], Install_Outcome.Installed)
+	testing.expect_value(t, graph.nodes[1].skipped, i32(0))
+	free_batch(&batch, &graph)
+
+	batch, graph = make_batch()
+	install_note_reaped(&batch, 0, 0, 9) // SIGKILL: signaled, not exited
+	testing.expect_value(t, batch.outcomes[0], Install_Outcome.Failed)
+	testing.expect_value(t, graph.nodes[1].skipped, i32(1))
+	free_batch(&batch, &graph)
+
+	batch, graph = make_batch()
+	install_note_reaped(&batch, 0, 0, INSTALL_ONE_NOOP << 8)
+	testing.expect_value(t, batch.outcomes[0], Install_Outcome.NoOp)
+	testing.expect_value(t, graph.nodes[1].skipped, i32(0))
+	free_batch(&batch, &graph)
 }

@@ -8,6 +8,8 @@
 
 package main
 
+import "core:os"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -59,7 +61,7 @@ test_parse_install_one_rejects :: proc(t: ^testing.T) {
 
 @(test)
 test_parse_install_one_missing_option_values_rejected :: proc(t: ^testing.T) {
-	flags := []string{"--version-file", "--expected-version", "--result-file", "--expected-dependency", "--expected-macos-dependency"}
+	flags := []string{"--version-file", "--expected-version", "--expected-name", "--result-file", "--expected-dependency", "--expected-macos-dependency"}
 	for flag in flags {
 		_, ok := parse_install_one_args([]string{"--expected-dependency", "zlib", flag})
 		testing.expect(t, !ok, "option requiring a value rejects missing value")
@@ -82,4 +84,37 @@ test_parse_install_one_empty_macos_snapshot :: proc(t: ^testing.T) {
 	defer destroy_install_one_args(&parsed)
 	testing.expect(t, ok && parsed.dependencies_pinned && parsed.macos_dependencies_pinned, "both snapshots are pinned")
 	testing.expect_value(t, len(parsed.expected_macos_dependencies), 0)
+}
+
+@(test)
+test_parse_install_one_expected_name :: proc(t: ^testing.T) {
+	parsed, ok := parse_install_one_args([]string{"--expected-name", "dash-shell", "dash"})
+	testing.expect(t, ok, "expected-name must parse")
+	testing.expect_value(t, parsed.expected_name, "dash-shell")
+	testing.expect_value(t, parsed.formula, "dash")
+}
+
+@(test)
+test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
+	// Simulate a deadline kill after removal: the report file must already
+	// carry removed_existing=1 before any final write happens.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-result-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+	_ = os.close(tmp)
+
+	rep := Install_Kernel_Report{result_file = path}
+	mark_removed_existing(&rep)
+	testing.expect(t, rep.removed_existing, "removal fact set")
+	parsed, present := parse_install_result_file(path)
+	testing.expect(t, present, "early report must be present")
+	testing.expect(t, parsed.removed_existing, "early report must record removal")
+
+	// No result file configured: in-memory only, no crash.
+	rep2: Install_Kernel_Report
+	mark_removed_existing(&rep2)
+	testing.expect(t, rep2.removed_existing, "removal fact set without file")
 }

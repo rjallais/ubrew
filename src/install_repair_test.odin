@@ -94,3 +94,12 @@ test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(bak), "backup moved")
 	testing.expect(t, !os.exists(marker), "marker removed after restore")
 }
+
+@(test)
+test_linked_record_repair_allowed :: proc(t: ^testing.T) {
+	testing.expect(t, linked_record_repair_allowed("", "2.0", "1.0"), "absent record may be recreated")
+	testing.expect(t, linked_record_repair_allowed("2.0", "2.0", "1.0"), "failed version may be replaced")
+	testing.expect(t, linked_record_repair_allowed("1.0", "2.0", "1.0"), "old version already selected")
+	testing.expect(t, !linked_record_repair_allowed("3.0", "2.0", "1.0"), "third version is an external selection")
+	testing.expect(t, !linked_record_repair_allowed("3.0", "", ""), "any record is external without snapshot")
+}
