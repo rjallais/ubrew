@@ -54,7 +54,8 @@ DAG_State :: struct {
 	dependents_flat:   []int,
 	pool:              ^thread.Pool,
 	error_flag:        bool,
-	error_mutex:       sync.Mutex,
+	completed:         int, // tasks that ran (installed, no-op, failed, or skipped)
+	error_mutex:       sync.Mutex, // guards error_flag and completed
 	history_writer:    ^History_Writer, // single writer for history.json
 	build_from_source: bool,
 }
@@ -142,6 +143,10 @@ dag_dep_completed :: proc(nodes: []Formula_DAG_Node, dep_idx: int, parent_failed
 dag_formula_task :: proc(t: thread.Task) {
 	ctx := cast(^DAG_State)t.data
 	idx := cast(int)t.user_index
+	defer {
+		sync.guard(&ctx.error_mutex)
+		ctx.completed += 1
+	}
 
 	f := &ctx.formulas[idx]
 	force := ctx.force_flags[idx]
@@ -339,6 +344,19 @@ run_parallel_formula_install :: proc(
 
 	thread.pool_finish(&pool)
 	thread.pool_destroy(&pool)
+
+	// Nodes in (or downstream of) a dependency cycle are never seeded, so
+	// no task runs for them and error_flag stays false. Report the batch as
+	// failed instead of success-with-nothing-installed, matching the TINA
+	// supervisor's .Skipped handling.
+	if ctx.completed < n {
+		for i in 0 ..< n {
+			if intrinsics.atomic_load(&nodes[i].dep_remaining) > 0 {
+				fmt.eprintf("Error: %s was not installed (dependency cycle)\n", formulas[i].name)
+			}
+		}
+		ctx.error_flag = true
+	}
 
 	dag_graph_destroy(&graph, context.allocator)
 

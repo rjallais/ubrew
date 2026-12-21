@@ -11,7 +11,9 @@
 
 package main
 
+import "core:os"
 import "core:testing"
+import "formula"
 
 @(test)
 test_install_child_argv_basic :: proc(t: ^testing.T) {
@@ -245,4 +247,21 @@ test_install_outcome_failed_matrix :: proc(t: ^testing.T) {
 	testing.expect(t, install_outcome_failed(.Running, false), "running fails the batch")
 	testing.expect(t, install_outcome_failed(.Installed, true), "protocol failure fails even when installed")
 	testing.expect(t, install_outcome_failed(.NoOp, true), "protocol failure fails even on no-op")
+}
+
+@(test)
+test_legacy_pool_cycle_fails_batch :: proc(t: ^testing.T) {
+	// Pure cycle through the legacy thread pool: no node is ever seeded, so
+	// the batch must fail rather than report success installing nothing.
+	// (The TINA path covers the same case via .Skipped outcomes.)
+	prev := os.get_env("UBREW_TINA_INSTALLS", context.allocator)
+	defer {
+		os.set_env("UBREW_TINA_INSTALLS", prev)
+		delete(prev, context.allocator)
+	}
+	os.set_env("UBREW_TINA_INSTALLS", "0")
+	formulas := []formula.Formula{{name = "cycle-a", version = "1.0"}, {name = "cycle-b", version = "1.0"}}
+	deps := [][]int{{1}, {0}}
+	ok := run_parallel_formula_install(formulas, []bool{false, false}, []bool{true, true}, deps, false)
+	testing.expect(t, !ok, "cyclic batch must fail on the legacy pool")
 }

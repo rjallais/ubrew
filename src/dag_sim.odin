@@ -114,8 +114,8 @@ dag_simulate :: proc(
 
 	for unfinished > 0 {
 		// No ready node but work remains: dependency cycle. The pool path
-		// would return with these silently uninstalled (never submitted);
-		// the simulator marks them Skipped explicitly instead of hanging.
+		// never submits these and reports the batch failed; the simulator
+		// marks them Skipped explicitly instead of hanging.
 		fifo_drained := config.schedule == .Fifo && fifo_head >= len(ready)
 		if len(ready) == 0 || fifo_drained {
 			break
