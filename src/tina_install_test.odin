@@ -206,8 +206,9 @@ test_install_note_completion_propagates :: proc(t: ^testing.T) {
 @(test)
 test_run_parallel_install_tina_empty :: proc(t: ^testing.T) {
 	// Empty batch returns without booting TINA (safe in the test runner).
-	ok := run_parallel_install_tina(nil, nil, nil, nil, false)
+	ok, backend_available := run_parallel_install_tina(nil, nil, nil, nil, false)
 	testing.expect(t, ok, "empty batch must succeed without booting")
+	testing.expect(t, backend_available, "empty batch must not report an unavailable backend")
 }
 
 @(test)

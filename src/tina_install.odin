@@ -395,19 +395,23 @@ snapshot_old_version :: proc(name: string, allocator := context.allocator) -> st
 // run_parallel_install_tina installs a batch (n >= 2; singles stay in-process
 // via the fast path) as supervised __install-one children driven by core:nbio,
 // then applies history in index order through a local History_Writer.
+//
+// Returns (batch succeeded, backend available). When the event loop cannot be
+// acquired nothing has been attempted and the second result is false, so the
+// caller can run the batch on the legacy thread pool instead.
 run_parallel_install_tina :: proc(
 	formulas: []formula.Formula,
 	force_flags: []bool,
 	on_request_flags: []bool,
 	dep_indices: [][]int,
 	build_from_source: bool,
-) -> bool {
+) -> (bool, bool) {
 	n := len(formulas)
 	drain_deferred_install_reaps()
-	if n == 0 do return true
+	if n == 0 do return true, true
 
 	if nbio.acquire_thread_event_loop() != nil {
-		return false
+		return false, false
 	}
 	defer nbio.release_thread_event_loop()
 
@@ -472,7 +476,7 @@ run_parallel_install_tina :: proc(
 			_ = os.close(rf)
 		} else {
 			fmt.eprintf("Error: failed to prepare install result report for %s: %v\n", formulas[i].name, rferr)
-			return false
+			return false, true
 		}
 		jobs[i] = Install_Job{
 			name                = formulas[i].name,
@@ -779,5 +783,5 @@ run_parallel_install_tina :: proc(
 			failed = true
 		}
 	}
-	return !failed
+	return !failed, true
 }

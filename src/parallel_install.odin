@@ -286,9 +286,14 @@ run_parallel_formula_install :: proc(
 
 	// TINA-supervised child-process batch (default; UBREW_TINA_INSTALLS=0
 	// selects the legacy in-process thread pool below). Singles stay
-	// in-process via the fast path above regardless of the flag.
+	// in-process via the fast path above regardless of the flag. If the
+	// event loop cannot be acquired after the availability probe passed,
+	// nothing was started and the batch falls through to the thread pool.
 	if tina_installs_enabled() {
-		return run_parallel_install_tina(formulas, force_flags, on_request_flags, dep_indices, build_from_source)
+		ok, backend_available := run_parallel_install_tina(formulas, force_flags, on_request_flags, dep_indices, build_from_source)
+		if backend_available {
+			return ok
+		}
 	}
 
 	// Size the worker pool.
