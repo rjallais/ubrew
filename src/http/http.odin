@@ -318,6 +318,11 @@ is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 	return status < 200 || status >= 400
 }
 
+is_not_modified :: proc(api: ^Curl_API, h: ^CURL) -> bool {
+	status: c.long
+	return api.easy_getinfo(h, .RESPONSE_CODE, &status) == .E_OK && status == 304
+}
+
 // ── Public API ───────────────────────────────────────────────────────────
 
 // progress_state tracks single-download stderr hash-bar output without
@@ -443,6 +448,12 @@ fetch_to_file :: proc(
 	}
 	if is_http_error(api, h) {
 		return false
+	}
+	if is_not_modified(api, h) {
+		// Caller-supplied conditional headers can yield a 304 with an empty
+		// body; the deferred cleanup drops the staging file and the existing
+		// destination stays untouched, as in fetch_parallel.
+		return true
 	}
 	if os.close(f) != nil {
 		file_closed = true
