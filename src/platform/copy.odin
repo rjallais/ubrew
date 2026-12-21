@@ -249,9 +249,9 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 	return -1, false
 }
 
-// kill_process_group signals the isolated process group created by
-// exec_cmd_async, falling back to signaling the direct child if the group
-// signal fails (e.g. the child never established its own group).
+// kill_process_group signals only the isolated process group created by
+// exec_cmd_async. It never falls back to a numeric PID, which could be reused
+// after the group leader has been reaped.
 kill_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
 	if pid <= 0 {
 		return false
@@ -259,7 +259,7 @@ kill_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bo
 	if posix.killpg(pid, sig) == .OK {
 		return true
 	}
-	return posix.kill(pid, sig) == .OK
+	return false
 }
 
 // wait_pid_ok reaps a pid spawned by exec_cmd_async and reports whether it

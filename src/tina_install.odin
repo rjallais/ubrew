@@ -738,7 +738,9 @@ run_parallel_install_tina :: proc(
 			}
 		}
 		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
-		ops := install_history_ops(outcomes[i], jobs[i].force, is_upgrade)
+		child_report, report_present := parse_install_result_file(jobs[i].result_file)
+		removed_completed := report_present && child_report.removed_existing
+		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade)
 		if ops.uninstall && !restored_old_version && !old_keg_preserved {
 			uninstall_ver := jobs[i].old_version if len(jobs[i].old_version) > 0 else rec_version
 			if have_version || len(jobs[i].old_version) > 0 {

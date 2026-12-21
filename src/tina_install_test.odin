@@ -58,14 +58,13 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 	ops = install_history_ops(.Installed, true, false)
 	testing.expect(t, ops.uninstall && ops.record && !ops.upgrade, "forced fresh install")
 
-	// Failed attempt, forced: Uninstall left behind (mirrors the task,
-	// which records the force-removal before the kernel runs).
-	ops = install_history_ops(.Failed, true, false)
-	testing.expect(t, ops.uninstall && !ops.record, "failed forced attempt")
-
-	// Failed attempt, clean: nothing recorded.
+	// Failed before removal: no uninstall event.
 	ops = install_history_ops(.Failed, false, false)
-	testing.expect(t, !ops.uninstall && !ops.record, "failed clean attempt")
+	testing.expect(t, !ops.uninstall && !ops.record, "failed before removal")
+
+	// Failed after completed removal: preserve uninstall event.
+	ops = install_history_ops(.Failed, true, false)
+	testing.expect(t, ops.uninstall && !ops.record, "failed after removal")
 
 	// NoOp: already installed, nothing recorded — even when forced.
 	ops = install_history_ops(.NoOp, true, true)

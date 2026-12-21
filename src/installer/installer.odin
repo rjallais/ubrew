@@ -642,7 +642,7 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 
 	// Direct stage/<version>/ layout (e.g. archive rooted at "1.2/...").
 	direct := fmt.tprintf("%s/%s", stage_dir, version)
-	if os.is_dir(direct) {
+	if os.is_dir(direct) && !os.is_dir(fmt.tprintf("%s/%s", stage_dir, formula_name)) {
 		return promote_staged_keg(direct, keg_dir, stage_dir)
 	}
 

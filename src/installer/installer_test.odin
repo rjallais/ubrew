@@ -424,3 +424,15 @@ test_promote_staged_keg_restores_existing_keg_on_failed_rename :: proc(t: ^testi
 	testing.expect(t, os.is_dir(keg), "previous keg should be restored")
 	testing.expect(t, os.is_file(marker), "previous keg contents should survive")
 }
+
+@(test)
+test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: proc(t: ^testing.T) {
+	base := test_cellar(t, "formula-version-collision")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/2026/2026", base)
+	mkdir_p(t, fmt.tprintf("%s/2026/2026/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2026/2026/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "2026", "2026", dest), "formula rack should be selected")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted formula/version keg contains binary")
+}
