@@ -1,0 +1,21 @@
+src/main.odin
+  s_3cea1e13706282::t_8a453be2761b18 5687-5694
+src/main_test.odin
+  s_3cea1e13706282::t_9492360109e460 102-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4bfc2a7a024e5790472bc3180b1b4acff49c7bf9",
+  "prompts": {},
+  "sessions": {
+    "s_3cea1e13706282": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "airy-lotus",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
