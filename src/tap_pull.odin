@@ -136,7 +136,14 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 tap_ssh_command :: proc() -> string {
 	buf: [1024]u8
 	out, _ := platform.exec_cmd_capture("git", []string{"git", "config", "--get", "core.sshCommand"}, buf[:])
-	configured := strings.trim_space(out)
+	return tap_ssh_command_from(strings.trim_space(out))
+}
+
+// tap_ssh_command_from builds the -c core.sshCommand value from a
+// configured command ("" when unset). Pure, so tests do not depend on
+// the developer's ambient Git configuration.
+@(private)
+tap_ssh_command_from :: proc(configured: string) -> string {
 	if len(configured) == 0 {
 		return "core.sshCommand=ssh -o BatchMode=yes"
 	}

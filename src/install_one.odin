@@ -30,6 +30,13 @@ import "installer"
 //   5 — result report write failed after a successful install, no completed removal
 //   6 — result report write failed after a successful install and completed removal
 //   7 — result report write failed after a no-op
+//   8 — result report write failed after a failed install and completed
+//       removal of a ubrew-owned keg
+//   9 — result report write failed after a successful install and
+//       completed removal of a ubrew-owned keg
+// Codes 4/6 are the same removals of a keg ubrew did not own: ownership
+// rides the exit status because the report file that normally carries
+// it is exactly what failed to write.
 INSTALL_ONE_OK   :: 0
 INSTALL_ONE_FAIL :: 1
 INSTALL_ONE_NOOP :: 2
@@ -38,6 +45,8 @@ INSTALL_ONE_REPORT_FAILED_REMOVED :: 4
 INSTALL_ONE_REPORT_FAILED_INSTALLED :: 5
 INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED :: 6
 INSTALL_ONE_REPORT_FAILED_NOOP :: 7
+INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED :: 8
+INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED :: 9
 
 // Install_Kernel_Report carries facts about what the kernel actually changed
 // (as opposed to the install outcome): whether a pre-existing installed keg
@@ -138,13 +147,19 @@ mark_removed_existing :: proc(rep: ^Install_Kernel_Report) {
 // install_one_report_failure_code encodes the underlying install outcome and
 // completed-removal fact in the exit status used when the result report
 // cannot be written, so the parent never mistakes a completed install for a failed one.
-install_one_report_failure_code :: proc(outcome: Install_Kernel_Result, removed: bool) -> int {
+install_one_report_failure_code :: proc(outcome: Install_Kernel_Result, removed: bool, removed_owned: bool = false) -> int {
 	switch outcome {
 	case .Success:
+		if removed && removed_owned {
+			return INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED
+		}
 		return INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED if removed else INSTALL_ONE_REPORT_FAILED_INSTALLED
 	case .NoOp:
 		return INSTALL_ONE_REPORT_FAILED_NOOP
 	case .Failed:
+		if removed && removed_owned {
+			return INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED
+		}
 		return INSTALL_ONE_REPORT_FAILED_REMOVED if removed else INSTALL_ONE_REPORT_FAILED
 	}
 	return INSTALL_ONE_REPORT_FAILED
@@ -264,6 +279,10 @@ install_formula_one :: proc(
 	}
 
 	outcome := install_formula_kernel(f, build_from_source, force, on_request, record_history, rep)
+	// The kernel re-captured prior version/ownership under the formula
+	// lock; standalone history must use that snapshot, not the pre-lock one.
+	old_version = rep.prior_version
+	is_upgrade = len(old_version) > 0
 
 	switch outcome {
 	case .Failed:
@@ -469,7 +488,7 @@ run_install_one :: proc(args: []string) {
 	report_written := write_install_result_file(parsed.result_file, report)
 	destroy_install_one_args(&parsed)
 	if !report_written {
-		os.exit(install_one_report_failure_code(outcome, report.removed_existing))
+		os.exit(install_one_report_failure_code(outcome, report.removed_existing, report.removed_ubrew_owned))
 	}
 	switch outcome {
 	case .Success:

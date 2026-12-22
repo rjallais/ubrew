@@ -218,7 +218,7 @@ brew "zstd"
 
 cask "android-platform-tools"
 cask "antigravity-ide-linux"
-cask "antigravity-linux"
+cask "ublue-os/tap/antigravity-linux"
 cask "aurora-wallpapers"
 cask "bazzite-wallpapers"
 cask "bluefin-wallpapers"

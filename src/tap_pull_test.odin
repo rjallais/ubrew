@@ -202,12 +202,30 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 	testing.expect_value(t, argv[14], "--ff-only")
 	// ssh must fail fast instead of prompting on /dev/tty: supervised
 	// children are in a background process group and would SIGTTIN-stop.
+	// The argv carries a core.sshCommand override; its exact value
+	// depends on ambient Git config, so BatchMode behaviour is pinned
+	// by the pure tap_ssh_command_from cases below instead.
 	found := false
 	for i in 0 ..< len(argv) - 1 {
-		if argv[i] == "-c" && strings.has_prefix(argv[i + 1], "core.sshCommand=") &&
-		   strings.contains(argv[i + 1], "BatchMode=yes") {
+		if argv[i] == "-c" && strings.has_prefix(argv[i + 1], "core.sshCommand=") {
 			found = true
 		}
 	}
-	testing.expect(t, found, "pull argv must set ssh BatchMode")
+	testing.expect(t, found, "pull argv must set core.sshCommand")
+}
+
+@(test)
+test_tap_ssh_command_from :: proc(t: ^testing.T) {
+	testing.expect_value(t, tap_ssh_command_from(""), "core.sshCommand=ssh -o BatchMode=yes")
+	testing.expect_value(
+		t,
+		tap_ssh_command_from("ssh -i ~/.ssh/id_tap"),
+		"core.sshCommand=ssh -i ~/.ssh/id_tap -o BatchMode=yes",
+	)
+	// An explicit BatchMode choice is preserved, not overridden.
+	testing.expect_value(
+		t,
+		tap_ssh_command_from("ssh -o BatchMode=no"),
+		"core.sshCommand=ssh -o BatchMode=no",
+	)
 }

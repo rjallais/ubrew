@@ -12,6 +12,7 @@
 package main
 
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "formula"
 
@@ -103,30 +104,41 @@ test_install_report_failure_removal_statuses :: proc(t: ^testing.T) {
 	cases := []struct {
 		code: int,
 		removed: bool,
+		owned: bool,
 	}{
-		{INSTALL_ONE_REPORT_FAILED, false},
-		{INSTALL_ONE_REPORT_FAILED_REMOVED, true},
-		{INSTALL_ONE_REPORT_FAILED_INSTALLED, false},
-		{INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, true},
-		{INSTALL_ONE_REPORT_FAILED_NOOP, false},
+		{INSTALL_ONE_REPORT_FAILED, false, false},
+		{INSTALL_ONE_REPORT_FAILED_REMOVED, true, false},
+		{INSTALL_ONE_REPORT_FAILED_INSTALLED, false, false},
+		{INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, true, false},
+		{INSTALL_ONE_REPORT_FAILED_NOOP, false, false},
+		{INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED, true, true},
+		{INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED, true, true},
 	}
 	for tc in cases {
-		removed, protocol_failed := install_result_removal(i32(tc.code) << 8, {removed_existing = !tc.removed}, true)
+		// Report bytes claiming the opposite must not override the exit code.
+		report := Install_Kernel_Report{removed_existing = !tc.removed, removed_ubrew_owned = !tc.owned}
+		removed, owned, protocol_failed := install_result_removal(i32(tc.code) << 8, report, true)
 		testing.expect_value(t, removed, tc.removed)
+		testing.expect_value(t, owned, tc.owned)
 		testing.expect_value(t, protocol_failed, true)
 	}
 }
 
 @(test)
 test_install_report_failure_preserves_install_for_history :: proc(t: ^testing.T) {
-	codes := []int{INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED}
+	codes := []int{
+		INSTALL_ONE_REPORT_FAILED_INSTALLED,
+		INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED,
+		INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED,
+	}
 	for code in codes {
 		status := i32(code) << 8
-		removed, protocol_failed := install_result_removal(status, {}, false)
+		removed, owned, protocol_failed := install_result_removal(status, {}, false)
 		ops := install_history_ops(install_outcome_of_status(status), removed, false)
 		testing.expect_value(t, protocol_failed, true)
 		testing.expect_value(t, ops.record, true)
-		testing.expect_value(t, ops.uninstall, code == INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED)
+		testing.expect_value(t, ops.uninstall, code != INSTALL_ONE_REPORT_FAILED_INSTALLED)
+		testing.expect_value(t, owned, code == INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED)
 	}
 }
 
@@ -135,18 +147,21 @@ test_install_one_report_failure_code :: proc(t: ^testing.T) {
 	cases := []struct {
 		outcome: Install_Kernel_Result,
 		removed: bool,
+		owned: bool,
 		code: int,
 		expected: Install_Outcome,
 	}{
-		{.Success, false, INSTALL_ONE_REPORT_FAILED_INSTALLED, .Installed},
-		{.Success, true, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, .Installed},
-		{.NoOp, false, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
-		{.NoOp, true, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
-		{.Failed, false, INSTALL_ONE_REPORT_FAILED, .Failed},
-		{.Failed, true, INSTALL_ONE_REPORT_FAILED_REMOVED, .Failed},
+		{.Success, false, false, INSTALL_ONE_REPORT_FAILED_INSTALLED, .Installed},
+		{.Success, true, false, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, .Installed},
+		{.Success, true, true, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED, .Installed},
+		{.NoOp, false, false, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
+		{.NoOp, true, true, INSTALL_ONE_REPORT_FAILED_NOOP, .NoOp},
+		{.Failed, false, false, INSTALL_ONE_REPORT_FAILED, .Failed},
+		{.Failed, true, false, INSTALL_ONE_REPORT_FAILED_REMOVED, .Failed},
+		{.Failed, true, true, INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED, .Failed},
 	}
 	for tc in cases {
-		code := install_one_report_failure_code(tc.outcome, tc.removed)
+		code := install_one_report_failure_code(tc.outcome, tc.removed, tc.owned)
 		testing.expect_value(t, code, tc.code)
 		testing.expect_value(t, install_outcome_of_status(i32(code) << 8), tc.expected)
 	}
@@ -154,20 +169,31 @@ test_install_one_report_failure_code :: proc(t: ^testing.T) {
 
 @(test)
 test_install_report_failure_preserves_removal_for_history :: proc(t: ^testing.T) {
-	status := i32(INSTALL_ONE_REPORT_FAILED_REMOVED << 8)
-	removed, protocol_failed := install_result_removal(status, {}, false)
+	// Owned removal with both report writes failed: ownership rides the
+	// exit code, so Uninstall history is still recorded.
+	status := i32(INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED << 8)
+	removed, owned, protocol_failed := install_result_removal(status, {}, false)
 	outcome := install_outcome_of_status(status)
 	ops := install_history_ops(outcome, removed, false)
-	testing.expect(t, protocol_failed && ops.uninstall && !ops.record, "missing report still records completed removal")
+	testing.expect(t, protocol_failed && ops.uninstall && owned && !ops.record, "owned removal survives report failure")
+
+	// Foreign removal: completed, but no ubrew ownership to record.
+	status = INSTALL_ONE_REPORT_FAILED_REMOVED << 8
+	removed, owned, protocol_failed = install_result_removal(status, {}, false)
+	testing.expect(t, protocol_failed && removed && !owned, "foreign removal carries no ownership")
 
 	status = INSTALL_ONE_REPORT_FAILED << 8
-	removed, protocol_failed = install_result_removal(status, {removed_existing = true}, true)
+	removed, owned, protocol_failed = install_result_removal(status, {removed_existing = true, removed_ubrew_owned = true}, true)
 	outcome = install_outcome_of_status(status)
 	ops = install_history_ops(outcome, removed, false)
-	testing.expect(t, protocol_failed && !ops.uninstall && !ops.record, "failed write overrides any report contents")
+	testing.expect(t, protocol_failed && !ops.uninstall && !owned && !ops.record, "failed write overrides any report contents")
 
-	removed, protocol_failed = install_result_removal(INSTALL_ONE_FAIL << 8, {removed_existing = true}, true)
-	testing.expect(t, !protocol_failed && removed, "ordinary failure still uses its report")
+	removed, owned, protocol_failed = install_result_removal(
+		INSTALL_ONE_FAIL << 8,
+		{removed_existing = true, removed_ubrew_owned = true},
+		true,
+	)
+	testing.expect(t, !protocol_failed && removed && owned, "ordinary failure still uses its report")
 }
 
 @(test)
@@ -306,4 +332,32 @@ test_install_note_reaped_decodes_status :: proc(t: ^testing.T) {
 	testing.expect_value(t, batch.outcomes[0], Install_Outcome.NoOp)
 	testing.expect_value(t, graph.nodes[1].skipped, i32(0))
 	free_batch(&batch, &graph)
+}
+
+@(test)
+test_opt_links_point_to_keg_in :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-opt-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	target := strings.concatenate({base, "/Cellar/foo/1.0"}, context.temp_allocator)
+	_ = os.make_directory_all(target, os.perm(0o755))
+	prefix_a := strings.concatenate({base, "/a"}, context.temp_allocator)
+	prefix_b := strings.concatenate({base, "/b"}, context.temp_allocator)
+	_ = os.make_directory_all(strings.concatenate({prefix_a, "/opt"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({prefix_b, "/opt"}, context.temp_allocator), os.perm(0o755))
+
+	// No opt links yet (kill before opt step): not committed evidence.
+	testing.expect(t, !opt_links_point_to_keg_in([]string{prefix_a, prefix_b}, "foo", target), "missing opt links")
+	// Only one prefix linked (kill between the two): still not evidence.
+	_ = os.symlink(target, strings.concatenate({prefix_a, "/opt/foo"}, context.temp_allocator))
+	testing.expect(t, !opt_links_point_to_keg_in([]string{prefix_a, prefix_b}, "foo", target), "partial opt links")
+	// Both linked at the target: linking finished.
+	_ = os.symlink(target, strings.concatenate({prefix_b, "/opt/foo"}, context.temp_allocator))
+	testing.expect(t, opt_links_point_to_keg_in([]string{prefix_a, prefix_b}, "foo", target), "complete opt links")
+	testing.expect(t, !opt_links_point_to_keg_in(nil, "foo", target), "no prefixes is not evidence")
 }

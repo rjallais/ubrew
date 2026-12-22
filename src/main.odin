@@ -818,6 +818,23 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 	return false
 }
 
+// add_cask_keep_forms records every installed-directory name form of a
+// Brewfile cask entry in kept, mirroring cask_entry_matches_installed:
+// qualified token, basename, flattened token, and user-name form
+// (user/tap/name -> user-name). Bundle cleanup must keep all of them or
+// it uninstalls a listed cask installed under the user-name form.
+add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name: string) {
+	kept[entry_name] = true
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		kept[entry_name[idx + 1:]] = true
+		kept[installer.flatten_token(entry_name)] = true
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			kept[installer.flatten_token(user_name)] = true
+		}
+	}
+}
+
 // cask_entry_installed_dir returns the existing Caskroom directory for a
 // Brewfile cask entry under any of its installed name forms, or "".
 cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
@@ -1411,14 +1428,10 @@ run_bundle :: proc(args: []string) {
 			} else if e.kind == "brew" {
 				kept_formulae[e.name] = true
 			} else if e.kind == "cask" {
-				// Installed dirs are basenames/flattened forms of the
-				// qualified entry; keep every form so cleanup never
-				// uninstalls a listed cask.
-				kept_casks[e.name] = true
-				if idx := strings.last_index_byte(e.name, '/'); idx >= 0 {
-					kept_casks[e.name[idx + 1:]] = true
-					kept_casks[installer.flatten_token(e.name)] = true
-				}
+				// Installed dirs are basenames/flattened/user-name forms
+				// of the qualified entry; keep every form so cleanup
+				// never uninstalls a listed cask.
+				add_cask_keep_forms(&kept_casks, e.name)
 			}
 		}
 
@@ -3100,6 +3113,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     defer if len(old_version) > 0 {
         delete(old_version, context.allocator)
     }
+    // History facts must describe the rack state protected by the lock:
+    // a competitor may complete a keg while this process waits for it,
+    // so any pre-lock snapshot the caller took can be stale by now.
+    rep.prior_version = strings.clone(old_version, context.temp_allocator) if len(old_version) > 0 else ""
+    rep.removed_ubrew_owned = len(old_version) > 0 &&
+        is_ubrew_owned(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, old_version))
     keg_snap := snapshot_keg_repair(f.name, f.version, old_version, context.allocator)
     defer destroy_keg_repair_snapshots(&keg_snap, context.allocator)
 

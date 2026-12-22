@@ -12,6 +12,7 @@ test_cask_entry_matches_installed :: proc(t: ^testing.T) {
 	testing.expect(t, cask_entry_matches_installed("projectbluefin/chairlift", "projectbluefin-chairlift"), "registry flattened")
 	testing.expect(t, cask_entry_matches_installed("user/repo/name", "name"), "three-part basename")
 	testing.expect(t, cask_entry_matches_installed("user/repo/name", "user-repo-name"), "three-part flattened")
+	testing.expect(t, cask_entry_matches_installed("projectbluefin/tap/chairlift", "projectbluefin-chairlift"), "user-name form")
 	testing.expect(t, !cask_entry_matches_installed("projectbluefin/chairlift", "other"), "unrelated")
 	testing.expect(t, !cask_entry_matches_installed("projectbluefin/chairlift", "other-chairlift"), "other tap flattened")
 	// Bare entry matches only itself: no cross-tap suffix matching.
@@ -59,4 +60,21 @@ test_cask_entry_installed_versions :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
 	vers := cask_entry_installed_versions(base, "projectbluefin/chairlift")
 	testing.expect(t, len(vers) == 1 && vers[0] == "1.0", "basename install versions found")
+}
+
+@(test)
+test_add_cask_keep_forms :: proc(t: ^testing.T) {
+	// Cleanup must keep every installed form the matcher accepts,
+	// including the user-name form of a three-part entry.
+	kept := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&kept, "projectbluefin/tap/chairlift")
+	forms := []string{"projectbluefin/tap/chairlift", "chairlift", "projectbluefin-tap-chairlift", "projectbluefin-chairlift"}
+	for form in forms {
+		testing.expect(t, kept[form], form)
+	}
+	testing.expect(t, !kept["other-chairlift"], "unrelated form not kept")
+	// Bare entries keep only themselves.
+	bare := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&bare, "chairlift")
+	testing.expect(t, bare["chairlift"] && len(bare) == 1, "bare entry keeps only itself")
 }

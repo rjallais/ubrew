@@ -12,8 +12,9 @@
 // Children never touch history.json, so the single-writer invariant spans
 // processes with no file locking.
 //
-// Outcome encoding mirrors install_one.odin: exits 0/5/6 = Installed, 2/7 = NoOp,
-// anything else (including 3/4) = Failed. Report-failure statuses 3–7 still fail
+// Outcome encoding mirrors install_one.odin: exits 0/5/6/9 = Installed,
+// 2/7 = NoOp, anything else (including 3/4/8) = Failed. Report-failure
+// statuses 3–9 still fail
 // the batch. Jobs never attempted (dependency failed, or cycle) are Skipped.
 
 package main
@@ -233,6 +234,30 @@ Marker_Recovery :: struct {
 	committed_target:    bool,
 }
 
+// opt_links_point_to_keg_in reports whether opt/<name> under every given
+// prefix points at target_path. Opt links are the last step of
+// link_formula_keg, after the linked-keg record, so both present is
+// positive evidence linking finished; an absent backup is not (a
+// non-forced upgrade never parks one).
+@(private)
+opt_links_point_to_keg_in :: proc(prefixes: []string, name, target_path: string) -> bool {
+	for prefix in prefixes {
+		if !installer.link_points_to_keg(fmt.tprintf("%s/opt/%s", prefix, name), target_path) {
+			return false
+		}
+	}
+	return len(prefixes) > 0
+}
+
+// opt_links_point_to_keg is opt_links_point_to_keg_in over the real prefixes.
+@(private)
+opt_links_point_to_keg :: proc(name, target_path: string) -> bool {
+	if installer.HOMEBREW_PREFIX == installer.PREFIX {
+		return opt_links_point_to_keg_in([]string{installer.PREFIX}, name, target_path)
+	}
+	return opt_links_point_to_keg_in([]string{installer.PREFIX, installer.HOMEBREW_PREFIX}, name, target_path)
+}
+
 // recover_marker_owned_kegs removes the incomplete target keg and restores
 // parked backups owned by expected_pid. Caller must hold the formula
 // install lock. Shared by parent recovery after a failed child and by the
@@ -257,12 +282,19 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 				// Committed replacement whose marker survived: kernel
 				// deletes the parked backup only after linking the new
 				// keg, so record at target version + target present +
-				// backup gone means a kill landed between backup
-				// deletion and marker removal. Deleting the target
-				// would lose both versions; keep it, drop the marker.
+				// backup gone + opt links at the target (the last link
+				// step) means a kill landed between backup deletion
+				// and marker removal. Deleting the target would lose
+				// both versions; keep it, drop the marker. The opt
+				// check is load-bearing: a non-forced upgrade never
+				// parks a backup, and its linked record is written
+				// before opt links finish, so without it a kill
+				// mid-opt-link would declare an unlinked keg committed
+				// and skip repair.
 				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
 				if len(old_version) > 0 && os.is_dir(target_path) && !os.is_dir(parked_path) &&
-				   installer.linked_keg_record_version(name) == version {
+				   installer.linked_keg_record_version(name) == version &&
+				   opt_links_point_to_keg(name, target_path) {
 					rec.committed_target = true
 					_ = os.remove(target_marker)
 				} else if os.is_dir(target_path) {
@@ -528,7 +560,7 @@ install_outcome_failed :: proc(outcome: Install_Outcome, protocol_failed: bool) 
 install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
-		case INSTALL_ONE_OK, INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED:
+		case INSTALL_ONE_OK, INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED:
 			return .Installed
 		case INSTALL_ONE_NOOP, INSTALL_ONE_REPORT_FAILED_NOOP:
 			return .NoOp
@@ -538,17 +570,21 @@ install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 }
 
 // A protocol failure makes any report bytes untrustworthy (the write may
-// have been partial). The exit status carries the kernel removal fact.
-install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, present: bool) -> (removed, protocol_failed: bool) {
+// have been partial). The exit status carries the kernel removal fact
+// and whether the removed keg was ubrew-owned, so Uninstall history
+// survives a report write failure without claiming foreign removals.
+install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, present: bool) -> (removed, removed_owned, protocol_failed: bool) {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
+		case INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED:
+			return true, true, true
 		case INSTALL_ONE_REPORT_FAILED_REMOVED, INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED:
-			return true, true
+			return true, false, true
 		case INSTALL_ONE_REPORT_FAILED, INSTALL_ONE_REPORT_FAILED_INSTALLED, INSTALL_ONE_REPORT_FAILED_NOOP:
-			return false, true
+			return false, false, true
 		}
 	}
-	return present && report.removed_existing, false
+	return present && report.removed_existing, present && report.removed_ubrew_owned, false
 }
 
 install_note_completion :: proc(
@@ -935,7 +971,7 @@ run_parallel_install_tina :: proc(
 		old_keg_corrupted := false
 		committed_replacement := false
 		child_report, report_present := parse_install_result_file(jobs[i].result_file)
-		removed_completed, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
+		removed_completed, removed_owned, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			// Stage dirs are scoped to this child's PID+version, so removing
 			// them can never undo a completed replacement; do it even when
@@ -1063,7 +1099,7 @@ run_parallel_install_tina :: proc(
 			ops.record = true
 			ops.upgrade = is_upgrade
 		}
-		if ops.uninstall && child_report.removed_ubrew_owned && !restored_old_version && !old_keg_preserved {
+		if ops.uninstall && removed_owned && !restored_old_version && !old_keg_preserved {
 			uninstall_ver := prior_version if len(prior_version) > 0 else rec_version
 			if have_version || len(prior_version) > 0 {
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = uninstall_ver})
