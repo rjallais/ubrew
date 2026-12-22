@@ -54,6 +54,52 @@ test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
 	testing.expect(t, !fetch_parallel([]string{"https://example.com"}, nil), "mismatched lengths must return false")
 }
 
+// no_proxy_with_loopback returns existing with 127.0.0.1 added unless it
+// (or the "*" proxy bypass) is already listed.
+@(private)
+no_proxy_with_loopback :: proc(existing: string, allocator := context.temp_allocator) -> string {
+	rest := existing
+	for len(rest) > 0 {
+		entry: string
+		if idx := strings.index(rest, ","); idx >= 0 {
+			entry = strings.trim_space(rest[:idx])
+			rest = rest[idx + 1:]
+		} else {
+			entry = strings.trim_space(rest)
+			rest = ""
+		}
+		if entry == "127.0.0.1" || entry == "*" {
+			return strings.clone(existing, allocator)
+		}
+	}
+	if len(strings.trim_space(existing)) == 0 {
+		return strings.clone("127.0.0.1", allocator)
+	}
+	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
+}
+
+// isolate_loopback_from_proxy adds 127.0.0.1 to no_proxy/NO_PROXY for the
+// test process: libcurl honours an inherited http_proxy for loopback URLs
+// (no built-in exemption), which would route fixture requests to a proxy
+// that never reaches the loopback server. Not restored afterward: tests
+// run on parallel threads, so one loopback test restoring the original
+// value could re-expose another still running; the added loopback entry
+// is harmless to the remaining tests. Production proxy behaviour is
+// untouched.
+@(private)
+isolate_loopback_from_proxy :: proc() {
+	_ = os.set_env("no_proxy", no_proxy_with_loopback(os.get_env("no_proxy", context.temp_allocator)))
+	_ = os.set_env("NO_PROXY", no_proxy_with_loopback(os.get_env("NO_PROXY", context.temp_allocator)))
+}
+
+@(test)
+test_no_proxy_with_loopback :: proc(t: ^testing.T) {
+	testing.expect_value(t, no_proxy_with_loopback(""), "127.0.0.1")
+	testing.expect_value(t, no_proxy_with_loopback("example.com"), "example.com,127.0.0.1")
+	testing.expect_value(t, no_proxy_with_loopback("example.com, 127.0.0.1"), "example.com, 127.0.0.1")
+	testing.expect_value(t, no_proxy_with_loopback("*"), "*")
+}
+
 @(private)
 Serve_Responses :: struct {
 	listener:       net.TCP_Socket,
@@ -157,6 +203,7 @@ test_loopback_server_returns_without_client :: proc(t: ^testing.T) {
 @(test)
 test_fetch_to_file_keeps_destination_on_304 :: proc(t: ^testing.T) {
 	if _, loaded := ensure_curl(); !loaded do return
+	isolate_loopback_from_proxy()
 
 	dir, derr := os.make_directory_temp("", "ubrew-http-304-*", context.allocator)
 	testing.expect(t, derr == nil, "make_directory_temp should succeed")
@@ -260,6 +307,7 @@ test_fetch_parallel_downloads :: proc(t: ^testing.T) {
 @(test)
 test_head_content_length_offline :: proc(t: ^testing.T) {
 	if _, loaded := ensure_curl(); !loaded do return
+	isolate_loopback_from_proxy()
 
 	cases := []struct {
 		responses: []string,

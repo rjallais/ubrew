@@ -3133,7 +3133,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // snapshots or the already-installed check: an incomplete target
     // keg left by that attempt must not read as a completed install,
     // and a parked backup must be restored before old_version is read.
-    consume_deferred_recovery(f.name)
+    if !consume_deferred_recovery(f.name) {
+        fmt.eprintf("Error: deferred recovery for %s could not remove an incomplete keg; refusing to install over it\n", f.name)
+        return .Failed
+    }
 
     old_version := snapshot_old_version(f.name, context.allocator)
     defer if len(old_version) > 0 {

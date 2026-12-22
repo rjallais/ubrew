@@ -77,6 +77,13 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 	ops = install_history_ops(.Skipped, true, false)
 	testing.expect(t, !ops.uninstall && !ops.record, "skipped records nothing")
 
+	// Unknown prior version (report lost): no Uninstall/Upgrade naming a
+	// possibly stale snapshot version; plain Install still records.
+	ops = install_history_ops(.Failed, true, false, false)
+	testing.expect(t, !ops.uninstall && !ops.record, "failed, unknown prior: no uninstall")
+	ops = install_history_ops(.Installed, true, true, false)
+	testing.expect(t, !ops.uninstall && ops.record && !ops.upgrade, "installed, unknown prior: install only")
+
 	// Unsettled states: never produce writes (backstop, not a path).
 	ops = install_history_ops(.Pending, true, false)
 	testing.expect(t, !ops.uninstall && !ops.record, "pending records nothing")

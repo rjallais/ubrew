@@ -346,11 +346,15 @@ remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
 // incomplete target is removed before the already-installed check
 // can mistake it for a completed keg. Each payload file is deleted
 // after it is applied (or found unusable); other attempts' files are
-// untouched.
-consume_deferred_recovery :: proc(name: string) {
+// untouched. Returns false when a recovery could not complete (owned
+// incomplete target not removable): its payload is retained for the
+// next attempt and the caller must not proceed to the
+// already-installed check.
+consume_deferred_recovery :: proc(name: string) -> bool {
 	if len(name) == 0 || strings.contains(name, "/") {
-		return
+		return true
 	}
+	complete := true
 	for path in deferred_recovery_candidate_paths(installer.UBREW_ROOT, name) {
 		payload, ok := load_deferred_recovery(path, name)
 		if !ok {
@@ -377,9 +381,15 @@ consume_deferred_recovery :: proc(name: string) {
 		if rec.removed_target || rec.restored_backup {
 			fmt.printf("==> Recovered deferred install state for %s\n", name)
 		}
-		_ = os.remove(path)
+		if rec.incomplete {
+			complete = false
+			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
+		} else {
+			_ = os.remove(path)
+		}
 		destroy_deferred_recovery_payload(&payload)
 	}
+	return complete
 }
 
 // queue_deferred_recovery retains recovery for a failed child whose
@@ -489,6 +499,10 @@ Marker_Recovery :: struct {
 	target_marker_owned: bool,
 	parked_marker_owned: bool,
 	committed_target:    bool,
+	// incomplete: an owned incomplete target could not be removed, so
+	// recovery must be retained and retried; proceeding would let the
+	// already-installed check mistake it for a completed keg.
+	incomplete: bool,
 }
 
 // opt_links_point_to_keg_in reports whether opt/<name> under every given
@@ -585,6 +599,7 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					}
 					if rem_err := os.remove_all(target_path); rem_err != nil {
 						fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
+						rec.incomplete = true
 					} else {
 						rec.removed_target = true
 					}
@@ -718,12 +733,49 @@ drain_deferred_install_reaps :: proc() {
 			}
 			force := entry.force if entry.has_recovery else true
 			rec := recover_marker_owned_kegs(entry.name, entry.version, entry.old_version, fmt.tprintf("%d", entry.pid), force)
-			if entry.has_recovery {
-				attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
-					rec.target_marker_owned || rec.parked_marker_owned
-				if attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
-					repair_prefix_links_after_failure(entry.snapshot)
+			attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
+				rec.target_marker_owned || rec.parked_marker_owned
+			if entry.has_recovery && attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
+				repair_prefix_links_after_failure(entry.snapshot)
+			}
+			if rec.incomplete {
+				// Owned incomplete target not removable: retain the
+				// payload and retry on a later drain (bounded), so a
+				// later install consumes it under the lock instead of
+				// mistaking the target for a completed keg.
+				entry.attempts += 1
+				posix.close(lock_fd)
+				if entry.attempts >= 32 && entry.has_recovery {
+					fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+					destroy_deferred_entry(&entry)
+				} else {
+					if !entry.has_recovery {
+						entry.has_recovery = true
+						entry.force = force
+						entry.attempt_mutated = attempt_mutated
+						entry.recovery_persisted = persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+							pid = i64(entry.pid),
+							name = entry.name,
+							version = entry.version,
+							old_version = entry.old_version,
+							force = force,
+							attempt_mutated = attempt_mutated,
+							snapshot_name = entry.snapshot.name,
+							snapshot_failed_version = entry.snapshot.failed_version,
+							snapshot_old_linked_version = entry.snapshot.old_linked_version,
+							snapshot_old_prefix_opt = entry.snapshot.old_prefix_opt_target,
+							snapshot_old_hb_opt = entry.snapshot.old_hb_opt_target,
+							snapshot_old_version = entry.snapshot.old_version,
+						})
+					}
+					entry.child_reaped = true
+					sync.mutex_lock(&deferred_install_reap_mu)
+					append(&deferred_install_reaps, entry)
+					sync.mutex_unlock(&deferred_install_reap_mu)
 				}
+				continue
+			}
+			if entry.has_recovery {
 				// Recovery applied: the persisted payload for this
 				// attempt must not be replayed by a later install.
 				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
@@ -801,7 +853,13 @@ Install_History_Ops :: struct {
 	upgrade:   bool, // record Upgrade (else Install)
 }
 
-install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, is_upgrade: bool) -> Install_History_Ops {
+// prior_known is false when the child's report is absent after a protocol
+// failure: the exit status carries removal/ownership but not the removed
+// version, and the parent's batch-start snapshot may name a version a
+// competitor replaced before the child took the lock. Version-dependent
+// records (Uninstall, Upgrade) are then skipped rather than naming a
+// version that was not removed; a plain Install record still stands.
+install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, is_upgrade: bool, prior_known: bool = true) -> Install_History_Ops {
 	ops: Install_History_Ops
 	switch outcome {
 	case .Installed:
@@ -811,6 +869,10 @@ install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, i
 	case .Failed:
 		ops.uninstall = removed_completed
 	case .NoOp, .Skipped, .Pending, .Running:
+	}
+	if !prior_known {
+		ops.uninstall = false
+		ops.upgrade = false
 	}
 	return ops
 }
@@ -1304,6 +1366,16 @@ run_parallel_install_tina :: proc(
 				if attempt_mutated && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
 					repair_prefix_links_after_failure(repair_snapshots[i])
 				}
+				if rec.incomplete {
+					// Owned incomplete target not removable: persist
+					// recovery so the next install retries it under
+					// the lock before its already-installed check.
+					queue_deferred_recovery(
+						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
+						jobs[i].force, attempt_mutated, repair_snapshots[i],
+					)
+					fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
+				}
 				posix.close(lock_fd)
 			}
 		}
@@ -1353,13 +1425,23 @@ run_parallel_install_tina :: proc(
 		}
 		// Child's prior version (captured after dependency wait) is
 		// authoritative over the parent's batch-start snapshot when the
-		// report is present, even when empty (fresh install).
+		// report is present, even when empty (fresh install). With no
+		// report after a protocol failure the removed version is unknown
+		// (status 8/9 carry removal/ownership only) and the snapshot may
+		// be stale, so it must not name the removed/prior version.
 		prior_version := jobs[i].old_version
+		prior_known := true
 		if report_present {
 			prior_version = child_report.prior_version
+		} else if protocol_failed {
+			prior_version = ""
+			prior_known = false
+			if removed_completed {
+				fmt.eprintf("Warning: %s removed an existing keg but its report was lost; skipping version-dependent history records\n", jobs[i].name)
+			}
 		}
 		is_upgrade := len(prior_version) > 0 && prior_version != rec_version
-		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade)
+		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known)
 		// A committed replacement preserved by recovery is recorded even
 		// though the killed child counts as a batch failure.
 		if committed_replacement && outcomes[i] == .Failed {
