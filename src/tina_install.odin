@@ -100,6 +100,17 @@ Deferred_Install_Reap :: struct {
 	pid:     posix.pid_t,
 	name:    string, // owned clone
 	version: string, // owned clone
+	// Recovery payload, present when parent recovery was skipped because
+	// the formula lock was held (by this still-alive child or a
+	// competitor). Without retaining it, marker-owned recovery and link
+	// repair would be dropped permanently for already-reaped children.
+	has_recovery:    bool,
+	child_reaped:    bool, // skip waitpid in drain; go straight to lock
+	old_version:     string, // owned clone
+	force:           bool,
+	attempt_mutated: bool, // report evidence captured at queue time
+	snapshot:        Keg_Repair_Snapshots, // all strings owned clones
+	attempts:        int,
 }
 @(private)
 deferred_install_reap_mu: sync.Mutex
@@ -117,6 +128,91 @@ defer_install_reap_pid :: proc(pid: posix.pid_t, name, version: string) {
 	sync.mutex_lock(&deferred_install_reap_mu)
 	defer sync.mutex_unlock(&deferred_install_reap_mu)
 	append(&deferred_install_reaps, entry)
+}
+
+@(private)
+clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Snapshots {
+	return Keg_Repair_Snapshots{
+		name = strings.clone(snap.name, context.allocator),
+		failed_version = strings.clone(snap.failed_version, context.allocator),
+		old_linked_version = strings.clone(snap.old_linked_version, context.allocator),
+		old_prefix_opt_target = strings.clone(snap.old_prefix_opt_target, context.allocator),
+		old_hb_opt_target = strings.clone(snap.old_hb_opt_target, context.allocator),
+		old_version = strings.clone(snap.old_version, context.allocator),
+	}
+}
+
+@(private)
+destroy_deferred_entry :: proc(entry: ^Deferred_Install_Reap) {
+	delete(entry.name, context.allocator)
+	delete(entry.version, context.allocator)
+	delete(entry.old_version, context.allocator)
+	delete(entry.snapshot.name, context.allocator)
+	delete(entry.snapshot.failed_version, context.allocator)
+	delete(entry.snapshot.old_linked_version, context.allocator)
+	delete(entry.snapshot.old_prefix_opt_target, context.allocator)
+	delete(entry.snapshot.old_hb_opt_target, context.allocator)
+	delete(entry.snapshot.old_version, context.allocator)
+}
+
+// queue_deferred_recovery retains recovery for a failed child whose
+// formula lock was held at parent-recovery time. Attaches to the existing
+// deferred-reap entry when the child is still unreaped; otherwise queues
+// a reaped entry the drain retries on the next batch.
+@(private)
+queue_deferred_recovery :: proc(
+	pid: posix.pid_t,
+	name, version, old_version: string,
+	force, attempt_mutated: bool,
+	snapshot: Keg_Repair_Snapshots,
+) {
+	sync.mutex_lock(&deferred_install_reap_mu)
+	defer sync.mutex_unlock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		if entry.pid == pid && entry.name == name {
+			entry.has_recovery = true
+			entry.old_version = strings.clone(old_version, context.allocator)
+			entry.force = force
+			entry.attempt_mutated = attempt_mutated
+			entry.snapshot = clone_keg_repair_snapshots(snapshot)
+			return
+		}
+	}
+	append(&deferred_install_reaps, Deferred_Install_Reap{
+		pid = pid,
+		name = strings.clone(name, context.allocator),
+		version = strings.clone(version, context.allocator),
+		has_recovery = true,
+		child_reaped = true,
+		old_version = strings.clone(old_version, context.allocator),
+		force = force,
+		attempt_mutated = attempt_mutated,
+		snapshot = clone_keg_repair_snapshots(snapshot),
+	})
+}
+
+// install_committed reports whether the kernel committed the replacement
+// before the child died: version file written only after kernel success,
+// or linked record at target version with target keg present and no
+// attempt-owned markers (marker removal happens on kernel return, so a
+// kill during linking still shows an owned marker). Repair must not run
+// over a committed replacement: it would delete its linked record.
+@(private)
+install_committed :: proc(name, version, version_file: string, rec: Marker_Recovery) -> bool {
+	if len(version_file) > 0 && len(version) > 0 {
+		if data, rerr := os.read_entire_file(version_file, context.allocator); rerr == nil {
+			reported := strings.trim_space(string(data))
+			delete(data, context.allocator)
+			if reported == version {
+				return true
+			}
+		}
+	}
+	if rec.target_marker_owned || rec.parked_marker_owned || len(version) == 0 {
+		return false
+	}
+	target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version)
+	return installer.linked_keg_record_version(name) == version && os.is_dir(target_keg)
 }
 
 
@@ -258,9 +354,15 @@ drain_deferred_install_reaps :: proc() {
 	sync.mutex_lock(&deferred_install_reap_mu)
 	i := 0
 	for i < len(deferred_install_reaps) {
-		reaped, status := platform.try_reap_pid_status(deferred_install_reaps[i].pid)
+		entry := deferred_install_reaps[i]
+		if entry.child_reaped {
+			append(&reaped_entries, Reaped{entry = entry, status = 1})
+			unordered_remove(&deferred_install_reaps, i)
+			continue
+		}
+		reaped, status := platform.try_reap_pid_status(entry.pid)
 		if reaped {
-			append(&reaped_entries, Reaped{entry = deferred_install_reaps[i], status = status})
+			append(&reaped_entries, Reaped{entry = entry, status = status})
 			unordered_remove(&deferred_install_reaps, i)
 		} else {
 			i += 1
@@ -270,33 +372,50 @@ drain_deferred_install_reaps :: proc() {
 	// Outside the lock: descendant cleanup + stage removal can do real I/O.
 	for reaped in reaped_entries {
 		entry := reaped.entry
-		platform.kill_orphaned_process_group(entry.pid, .SIGKILL)
-		if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
-			installer.cleanup_bottle_stages(
-				fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
-				entry.version,
-				fmt.tprintf("%d", entry.pid),
-			)
+		if !entry.child_reaped {
+			platform.kill_orphaned_process_group(entry.pid, .SIGKILL)
+			if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
+				installer.cleanup_bottle_stages(
+					fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
+					entry.version,
+					fmt.tprintf("%d", entry.pid),
+				)
+			}
 		}
-		// The child held the formula lock when parent recovery ran, so
-		// recovery was skipped then; retry the marker-owned part now that
-		// it is dead, or a parked old keg stays hidden forever. A zombie
-		// that actually exited Installed/NoOp needs no recovery. If a
-		// competitor holds the lock now, re-queue for the next drain
-		// instead of dropping the recovery.
-		if install_outcome_of_status(reaped.status) == .Failed && !strings.contains(entry.name, "/") {
+		// Retry recovery skipped while the formula lock was held, now
+		// that the child is dead. A zombie that actually exited
+		// Installed/NoOp needs none. Lock still busy: re-queue with a
+		// bounded attempt count instead of dropping recovery.
+		needs_recovery := !strings.contains(entry.name, "/") &&
+			(entry.has_recovery || install_outcome_of_status(reaped.status) == .Failed)
+		if needs_recovery {
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
 			if !lock_acquired {
-				sync.mutex_lock(&deferred_install_reap_mu)
-				append(&deferred_install_reaps, entry)
-				sync.mutex_unlock(&deferred_install_reap_mu)
+				entry.attempts += 1
+				if entry.attempts >= 32 {
+					fmt.eprintf("Warning: giving up deferred recovery for %s after %d attempts; check %s/%s for parked/incomplete kegs\n", entry.name, entry.attempts, installer.CELLAR_DIR, entry.name)
+					destroy_deferred_entry(&entry)
+				} else {
+					entry.child_reaped = true
+					entry.has_recovery = true
+					sync.mutex_lock(&deferred_install_reap_mu)
+					append(&deferred_install_reaps, entry)
+					sync.mutex_unlock(&deferred_install_reap_mu)
+				}
 				continue
 			}
-			_ = recover_marker_owned_kegs(entry.name, entry.version, "", fmt.tprintf("%d", entry.pid), true)
+			force := entry.force if entry.has_recovery else true
+			rec := recover_marker_owned_kegs(entry.name, entry.version, entry.old_version, fmt.tprintf("%d", entry.pid), force)
+			if entry.has_recovery {
+				attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
+					rec.target_marker_owned || rec.parked_marker_owned
+				if attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
+					repair_prefix_links_after_failure(entry.snapshot)
+				}
+			}
 			posix.close(lock_fd)
 		}
-		delete(entry.name, context.allocator)
-		delete(entry.version, context.allocator)
+		destroy_deferred_entry(&entry)
 	}
 }
 
@@ -447,21 +566,25 @@ install_nbio_tick_cb :: proc(op: ^nbio.Operation) {
 
 	install_reap_ready(self)
 	install_mark_skipped(self)
-	install_spawn_wave(self)
-
-	if install_stuck(self) {
-		install_mark_stuck(self)
-	}
 
 	if self.done_count >= len(self.batch.jobs) {
 		self.done = true
 		return
 	}
+	// Deadline before spawning: a dependent freed by this tick's reap must
+	// not start (and begin forced removal) only to be killed by post-loop
+	// cleanup. Reap outcomes above are already recorded.
 	if !self.batch.build_from_source && time.tick_since(self.start_tick) >= INSTALL_DEADLINE {
 		// Leave active slots intact so the post-loop cleanup block owns
 		// SIGKILL + waitpid reaping for every deadline-killed child.
 		self.done = true
 		return
+	}
+
+	install_spawn_wave(self)
+
+	if install_stuck(self) {
+		install_mark_stuck(self)
 	}
 
 	install_schedule_tick(self)
@@ -822,6 +945,14 @@ run_parallel_install_tina :: proc(
 			// above is PID-scoped and stays outside the lock.
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(jobs[i].name)
 			if !lock_acquired {
+				// Retain recovery for the next batch's drain instead of
+				// dropping it: the holder may be a competitor, and an
+				// already-reaped child has no other retry path.
+				queue_deferred_recovery(
+					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
+					jobs[i].force, child_report.removed_existing || child_report.rollback,
+					repair_snapshots[i],
+				)
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s until the holder exits\n", jobs[i].name, cellar_dir)
 			} else {
 
@@ -846,7 +977,10 @@ run_parallel_install_tina :: proc(
 					rec.parked_marker_owned ||
 					child_report.removed_existing ||
 					child_report.rollback
-				if attempt_mutated {
+				// Removal evidence alone does not prove the replacement
+				// incomplete: a kill after kernel success must not let
+				// repair delete the committed replacement's record.
+				if attempt_mutated && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
 					repair_prefix_links_after_failure(repair_snapshots[i])
 				}
 				posix.close(lock_fd)

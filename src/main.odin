@@ -832,6 +832,20 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 	return ""
 }
 
+// cask_entry_installed_versions returns installed versions for a possibly
+// qualified cask entry, resolving basename/flattened Caskroom forms.
+cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []string {
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return nil
+	}
+	base := dir
+	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+		base = dir[idx + 1:]
+	}
+	return get_all_versions_cask(base, caskroom_dir)
+}
+
 bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	satisfied := true
 
@@ -2837,9 +2851,10 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
 		return false
 	}
-	flat := installer.flatten_token(cask_token)
-	caskroom_cask_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
-	if !os.is_dir(caskroom_cask_dir) {
+	// Installed dir may be basename or flattened form of a qualified
+	// token; metadata fetch below keeps the qualified token.
+	caskroom_cask_dir := cask_entry_installed_dir(installer.CASKROOM_DIR, cask_token)
+	if len(caskroom_cask_dir) == 0 {
 		if !force {
 			fmt.printf("ubrew: '%s' is not installed\n", cask_token)
 			return false
@@ -7180,8 +7195,7 @@ run_upgrade :: proc(args: []string) {
 				}
 			}
 			if !formula_only && !found_formula {
-				flat := installer.flatten_token(name)
-				if c_vers := get_all_versions_cask(flat, installer.CASKROOM_DIR); len(c_vers) > 0 {
+				if c_vers := cask_entry_installed_versions(installer.CASKROOM_DIR, name); len(c_vers) > 0 {
 					found_cask = true
 					cask_ver = c_vers[len(c_vers)-1]
 				}

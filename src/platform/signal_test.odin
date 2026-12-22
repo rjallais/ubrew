@@ -37,8 +37,16 @@ test_ignore_sigxfsz_write_returns_error :: proc(t: ^testing.T) {
 		}
 		buf: [4096]u8
 		n := posix.write(fd, &buf[0], len(buf))
-		// Short write (<= cap) or error both prove survival.
-		posix._exit(0 if n <= 1024 else 4)
+		if n != 1024 {
+			posix._exit(4) // partial write up to the cap
+		}
+		// At the limit, the next write must fail EFBIG (the error path the
+		// download callback relies on), not kill the process.
+		n2 := posix.write(fd, &buf[0], 1)
+		if n2 != -1 || posix.errno() != .EFBIG {
+			posix._exit(5)
+		}
+		posix._exit(0)
 	}
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")

@@ -42,3 +42,21 @@ test_cask_entry_installed_dir :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "/chairlift"), "basename dir found")
 }
+
+@(test)
+test_cask_entry_installed_versions :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-caskvers-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	testing.expect_value(t, len(cask_entry_installed_versions(base, "projectbluefin/chairlift")), 0)
+	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
+	vers := cask_entry_installed_versions(base, "projectbluefin/chairlift")
+	testing.expect(t, len(vers) == 1 && vers[0] == "1.0", "basename install versions found")
+}
