@@ -124,6 +124,14 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 
 	// No result file configured: in-memory only, no crash.
 	rep2: Install_Kernel_Report
-	mark_removed_existing(&rep2)
+	testing.expect(t, mark_removed_existing(&rep2), "no result file is not a failure")
 	testing.expect(t, rep2.removed_existing, "removal fact set without file")
+
+	// Unwritable result file (parent dir missing): the failure must
+	// propagate so the kernel aborts before further long-running work
+	// instead of risking a kill with no removal evidence for the parent.
+	rep3 := Install_Kernel_Report{result_file = strings.concatenate({path, ".no-such-dir/report"}, context.temp_allocator)}
+	testing.expect(t, !mark_removed_existing(&rep3), "failed early write must propagate")
+	testing.expect(t, rep3.removed_existing, "removal fact still set on write failure")
+	testing.expect(t, rep3.report_write_failed, "write failure recorded on report")
 }

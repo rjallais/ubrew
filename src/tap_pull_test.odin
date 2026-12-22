@@ -204,7 +204,7 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 	// children are in a background process group and would SIGTTIN-stop.
 	// The argv carries a core.sshCommand override; its exact value
 	// depends on ambient Git config, so BatchMode behaviour is pinned
-	// by the pure tap_ssh_command_from cases below instead.
+	// by the pure tap_ssh_command_resolved cases below instead.
 	found := false
 	for i in 0 ..< len(argv) - 1 {
 		if argv[i] == "-c" && strings.has_prefix(argv[i + 1], "core.sshCommand=") {
@@ -215,18 +215,80 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_tap_ssh_command_from :: proc(t: ^testing.T) {
-	testing.expect_value(t, tap_ssh_command_from(""), "core.sshCommand=ssh -o BatchMode=yes")
+test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
+	// Nothing configured: plain ssh with BatchMode.
+	testing.expect_value(t, tap_ssh_command_resolved("", "", ""), "core.sshCommand=ssh -o BatchMode=yes")
+	// Configured core.sshCommand is preserved with BatchMode appended.
 	testing.expect_value(
 		t,
-		tap_ssh_command_from("ssh -i ~/.ssh/id_tap"),
+		tap_ssh_command_resolved("ssh -i ~/.ssh/id_tap", "", ""),
 		"core.sshCommand=ssh -i ~/.ssh/id_tap -o BatchMode=yes",
 	)
-	// An explicit BatchMode choice is preserved, not overridden.
+	// An explicit BatchMode=no is rewritten, not preserved or appended
+	// after: OpenSSH uses the first obtained value, so appending
+	// BatchMode=yes would leave the pull interactive.
 	testing.expect_value(
 		t,
-		tap_ssh_command_from("ssh -o BatchMode=no"),
-		"core.sshCommand=ssh -o BatchMode=no",
+		tap_ssh_command_resolved("ssh -o BatchMode=no", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -obatchmode=no -i ~/.ssh/id_tap", "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes -i ~/.ssh/id_tap",
+	)
+	// "BatchMode" inside an identity filename is not a setting.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i /tmp/BatchMode-key", "", ""),
+		"core.sshCommand=ssh -i /tmp/BatchMode-key -o BatchMode=yes",
+	)
+	// GIT_SSH is preserved when core.sshCommand is unset, instead of
+	// being masked by plain ssh; core.sshCommand still wins over it.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/wrappers/tap-ssh", ""),
+		"core.sshCommand=/opt/wrappers/tap-ssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i ~/.ssh/id_tap", "/opt/wrappers/tap-ssh", ""),
+		"core.sshCommand=ssh -i ~/.ssh/id_tap -o BatchMode=yes",
+	)
+	// A GIT_SSH path with spaces is shell-quoted.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/my wrappers/tap-ssh", ""),
+		"core.sshCommand='/opt/my wrappers/tap-ssh' -o BatchMode=yes",
+	)
+	// Variant-aware options: simple wrappers accept only host + remote
+	// command and must not receive -o; plink/putty get -batch;
+	// tortoiseplink is left alone (Git appends -batch itself).
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/wrappers/tap-ssh", "simple"),
+		"core.sshCommand=/opt/wrappers/tap-ssh",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("plink -i key.ppk", "", ""),
+		"core.sshCommand=plink -i key.ppk -batch",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("plink -batch -i key.ppk", "", "plink"),
+		"core.sshCommand=plink -batch -i key.ppk",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("tortoiseplink -i key.ppk", "", ""),
+		"core.sshCommand=tortoiseplink -i key.ppk",
+	)
+	// An explicit variant overrides basename detection.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i ~/.ssh/id_tap", "", "simple"),
+		"core.sshCommand=ssh -i ~/.ssh/id_tap",
 	)
 }
 

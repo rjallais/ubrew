@@ -8,8 +8,8 @@ import "installer"
 
 // test_cask_is_installed exercises the cask installation-state predicate
 // against a temporary Caskroom: empty dirs, .metadata-only shells, valid
-// metadata caskfiles, arbitrary stale child dirs, version dirs, and partial
-// installs (version dir present but metadata write incomplete).
+// metadata caskfiles, arbitrary stale child dirs, version dirs, and
+// version dirs beside incomplete metadata (either signal counts).
 @(test)
 test_cask_is_installed :: proc(t: ^testing.T) {
 	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
@@ -54,16 +54,20 @@ test_cask_is_installed :: proc(t: ^testing.T) {
 	mkdir(fmt.tprintf("%s/ver/3.5.0", root))
 	testing.expect(t, cask_is_installed("ver"), "version dir must count as installed")
 
-	// 6. partial install: version dir plus .metadata without a caskfile -> not installed
+	// 6. version dir plus incomplete .metadata (no caskfile) -> installed:
+	// either signal counts, matching bundle check's listing; otherwise
+	// uninstall reports "not installed" for a real version directory.
 	mkdir(fmt.tprintf("%s/partial/2.0.0", root))
 	mkdir(fmt.tprintf("%s/partial/.metadata", root))
-	testing.expect(t, !cask_is_installed("partial"), "partial install without caskfile must not count as installed")
+	testing.expect(t, cask_is_installed("partial"), "version dir with incomplete metadata must count as installed")
 
-	// 7. .metadata shell + spoofed staged-version Casks/<flat>.json -> not installed
+	// 7. .metadata shell + version dir holding Casks/<flat>.json -> installed
+	// via the version directory alone (case 5), not via the spoofed
+	// caskfile location, which the metadata check never reads.
 	mkdir(fmt.tprintf("%s/spoof/.metadata", root))
 	mkdir(fmt.tprintf("%s/spoof/3.5.0/Casks", root))
 	write_file(fmt.tprintf("%s/spoof/3.5.0/Casks/spoof.json", root), "{}\n")
-	testing.expect(t, !cask_is_installed("spoof"), "metadata-less cask with spoofed version-dir caskfile must not be installed")
+	testing.expect(t, cask_is_installed("spoof"), "version dir must count as installed even with empty metadata")
 }
 
 @(test)

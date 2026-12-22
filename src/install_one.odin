@@ -64,6 +64,13 @@ Install_Kernel_Report :: struct {
 	// moment it becomes true (see mark_removed_existing), so a child killed
 	// mid-install still leaves the parent proof of the completed removal.
 	result_file: string,
+	// report_write_failed: the early removal evidence could not be
+	// persisted to result_file. Before further long-running work the
+	// kernel aborts through the removal-aware result path instead of
+	// risking a kill that leaves the parent no proof of the removal;
+	// after a completed install the outcome is preserved and
+	// run_install_one's final write/exit code carries the fact.
+	report_write_failed: bool,
 }
 
 // dependencies_match compares two dependency lists as order-insensitive
@@ -135,13 +142,23 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 // mark_removed_existing records a completed keg removal and, when a result
 // file is configured, persists the report immediately. The final write in
 // run_install_one overwrites with the same content; the early write is what
-// survives a deadline SIGKILL during extraction. A failed early write is
-// ignored: graceful completion still reports via the final write/exit code.
-mark_removed_existing :: proc(rep: ^Install_Kernel_Report) {
+// survives a deadline SIGKILL during extraction. Returns false when that
+// early evidence could not be persisted: the caller must not start further
+// long-running work that a kill could interrupt with no removal record
+// left for the parent (atomic replacement only protects a report that was
+// written at least once). Callers whose install already completed keep
+// their outcome; the final write/exit code carries the removal fact.
+mark_removed_existing :: proc(rep: ^Install_Kernel_Report) -> bool {
 	rep.removed_existing = true
-	if len(rep.result_file) > 0 {
-		_ = write_install_result_file(rep.result_file, rep^)
+	if len(rep.result_file) == 0 {
+		return true
 	}
+	if !write_install_result_file(rep.result_file, rep^) {
+		rep.report_write_failed = true
+		return false
+	}
+	rep.report_write_failed = false
+	return true
 }
 
 // install_one_report_failure_code encodes the underlying install outcome and

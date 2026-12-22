@@ -3141,7 +3141,15 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
-                mark_removed_existing(rep)
+                if !mark_removed_existing(rep) {
+                    // The removal is done but its evidence could not be
+                    // persisted; abort before the long install so a
+                    // supervision kill cannot leave the parent treating
+                    // this as no removal. The removal-aware exit code /
+                    // final report carries the completed Uninstall.
+                    fmt.eprintf("Error: removed existing %s but could not persist the removal report; aborting before reinstall\n", f.name)
+                    return .Failed
+                }
             } else {
                 fmt.printf("==> %s %s is already installed\n", f.name, f.version)
                 return .NoOp
@@ -3314,7 +3322,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if rerr := os.remove_all(b.bak_path); rerr != nil {
             fmt.eprintf("Warning: failed to remove parked keg %s: %v\n", b.bak_path, rerr)
         } else {
-            mark_removed_existing(rep)
+            // Install already completed: preserve the outcome even if the
+            // early report write fails; the final write/exit code carries
+            // the removal fact (rep.report_write_failed records it).
+            _ = mark_removed_existing(rep)
         }
         _ = os.remove(b.marker_path)
     }
@@ -3323,7 +3334,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // previously exist leave older kegs behind unless cleaned up explicitly.
     if force && !is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         if cleanup_source_old_kegs(f.name, f.version) {
-            mark_removed_existing(rep)
+            // As above: completed install, outcome preserved on report
+            // write failure.
+            _ = mark_removed_existing(rep)
         }
     }
 
@@ -3396,10 +3409,18 @@ cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 			has_version = true
 		}
 	}
+	// Either signal counts: a version directory (matching bundle check's
+	// listing) or a valid metadata caskfile. An incomplete .metadata
+	// beside a real version dir must not mask the install, or uninstall
+	// reports "not installed" and --force succeeds without removing it.
+	// Empty dirs and empty metadata alone still do not count.
+	if has_version {
+		return true
+	}
 	if has_metadata {
 		return cask_metadata_has_caskfile(dir, flat)
 	}
-	return has_version
+	return false
 }
 
 // cask_metadata_has_caskfile reports whether Homebrew metadata for a cask

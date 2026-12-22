@@ -129,52 +129,251 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 // children run in their own process group: an ssh passphrase/host-key
 // prompt on /dev/tty would SIGTTIN-stop the child with no way to answer
 // (core.askPass only covers git's HTTPS credential prompts), hanging the
-// legacy path forever. BatchMode makes ssh fail fast instead. A
-// configured core.sshCommand (identity file, wrapper) is preserved with
-// BatchMode appended; GIT_SSH_COMMAND still takes precedence over it.
-// tap_ssh_config_argv reads core.sshCommand in the target tap's own
-// repository context, so tap-local config and includeIf.gitdir-selected
-// settings are honoured instead of ubrew's current directory. Pure, so
-// tests can pin the dest scoping.
+// legacy path forever. BatchMode makes ssh fail fast instead.
+//
+// The -c core.sshCommand override is built from the transport Git would
+// actually select, in Git's precedence order: a configured
+// core.sshCommand first, then the GIT_SSH program, then plain ssh.
+// Overriding with plain ssh when only GIT_SSH is set would mask identity
+// wrappers and custom transports. GIT_SSH_COMMAND still takes precedence
+// over the override entirely, so that transport is preserved exactly as
+// configured. Non-interactive options are variant-aware (ssh.variant /
+// GIT_SSH_VARIANT): OpenSSH gets an effective BatchMode=yes, plink/putty
+// get -batch, and tortoiseplink (Git adds -batch itself) and simple
+// (host + remote command only) are left untouched so wrapper argument
+// contracts are preserved.
+// tap_ssh_config_argv reads config in the target tap's own repository
+// context, so tap-local config and includeIf.gitdir-selected settings
+// are honoured instead of ubrew's current directory. Pure, so tests can
+// pin the dest scoping.
+@(private)
+tap_git_config_argv :: proc(dest, key: string) -> [6]string {
+	return {"git", "-C", dest, "config", "--get", key}
+}
+
 @(private)
 tap_ssh_config_argv :: proc(dest: string) -> [6]string {
-	return {"git", "-C", dest, "config", "--get", "core.sshCommand"}
+	return tap_git_config_argv(dest, "core.sshCommand")
 }
 
 @(private)
 tap_ssh_command :: proc(dest: string) -> string {
 	argv := tap_ssh_config_argv(dest)
+	configured := ""
 	// A configured command longer than the capture buffer would be
 	// truncated into a broken override (e.g. an unmatched quote), so
 	// retry with larger buffers until the complete value fits. If it
-	// still does not fit, fall back to the default rather than pass
-	// an incomplete command.
+	// still does not fit, treat it as unset rather than pass an
+	// incomplete command.
 	sizes := [3]int{1024, 16384, 65536}
-	for size, i in sizes {
+	for size in sizes {
 		buf := make([]u8, size, context.temp_allocator)
 		out, truncated := platform.exec_cmd_capture("git", argv[:], buf)
 		if !truncated {
-			return tap_ssh_command_from(strings.trim_space(out))
-		}
-		if i == len(sizes) - 1 {
-			return tap_ssh_command_from("")
+			configured = strings.trim_space(out)
+			break
 		}
 	}
-	return tap_ssh_command_from("")
+	// Variant: GIT_SSH_VARIANT wins over ssh.variant config, as in Git.
+	variant := strings.trim_space(os.get_env("GIT_SSH_VARIANT", context.temp_allocator))
+	if len(variant) == 0 {
+		variant_argv := tap_git_config_argv(dest, "ssh.variant")
+		buf := make([]u8, 256, context.temp_allocator)
+		out, truncated := platform.exec_cmd_capture("git", variant_argv[:], buf)
+		if !truncated {
+			variant = strings.trim_space(out)
+		}
+	}
+	git_ssh := strings.trim_space(os.get_env("GIT_SSH", context.temp_allocator))
+	return tap_ssh_command_resolved(configured, git_ssh, variant)
 }
 
-// tap_ssh_command_from builds the -c core.sshCommand value from a
-// configured command ("" when unset). Pure, so tests do not depend on
-// the developer's ambient Git configuration.
+// tap_ssh_command_resolved builds the -c core.sshCommand value from the
+// configured core.sshCommand ("" when unset), the GIT_SSH program (""
+// when unset), and the ssh variant ("" or "auto" to detect from the
+// command, as Git does). Pure, so tests do not depend on the developer's
+// ambient Git configuration or environment.
 @(private)
-tap_ssh_command_from :: proc(configured: string) -> string {
-	if len(configured) == 0 {
+tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string {
+	command := configured
+	if len(command) == 0 && len(git_ssh) > 0 {
+		// GIT_SSH is a program path, not a shell command; quote it so a
+		// path with spaces or shell characters survives core.sshCommand's
+		// shell invocation.
+		command = tap_shell_quote(git_ssh)
+	}
+	if len(command) == 0 {
 		return "core.sshCommand=ssh -o BatchMode=yes"
 	}
-	if strings.contains(configured, "BatchMode") {
-		return strings.concatenate({"core.sshCommand=", configured}, context.temp_allocator)
+	switch tap_ssh_variant(command, variant) {
+	case "ssh":
+		command = tap_ssh_ensure_batch_mode(command)
+	case "plink", "putty":
+		command = tap_ssh_ensure_batch_flag(command)
+	case:
+		// tortoiseplink (Git appends -batch itself), simple (host +
+		// remote command only), and unknown variants (Git rejects them
+		// itself): preserve the configured argument contract exactly.
 	}
-	return strings.concatenate({"core.sshCommand=", configured, " -o BatchMode=yes"}, context.temp_allocator)
+	return strings.concatenate({"core.sshCommand=", command}, context.temp_allocator)
+}
+
+// tap_ssh_variant resolves the effective variant: an explicit variant
+// wins; ""/"auto" detects from the command's program basename the way
+// Git does (tortoiseplink/plink/putty substrings, otherwise OpenSSH).
+@(private)
+tap_ssh_variant :: proc(command, variant: string) -> string {
+	v := strings.to_lower(strings.trim_space(variant), context.temp_allocator)
+	if len(v) > 0 && v != "auto" {
+		return v
+	}
+	words := tap_shell_words(command)
+	if len(words) == 0 {
+		return "ssh"
+	}
+	program := strings.to_lower(tap_shell_unquote(words[0]), context.temp_allocator)
+	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	switch {
+	case strings.contains(program, "tortoiseplink"):
+		return "tortoiseplink"
+	case strings.contains(program, "plink"):
+		return "plink"
+	case strings.contains(program, "putty"):
+		return "putty"
+	}
+	return "ssh"
+}
+
+// tap_ssh_ensure_batch_mode makes the effective OpenSSH BatchMode yes.
+// OpenSSH uses the first obtained value, so an existing -o BatchMode=no
+// (any case, optional spaces around '=') is rewritten in place rather
+// than appended after; a "BatchMode" substring elsewhere (e.g. an
+// identity filename) is not a setting and does not suppress the append.
+@(private)
+tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
+	words := tap_shell_words(command)
+	found := false
+	for i := 0; i < len(words); i += 1 {
+		word := tap_shell_unquote(words[i])
+		if strings.to_lower(word, context.temp_allocator) == "-o" && i + 1 < len(words) {
+			if tap_is_batch_mode_assignment(tap_shell_unquote(words[i + 1])) {
+				words[i + 1] = "BatchMode=yes"
+				found = true
+			}
+		} else if len(word) > 2 &&
+		   strings.to_lower(word[:2], context.temp_allocator) == "-o" &&
+		   tap_is_batch_mode_assignment(word[2:]) {
+			words[i] = "-oBatchMode=yes"
+			found = true
+		}
+	}
+	if !found {
+		append(&words, "-o", "BatchMode=yes")
+	}
+	return strings.join(words[:], " ", context.temp_allocator)
+}
+
+// tap_is_batch_mode_assignment reports whether s is a BatchMode=<value>
+// option assignment (case-insensitive keyword, spaces around '=' allowed,
+// as OpenSSH accepts).
+@(private)
+tap_is_batch_mode_assignment :: proc(s: string) -> bool {
+	lower := strings.to_lower(s, context.temp_allocator)
+	if !strings.has_prefix(lower, "batchmode") {
+		return false
+	}
+	rest := strings.trim_space(lower[len("batchmode"):])
+	return len(rest) > 1 && rest[0] == '=' && len(strings.trim_space(rest[1:])) > 0
+}
+
+// tap_ssh_ensure_batch_flag appends plink/putty's -batch unless present.
+@(private)
+tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
+	words := tap_shell_words(command)
+	for word in words {
+		if strings.to_lower(tap_shell_unquote(word), context.temp_allocator) == "-batch" {
+			return command
+		}
+	}
+	append(&words, "-batch")
+	return strings.join(words[:], " ", context.temp_allocator)
+}
+
+// tap_shell_words splits a shell command into words without splitting
+// inside single/double quotes or after a backslash escape. Words keep
+// their original quoting; joining with single spaces preserves meaning
+// for the option rewriting above.
+@(private)
+tap_shell_words :: proc(command: string) -> [dynamic]string {
+	words := make([dynamic]string, context.temp_allocator)
+	i := 0
+	for i < len(command) {
+		for i < len(command) && (command[i] == ' ' || command[i] == '\t') {
+			i += 1
+		}
+		if i >= len(command) {
+			break
+		}
+		start := i
+		quote: u8 = 0
+		for i < len(command) {
+			c := command[i]
+			if quote == '\'' {
+				if c == '\'' {
+					quote = 0
+				}
+			} else if quote == '"' {
+				if c == '\\' && i + 1 < len(command) {
+					i += 1
+				} else if c == '"' {
+					quote = 0
+				}
+			} else if c == '\'' || c == '"' {
+				quote = c
+			} else if c == '\\' && i + 1 < len(command) {
+				i += 1
+			} else if c == ' ' || c == '\t' {
+				break
+			}
+			i += 1
+		}
+		append(&words, command[start:i])
+	}
+	return words
+}
+
+// tap_shell_unquote strips one layer of surrounding matching quotes.
+@(private)
+tap_shell_unquote :: proc(word: string) -> string {
+	if len(word) >= 2 &&
+	   (word[0] == '\'' || word[0] == '"') &&
+	   word[len(word) - 1] == word[0] {
+		return word[1:len(word) - 1]
+	}
+	return word
+}
+
+// tap_shell_quote returns s unchanged when it is a plain shell word,
+// otherwise single-quoted with embedded quotes escaped.
+@(private)
+tap_shell_quote :: proc(s: string) -> string {
+	plain := len(s) > 0
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		   c == '_' || c == '@' || c == '%' || c == '+' || c == '=' ||
+		   c == ':' || c == ',' || c == '.' || c == '/' || c == '-') {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		return s
+	}
+	escaped, _ := strings.replace_all(s, "'", "'\\''", context.temp_allocator)
+	return strings.concatenate({"'", escaped, "'"}, context.temp_allocator)
 }
 
 tap_pull_argv :: proc(dest: string) -> [16]string {
