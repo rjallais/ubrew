@@ -1,0 +1,67 @@
+src/bundle_test.odin
+  s_3cea1e13706282::t_56832541e24c48 42-44,46-48
+src/installer/installer.odin
+  s_3cea1e13706282::t_ba983f0353cb88 810-827
+  s_3cea1e13706282::t_23df9e5102c4cf 999
+  s_3cea1e13706282::t_598671dccd74a9 1006
+  s_3cea1e13706282::t_b24d891abda557 1074
+  s_3cea1e13706282::t_c049048bffc9e7 1005
+  s_3cea1e13706282::t_3e26efedfb1787 1007-1009
+  s_3cea1e13706282::t_0494b2b450ea14 967-972,975,988-998
+  s_3cea1e13706282::t_0194cbd71e82a3 677-688
+  s_3cea1e13706282::t_1019e496fc9963 1056
+  s_3cea1e13706282::t_e21a0fa25504d0 1075-1078
+  s_3cea1e13706282::t_4f6b90ee36ec97 1115,1117,1122
+src/tap/tap_test.odin
+  s_3cea1e13706282::t_bb957810003928 104
+  s_3cea1e13706282::t_a1cc8e19936bb2 111
+src/install_repair.odin
+  s_3cea1e13706282::t_7de47259663766 119-125
+  s_3cea1e13706282::t_215aeb99f3ade7 85-92
+  s_3cea1e13706282::t_40fe4c301727e5 250-256,266
+src/main.odin
+  s_3cea1e13706282::t_f8d72ca69df958 199-200
+  s_3cea1e13706282::t_e56d6d4855a8b1 861-864,867,869
+  s_3cea1e13706282::t_675067553a1564 215-216
+  s_3cea1e13706282::t_f97afbc794b958 9451
+src/tap_pull.odin
+  s_3cea1e13706282::t_9ad6d8ebf0d1e5 537-540,550,567-568
+  s_3cea1e13706282::t_7457fc10823cf7 311-315,322-332
+  s_3cea1e13706282::t_af728d20ca585c 541
+  s_3cea1e13706282::t_96e0cb482f1a66 569
+src/tap_pull_test.odin
+  s_3cea1e13706282::t_77612aa9b8e7bd 240-246
+src/tina_install.odin
+  s_3cea1e13706282::t_cbdc84249ad0c2 291-294,296,305-326,329-335,343,347
+  s_3cea1e13706282::t_c94969a23be40f 580-588
+  s_3cea1e13706282::t_dfb63df836d472 371-380
+  s_3cea1e13706282::t_ed73f0a2bc33a2 660-661
+  s_3cea1e13706282::t_2a78ac9815d0a6 709-714
+src/tap/tap.odin
+  s_3cea1e13706282::t_4e966b00fe32c9 1374-1375
+  s_3cea1e13706282::t_eda570f8da7a2b 1358-1360
+  s_3cea1e13706282::t_b7568f684616cc 1353,1380-1408,1410-1412,1425-1431,1433-1437
+  s_3cea1e13706282::t_efdfe5aef0221e 1409
+src/installer/installer_test.odin
+  s_3cea1e13706282::t_810b0c41a8ee1f 441-452
+  s_3cea1e13706282::t_38245045f6225c 440
+src/tina_install_test.odin
+  s_3cea1e13706282::t_b3e9416b6e215d 411-412
+  s_3cea1e13706282::t_1bdadd9237e2a8 449-454
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f0d5099d2b46341e6808b21639d30de8e82a4ada",
+  "prompts": {},
+  "sessions": {
+    "s_3cea1e13706282": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "airy-lotus",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
