@@ -245,9 +245,23 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 	)
 	// GIT_SSH is preserved when core.sshCommand is unset, instead of
 	// being masked by plain ssh; core.sshCommand still wins over it.
+	// An unknown wrapper under auto detection is left untouched: Git
+	// probes it with -G during the pull and selects simple when the
+	// probe fails, so appending -o BatchMode here would break simple
+	// wrappers. An explicit ssh variant opts the wrapper into it.
 	testing.expect_value(
 		t,
 		tap_ssh_command_resolved("", "/opt/wrappers/tap-ssh", ""),
+		"core.sshCommand=/opt/wrappers/tap-ssh",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/wrappers/tap-ssh", "auto"),
+		"core.sshCommand=/opt/wrappers/tap-ssh",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/wrappers/tap-ssh", "ssh"),
 		"core.sshCommand=/opt/wrappers/tap-ssh -o BatchMode=yes",
 	)
 	testing.expect_value(
@@ -259,7 +273,18 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		tap_ssh_command_resolved("", "/opt/my wrappers/tap-ssh", ""),
-		"core.sshCommand='/opt/my wrappers/tap-ssh' -o BatchMode=yes",
+		"core.sshCommand='/opt/my wrappers/tap-ssh'",
+	)
+	// Known OpenSSH program names still get BatchMode under auto.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("/usr/bin/ssh -i ~/.ssh/id_tap", "", ""),
+		"core.sshCommand=/usr/bin/ssh -i ~/.ssh/id_tap -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh.exe -i ~/.ssh/id_tap", "", "auto"),
+		"core.sshCommand=ssh.exe -i ~/.ssh/id_tap -o BatchMode=yes",
 	)
 	// Variant-aware options: simple wrappers accept only host + remote
 	// command and must not receive -o; plink/putty get -batch;

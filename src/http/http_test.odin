@@ -38,6 +38,17 @@ test_header_cb_parses_and_resets_on_redirect :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_ca_bundle_from_env :: proc(t: ^testing.T) {
+	// CURL_CA_BUNDLE (curl-tool variable libcurl ignores) wins over
+	// SSL_CERT_FILE; either alone is honoured; neither means libcurl's
+	// default bundle.
+	testing.expect_value(t, ca_bundle_from_env("/etc/custom-ca.pem", "/etc/ssl-cert.pem"), "/etc/custom-ca.pem")
+	testing.expect_value(t, ca_bundle_from_env("", "/etc/ssl-cert.pem"), "/etc/ssl-cert.pem")
+	testing.expect_value(t, ca_bundle_from_env("/etc/custom-ca.pem", ""), "/etc/custom-ca.pem")
+	testing.expect_value(t, ca_bundle_from_env("", ""), "")
+}
+
+@(test)
 test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
 	testing.expect(t, !fetch_parallel(nil, nil), "empty slice must return false")
 	testing.expect(t, !fetch_parallel([]string{"https://example.com"}, nil), "mismatched lengths must return false")

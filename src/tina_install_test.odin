@@ -361,3 +361,70 @@ test_opt_links_point_to_keg_in :: proc(t: ^testing.T) {
 	testing.expect(t, opt_links_point_to_keg_in([]string{prefix_a, prefix_b}, "foo", target), "complete opt links")
 	testing.expect(t, !opt_links_point_to_keg_in(nil, "foo", target), "no prefixes is not evidence")
 }
+
+@(test)
+test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-extract-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.0",
+		force = true,
+		attempt_mutated = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+		snapshot_old_linked_version = "1.0",
+		snapshot_old_prefix_opt = "../Cellar/foo/1.0",
+		snapshot_old_hb_opt = "",
+		snapshot_old_version = "1.0",
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload")
+	// A second attempt for the same formula gets its own file, and
+	// another formula's file never enters foo's candidate scan.
+	second := payload
+	second.pid = 4243
+	testing.expect(t, persist_deferred_recovery(base, second), "persist second payload")
+	other := payload
+	other.pid = 4244
+	other.name = "foo-bar"
+	other.snapshot_name = "foo-bar"
+	testing.expect(t, persist_deferred_recovery(base, other), "persist other formula payload")
+
+	candidates := deferred_recovery_candidate_paths(base, "foo")
+	testing.expect_value(t, len(candidates), 2)
+	if len(candidates) == 2 {
+		testing.expect(t, strings.has_suffix(candidates[0], "foo-4242.json"), "oldest payload first")
+		testing.expect(t, strings.has_suffix(candidates[1], "foo-4243.json"), "newer payload second")
+		loaded, ok := load_deferred_recovery(candidates[0], "foo")
+		testing.expect(t, ok, "load persisted payload")
+		if ok {
+			defer destroy_deferred_recovery_payload(&loaded)
+			testing.expect_value(t, loaded.pid, i64(4242))
+			testing.expect_value(t, loaded.name, "foo")
+			testing.expect_value(t, loaded.version, "2.0")
+			testing.expect_value(t, loaded.old_version, "1.0")
+			testing.expect(t, loaded.force && loaded.attempt_mutated, "flags round-trip")
+			testing.expect_value(t, loaded.snapshot_old_prefix_opt, "../Cellar/foo/1.0")
+		}
+		// A payload is never consumed for a different formula, and a
+		// path-escaping version is rejected rather than joined into
+		// a Cellar path.
+		_, wrong_name_ok := load_deferred_recovery(candidates[0], "bar")
+		testing.expect(t, !wrong_name_ok, "payload rejected for other formula")
+	}
+	escaping := payload
+	escaping.pid = 4245
+	escaping.version = "../escape"
+	testing.expect(t, !persist_deferred_recovery(base, escaping), "escaping version rejected")
+	testing.expect_value(t, len(deferred_recovery_candidate_paths(base, "foo")), 2)
+}

@@ -20,9 +20,11 @@
 package main
 
 import "core:c"
+import "core:encoding/json"
 import "core:fmt"
 import "core:nbio"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -106,6 +108,7 @@ Deferred_Install_Reap :: struct {
 	// competitor). Without retaining it, marker-owned recovery and link
 	// repair would be dropped permanently for already-reaped children.
 	has_recovery:    bool,
+	recovery_persisted: bool, // payload also on disk for a later install
 	child_reaped:    bool, // skip waitpid in drain; go straight to lock
 	old_version:     string, // owned clone
 	force:           bool,
@@ -156,10 +159,236 @@ destroy_deferred_entry :: proc(entry: ^Deferred_Install_Reap) {
 	delete(entry.snapshot.old_version, context.allocator)
 }
 
+// Deferred_Recovery_Payload is the on-disk form of a queued recovery.
+// The in-memory queue alone loses recovery when the batch that queued
+// it is the process's last: the incomplete target keg and parked backup
+// stay in the Cellar and a later non-forced install mistakes the target
+// for a completed keg. Persisting the payload lets the next install of
+// the formula consume it under the formula lock (see
+// consume_deferred_recovery). One file per attempt
+// (db/deferred-recovery/<name>-<child pid>.json) so concurrent parents
+// queueing recovery for the same formula never overwrite or delete
+// each other's payload; marker PID checks still decide what recovery
+// may touch.
+@(private)
+Deferred_Recovery_Payload :: struct {
+	pid:                          i64    `json:"pid"`,
+	name:                         string `json:"name"`,
+	version:                      string `json:"version"`,
+	old_version:                  string `json:"old_version"`,
+	force:                        bool   `json:"force"`,
+	attempt_mutated:              bool   `json:"attempt_mutated"`,
+	snapshot_name:                string `json:"snapshot_name"`,
+	snapshot_failed_version:      string `json:"snapshot_failed_version"`,
+	snapshot_old_linked_version:  string `json:"snapshot_old_linked_version"`,
+	snapshot_old_prefix_opt:      string `json:"snapshot_old_prefix_opt"`,
+	snapshot_old_hb_opt:          string `json:"snapshot_old_hb_opt"`,
+	snapshot_old_version:         string `json:"snapshot_old_version"`,
+}
+
+@(private)
+deferred_recovery_dir :: proc(root: string) -> string {
+	return fmt.tprintf("%s/db/deferred-recovery", root)
+}
+
+@(private)
+deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
+	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	return fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), safe, pid)
+}
+
+// deferred_recovery_component_safe reports whether s may be joined into
+// a Cellar path as one component (empty allowed for absent versions).
+@(private)
+deferred_recovery_component_safe :: proc(s: string) -> bool {
+	return !strings.contains(s, "/") && s != "." && s != ".."
+}
+
+@(private)
+deferred_recovery_payload_valid :: proc(payload: Deferred_Recovery_Payload, name: string) -> bool {
+	if payload.pid <= 0 || payload.name != name || len(name) == 0 ||
+	   !deferred_recovery_component_safe(name) {
+		return false
+	}
+	if len(payload.snapshot_name) > 0 && payload.snapshot_name != name {
+		return false
+	}
+	return deferred_recovery_component_safe(payload.version) &&
+		deferred_recovery_component_safe(payload.old_version) &&
+		deferred_recovery_component_safe(payload.snapshot_failed_version) &&
+		deferred_recovery_component_safe(payload.snapshot_old_linked_version) &&
+		deferred_recovery_component_safe(payload.snapshot_old_version)
+}
+
+@(private)
+destroy_deferred_recovery_payload :: proc(payload: ^Deferred_Recovery_Payload) {
+	delete(payload.name, context.allocator)
+	delete(payload.version, context.allocator)
+	delete(payload.old_version, context.allocator)
+	delete(payload.snapshot_name, context.allocator)
+	delete(payload.snapshot_failed_version, context.allocator)
+	delete(payload.snapshot_old_linked_version, context.allocator)
+	delete(payload.snapshot_old_prefix_opt, context.allocator)
+	delete(payload.snapshot_old_hb_opt, context.allocator)
+	delete(payload.snapshot_old_version, context.allocator)
+	payload^ = {}
+}
+
+// persist_deferred_recovery writes payload atomically (temp file +
+// rename in the same directory) so a crash mid-write never leaves a
+// torn payload for the next install to consume.
+@(private)
+persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Payload) -> bool {
+	if !deferred_recovery_payload_valid(payload, payload.name) {
+		return false
+	}
+	dir := deferred_recovery_dir(root)
+	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
+		return false
+	}
+	data, merr := json.marshal(payload)
+	if merr != nil {
+		return false
+	}
+	defer delete(data)
+	final_path := deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid))
+	tmp_path := fmt.tprintf("%s.tmp-%d", final_path, os.get_pid())
+	if werr := os.write_entire_file(tmp_path, data); werr != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if rerr := os.rename(tmp_path, final_path); rerr != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
+}
+
+@(private)
+load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool) {
+	data, rerr := os.read_entire_file(path, context.allocator)
+	if rerr != nil {
+		return {}, false
+	}
+	defer delete(data, context.allocator)
+	if uerr := json.unmarshal(data, &payload); uerr != nil {
+		destroy_deferred_recovery_payload(&payload)
+		return {}, false
+	}
+	if !deferred_recovery_payload_valid(payload, name) {
+		destroy_deferred_recovery_payload(&payload)
+		return {}, false
+	}
+	return payload, true
+}
+
+// deferred_recovery_candidate_paths lists persisted payload files for
+// name, oldest first. The <name>-<digits>.json shape keeps another
+// formula's files (foo-bar-123.json for foo) out of the scan.
+@(private)
+deferred_recovery_candidate_paths :: proc(root, name: string) -> []string {
+	Candidate :: struct {
+		path:  string,
+		mtime: i64,
+	}
+	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	prefix := fmt.tprintf("%s-", safe)
+	candidates := make([dynamic]Candidate, context.temp_allocator)
+	dir := deferred_recovery_dir(root)
+	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
+		for info in infos {
+			if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
+			   !strings.has_suffix(info.name, ".json") {
+				continue
+			}
+			pid_part := info.name[len(prefix):len(info.name) - len(".json")]
+			if len(pid_part) == 0 {
+				continue
+			}
+			digits := true
+			for i in 0 ..< len(pid_part) {
+				if pid_part[i] < '0' || pid_part[i] > '9' {
+					digits = false
+					break
+				}
+			}
+			if !digits {
+				continue
+			}
+			append(&candidates, Candidate{
+				path = strings.clone(info.fullpath, context.temp_allocator),
+				mtime = time.time_to_unix_nano(info.modification_time),
+			})
+		}
+	}
+	slice.sort_by(candidates[:], proc(i, j: Candidate) -> bool {
+		if i.mtime != j.mtime {
+			return i.mtime < j.mtime
+		}
+		return i.path < j.path
+	})
+	paths := make([]string, len(candidates), context.temp_allocator)
+	for candidate, i in candidates {
+		paths[i] = candidate.path
+	}
+	return paths
+}
+
+@(private)
+remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
+	_ = os.remove(deferred_recovery_path(root, name, pid))
+}
+
+// consume_deferred_recovery applies persisted recovery payloads for
+// name. The caller must hold the formula install lock: that is what
+// makes the marker ownership checks sound against a competitor, and
+// it serializes consumption with the install that follows, so an
+// incomplete target is removed before the already-installed check
+// can mistake it for a completed keg. Each payload file is deleted
+// after it is applied (or found unusable); other attempts' files are
+// untouched.
+consume_deferred_recovery :: proc(name: string) {
+	if len(name) == 0 || strings.contains(name, "/") {
+		return
+	}
+	for path in deferred_recovery_candidate_paths(installer.UBREW_ROOT, name) {
+		payload, ok := load_deferred_recovery(path, name)
+		if !ok {
+			fmt.eprintf("Warning: discarding unusable deferred recovery payload %s\n", path)
+			_ = os.remove(path)
+			continue
+		}
+		rec := recover_marker_owned_kegs(
+			name, payload.version, payload.old_version,
+			fmt.tprintf("%d", payload.pid), payload.force,
+		)
+		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
+			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
+		if attempt_mutated && !install_committed(name, payload.version, "", rec) {
+			repair_prefix_links_after_failure(Keg_Repair_Snapshots{
+				name = name,
+				failed_version = payload.snapshot_failed_version,
+				old_linked_version = payload.snapshot_old_linked_version,
+				old_prefix_opt_target = payload.snapshot_old_prefix_opt,
+				old_hb_opt_target = payload.snapshot_old_hb_opt,
+				old_version = payload.snapshot_old_version,
+			})
+		}
+		if rec.removed_target || rec.restored_backup {
+			fmt.printf("==> Recovered deferred install state for %s\n", name)
+		}
+		_ = os.remove(path)
+		destroy_deferred_recovery_payload(&payload)
+	}
+}
+
 // queue_deferred_recovery retains recovery for a failed child whose
 // formula lock was held at parent-recovery time. Attaches to the existing
 // deferred-reap entry when the child is still unreaped; otherwise queues
-// a reaped entry the drain retries on the next batch.
+// a reaped entry the drain retries on the next batch. The payload is
+// also persisted so recovery survives this process exiting before the
+// next batch; the next install of the formula consumes it under the
+// formula lock.
 @(private)
 queue_deferred_recovery :: proc(
 	pid: posix.pid_t,
@@ -167,11 +396,38 @@ queue_deferred_recovery :: proc(
 	force, attempt_mutated: bool,
 	snapshot: Keg_Repair_Snapshots,
 ) {
+	persisted := persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+		pid = i64(pid),
+		name = name,
+		version = version,
+		old_version = old_version,
+		force = force,
+		attempt_mutated = attempt_mutated,
+		snapshot_name = snapshot.name,
+		snapshot_failed_version = snapshot.failed_version,
+		snapshot_old_linked_version = snapshot.old_linked_version,
+		snapshot_old_prefix_opt = snapshot.old_prefix_opt_target,
+		snapshot_old_hb_opt = snapshot.old_hb_opt_target,
+		snapshot_old_version = snapshot.old_version,
+	})
+	if !persisted {
+		fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
+	}
 	sync.mutex_lock(&deferred_install_reap_mu)
 	defer sync.mutex_unlock(&deferred_install_reap_mu)
 	for &entry in deferred_install_reaps {
 		if entry.pid == pid && entry.name == name {
+			if entry.has_recovery {
+				delete(entry.old_version, context.allocator)
+				delete(entry.snapshot.name, context.allocator)
+				delete(entry.snapshot.failed_version, context.allocator)
+				delete(entry.snapshot.old_linked_version, context.allocator)
+				delete(entry.snapshot.old_prefix_opt_target, context.allocator)
+				delete(entry.snapshot.old_hb_opt_target, context.allocator)
+				delete(entry.snapshot.old_version, context.allocator)
+			}
 			entry.has_recovery = true
+			entry.recovery_persisted = persisted
 			entry.old_version = strings.clone(old_version, context.allocator)
 			entry.force = force
 			entry.attempt_mutated = attempt_mutated
@@ -184,6 +440,7 @@ queue_deferred_recovery :: proc(
 		name = strings.clone(name, context.allocator),
 		version = strings.clone(version, context.allocator),
 		has_recovery = true,
+		recovery_persisted = persisted,
 		child_reaped = true,
 		old_version = strings.clone(old_version, context.allocator),
 		force = force,
@@ -441,7 +698,14 @@ drain_deferred_install_reaps :: proc() {
 			if !lock_acquired {
 				entry.attempts += 1
 				if entry.attempts >= 32 {
-					fmt.eprintf("Warning: giving up deferred recovery for %s after %d attempts; check %s/%s for parked/incomplete kegs\n", entry.name, entry.attempts, installer.CELLAR_DIR, entry.name)
+					// In-process retries stop here, but a persisted
+					// payload is still consumed by the next install
+					// of the formula under its lock.
+					if entry.recovery_persisted {
+						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+					} else {
+						fmt.eprintf("Warning: giving up deferred recovery for %s after %d attempts; check %s/%s for parked/incomplete kegs\n", entry.name, entry.attempts, installer.CELLAR_DIR, entry.name)
+					}
 					destroy_deferred_entry(&entry)
 				} else {
 					entry.child_reaped = true
@@ -460,6 +724,9 @@ drain_deferred_install_reaps :: proc() {
 				if attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
 					repair_prefix_links_after_failure(entry.snapshot)
 				}
+				// Recovery applied: the persisted payload for this
+				// attempt must not be replayed by a later install.
+				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
 			}
 			posix.close(lock_fd)
 		}
@@ -1006,7 +1273,7 @@ run_parallel_install_tina :: proc(
 					jobs[i].force, child_report.removed_existing || child_report.rollback,
 					repair_snapshots[i],
 				)
-				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s until the holder exits\n", jobs[i].name, cellar_dir)
+				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
 
 				rec := recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)

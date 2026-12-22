@@ -204,6 +204,22 @@ get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 			}
 		}
 	}
+	if len(list) == 0 {
+		// Metadata-only install: cask_dir_is_installed counts a valid
+		// .metadata caskfile even without a visible version dir, so
+		// version resolution must agree or bundle/upgrade treat the
+		// cask as uninstalled. Only metadata versions holding this
+		// cask's own caskfile count; empty shells do not.
+		meta_dir := fmt.tprintf("%s/.metadata", dir)
+		if infos, err := os.read_directory_by_path(meta_dir, -1, context.temp_allocator); err == nil {
+			for info in infos {
+				if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
+				   cask_metadata_dir_has_caskfile(info.fullpath, name) {
+					append(&list, strings.clone(info.name, context.allocator))
+				}
+			}
+		}
+	}
 	slice.sort(list[:])
 	return list[:]
 }
@@ -3112,6 +3128,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
     defer posix.close(lock_fd)
 
+    // Consume any deferred recovery persisted by an earlier process
+    // whose parent recovery was blocked on this lock, before taking
+    // snapshots or the already-installed check: an incomplete target
+    // keg left by that attempt must not read as a completed install,
+    // and a parked backup must be restored before old_version is read.
+    consume_deferred_recovery(f.name)
+
     old_version := snapshot_old_version(f.name, context.allocator)
     defer if len(old_version) > 0 {
         delete(old_version, context.allocator)
@@ -3429,7 +3452,13 @@ cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 // what brew uses to consider a cask installed. An empty `.metadata`
 // directory holds neither and does not count.
 cask_metadata_has_caskfile :: proc(cask_dir, flat: string) -> bool {
-	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
+	return cask_metadata_dir_has_caskfile(fmt.tprintf("%s/.metadata", cask_dir), flat)
+}
+
+// cask_metadata_dir_has_caskfile is cask_metadata_has_caskfile scoped to
+// one metadata directory (the whole .metadata tree, or a single
+// .metadata/<version> subtree when resolving metadata-only versions).
+cask_metadata_dir_has_caskfile :: proc(meta_dir, flat: string) -> bool {
 	if !os.is_dir(meta_dir) {
 		return false
 	}

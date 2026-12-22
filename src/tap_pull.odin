@@ -141,7 +141,10 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 // GIT_SSH_VARIANT): OpenSSH gets an effective BatchMode=yes, plink/putty
 // get -batch, and tortoiseplink (Git adds -batch itself) and simple
 // (host + remote command only) are left untouched so wrapper argument
-// contracts are preserved.
+// contracts are preserved. An unknown program under auto detection is
+// also left untouched: Git probes it with -G during the pull and
+// selects ssh or simple itself, so appending OpenSSH options here
+// would break simple wrappers Git would have handled.
 // tap_ssh_config_argv reads config in the target tap's own repository
 // context, so tap-local config and includeIf.gitdir-selected settings
 // are honoured instead of ubrew's current directory. Pure, so tests can
@@ -212,15 +215,23 @@ tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string
 		command = tap_ssh_ensure_batch_flag(command)
 	case:
 		// tortoiseplink (Git appends -batch itself), simple (host +
-		// remote command only), and unknown variants (Git rejects them
-		// itself): preserve the configured argument contract exactly.
+		// remote command only), unknown variants (Git rejects them
+		// itself), and unknown programs under auto detection (Git
+		// probes them with -G and picks ssh or simple): preserve the
+		// configured argument contract exactly.
 	}
 	return strings.concatenate({"core.sshCommand=", command}, context.temp_allocator)
 }
 
 // tap_ssh_variant resolves the effective variant: an explicit variant
 // wins; ""/"auto" detects from the command's program basename the way
-// Git does (tortoiseplink/plink/putty substrings, otherwise OpenSSH).
+// Git does (tortoiseplink/plink/putty substrings, ssh/ssh.exe exactly).
+// Any other program is "auto": Git probes unknown programs with -G
+// during the pull and falls back to simple when the probe fails, so
+// treating them as OpenSSH here would append -o options a simple
+// wrapper rejects. Leaving the command untouched preserves Git's own
+// detection; an explicit ssh variant still opts a wrapper into
+// BatchMode.
 @(private)
 tap_ssh_variant :: proc(command, variant: string) -> string {
 	v := strings.to_lower(strings.trim_space(variant), context.temp_allocator)
@@ -229,10 +240,14 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 	}
 	words := tap_shell_words(command)
 	if len(words) == 0 {
-		return "ssh"
+		return "auto"
 	}
 	program := strings.to_lower(tap_shell_unquote(words[0]), context.temp_allocator)
 	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	// Windows paths in core.sshCommand may use backslashes.
+	if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
 		program = program[idx + 1:]
 	}
 	switch {
@@ -242,8 +257,10 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 		return "plink"
 	case strings.contains(program, "putty"):
 		return "putty"
+	case program == "ssh" || program == "ssh.exe":
+		return "ssh"
 	}
-	return "ssh"
+	return "auto"
 }
 
 // tap_ssh_ensure_batch_mode makes the effective OpenSSH BatchMode yes.

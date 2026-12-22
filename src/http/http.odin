@@ -74,6 +74,7 @@ option :: enum c.int {
 	NOBODY           = OPTTYPE_LONG          + 44,
 	FOLLOWLOCATION   = OPTTYPE_LONG          + 52,
 	XFERINFODATA     = OPTTYPE_OBJECTPOINT   + 57,
+	CAINFO           = OPTTYPE_OBJECTPOINT   + 65,
 	MAXREDIRS        = OPTTYPE_LONG          + 68,
 	CONNECTTIMEOUT   = OPTTYPE_LONG          + 78,
 	HEADERFUNCTION   = OPTTYPE_FUNCTIONPOINT + 79,
@@ -263,6 +264,36 @@ build_headers_slist :: proc(api: ^Curl_API, headers: []string) -> (^slist, bool)
 	return list, true
 }
 
+// ca_bundle_from_env picks the CA bundle the previous curl-CLI download
+// paths would have used: CURL_CA_BUNDLE is a curl-tool variable libcurl
+// itself ignores, and SSL_CERT_FILE is honoured only by some TLS
+// backends, so both must reach CURLOPT_CAINFO explicitly or downloads
+// behind a custom issuer fail verification after the move in-process.
+// CURL_CA_BUNDLE wins, matching the curl tool. Pure for tests.
+ca_bundle_from_env :: proc(curl_ca_bundle, ssl_cert_file: string) -> string {
+	if len(curl_ca_bundle) > 0 {
+		return curl_ca_bundle
+	}
+	return ssl_cert_file
+}
+
+@(private)
+apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
+	bundle := ca_bundle_from_env(
+		os.get_env("CURL_CA_BUNDLE", context.temp_allocator),
+		os.get_env("SSL_CERT_FILE", context.temp_allocator),
+	)
+	if len(bundle) == 0 {
+		return
+	}
+	bundle_c, err := strings.clone_to_cstring(bundle, context.allocator)
+	if err != nil {
+		return
+	}
+	api.easy_setopt(h, .CAINFO, bundle_c)
+	delete(bundle_c, context.allocator)
+}
+
 configure_common :: proc(
 	api: ^Curl_API,
 	h: ^CURL,
@@ -279,6 +310,7 @@ configure_common :: proc(
 	api.easy_setopt(h, .URL, url_c)
 	delete(url_c, context.allocator)
 
+	apply_ca_bundle(api, h)
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 	api.easy_setopt(h, .MAXREDIRS, c.long(50))
 	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
@@ -658,6 +690,7 @@ fetch_parallel :: proc(
 
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+		apply_ca_bundle(api, h)
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 		api.easy_setopt(h, .MAXREDIRS, c.long(50))
 		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))

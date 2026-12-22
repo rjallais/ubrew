@@ -64,6 +64,22 @@ test_cask_entry_installed_versions :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(base, os.perm(0o755))
 
 	testing.expect_value(t, len(cask_entry_installed_versions(base, "projectbluefin/chairlift")), 0)
+	// Metadata-only install: a valid .metadata caskfile counts as
+	// installed, so its version must resolve too — otherwise bundle
+	// queues the cask for upgrade and run_upgrade rejects it as not
+	// installed. Another cask's caskfile does not count.
+	meta_casks := strings.concatenate({base, "/app/.metadata/1.0/20260101000000.000/Casks"}, context.temp_allocator)
+	_ = os.make_directory_all(meta_casks, os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({meta_casks, "/other.json"}, context.temp_allocator), "{}")
+	testing.expect_value(t, len(cask_entry_installed_versions(base, "user/repo/app")), 0)
+	_ = os.write_entire_file_from_string(strings.concatenate({meta_casks, "/app.json"}, context.temp_allocator), "{}")
+	meta_vers := cask_entry_installed_versions(base, "user/repo/app")
+	testing.expect(t, len(meta_vers) == 1 && meta_vers[0] == "1.0", "metadata-only install version found")
+	// A visible version dir takes precedence over metadata versions.
+	_ = os.make_directory_all(strings.concatenate({base, "/app/2.0"}, context.temp_allocator), os.perm(0o755))
+	visible_vers := cask_entry_installed_versions(base, "user/repo/app")
+	testing.expect(t, len(visible_vers) == 1 && visible_vers[0] == "2.0", "visible version dir wins over metadata")
+
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
 	vers := cask_entry_installed_versions(base, "projectbluefin/chairlift")
 	testing.expect(t, len(vers) == 1 && vers[0] == "1.0", "basename install versions found")
