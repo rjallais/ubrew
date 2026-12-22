@@ -5683,6 +5683,12 @@ compare_versions :: proc(a, b: string) -> Order {
  		if is_num_a && is_num_b {
  			if val_a < val_b { return .LT }
  			if val_a > val_b { return .GT }
+ 		} else if is_num_a != is_num_b {
+ 			// Fixed kind order: text segments sort before numeric ones.
+ 			// A lexical fallback here is not transitive (2 < 10 < 1a < 2),
+ 			// which breaks slice.sort_by's strict weak ordering.
+ 			if is_num_a { return .GT }
+ 			return .LT
  		} else {
  			if sa < sb { return .LT }
  			if sa > sb { return .GT }

@@ -972,7 +972,7 @@ should_skip_top_level :: proc(name: string, type: os.File_Type) -> bool {
 // different version.
 // Must be called after relocate_keg_placeholders; canon_formula_dir
 // invariant (trailing "/") is handled internally.
-link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run: bool, linked, deleted, failed: ^int, repair_failed_dir := "") {
+link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run: bool, linked, deleted, failed: ^int, repair_failed_dir := "", conflicts: ^int = nil) {
 	canon := ""
 	canon_owned := false
 	if canon_c := canonical_realpath(formula_dir); canon_c != nil {
@@ -996,7 +996,7 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 	}
 	defer if repair_canon_owned { delete(repair_canon) }
 
-	link_one :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
+	link_one :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int) {
 		if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 			abs := resolve_link_absolute(dst_path, target)
 			if abs == src_path {
@@ -1020,12 +1020,14 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 			} else {
 				fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 				failed^ += 1
+				if conflicts != nil { conflicts^ += 1 }
 				return
 			}
 		} else if os.exists(dst_path) {
 			if !overwrite {
 				fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 				failed^ += 1
+				if conflicts != nil { conflicts^ += 1 }
 				return
 			}
 			if dry_run {
@@ -1053,7 +1055,7 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 		linked^ += 1
 	}
 
-	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
+	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
 			return
@@ -1089,12 +1091,14 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 					} else {
 						fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 						failed^ += 1
+						if conflicts != nil { conflicts^ += 1 }
 						continue
 					}
 				} else if os.exists(dst_path) && !os.is_dir(dst_path) {
 					if !overwrite {
 						fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 						failed^ += 1
+						if conflicts != nil { conflicts^ += 1 }
 						continue
 					}
 					if dry_run {
@@ -1112,14 +1116,14 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				if !dry_run {
 					_ = os.make_directory_all(dst_path, os.perm(0o755))
 				}
-				walk(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, false, overwrite, dry_run, linked, deleted, failed)
+				walk(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, false, overwrite, dry_run, linked, deleted, failed, conflicts)
 			} else if info.type == .Regular || info.type == .Symlink {
-				link_one(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, dry_run, linked, deleted, failed)
+				link_one(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, dry_run, linked, deleted, failed, conflicts)
 			}
 		}
 	}
 
-	walk(keg_root, prefix, formula_dir, canon, repair_failed_dir, repair_canon, true, overwrite, dry_run, linked, deleted, failed)
+	walk(keg_root, prefix, formula_dir, canon, repair_failed_dir, repair_canon, true, overwrite, dry_run, linked, deleted, failed, conflicts)
 }
 
 // unlink_keg_files removes prefix symlinks that point at one of name's

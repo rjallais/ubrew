@@ -258,7 +258,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 		old_linked_path := fmt.tprintf("%s/%s", cellar_dir, snap.old_linked_version)
 		if os.is_dir(old_linked_path) {
 			old_linked_keg_exists = true
-			linked_cnt, deleted_cnt, failed := 0, 0, 0
+			linked_cnt, deleted_cnt, failed, conflicts := 0, 0, 0, 0
 			// Scope replacement to the failed keg: a concurrent process
 			// may have re-selected another version after the snapshot,
 			// and its links must survive this repair.
@@ -276,8 +276,12 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 				&deleted_cnt,
 				&failed,
 				repair_scope,
+				&conflicts,
 			)
-			if failed > 0 {
+			// Conflicts are deliberately preserved foreign files, the
+			// same state a normal install accepts as a warning; only
+			// real I/O failures keep recovery pending.
+			if failed > conflicts {
 				complete = false
 			}
 			// Recheck immediately before mutating: link_keg_files above is
@@ -341,7 +345,9 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 							complete = false
 						}
 					}
-				} else {
+				} else if rerr != .Not_Exist {
+					// A keg with no bin/ dir (library-only) has nothing
+					// to stage; only real read failures stay pending.
 					complete = false
 				}
 			}

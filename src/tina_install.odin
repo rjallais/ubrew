@@ -400,7 +400,10 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
 		repair_pending := false
-		if attempt_mutated && !install_committed(name, payload.version, "", rec) {
+		// While an incomplete target keg is retained, prefix repair must
+		// wait: recreating its opt links/record would let the next
+		// recovery pass mistake it for a committed replacement.
+		if attempt_mutated && !rec.incomplete && !install_committed(name, payload.version, "", rec) {
 			repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
 				name = name,
 				failed_version = payload.snapshot_failed_version,
@@ -835,7 +838,7 @@ drain_deferred_install_reaps :: proc() {
 			attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
 				rec.target_marker_owned || rec.parked_marker_owned
 			repair_pending := false
-			if entry.has_recovery && attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
+			if entry.has_recovery && attempt_mutated && !rec.incomplete && !install_committed(entry.name, entry.version, "", rec) {
 				repair_pending = !repair_prefix_links_after_failure(entry.snapshot)
 			}
 			if rec.incomplete || repair_pending {
@@ -1466,7 +1469,7 @@ run_parallel_install_tina :: proc(
 				// incomplete: a kill after kernel success must not let
 				// repair delete the committed replacement's record.
 				repair_pending := false
-				if attempt_mutated && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
+				if attempt_mutated && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
 					repair_pending = !repair_prefix_links_after_failure(repair_snapshots[i])
 				}
 				if rec.incomplete || repair_pending {
