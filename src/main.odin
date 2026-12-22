@@ -5684,11 +5684,14 @@ compare_versions :: proc(a, b: string) -> Order {
  			if val_a < val_b { return .LT }
  			if val_a > val_b { return .GT }
  		} else if is_num_a != is_num_b {
- 			// Fixed kind order: text segments sort before numeric ones.
- 			// A lexical fallback here is not transitive (2 < 10 < 1a < 2),
- 			// which breaks slice.sort_by's strict weak ordering.
- 			if is_num_a { return .GT }
- 			return .LT
+ 			// Fixed kind order: numeric segments sort before text ones,
+ 			// so letter-suffixed releases (1.1.1a) rank newer. A lexical
+ 			// fallback here is not transitive (2 < 10 < 1a < 2), which
+ 			// breaks slice.sort_by's strict weak ordering; the exhausted-
+ 			// segment branches above already treat a missing tail as 0,
+ 			// keeping "1" == "1.0" consistent with this order.
+ 			if is_num_a { return .LT }
+ 			return .GT
  		} else {
  			if sa < sb { return .LT }
  			if sa > sb { return .GT }
