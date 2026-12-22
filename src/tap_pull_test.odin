@@ -204,7 +204,8 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 	// children are in a background process group and would SIGTTIN-stop.
 	found := false
 	for i in 0 ..< len(argv) - 1 {
-		if argv[i] == "-c" && argv[i + 1] == "core.sshCommand=ssh -o BatchMode=yes" {
+		if argv[i] == "-c" && strings.has_prefix(argv[i + 1], "core.sshCommand=") &&
+		   strings.contains(argv[i + 1], "BatchMode=yes") {
 			found = true
 		}
 	}

@@ -234,6 +234,14 @@ ignore_sigxfsz :: proc() {
 	posix.signal(.SIGXFSZ, auto_cast posix.SIG_IGN)
 }
 
+// restore_sigxfsz_default undoes ignore_sigxfsz before an exec that
+// replaces this process (brew delegation, shellenv, editor): ignored
+// dispositions survive exec, so the replacement would inherit EFBIG
+// semantics it never asked for.
+restore_sigxfsz_default :: proc() {
+	posix.signal(.SIGXFSZ, auto_cast posix.SIG_DFL)
+}
+
 @(private)
 reset_child_signals :: proc() {
 	empty: posix.sigset_t

@@ -199,11 +199,15 @@ queue_deferred_recovery :: proc(
 // over a committed replacement: it would delete its linked record.
 @(private)
 install_committed :: proc(name, version, version_file: string, rec: Marker_Recovery) -> bool {
+	if rec.committed_target {
+		return true
+	}
 	if len(version_file) > 0 && len(version) > 0 {
 		if data, rerr := os.read_entire_file(version_file, context.allocator); rerr == nil {
 			reported := strings.trim_space(string(data))
+			committed := reported == version
 			delete(data, context.allocator)
-			if reported == version {
+			if committed {
 				return true
 			}
 		}
@@ -226,6 +230,7 @@ Marker_Recovery :: struct {
 	old_keg_corrupted:   bool,
 	target_marker_owned: bool,
 	parked_marker_owned: bool,
+	committed_target:    bool,
 }
 
 // recover_marker_owned_kegs removes the incomplete target keg and restores
@@ -249,7 +254,18 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 			delete(tdata, context.allocator)
 			if matches {
 				target_path := fmt.tprintf("%s/%s", cellar_dir, version)
-				if os.is_dir(target_path) {
+				// Committed replacement whose marker survived: kernel
+				// deletes the parked backup only after linking the new
+				// keg, so record at target version + target present +
+				// backup gone means a kill landed between backup
+				// deletion and marker removal. Deleting the target
+				// would lose both versions; keep it, drop the marker.
+				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
+				if len(old_version) > 0 && os.is_dir(target_path) && !os.is_dir(parked_path) &&
+				   installer.linked_keg_record_version(name) == version {
+					rec.committed_target = true
+					_ = os.remove(target_marker)
+				} else if os.is_dir(target_path) {
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs
 					// and upgrades alike).

@@ -129,9 +129,23 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 // children run in their own process group: an ssh passphrase/host-key
 // prompt on /dev/tty would SIGTTIN-stop the child with no way to answer
 // (core.askPass only covers git's HTTPS credential prompts), hanging the
-// legacy path forever. BatchMode makes ssh fail fast instead. This
-// overrides any core.sshCommand in gitconfig (~/.ssh/config still
-// applies); GIT_SSH_COMMAND still takes precedence over it.
+// legacy path forever. BatchMode makes ssh fail fast instead. A
+// configured core.sshCommand (identity file, wrapper) is preserved with
+// BatchMode appended; GIT_SSH_COMMAND still takes precedence over it.
+@(private)
+tap_ssh_command :: proc() -> string {
+	buf: [1024]u8
+	out, _ := platform.exec_cmd_capture("git", []string{"config", "--get", "core.sshCommand"}, buf[:])
+	configured := strings.trim_space(out)
+	if len(configured) == 0 {
+		return "core.sshCommand=ssh -o BatchMode=yes"
+	}
+	if strings.contains(configured, "BatchMode") {
+		return strings.concatenate({"core.sshCommand=", configured}, context.temp_allocator)
+	}
+	return strings.concatenate({"core.sshCommand=", configured, " -o BatchMode=yes"}, context.temp_allocator)
+}
+
 tap_pull_argv :: proc(dest: string) -> [16]string {
 	return {
 		"git",
@@ -139,7 +153,7 @@ tap_pull_argv :: proc(dest: string) -> [16]string {
 		"-c", "http.lowSpeedLimit=1000",
 		"-c", "http.lowSpeedTime=30",
 		"-c", "core.askPass=true",
-		"-c", "core.sshCommand=ssh -o BatchMode=yes",
+		"-c", tap_ssh_command(),
 		"-C", dest,
 		"pull",
 		"--ff-only",

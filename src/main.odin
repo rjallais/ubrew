@@ -1555,6 +1555,7 @@ run_bundle :: proc(args: []string) {
 		argv[0] = shell_cstr
 		argv[1] = nil
 
+		platform.restore_sigxfsz_default()
 		posix.execve(shell_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", shell, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1611,6 +1612,7 @@ run_bundle :: proc(args: []string) {
 		argv[len(cmd_args)] = nil
 
 		exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
+		platform.restore_sigxfsz_default()
 		posix.execve(exe_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1659,6 +1661,7 @@ run_bundle :: proc(args: []string) {
 		argv[1] = brewfile_cstr
 		argv[2] = nil
 
+		platform.restore_sigxfsz_default()
 		posix.execve(editor_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", editor, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -9612,6 +9615,7 @@ run_exec :: proc(args: []string) {
     argv[len(cmd_args)] = nil
 
     exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
+    platform.restore_sigxfsz_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     // execve only returns on failure.
     fmt.eprintf("ubrew exec: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
@@ -11098,6 +11102,7 @@ run_mirror :: proc(args: []string) {
     argv[len(cmd_args)] = nil
 
     exe_cstr := strings.clone_to_cstring(stout_path, context.allocator)
+    platform.restore_sigxfsz_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     
     // execve only returns on failure
