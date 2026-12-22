@@ -3196,15 +3196,19 @@ clear_desktop_mime_defaults :: proc(desktop_filename: string) {
 	}
 }
 
-remove_cask :: proc(c: cask.Cask) -> bool {
+// installed_name, when set, is the actual Caskroom directory basename
+// selected by the caller (basename vs flattened form depends on fetch
+// path); artifact/metadata removal must target that directory, not a
+// re-derived flattening of the metadata token.
+remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 	home_dir := os.get_env("HOME", context.temp_allocator)
 	if home_dir == "" {
 		fmt.println("Error: $HOME is not set.")
 		return false
 	}
 
-	flat := flatten_token(c.token)
-	if !cask_token_safe(c.token) {
+	flat := installed_name if len(installed_name) > 0 else flatten_token(c.token)
+	if !cask_token_safe(c.token) || !cask_token_safe(flat) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", c.token)
 		return false
 	}

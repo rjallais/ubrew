@@ -933,6 +933,7 @@ run_parallel_install_tina :: proc(
 		restored_old_version := false
 		old_keg_preserved := false
 		old_keg_corrupted := false
+		committed_replacement := false
 		child_report, report_present := parse_install_result_file(jobs[i].result_file)
 		removed_completed, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
@@ -973,6 +974,7 @@ run_parallel_install_tina :: proc(
 			} else {
 
 				rec := recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)
+				committed_replacement = rec.committed_target
 				restored_backup = rec.restored_backup
 				restored_old_version = rec.restored_old_version
 				old_keg_preserved = rec.old_keg_preserved
@@ -1046,17 +1048,30 @@ run_parallel_install_tina :: proc(
 				fmt.eprintf("Warning: child did not report installed version for %s; skipping history record\n", jobs[i].name)
 			}
 		}
-		is_upgrade := len(jobs[i].old_version) > 0 && jobs[i].old_version != rec_version
+		// Child's prior version (captured after dependency wait) is
+		// authoritative over the parent's batch-start snapshot when the
+		// report is present, even when empty (fresh install).
+		prior_version := jobs[i].old_version
+		if report_present {
+			prior_version = child_report.prior_version
+		}
+		is_upgrade := len(prior_version) > 0 && prior_version != rec_version
 		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade)
-		if ops.uninstall && !restored_old_version && !old_keg_preserved {
-			uninstall_ver := jobs[i].old_version if len(jobs[i].old_version) > 0 else rec_version
-			if have_version || len(jobs[i].old_version) > 0 {
+		// A committed replacement preserved by recovery is recorded even
+		// though the killed child counts as a batch failure.
+		if committed_replacement && outcomes[i] == .Failed {
+			ops.record = true
+			ops.upgrade = is_upgrade
+		}
+		if ops.uninstall && child_report.removed_ubrew_owned && !restored_old_version && !old_keg_preserved {
+			uninstall_ver := prior_version if len(prior_version) > 0 else rec_version
+			if have_version || len(prior_version) > 0 {
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = uninstall_ver})
 			}
 		}
 		if ops.record && have_version {
 			if ops.upgrade {
-				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = jobs[i].old_version})
+				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version})
 			} else {
 				history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version})
 			}

@@ -135,7 +135,7 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 @(private)
 tap_ssh_command :: proc() -> string {
 	buf: [1024]u8
-	out, _ := platform.exec_cmd_capture("git", []string{"config", "--get", "core.sshCommand"}, buf[:])
+	out, _ := platform.exec_cmd_capture("git", []string{"git", "config", "--get", "core.sshCommand"}, buf[:])
 	configured := strings.trim_space(out)
 	if len(configured) == 0 {
 		return "core.sshCommand=ssh -o BatchMode=yes"

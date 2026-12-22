@@ -17,6 +17,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "api"
 import "installer"
 
@@ -44,6 +45,12 @@ INSTALL_ONE_REPORT_FAILED_NOOP :: 7
 Install_Kernel_Report :: struct {
 	removed_existing: bool,
 	rollback:         bool,
+	// removed_ubrew_owned: the removed keg was ubrew-owned, captured
+	// before deletion; removal history records Uninstall only then.
+	removed_ubrew_owned: bool,
+	// prior_version: version installed when the child started (after
+	// dependency wait), authoritative for parent history decisions.
+	prior_version: string,
 	// result_file, when set, is where removal evidence is persisted the
 	// moment it becomes true (see mark_removed_existing), so a child killed
 	// mid-install still leaves the parent proof of the completed removal.
@@ -82,7 +89,8 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	}
 	removed_val := "1" if report.removed_existing else "0"
 	rollback_val := "1" if report.rollback else "0"
-	content := fmt.tprintf("removed_existing=%s\nrollback=%s\n", removed_val, rollback_val)
+	owned_val := "1" if report.removed_ubrew_owned else "0"
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\n", removed_val, rollback_val, owned_val, report.prior_version)
 	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
 	// killed mid-write (deadline SIGKILL) would destroy the early
 	// removed_existing evidence this report exists to preserve. The result
@@ -90,9 +98,21 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	// deterministic .tmp sibling is safe. Parent cleanup removes a stale
 	// .tmp left by a kill between write and rename.
 	tmp := fmt.tprintf("%s.tmp", path)
-	if werr := os.write_entire_file_from_string(tmp, content, os.perm(0o600)); werr != nil {
+	// O_EXCL: never follow a planted symlink at the deterministic .tmp
+	// path. A stale .tmp from a killed earlier write is unlinked first
+	// (unlink removes the link itself, not its target).
+	_ = os.remove(tmp)
+	tmp_cstr := strings.clone_to_cstring(tmp, context.temp_allocator)
+	fd := posix.open(tmp_cstr, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		fmt.eprintf("Error: failed to write install result report to %s: %s\n", path, posix.strerror(posix.errno()))
+		return false
+	}
+	written := posix.write(fd, raw_data(content), len(content))
+	close_err := posix.close(fd)
+	if written != len(content) || close_err != .OK {
 		_ = os.remove(tmp)
-		fmt.eprintf("Error: failed to write install result report to %s: %v\n", path, werr)
+		fmt.eprintf("Error: failed to write install result report to %s\n", path)
 		return false
 	}
 	if rerr := os.rename(tmp, path); rerr != nil {
@@ -158,6 +178,10 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 		} else if strings.has_prefix(line, "rollback=") {
 			report.rollback = line[len("rollback="):] == "1"
 			present = true
+		} else if strings.has_prefix(line, "removed_ubrew_owned=") {
+			report.removed_ubrew_owned = line[len("removed_ubrew_owned="):] == "1"
+		} else if strings.has_prefix(line, "prior_version=") {
+			report.prior_version = strings.clone(line[len("prior_version="):], context.allocator)
 		}
 	}
 	return report, present
@@ -234,11 +258,16 @@ install_formula_one :: proc(
 		}
 	}
 
+	rep.prior_version = old_version
+	if len(old_version) > 0 {
+		rep.removed_ubrew_owned = is_ubrew_owned(fmt.tprintf("%s/%s", cellar_dir, old_version))
+	}
+
 	outcome := install_formula_kernel(f, build_from_source, force, on_request, record_history, rep)
 
 	switch outcome {
 	case .Failed:
-		if record_history && force && rep.removed_existing {
+		if record_history && force && rep.removed_existing && rep.removed_ubrew_owned {
 			uninstall_ver := old_version if len(old_version) > 0 else f.version
 			if len(uninstall_ver) > 0 {
 				writer: History_Writer
@@ -262,7 +291,7 @@ install_formula_one :: proc(
 		writer: History_Writer
 		// A forced replacement records the completed removal, then records the
 		// newly installed formula as Install (not Upgrade from the removed keg).
-		if force && rep.removed_existing {
+		if force && rep.removed_existing && rep.removed_ubrew_owned {
 			uninstall_ver := old_version if len(old_version) > 0 else f.version
 			if len(uninstall_ver) > 0 {
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})

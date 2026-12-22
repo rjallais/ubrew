@@ -806,7 +806,14 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 		if installed_name == entry_name[idx + 1:] {
 			return true
 		}
-		return installed_name == installer.flatten_token(entry_name)
+		if installed_name == installer.flatten_token(entry_name) {
+			return true
+		}
+		// user/tap/name also matches registry form user-name.
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			return installed_name == installer.flatten_token(user_name)
+		}
 	}
 	return false
 }
@@ -814,10 +821,14 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 // cask_entry_installed_dir returns the existing Caskroom directory for a
 // Brewfile cask entry under any of its installed name forms, or "".
 cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
-	candidates := [3]string{entry_name, "", ""}
+	candidates := [4]string{entry_name, "", "", ""}
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
 		candidates[1] = entry_name[idx + 1:]
 		candidates[2] = installer.flatten_token(entry_name)
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			candidates[3] = installer.flatten_token(user_name)
+		}
 	}
 	for cand in candidates {
 		if len(cand) == 0 do continue
@@ -2889,7 +2900,11 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 		return true
 	}
 	defer api.destroy_cask(c)
-	return installer.remove_cask(c)
+	installed_name := caskroom_cask_dir
+	if idx := strings.last_index_byte(installed_name, '/'); idx >= 0 {
+		installed_name = installed_name[idx + 1:]
+	}
+	return installer.remove_cask(c, installed_name)
 }
 
 remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
