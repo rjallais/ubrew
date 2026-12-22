@@ -1,0 +1,35 @@
+src/main.odin
+  s_3cea1e13706282::t_5d27fb16c1aecd 5686-5691
+src/install_repair.odin
+  s_3cea1e13706282::t_1e1d32c020068a 261,279,281-284
+  s_3cea1e13706282::t_d1bff54253a326 348-350
+src/tina_install.odin
+  s_3cea1e13706282::t_95f46687cc3454 403-406
+  s_3cea1e13706282::t_c7e371b0e3fb90 1472
+  s_3cea1e13706282::t_de018232679cb6 841
+src/installer/installer.odin
+  s_3cea1e13706282::t_f88fc38f0ba50d 1023,1030
+  s_3cea1e13706282::t_3b03296fac7edc 975
+  s_3cea1e13706282::t_7f2609c9fd5164 1058
+  s_3cea1e13706282::t_0cea419d9a1d6f 1119,1121,1126
+  s_3cea1e13706282::t_362f5b8465a146 1094,1101
+  s_3cea1e13706282::t_1f4fa117de52bc 999
+src/main_test.odin
+  s_3cea1e13706282::t_ecc75a7b7e8365 100,102-106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3265b80baf688733ac83b3d7ee82ea5cd7ffe4c7",
+  "prompts": {},
+  "sessions": {
+    "s_3cea1e13706282": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "airy-lotus",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
