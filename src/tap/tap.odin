@@ -958,8 +958,15 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 	if slash := strings.index(t.name, "/"); slash >= 0 {
 		user := t.name[:slash]
 		rest := t.name[slash + 1:]
+		// Same owner rule as tap_cask_ruby_urls: the homebrew- convention
+		// repo is only a candidate when the configured repo belongs to
+		// the tap name's owner.
+		repo_owner := repo
+		if rslash := strings.index(repo, "/"); rslash >= 0 {
+			repo_owner = repo[:rslash]
+		}
 		hb := fmt.tprintf("%s/homebrew-%s", user, rest)
-		if hb != repo {
+		if repo_owner == user && hb != repo {
 			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, t.branch, formula_name))
 			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, t.branch, formula_name))
 		}
@@ -1364,8 +1371,15 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string) -> []strin
 	if slash := strings.index(t.name, "/"); slash >= 0 {
 		user := t.name[:slash]
 		rest := t.name[slash + 1:]
+		// The homebrew-<tap> convention belongs to the tap name's owner.
+		// When the configured URL names another owner's repo, the
+		// convention repo would be a third, unconfigured source.
+		repo_owner := repo
+		if rslash := strings.index(repo, "/"); rslash >= 0 {
+			repo_owner = repo[:rslash]
+		}
 		hb := fmt.tprintf("%s/%s", user, homebrew_repo_name(rest))
-		if hb != repo {
+		if repo_owner == user && hb != repo {
 			append(&repos, hb)
 		}
 	}

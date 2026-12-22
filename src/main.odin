@@ -183,7 +183,7 @@ get_all_versions :: proc(name: string, cellar: string) -> []string {
 			}
 		}
 	}
-	slice.sort(list[:])
+	sort_version_strings(list[:])
 	return list[:]
 }
 
@@ -222,7 +222,7 @@ get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 			}
 		}
 	}
-	slice.sort(list[:])
+	sort_version_strings(list[:])
 	return list[:]
 }
 
@@ -5632,7 +5632,15 @@ Upgrade_Item :: struct {
  	return s[start:pos^], true
  }
  
- compare_versions :: proc(a, b: string) -> Order {
+ // sort_version_strings orders version strings numerically segment by
+// segment; plain lexicographic sort puts "2.0" after "10.0".
+sort_version_strings :: proc(list: []string) {
+	slice.sort_by(list, proc(a, b: string) -> bool {
+		return compare_versions(a, b) == .LT
+	})
+}
+
+compare_versions :: proc(a, b: string) -> Order {
  	if a == b { return .EQ }
  
  	pos_a := 0

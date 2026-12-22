@@ -146,45 +146,49 @@ raw_target_version :: proc(target: string) -> string {
 // concurrent replacement. The raw pre-install target spelling is
 // preserved; a snapshot whose target no longer exists is skipped. A failed-keg
 // symlink is left in place rather than risking removal of a racing replacement.
+// Returns false only on a retryable I/O failure (mkdir/symlink); deliberate
+// preservation of external state returns true.
 @(private)
 restore_opt_snapshot :: proc(
 	opt_dir, name, snapshot_target, failed_keg_path: string,
 	allow_absent := false,
-) {
+) -> bool {
 	link_path := fmt.tprintf("%s/%s", opt_dir, name)
 	_, lerr := os.read_link(link_path, context.temp_allocator)
 	absent := false
 	if lerr != nil {
 		if os.exists(link_path) {
-			return // non-symlink entry: external state
+			return true // non-symlink entry: external state
 		}
 		absent = true
 	}
 	if absent {
 		if !allow_absent {
-			return // external unlink or never-created link
+			return true // external unlink or never-created link
 		}
 		// A removal without a known owner cannot be distinguished from a
 		// concurrent unlink, so preserve it rather than recreate the link.
 		if len(snapshot_target) == 0 {
-			return
+			return true
 		}
 		abs := installer.resolve_link_absolute(link_path, snapshot_target)
 		if !os.exists(abs) {
-			return
+			return true
 		}
 		if merr := os.make_directory_all(opt_dir, os.perm(0o755)); merr != nil && merr != .Exist {
 			fmt.eprintf("Warning: failed to create opt dir %s: %v\n", opt_dir, merr)
-			return
+			return false
 		}
 		// symlink fails with Exist if another process selects a target first.
 		if serr := os.symlink(snapshot_target, link_path); serr != nil && serr != .Exist {
 			fmt.eprintf("Warning: failed to restore opt link %s -> %s: %v\n", link_path, snapshot_target, serr)
+			return false
 		}
-		return
+		return true
 	}
 	// Present (valid, externally changed, or pointing at the failed keg):
 	// never replace an existing link.
+	return true
 }
 
 // linked_record_repair_allowed reports whether the linked-keg record still
@@ -207,35 +211,43 @@ linked_record_repair_allowed :: proc(cur_linked, failed_version, old_linked_vers
 // linked-keg record. Shared-prefix and staging-bin links are only rewritten
 // when the linked record did not change externally; the old linked keg's
 // files are relinked only when that keg still exists.
-repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
+//
+// Returns false when a retryable I/O failure left restoration incomplete
+// (opt link, keg links, linked record, or staging bin could not be written):
+// callers retaining deferred recovery must keep the payload so a later
+// attempt finishes the repair. Deliberate preservation of external state
+// (a third-version selection, an existing link, a missing snapshot target)
+// is not a failure and returns true.
+repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
+	complete := true
 	if len(snap.name) == 0 {
-		return
+		return complete
 	}
 	failed_keg_path := ""
 	if len(snap.failed_version) > 0 {
 		failed_keg_path = fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, snap.name, snap.failed_version)
 	}
 
-	restore_opt_snapshot(
+	complete = restore_opt_snapshot(
 		fmt.tprintf("%s/opt", installer.PREFIX),
 		snap.name,
 		snap.old_prefix_opt_target,
 		failed_keg_path,
 		len(snap.old_prefix_opt_target) > 0,
-	)
+	) && complete
 	if installer.HOMEBREW_PREFIX != installer.PREFIX {
-		restore_opt_snapshot(
+		complete = restore_opt_snapshot(
 			fmt.tprintf("%s/opt", installer.HOMEBREW_PREFIX),
 			snap.name,
 			snap.old_hb_opt_target,
 			failed_keg_path,
 			len(snap.old_hb_opt_target) > 0,
-		)
+		) && complete
 	}
 
 	cur_linked := installer.linked_keg_record_version(snap.name)
 	if !linked_record_repair_allowed(cur_linked, snap.failed_version, snap.old_linked_version) {
-		return // record now points at a third version: external selection
+		return complete // record now points at a third version: external selection
 	}
 
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, snap.name)
@@ -265,6 +277,9 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 				&failed,
 				repair_scope,
 			)
+			if failed > 0 {
+				complete = false
+			}
 			// Recheck immediately before mutating: link_keg_files above is
 			// a long window in which a concurrent install/link (or brew,
 			// sharing the prefix) may have selected a third version.
@@ -274,7 +289,9 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 				snap.failed_version,
 				snap.old_linked_version,
 			) {
-				_ = installer.write_linked_keg_record(snap.name, snap.old_linked_version)
+				if !installer.write_linked_keg_record(snap.name, snap.old_linked_version) {
+					complete = false
+				}
 			}
 		}
 	}
@@ -287,7 +304,9 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 			snap.failed_version,
 			snap.old_linked_version,
 		) {
-			installer.remove_linked_keg_record(snap.name)
+			if !installer.remove_linked_keg_record(snap.name) {
+				complete = false
+			}
 		}
 	}
 
@@ -307,6 +326,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 			bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
 			if merr := os.make_directory_all(bin_dir, os.perm(0o755)); merr != nil && merr != .Exist {
 				fmt.eprintf("Warning: failed to create staging bin dir %s: %v\n", bin_dir, merr)
+				complete = false
 			} else {
 				// Repair only missing destinations; never replace a binary or
 				// link selected by another formula or process.
@@ -318,10 +338,14 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 						if os.exists(dst) do continue
 						if serr := os.symlink(info.fullpath, dst); serr != nil && serr != .Exist {
 							fmt.eprintf("Warning: failed to restore staging bin link %s: %v\n", dst, serr)
+							complete = false
 						}
 					}
+				} else {
+					complete = false
 				}
 			}
 		}
 	}
+	return complete
 }

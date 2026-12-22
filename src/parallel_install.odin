@@ -29,7 +29,6 @@ package main
 import "core:fmt"
 import "base:intrinsics"
 import "core:os"
-import "core:strings"
 import "core:sync"
 import "core:sys/info"
 import "core:thread"
@@ -160,17 +159,6 @@ dag_formula_task :: proc(t: thread.Task) {
 		return
 	}
 
-	// Snapshot the old version BEFORE installing, so we can distinguish
-	// install from upgrade correctly in history.
-	old_version := ""
-	if os.is_dir(fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)) {
-		if keg_path, ok := exec_formula_latest_keg(f.name); ok {
-			if idx := strings.last_index(keg_path, "/"); idx >= 0 {
-				old_version = strings.clone(keg_path[idx+1:], context.temp_allocator)
-			}
-		}
-	}
-
 	// Handle force reinstall: remove the existing keg + record uninstall
 	// history through the single writer.
 	if force {
@@ -207,8 +195,13 @@ dag_formula_task :: proc(t: thread.Task) {
 		history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = f.version})
 	}
 
-	// Install the formula.
-	result := install_formula_kernel(f^, ctx.build_from_source, force, on_request)
+	// Install the formula. The kernel re-reads the prior version under
+	// the formula lock; its report is authoritative for the history
+	// decision because any pre-lock snapshot can be stale (a competitor
+	// may complete an install, or deferred recovery may restore a parked
+	// keg, while this task waits for the lock).
+	kernel_report: Install_Kernel_Report
+	result := install_formula_kernel(f^, ctx.build_from_source, force, on_request, true, &kernel_report)
 
 	did_install := false
 	switch result {
@@ -224,8 +217,16 @@ dag_formula_task :: proc(t: thread.Task) {
 
 	// Record install/upgrade history through the single writer.
 	if did_install {
-		if old_version != "" && old_version != f.version {
-			history_writer_submit(ctx.history_writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
+		// A forced replacement records the completed removal, then the new
+		// install (not an upgrade from the removed keg).
+		if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned {
+			uninstall_ver := kernel_report.prior_version if len(kernel_report.prior_version) > 0 else f.version
+			if len(uninstall_ver) > 0 {
+				history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+			}
+		}
+		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && kernel_report.removed_existing) {
+			history_writer_submit(ctx.history_writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
 		} else {
 			history_writer_submit(ctx.history_writer, History_Op{kind = .Install, name = f.name, version = f.version})
 		}

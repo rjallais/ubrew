@@ -92,3 +92,15 @@ test_is_ubrew_owned_receipt_fingerprint :: proc(t: ^testing.T) {
 	_ = os.remove(receipt)
 	testing.expect(t, !is_ubrew_owned(base), "missing receipt not owned")
 }
+
+@(test)
+test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
+	// Lexicographic order puts "2.0" after "10.0"; consumers take the
+	// last element as latest, so the sort must be version-aware.
+	versions := []string{"10.0", "2.0", "1.11.1_4", "1.11.1"}
+	sort_version_strings(versions)
+	testing.expect_value(t, versions[0], "1.11.1")
+	testing.expect_value(t, versions[1], "1.11.1_4")
+	testing.expect_value(t, versions[2], "2.0")
+	testing.expect_value(t, versions[3], "10.0")
+}

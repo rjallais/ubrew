@@ -1254,9 +1254,18 @@ write_linked_keg_record :: proc(name, version: string) -> bool {
 }
 
 // remove_linked_keg_record drops brew's linked-keg record for name.
-remove_linked_keg_record :: proc(name: string) {
+// Returns false when an existing record could not be removed.
+remove_linked_keg_record :: proc(name: string) -> bool {
 	link_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
-	os.remove(link_path)
+	// lstat, not exists: the record is a symlink that may dangle. Only a
+	// confirmed absence skips removal; other stat errors still attempt it.
+	fi, lerr := os.lstat(link_path, context.temp_allocator)
+	if lerr == nil {
+		os.file_info_delete(fi, context.temp_allocator)
+	} else if lerr == .Not_Exist {
+		return true
+	}
+	return os.remove(link_path) == nil
 }
 
 // linked_keg_record_version returns the version component of the keg

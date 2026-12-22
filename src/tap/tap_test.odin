@@ -113,6 +113,13 @@ test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
     if len(urls2) == 2 {
         testing.expect_value(t, urls2[0], "https://raw.githubusercontent.com/ublue-os/homebrew-tap/main/Casks/antigravity-linux.rb")
     }
+    // URL naming another owner's repo: the tap-name owner's
+    // homebrew- convention repo is not a candidate.
+    urls3 := tap_cask_ruby_urls(Tap{name = "vetted-org/tools", url = "https://github.com/alice/homebrew-tools"}, "chairlift", "main")
+    testing.expect_value(t, len(urls3), 2)
+    if len(urls3) == 2 {
+        testing.expect_value(t, urls3[0], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+    }
 }
 
 @(test)

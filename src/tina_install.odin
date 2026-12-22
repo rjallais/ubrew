@@ -399,8 +399,9 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		)
 		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
+		repair_pending := false
 		if attempt_mutated && !install_committed(name, payload.version, "", rec) {
-			repair_prefix_links_after_failure(Keg_Repair_Snapshots{
+			repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
 				name = name,
 				failed_version = payload.snapshot_failed_version,
 				old_linked_version = payload.snapshot_old_linked_version,
@@ -412,8 +413,15 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		if rec.removed_target || rec.restored_backup {
 			fmt.printf("==> Recovered deferred install state for %s\n", name)
 		}
-		if rec.incomplete {
+		if rec.incomplete || repair_pending {
 			complete = false
+			if repair_pending {
+				// Keg markers this attempt owned are already consumed, so
+				// the persisted payload must carry the mutation evidence
+				// itself or the retry would skip the pending repair.
+				payload.attempt_mutated = true
+				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
+			}
 			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
 		} else {
 			_ = os.remove(path)
@@ -487,6 +495,28 @@ queue_deferred_recovery :: proc(
 		force = force,
 		attempt_mutated = attempt_mutated,
 		snapshot = clone_keg_repair_snapshots(snapshot),
+	})
+}
+
+// persist_deferred_entry_recovery writes an in-memory deferred entry's
+// recovery payload to disk (same file a later install's
+// consume_deferred_recovery reads). Used when retained recovery gains
+// new mutation evidence after the entry was queued.
+@(private)
+persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
+	return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+		pid = i64(entry.pid),
+		name = entry.name,
+		version = entry.version,
+		old_version = entry.old_version,
+		force = entry.force,
+		attempt_mutated = entry.attempt_mutated,
+		snapshot_name = entry.snapshot.name,
+		snapshot_failed_version = entry.snapshot.failed_version,
+		snapshot_old_linked_version = entry.snapshot.old_linked_version,
+		snapshot_old_prefix_opt = entry.snapshot.old_prefix_opt_target,
+		snapshot_old_hb_opt = entry.snapshot.old_hb_opt_target,
+		snapshot_old_version = entry.snapshot.old_version,
 	})
 }
 
@@ -621,28 +651,43 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					}
 					// Remove opt links that point at this owned failed target
 					// for fresh installs and upgrades before restoring snapshot state.
+					// A failed removal must retain the keg: deleting it
+					// would leave a dangling opt symlink that
+					// restore_opt_snapshot deliberately preserves, so the
+					// backup restore could not repair the previous opt
+					// selection either.
+					cleanup_failed := ufailed > 0
 					opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, name)
 					if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
 						if installer.link_points_to_keg(opt_link, target_path) {
-							_ = os.remove(opt_link)
+							if rerr := os.remove(opt_link); rerr != nil {
+								cleanup_failed = true
+							}
 						}
 					}
 					if installer.HOMEBREW_PREFIX != installer.PREFIX {
 						hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, name)
 						if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
 							if installer.link_points_to_keg(hb_opt_link, target_path) {
-								_ = os.remove(hb_opt_link)
+								if rerr := os.remove(hb_opt_link); rerr != nil {
+									cleanup_failed = true
+								}
 							}
 						}
 					}
-					if installer.linked_keg_record_version(name) == version {
-						installer.remove_linked_keg_record(name)
-					}
-					if rem_err := os.remove_all(target_path); rem_err != nil {
-						fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
+					if cleanup_failed {
+						fmt.eprintf("Warning: could not remove all links for incomplete target keg %s; retaining keg and marker for retry\n", target_path)
 						rec.incomplete = true
 					} else {
-						rec.removed_target = true
+						if installer.linked_keg_record_version(name) == version {
+							installer.remove_linked_keg_record(name)
+						}
+						if rem_err := os.remove_all(target_path); rem_err != nil {
+							fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
+							rec.incomplete = true
+						} else {
+							rec.removed_target = true
+						}
 					}
 				}
 				if !os.is_dir(target_path) {
@@ -789,38 +834,41 @@ drain_deferred_install_reaps :: proc() {
 			rec := recover_marker_owned_kegs(entry.name, entry.version, entry.old_version, fmt.tprintf("%d", entry.pid), force)
 			attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
 				rec.target_marker_owned || rec.parked_marker_owned
+			repair_pending := false
 			if entry.has_recovery && attempt_mutated && !install_committed(entry.name, entry.version, "", rec) {
-				repair_prefix_links_after_failure(entry.snapshot)
+				repair_pending = !repair_prefix_links_after_failure(entry.snapshot)
 			}
-			if rec.incomplete {
-				// Owned incomplete target not removable: retain the
-				// payload and retry on a later drain (bounded), so a
-				// later install consumes it under the lock instead of
-				// mistaking the target for a completed keg.
+			if rec.incomplete || repair_pending {
+				// Owned incomplete target not removable, or link/record
+				// repair still pending: retain the payload and retry on
+				// a later drain (bounded), so a later install consumes
+				// it under the lock instead of mistaking the target for
+				// a completed keg.
 				entry.attempts += 1
 				posix.close(lock_fd)
+				// Keg markers this attempt owned may already be consumed;
+				// carry the mutation evidence on the retained entry or
+				// the retry would skip the still-pending link repair.
+				entry.attempt_mutated = attempt_mutated || repair_pending
 				if entry.attempts >= 32 && entry.has_recovery {
+					if repair_pending {
+						// The persisted payload must still carry the
+						// mutation evidence or the next install's
+						// consume would skip the pending repair.
+						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+					}
 					fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
 					destroy_deferred_entry(&entry)
 				} else {
 					if !entry.has_recovery {
 						entry.has_recovery = true
 						entry.force = force
-						entry.attempt_mutated = attempt_mutated
-						entry.recovery_persisted = persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
-							pid = i64(entry.pid),
-							name = entry.name,
-							version = entry.version,
-							old_version = entry.old_version,
-							force = force,
-							attempt_mutated = attempt_mutated,
-							snapshot_name = entry.snapshot.name,
-							snapshot_failed_version = entry.snapshot.failed_version,
-							snapshot_old_linked_version = entry.snapshot.old_linked_version,
-							snapshot_old_prefix_opt = entry.snapshot.old_prefix_opt_target,
-							snapshot_old_hb_opt = entry.snapshot.old_hb_opt_target,
-							snapshot_old_version = entry.snapshot.old_version,
-						})
+						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+					} else if repair_pending {
+						// Refresh (or create) the persisted payload so a
+						// later process's consume still performs the
+						// pending link/record repair.
+						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 					}
 					entry.child_reaped = true
 					sync.mutex_lock(&deferred_install_reap_mu)
@@ -1417,18 +1465,26 @@ run_parallel_install_tina :: proc(
 				// Removal evidence alone does not prove the replacement
 				// incomplete: a kill after kernel success must not let
 				// repair delete the committed replacement's record.
+				repair_pending := false
 				if attempt_mutated && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
-					repair_prefix_links_after_failure(repair_snapshots[i])
+					repair_pending = !repair_prefix_links_after_failure(repair_snapshots[i])
 				}
-				if rec.incomplete {
-					// Owned incomplete target not removable: persist
-					// recovery so the next install retries it under
-					// the lock before its already-installed check.
+				if rec.incomplete || repair_pending {
+					// Owned incomplete target not removable, or link/record
+					// repair still pending: persist recovery so the next
+					// install retries it under the lock before its
+					// already-installed check. attempt_mutated stays true
+					// so the retry still performs the pending repair after
+					// this attempt's markers are gone.
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-						jobs[i].force, attempt_mutated, repair_snapshots[i],
+						jobs[i].force, attempt_mutated || repair_pending, repair_snapshots[i],
 					)
-					fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
+					if repair_pending && !rec.incomplete {
+						fmt.eprintf("Warning: link/record repair for %s incomplete; recovery left in %s for deferred retry by a later install\n", jobs[i].name, cellar_dir)
+					} else {
+						fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
+					}
 				}
 				posix.close(lock_fd)
 			}
