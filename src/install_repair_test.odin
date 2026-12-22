@@ -93,6 +93,17 @@ test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
 	testing.expect(t, os.exists(fmt.tprintf("%s/parked", orig)), "parked keg restored")
 	testing.expect(t, !os.exists(bak), "backup moved")
 	testing.expect(t, !os.exists(marker), "marker removed after restore")
+
+	// Stale marker with no backup (killed between marker write and
+	// park rename): cleaned up, orig keg untouched, not a failure.
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Stale_Cleaned)
+	testing.expect(t, !os.exists(marker), "stale marker removed")
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", orig)), "orig keg untouched by stale cleanup")
+	// Another attempt's stale marker is left alone.
+	_ = os.write_entire_file(marker, transmute([]u8)string("9999\n"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Not_Owned)
+	testing.expect(t, os.exists(marker), "foreign marker retained")
 }
 
 @(test)

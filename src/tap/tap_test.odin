@@ -120,6 +120,13 @@ test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
     if len(urls3) == 2 {
         testing.expect_value(t, urls3[0], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
     }
+    // GitHub owners are case-insensitive: Alice/tools is alice's repo,
+    // so the convention candidate stays.
+    urls4 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/Alice/tools"}, "chairlift", "main")
+    testing.expect_value(t, len(urls4), 4)
+    if len(urls4) == 4 {
+        testing.expect_value(t, urls4[2], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+    }
 }
 
 @(test)

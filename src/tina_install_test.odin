@@ -453,3 +453,23 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	testing.expect(t, tail_scan_ok, "candidate scan still succeeds")
 	testing.expect_value(t, len(tail_candidates), 2)
 }
+
+@(test)
+test_version_report_matches :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-version-report-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+	_ = os.close(tmp)
+
+	// Empty report (child died before kernel success) never matches.
+	testing.expect(t, !version_report_matches(path, "2.0"), "empty report does not match")
+	_ = os.write_entire_file_from_string(path, "2.0")
+	testing.expect(t, version_report_matches(path, "2.0"), "exact version matches")
+	testing.expect(t, !version_report_matches(path, "2.1"), "different version does not match")
+	testing.expect(t, !version_report_matches(path, ""), "empty expected version does not match")
+	testing.expect(t, !version_report_matches("", "2.0"), "missing report path does not match")
+	testing.expect(t, !version_report_matches(fmt.tprintf("%s.missing", path), "2.0"), "missing report file does not match")
+}

@@ -966,7 +966,7 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 			repo_owner = repo[:rslash]
 		}
 		hb := fmt.tprintf("%s/homebrew-%s", user, rest)
-		if repo_owner == user && hb != repo {
+		if strings.equal_fold(repo_owner, user) && hb != repo {
 			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, t.branch, formula_name))
 			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, t.branch, formula_name))
 		}
@@ -1379,7 +1379,7 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string) -> []strin
 			repo_owner = repo[:rslash]
 		}
 		hb := fmt.tprintf("%s/%s", user, homebrew_repo_name(rest))
-		if repo_owner == user && hb != repo {
+		if strings.equal_fold(repo_owner, user) && hb != repo {
 			append(&repos, hb)
 		}
 	}

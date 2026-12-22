@@ -1058,6 +1058,10 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
+			// An unreadable subtree (e.g. lib/ or share/) was not
+			// relinked: count it as a real failure, not a deliberate
+			// foreign-file conflict, so repair retains recovery.
+			failed^ += 1
 			return
 		}
 		defer os.file_info_slice_delete(infos, context.allocator)
@@ -1509,14 +1513,13 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		}
 	}
 
-	if !link_formula_keg(f.name, f.version, f.keg_only) {
-		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = os.remove_all(keg_dir)
-		return false
-	}
-
-	// Write install receipt so `autoremove` can distinguish requested
-	// installs from dep-only installs.
+	// Write install receipt before linking so `autoremove` can
+	// distinguish requested installs from dep-only installs, and so a
+	// linked keg always carries receipt evidence: recovery treats
+	// linked record + opt links + receipt as committed, and a kill
+	// between linking and a later receipt write would strand a
+	// receipt-less keg autoremove cannot see dependency edges for.
+	// A failed receipt write fails the install.
 	receipt := Install_Receipt{
 		name                = strings.clone(f.name, context.allocator),
 		version             = strings.clone(f.version, context.allocator),
@@ -1533,8 +1536,18 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		}
 		receipt.runtime_dependencies = deps[:]
 	}
-	_ = write_install_receipt(keg_dir, receipt)
+	if !write_install_receipt(keg_dir, receipt) {
+		fmt.printf("Error: failed to write install receipt for %s %s\n", f.name, f.version)
+		_ = os.remove_all(keg_dir)
+		return false
+	}
 	_ = write_homebrew_tab(keg_dir, f, true, on_request)
+
+	if !link_formula_keg(f.name, f.version, f.keg_only) {
+		cleanup_failed_keg_links(keg_dir, f.name, f.version)
+		_ = os.remove_all(keg_dir)
+		return false
+	}
 
 	if !materialized && store.is_valid_sha256(sha) {
 		_ = store.store_ensure_dir()
@@ -1786,14 +1799,13 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		return false
 	}
 
-	if !link_formula_keg(f.name, f.version, f.keg_only) {
-		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = os.remove_all(keg_dir)
-		return false
-	}
-
-	// Write install receipt so `autoremove` can distinguish requested
-	// installs from dep-only installs.
+	// Write install receipt before linking so `autoremove` can
+	// distinguish requested installs from dep-only installs, and so a
+	// linked keg always carries receipt evidence: recovery treats
+	// linked record + opt links + receipt as committed, and a kill
+	// between linking and a later receipt write would strand a
+	// receipt-less keg autoremove cannot see dependency edges for.
+	// A failed receipt write fails the install.
 	receipt := Install_Receipt{
 		name                = strings.clone(f.name, context.allocator),
 		version             = strings.clone(f.version, context.allocator),
@@ -1810,8 +1822,18 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		}
 		receipt.runtime_dependencies = deps[:]
 	}
-	_ = write_install_receipt(keg_dir, receipt)
+	if !write_install_receipt(keg_dir, receipt) {
+		fmt.printf("Error: failed to write install receipt for %s %s\n", f.name, f.version)
+		_ = os.remove_all(keg_dir)
+		return false
+	}
 	_ = write_homebrew_tab(keg_dir, f, false, on_request)
+
+	if !link_formula_keg(f.name, f.version, f.keg_only) {
+		cleanup_failed_keg_links(keg_dir, f.name, f.version)
+		_ = os.remove_all(keg_dir)
+		return false
+	}
 
 	fmt.printf("==> Successful installation of %s into %s!\n", f.name, keg_dir)
 	return true

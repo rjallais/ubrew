@@ -268,38 +268,101 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // (any case, optional spaces around '=') is rewritten in place rather
 // than appended after; a "BatchMode" substring elsewhere (e.g. an
 // identity filename) is not a setting and does not suppress the append.
-// tap_ssh_option_insert_index is where appended non-interactive
-// options go: before a bare "--" terminator, since Git appends the
-// remote host after the configured command and OpenSSH/plink would
-// treat an option after "--" as the destination. Words after "--"
-// are likewise not options, so existing-setting scans stop there.
+// tap_ssh_scan walks option words (skipping the program at index 0)
+// tracking options that consume an operand, so operands are never
+// mistaken for options or for the "--" terminator: in
+// `ssh -F -oBatchMode=no` the -oBatchMode=no is a config filename, and
+// in `ssh -i --` the -- is an identity filename. It returns the insert
+// index for appended options (before a real "--" terminator, since Git
+// appends the remote host after the configured command and
+// OpenSSH/plink would treat an option after "--" as the destination),
+// plus a per-word operand mask for existing-setting scans. Words after
+// a real terminator are not options.
 @(private)
-tap_ssh_option_insert_index :: proc(words: [dynamic]string) -> int {
-	for word, i in words {
-		if tap_shell_unquote(word) == "--" {
-			return i
+tap_ssh_scan :: proc(words: [dynamic]string, plink: bool) -> (insert_at: int, is_operand: []bool) {
+	is_operand = make([]bool, len(words), context.temp_allocator)
+	insert_at = len(words)
+	// OpenSSH single-letter options taking an operand (attached or
+	// next word). plink's are mostly long; the short ones listed take
+	// the next word.
+	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
+	i := 1
+	for i < len(words) {
+		word := tap_shell_unquote(words[i])
+		if word == "--" {
+			insert_at = i
+			break
 		}
+		if len(word) < 2 || word[0] != '-' {
+			i += 1
+			continue
+		}
+		if plink {
+			switch strings.to_lower(word, context.temp_allocator) {
+			case "-p", "-l", "-pw", "-i", "-m", "-load", "-proxycmd", "-nc", "-d", "-l2", "-r", "-log", "-sshlog", "-sessionlog":
+				if i + 1 < len(words) {
+					is_operand[i + 1] = true
+					i += 2
+					continue
+				}
+			}
+			i += 1
+			continue
+		}
+		// Combined short options: walk letters; an operand-taking
+		// letter consumes the rest of the word, or the next word
+		// when it is last.
+		consumed_next := false
+		for j := 1; j < len(word); j += 1 {
+			if strings.index_byte(ssh_operand_opts, word[j]) < 0 {
+				continue
+			}
+			if j == len(word) - 1 && i + 1 < len(words) {
+				is_operand[i + 1] = true
+				consumed_next = true
+			}
+			break
+		}
+		i += 2 if consumed_next else 1
 	}
-	return len(words)
+	return insert_at, is_operand
 }
 
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	insert_at := tap_ssh_option_insert_index(words)
+	insert_at, is_operand := tap_ssh_scan(words, false)
+	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
 	for i := 0; i < insert_at; i += 1 {
+		if is_operand[i] {
+			continue
+		}
 		word := tap_shell_unquote(words[i])
-		if strings.to_lower(word, context.temp_allocator) == "-o" && i + 1 < len(words) {
-			if tap_is_batch_mode_assignment(tap_shell_unquote(words[i + 1])) {
-				words[i + 1] = "BatchMode=yes"
-				found = true
+		if len(word) < 2 || word[0] != '-' || word[1] == '-' {
+			continue
+		}
+		// Walk the short-option cluster: -o may sit behind flag
+		// letters (-vo BatchMode=no); an earlier operand-taking
+		// letter consumes the rest, so no -o follows it. -O is a
+		// different option (control command), not -o.
+		for j := 1; j < len(word); j += 1 {
+			if word[j] == 'o' {
+				rest := word[j + 1:]
+				if len(rest) == 0 {
+					if i + 1 < len(words) && tap_is_batch_mode_assignment(tap_shell_unquote(words[i + 1])) {
+						words[i + 1] = "BatchMode=yes"
+						found = true
+					}
+				} else if tap_is_batch_mode_assignment(rest) {
+					words[i] = strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator)
+					found = true
+				}
+				break
 			}
-		} else if len(word) > 2 &&
-		   strings.to_lower(word[:2], context.temp_allocator) == "-o" &&
-		   tap_is_batch_mode_assignment(word[2:]) {
-			words[i] = "-oBatchMode=yes"
-			found = true
+			if strings.index_byte(ssh_operand_opts, word[j]) >= 0 {
+				break
+			}
 		}
 	}
 	if !found {
@@ -336,8 +399,11 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	insert_at := tap_ssh_option_insert_index(words)
-	for word in words[:insert_at] {
+	insert_at, is_operand := tap_ssh_scan(words, true)
+	for word, i in words[:insert_at] {
+		if is_operand[i] {
+			continue
+		}
 		if strings.to_lower(tap_shell_unquote(word), context.temp_allocator) == "-batch" {
 			return command
 		}

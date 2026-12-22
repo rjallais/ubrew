@@ -62,10 +62,12 @@ destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := c
 }
 
 Parked_Keg_Restore :: enum {
-	Restored,  // backup renamed back to orig_path, marker removed
-	Occupied,  // orig_path was recreated by someone else; backup+marker retained
-	Failed,    // rename failed; backup+marker retained
-	Not_Owned, // marker missing or owned by another attempt; untouched
+	Restored,      // backup renamed back to orig_path, marker removed
+	Occupied,      // orig_path was recreated by someone else; backup+marker retained
+	Failed,        // rename failed; backup+marker retained
+	Not_Owned,     // marker missing or owned by another attempt; untouched
+	Stale_Cleaned, // owned marker but no backup (killed before the park
+	               // rename); stale marker removed, nothing to restore
 }
 
 // restore_parked_keg renames a parked .ubrew_bak_<version> keg back to its
@@ -95,6 +97,13 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 	delete(data, context.allocator)
 	if !owned {
 		return .Not_Owned
+	}
+	if !os.exists(bak_path) {
+		// Marker is written before the park rename; a kill in between
+		// leaves no backup and orig_path was never moved. Remove the
+		// stale marker instead of failing recovery forever.
+		_ = os.remove(marker_path)
+		return .Stale_Cleaned
 	}
 	if fi, lerr := os.lstat(orig_path, context.temp_allocator); lerr == nil {
 		os.file_info_delete(fi, context.temp_allocator)

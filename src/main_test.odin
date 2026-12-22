@@ -112,4 +112,10 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	testing.expect(t, compare_versions("1", "1.0") == .EQ, "trailing zero equivalent")
 	testing.expect(t, compare_versions("1.0a", "1.0") == .GT, "mixed segment newer than release")
 	testing.expect(t, compare_versions("1.0a", "1") == .GT, "mixed segment consistent with EQ tail")
+	// v/V-prefixed version dirs compare by their numeric version:
+	// cleanup must not retain 1.0 and delete v2.0 as older.
+	testing.expect(t, compare_versions("v2.0", "1.0") == .GT, "v-prefixed newer")
+	testing.expect(t, compare_versions("1.0", "V2.0") == .LT, "V-prefixed newer")
+	testing.expect(t, compare_versions("v2.0", "2.0") == .EQ, "prefix alone is not a difference")
+	testing.expect(t, compare_versions("v1.0a", "v1.0") == .GT, "prefix with suffix ordering")
 }

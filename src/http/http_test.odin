@@ -1,5 +1,6 @@
 package http
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -86,6 +87,15 @@ no_proxy_with_loopback :: proc(existing: string, allocator := context.temp_alloc
 // value could re-expose another still running; the added loopback entry
 // is harmless to the remaining tests. Production proxy behaviour is
 // untouched.
+// Runs once at process startup, before the test runner spawns parallel
+// workers: setenv racing other workers' getenv (live_tests_enabled,
+// libcurl proxy lookup) is not thread-safe under glibc.
+@(init)
+isolate_loopback_from_proxy_init :: proc "contextless" () {
+	context = runtime.default_context()
+	isolate_loopback_from_proxy()
+}
+
 @(private)
 isolate_loopback_from_proxy :: proc() {
 	_ = os.set_env("no_proxy", no_proxy_with_loopback(os.get_env("no_proxy", context.temp_allocator)))
@@ -203,7 +213,6 @@ test_loopback_server_returns_without_client :: proc(t: ^testing.T) {
 @(test)
 test_fetch_to_file_keeps_destination_on_304 :: proc(t: ^testing.T) {
 	if _, loaded := ensure_curl(); !loaded do return
-	isolate_loopback_from_proxy()
 
 	dir, derr := os.make_directory_temp("", "ubrew-http-304-*", context.allocator)
 	testing.expect(t, derr == nil, "make_directory_temp should succeed")
@@ -307,7 +316,6 @@ test_fetch_parallel_downloads :: proc(t: ^testing.T) {
 @(test)
 test_head_content_length_offline :: proc(t: ^testing.T) {
 	if _, loaded := ensure_curl(); !loaded do return
-	isolate_loopback_from_proxy()
 
 	cases := []struct {
 		responses: []string,

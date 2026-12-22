@@ -133,3 +133,42 @@ test_cask_metadata_has_caskfile_accepts_rb_and_json :: proc(t: ^testing.T) {
 	// Another cask's caskfile does not count.
 	testing.expect(t, !cask_metadata_has_caskfile(cask_dir, "other"), "other cask rejected")
 }
+
+@(test)
+test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
+	// Bundle check reads list_installed_casks; a validated
+	// metadata-only install must appear there (bundle install's
+	// cask_entry_installed_dir already accepts it), while empty
+	// metadata and empty dirs must not.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-casklist-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	meta_casks := strings.concatenate({base, "/app/.metadata/1.0/20260101000000.000/Casks"}, context.temp_allocator)
+	_ = os.make_directory_all(meta_casks, os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({meta_casks, "/app.json"}, context.temp_allocator), "{}")
+	_ = os.make_directory_all(strings.concatenate({base, "/empty/.metadata/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/shell"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/visible/2.0"}, context.temp_allocator), os.perm(0o755))
+
+	pkgs := list_installed_casks_in(base)
+	defer {
+		for pkg in pkgs {
+			delete(pkg.name, context.allocator)
+			delete(pkg.version, context.allocator)
+		}
+		delete(pkgs)
+	}
+	testing.expect_value(t, len(pkgs), 2)
+	found_app, found_visible := false, false
+	for pkg in pkgs {
+		if pkg.name == "app" && pkg.version == "1.0" do found_app = true
+		if pkg.name == "visible" && pkg.version == "2.0" do found_visible = true
+	}
+	testing.expect(t, found_app, "metadata-only cask listed")
+	testing.expect(t, found_visible, "visible cask listed")
+}

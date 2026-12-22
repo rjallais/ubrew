@@ -341,6 +341,43 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -- -o BatchMode=no", "", ""),
 		"core.sshCommand=ssh -o BatchMode=yes -- -o BatchMode=no",
 	)
+	// Option operands are not options: -F's operand that looks like a
+	// BatchMode setting is a config filename and must not be
+	// rewritten or suppress the append; -i's operand "--" is an
+	// identity filename, not the terminator.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -F -oBatchMode=no", "", ""),
+		"core.sshCommand=ssh -F -oBatchMode=no -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i --", "", ""),
+		"core.sshCommand=ssh -i -- -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -F cfg -o BatchMode=no", "", ""),
+		"core.sshCommand=ssh -F cfg -o BatchMode=yes",
+	)
+	// -o behind flag letters in a cluster is still the setting;
+	// -O (control command) is not -o, and its operand is untouched.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -vo BatchMode=no", "", ""),
+		"core.sshCommand=ssh -vo BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -O BatchMode=no", "", ""),
+		"core.sshCommand=ssh -O BatchMode=no -o BatchMode=yes",
+	)
+	// plink: -pw's operand "-batch" is a password, not the flag.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("plink -pw -batch", "", ""),
+		"core.sshCommand=plink -pw -batch -batch",
+	)
 }
 
 @(test)

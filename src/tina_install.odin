@@ -529,26 +529,38 @@ persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
 // attempt-owned markers (marker removal happens on kernel return, so a
 // kill during linking still shows an owned marker). Repair must not run
 // over a committed replacement: it would delete its linked record.
+// version_report_matches reports whether the child's version file
+// carries exactly the expected version. The child writes it only
+// after kernel success, so a match is this attempt's own completion
+// evidence (unlike the linked record, which a competitor could have
+// written).
+@(private)
+version_report_matches :: proc(version_file, version: string) -> bool {
+	if len(version_file) == 0 || len(version) == 0 {
+		return false
+	}
+	data, rerr := os.read_entire_file(version_file, context.allocator)
+	if rerr != nil {
+		return false
+	}
+	defer delete(data, context.allocator)
+	return strings.trim_space(string(data)) == version
+}
+
 @(private)
 install_committed :: proc(name, version, version_file: string, rec: Marker_Recovery) -> bool {
 	if rec.committed_target {
 		return true
 	}
-	if len(version_file) > 0 && len(version) > 0 {
-		if data, rerr := os.read_entire_file(version_file, context.allocator); rerr == nil {
-			reported := strings.trim_space(string(data))
-			committed := reported == version
-			delete(data, context.allocator)
-			if committed {
-				return true
-			}
-		}
+	if version_report_matches(version_file, version) {
+		return true
 	}
 	if rec.target_marker_owned || rec.parked_marker_owned || len(version) == 0 {
 		return false
 	}
 	target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version)
-	return installer.linked_keg_record_version(name) == version && os.is_dir(target_keg)
+	return installer.linked_keg_record_version(name) == version && os.is_dir(target_keg) &&
+		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
 }
 
 
@@ -637,7 +649,14 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 				// mid-opt-link would declare an unlinked keg committed
 				// and skip repair.
 				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
+				// Receipt required too: linked record + opt links are
+				// written during linking; without receipt evidence a
+				// kill in that window (or a failed receipt write) would
+				// strand a keg autoremove cannot see dependency edges
+				// for. Receipt is written before linking, so its
+				// presence is completion evidence.
 				if len(old_version) > 0 && os.is_dir(target_path) && !os.is_dir(parked_path) &&
+				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
 				   installer.linked_keg_record_version(name) == version &&
 				   opt_links_point_to_keg(name, target_path) {
 					rec.committed_target = true
@@ -704,18 +723,31 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 
 	// Restore all parked backup directories first (forced installs only)
 	// so link repair never depends on directory enumeration order.
-	if force {
+	// Skip while target cleanup is incomplete: restoring now would
+	// remove the backup, and the retry's committed-target check
+	// (backup absent) would accept the retained target without the
+	// link repair the first pass could not finish.
+	if force && !rec.incomplete {
 		infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator)
 		if rerr == nil {
 			defer os.file_info_slice_delete(infos, context.allocator)
 			prefix :: ".ubrew_bak_"
 			for info in infos {
-				if info.type != .Directory || !strings.has_prefix(info.name, prefix) {
+				// Backup directories, plus stale marker files whose
+				// backup never landed (killed between marker write
+				// and park rename): restore_parked_keg cleans those.
+				is_backup_dir := info.type == .Directory && strings.has_prefix(info.name, prefix)
+				is_stale_marker := info.type == .Regular && strings.has_prefix(info.name, prefix) &&
+					strings.has_suffix(info.name, ".active")
+				if !is_backup_dir && !is_stale_marker {
 					continue
 				}
 				ver := info.name[len(prefix):]
+				if is_stale_marker {
+					ver = ver[:len(ver) - len(".active")]
+				}
 				if len(ver) == 0 do continue
-				bak_path := fmt.tprintf("%s/%s", cellar_dir, info.name)
+				bak_path := fmt.tprintf("%s/%s%s", cellar_dir, prefix, ver)
 				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
 				marker_path := fmt.tprintf("%s.active", bak_path)
 				// Only restore backups owned by this attempt's child PID,
@@ -752,6 +784,13 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 						rec.restored_old_version = true
 					}
 					rec.restored_backup = true
+				case .Stale_Cleaned:
+					// Killed before the park rename: orig keg never
+					// moved, stale marker removed. Nothing restored,
+					// nothing incomplete.
+					if ver == old_version && os.is_dir(orig_path) {
+						rec.old_keg_preserved = true
+					}
 				}
 			}
 		} else if rerr != .Not_Exist {
@@ -1406,6 +1445,24 @@ run_parallel_install_tina :: proc(
 		committed_replacement := false
 		child_report, report_present := parse_install_result_file(jobs[i].result_file)
 		removed_completed, removed_owned, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
+		// A matching version report (written only after kernel
+		// success) plus the target keg and its receipt prove this
+		// child committed the replacement even if it then died before
+		// its result report. Validate before recovery so recovery
+		// cannot delete the confirmed target, and carry the evidence
+		// into history below; the batch outcome stays failed. The
+		// linked-record fallback is not used here: it can match a keg
+		// this child did not commit.
+		version_report_committed := false
+		if outcomes[i] == .Failed && !strings.contains(jobs[i].name, "/") &&
+		   version_report_matches(jobs[i].version_file, jobs[i].version) {
+			target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].version)
+			version_report_committed = os.is_dir(target_keg) &&
+				os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
+		}
+		if version_report_committed {
+			committed_replacement = true
+		}
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			// Stage dirs are scoped to this child's PID+version, so removing
 			// them can never undo a completed replacement; do it even when
@@ -1443,8 +1500,11 @@ run_parallel_install_tina :: proc(
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
 
-				rec := recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)
-				committed_replacement = rec.committed_target
+				rec: Marker_Recovery
+				if !version_report_committed {
+					rec = recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)
+				}
+				committed_replacement = committed_replacement || rec.committed_target
 				restored_backup = rec.restored_backup
 				restored_old_version = rec.restored_old_version
 				old_keg_preserved = rec.old_keg_preserved

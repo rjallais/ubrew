@@ -3240,24 +3240,38 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 }
                 orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)
                 bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
-                if os.rename(orig, bak) == nil {
-                    marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
-                    marker_text := fmt.tprintf("%s\n", owner_pid)
-                    if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
-                        fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
-                        _ = os.rename(bak, orig)
-                        delete(orig, context.allocator)
-                        delete(bak, context.allocator)
-                        delete(marker, context.allocator)
-                        if restore_old_kegs(old_backups[:], owner_pid) {
-                            rep.rollback = true
-                        }
-                        return .Failed
-                    }
-                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak, marker_path = marker})
-                } else {
+                marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
+                // Marker before rename (under the formula lock): a kill
+                // between rename and marker write would leave a parked
+                // keg recovery cannot prove ownership of. A kill after
+                // the marker but before the rename leaves a stale
+                // marker, which restore_parked_keg cleans up. An
+                // existing backup/marker is another attempt's evidence:
+                // never overwrite it, just leave this keg unparked.
+                if os.exists(bak) || os.exists(marker) {
                     delete(orig, context.allocator)
                     delete(bak, context.allocator)
+                    delete(marker, context.allocator)
+                    continue
+                }
+                marker_text := fmt.tprintf("%s\n", owner_pid)
+                if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+                    fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                    delete(marker, context.allocator)
+                    if restore_old_kegs(old_backups[:], owner_pid) {
+                        rep.rollback = true
+                    }
+                    return .Failed
+                }
+                if os.rename(orig, bak) == nil {
+                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak, marker_path = marker})
+                } else {
+                    _ = os.remove(marker)
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                    delete(marker, context.allocator)
                 }
             }
         }
@@ -5682,8 +5696,20 @@ sort_version_strings :: proc(list: []string) {
 	})
 }
 
-compare_versions :: proc(a, b: string) -> Order {
- 	if a == b { return .EQ }
+// strip_version_prefix removes a leading v/V when it prefixes a digit
+// ("v2.0" is version 2.0, as is_version_dir accepts); a bare letter
+// start ("version1") is left alone.
+strip_version_prefix :: proc(v: string) -> string {
+	if len(v) > 1 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
+		return v[1:]
+	}
+	return v
+}
+
+compare_versions :: proc(a_in, b_in: string) -> Order {
+	a := strip_version_prefix(a_in)
+	b := strip_version_prefix(b_in)
+	if a == b { return .EQ }
  
  	pos_a := 0
  	pos_b := 0
@@ -5838,8 +5864,15 @@ compare_versions :: proc(a, b: string) -> Order {
 }
 
 list_installed_casks :: proc() -> [dynamic]Installed_Pkg {
+	return list_installed_casks_in(installer.CASKROOM_DIR)
+}
+
+// list_installed_casks_in is list_installed_casks against an explicit
+// Caskroom. Metadata-only installs (valid .metadata caskfile, no
+// visible version dir) count, matching cask_dir_is_installed /
+// cask_entry_installed_dir: bundle install/check must agree on them.
+list_installed_casks_in :: proc(caskroom: string) -> [dynamic]Installed_Pkg {
 	pkgs := make([dynamic]Installed_Pkg, context.allocator)
-	caskroom := installer.CASKROOM_DIR
 	ccaskroom := strings.clone_to_cstring(caskroom, context.temp_allocator)
 	dirp := posix.opendir(ccaskroom)
 	if dirp == nil do return pkgs
@@ -5886,6 +5919,16 @@ list_installed_casks :: proc() -> [dynamic]Installed_Pkg {
 		}
 		posix.closedir(v_dirp)
 
+		if latest_ver == "" {
+			meta_vers := get_all_versions_cask(pkg_name_base, caskroom)
+			if len(meta_vers) > 0 {
+				latest_ver = strings.clone(meta_vers[len(meta_vers) - 1], context.temp_allocator)
+			}
+			for v in meta_vers {
+				delete(v, context.allocator)
+			}
+			delete(meta_vers)
+		}
 		if latest_ver != "" {
 			append(&pkgs, Installed_Pkg{
 				name = strings.clone(pkg_name_base, context.allocator),

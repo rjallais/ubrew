@@ -28,12 +28,10 @@ package main
 
 import "core:fmt"
 import "base:intrinsics"
-import "core:os"
 import "core:sync"
 import "core:sys/info"
 import "core:thread"
 import "formula"
-import "installer"
 
 // ── DAG node ─────────────────────────────────────────────────────────────
 
@@ -159,42 +157,11 @@ dag_formula_task :: proc(t: thread.Task) {
 		return
 	}
 
-	// Handle force reinstall: remove the existing keg + record uninstall
-	// history through the single writer.
-	if force {
-		_ = unlink_formula_bins(f.name)
-		formula_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
-		// brew-parity: drop the shared prefix's links and the linked-keg
-		// record before the keg goes away, so a failed reinstall never
-		// leaves dangling links behind.
-		formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, f.name)
-		listing_alloc := context.allocator
-		if v_infos, v_err := os.read_directory_by_path(formula_dir, -1, listing_alloc); v_err == nil {
-			defer os.file_info_slice_delete(v_infos, listing_alloc)
-			for v_info in v_infos {
-				if v_info.type == .Directory && is_version_dir(v_info.name) {
-					unlinked, unlink_failed := 0, 0
-					installer.unlink_keg_files(v_info.fullpath, installer.HOMEBREW_PREFIX, formula_marker, false, &unlinked, &unlink_failed)
-					if unlink_failed > 0 {
-						fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in shared prefix\n", unlink_failed, f.name, v_info.name)
-					}
-					if installer.PREFIX != installer.HOMEBREW_PREFIX {
-						unlinked, unlink_failed = 0, 0
-						installer.unlink_keg_files(v_info.fullpath, installer.PREFIX, formula_marker, false, &unlinked, &unlink_failed)
-						if unlink_failed > 0 {
-							fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in ubrew prefix\n", unlink_failed, f.name, v_info.name)
-						}
-					}
-				}
-			}
-		}
-		installer.remove_linked_keg_record(f.name)
-		os.remove_all(formula_dir)
-		unlink_formula_opt_links(f.name)
-
-		history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = f.version})
-	}
-
+	// Force removal happens inside install_formula_kernel under the
+	// formula lock: exact-match rack removal, parked bottle backups
+	// (deleted on success, restored on failure), and source old-keg
+	// cleanup. Deleting the rack here, before the lock, could destroy
+	// another process's parked backup and marker mid-install.
 	// Install the formula. The kernel re-reads the prior version under
 	// the formula lock; its report is authoritative for the history
 	// decision because any pre-lock snapshot can be stale (a competitor
@@ -215,16 +182,17 @@ dag_formula_task :: proc(t: thread.Task) {
 		did_install = true
 	}
 
-	// Record install/upgrade history through the single writer.
-	if did_install {
-		// A forced replacement records the completed removal, then the new
-		// install (not an upgrade from the removed keg).
-		if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned {
-			uninstall_ver := kernel_report.prior_version if len(kernel_report.prior_version) > 0 else f.version
-			if len(uninstall_ver) > 0 {
-				history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
-			}
+	// Record history through the single writer. A completed removal
+	// is recorded even when the replacement then fails (the kernel
+	// suppresses its own history write because a report was passed);
+	// Install/Upgrade records stay conditional on success.
+	if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned {
+		uninstall_ver := kernel_report.prior_version if len(kernel_report.prior_version) > 0 else f.version
+		if len(uninstall_ver) > 0 {
+			history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 		}
+	}
+	if did_install {
 		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && kernel_report.removed_existing) {
 			history_writer_submit(ctx.history_writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
 		} else {

@@ -531,3 +531,19 @@ test_cask_token_safe_rejects_path_only_tokens :: proc(t: ^testing.T) {
 		testing.expect(t, cask_token_safe(token), token)
 	}
 }
+
+@(test)
+test_link_keg_files_unreadable_tree_counts_failed :: proc(t: ^testing.T) {
+	// A subtree that cannot be read was not relinked: it must count
+	// as a failure (not a foreign-file conflict), so post-failure
+	// repair retains its recovery payload instead of completing.
+	base := test_cellar(t, "link-unreadable")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(fmt.tprintf("%s/Cellar/app/1.0", base), prefix, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 0)
+	testing.expect_value(t, linked, 0)
+}
