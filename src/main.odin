@@ -6632,6 +6632,12 @@ run_update :: proc(args: []string) -> bool {
 			// network I/O, and GitHub throttles concurrent fetches to a
 			// handful anyway.
 			pull_concurrency := 16
+			// Conservative freshness stamp: a tap that finishes early
+			// must not gain a fresh timestamp only after a slow sibling
+			// drains the batch (up to the ten-minute deadline), or the
+			// next update would skip it past the 300 s window. Stamp
+			// successes with the batch start instead.
+			pull_batch_start := time.now()
 			pull_ok := make([]bool, len(pulls), context.temp_allocator)
 			if tina_pulls_enabled() && len(pulls) > 0 {
 				pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
@@ -6694,7 +6700,9 @@ run_update :: proc(args: []string) -> bool {
 
 			for job, i in pulls {
 				if pull_ok[i] {
-					_ = os.write_entire_file(fmt.tprintf("%s/.git/ubrew_last_pull", job.dest), nil)
+					stamp_path := fmt.tprintf("%s/.git/ubrew_last_pull", job.dest)
+					_ = os.write_entire_file(stamp_path, nil)
+					_ = os.chtimes(stamp_path, pull_batch_start, pull_batch_start)
 					after := git_head_short(job.dest)
 					if len(job.before) > 0 && job.before != after {
 						append(&updated_tap_names, strings.clone(job.name, context.temp_allocator))

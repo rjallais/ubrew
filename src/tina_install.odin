@@ -265,21 +265,25 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 }
 
 @(private)
-load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool) {
+// load_deferred_recovery distinguishes a read failure (payload may
+// still be valid but temporarily unreadable: retain it and block
+// proceeding) from an invalid payload (safe to discard). A file that
+// vanished between listing and reading is neither: nothing to retain.
+load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool, read_failed: bool) {
 	data, rerr := os.read_entire_file(path, context.allocator)
 	if rerr != nil {
-		return {}, false
+		return {}, false, os.exists(path)
 	}
 	defer delete(data, context.allocator)
 	if uerr := json.unmarshal(data, &payload); uerr != nil {
 		destroy_deferred_recovery_payload(&payload)
-		return {}, false
+		return {}, false, false
 	}
 	if !deferred_recovery_payload_valid(payload, name) {
 		destroy_deferred_recovery_payload(&payload)
-		return {}, false
+		return {}, false, false
 	}
-	return payload, true
+	return payload, true, false
 }
 
 // deferred_recovery_candidate_paths lists persisted payload files for
@@ -356,10 +360,19 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 	}
 	complete := true
 	for path in deferred_recovery_candidate_paths(installer.UBREW_ROOT, name) {
-		payload, ok := load_deferred_recovery(path, name)
+		payload, ok, read_failed := load_deferred_recovery(path, name)
 		if !ok {
-			fmt.eprintf("Warning: discarding unusable deferred recovery payload %s\n", path)
-			_ = os.remove(path)
+			if read_failed {
+				// Valid payload may be temporarily unreadable: deleting
+				// it would let the already-installed check mistake the
+				// incomplete target for a completed keg. Retain and
+				// report incomplete so the caller does not proceed.
+				complete = false
+				fmt.eprintf("Warning: deferred recovery payload %s unreadable; retaining for retry\n", path)
+			} else {
+				fmt.eprintf("Warning: discarding unusable deferred recovery payload %s\n", path)
+				_ = os.remove(path)
+			}
 			continue
 		}
 		rec := recover_marker_owned_kegs(
@@ -499,9 +512,11 @@ Marker_Recovery :: struct {
 	target_marker_owned: bool,
 	parked_marker_owned: bool,
 	committed_target:    bool,
-	// incomplete: an owned incomplete target could not be removed, so
-	// recovery must be retained and retried; proceeding would let the
-	// already-installed check mistake it for a completed keg.
+	// incomplete: recovery could not finish (owned incomplete target
+	// not removable, or an owned backup restoration failed), so it
+	// must be retained and retried; proceeding would let the
+	// already-installed check mistake an incomplete target for a
+	// completed keg, or leave a parked keg hidden forever.
 	incomplete: bool,
 }
 
@@ -648,6 +663,12 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 						rec.old_keg_preserved = true
 					}
 				case .Failed:
+					// Backup and marker are retained by
+					// restore_parked_keg; mark recovery incomplete so
+					// every caller retains/queues a retry instead of
+					// deleting the payload and leaving the previous
+					// keg hidden with no automatic restoration.
+					rec.incomplete = true
 					if ver == old_version {
 						rec.old_keg_corrupted = true
 					}
@@ -1386,6 +1407,13 @@ run_parallel_install_tina :: proc(
 			if jobs[i].child_pid <= 0 {
 				// Child never started, so it could not have removed any keg.
 				old_keg_preserved = true
+			} else if removed_completed {
+				// The child confirmed removal of the old keg, so a
+				// directory now at its path (same-version reinstall)
+				// is the incomplete replacement, not the preserved
+				// original; inferring preservation would suppress the
+				// confirmed Uninstall history record. Restored-backup
+				// and occupied-destination evidence above still count.
 			} else if len(jobs[i].old_version) > 0 && !strings.contains(jobs[i].name, "/") {
 				old_keg_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].old_version)
 				if os.is_dir(old_keg_path) {

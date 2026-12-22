@@ -268,11 +268,27 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // (any case, optional spaces around '=') is rewritten in place rather
 // than appended after; a "BatchMode" substring elsewhere (e.g. an
 // identity filename) is not a setting and does not suppress the append.
+// tap_ssh_option_insert_index is where appended non-interactive
+// options go: before a bare "--" terminator, since Git appends the
+// remote host after the configured command and OpenSSH/plink would
+// treat an option after "--" as the destination. Words after "--"
+// are likewise not options, so existing-setting scans stop there.
+@(private)
+tap_ssh_option_insert_index :: proc(words: [dynamic]string) -> int {
+	for word, i in words {
+		if tap_shell_unquote(word) == "--" {
+			return i
+		}
+	}
+	return len(words)
+}
+
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
+	insert_at := tap_ssh_option_insert_index(words)
 	found := false
-	for i := 0; i < len(words); i += 1 {
+	for i := 0; i < insert_at; i += 1 {
 		word := tap_shell_unquote(words[i])
 		if strings.to_lower(word, context.temp_allocator) == "-o" && i + 1 < len(words) {
 			if tap_is_batch_mode_assignment(tap_shell_unquote(words[i + 1])) {
@@ -287,7 +303,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		}
 	}
 	if !found {
-		append(&words, "-o", "BatchMode=yes")
+		inject_at(&words, insert_at, "-o", "BatchMode=yes")
 	}
 	return strings.join(words[:], " ", context.temp_allocator)
 }
@@ -309,12 +325,13 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	for word in words {
+	insert_at := tap_ssh_option_insert_index(words)
+	for word in words[:insert_at] {
 		if strings.to_lower(tap_shell_unquote(word), context.temp_allocator) == "-batch" {
 			return command
 		}
 	}
-	append(&words, "-batch")
+	inject_at(&words, insert_at, "-batch")
 	return strings.join(words[:], " ", context.temp_allocator)
 }
 

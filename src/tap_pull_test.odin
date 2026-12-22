@@ -315,6 +315,25 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -i ~/.ssh/id_tap", "", "simple"),
 		"core.sshCommand=ssh -i ~/.ssh/id_tap",
 	)
+	// A bare "--" terminator: options must be inserted before it, or
+	// OpenSSH/plink treats them as the destination Git appends after.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh --", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes --",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("plink --", "", ""),
+		"core.sshCommand=plink -batch --",
+	)
+	// A BatchMode after "--" is not an option and must not suppress
+	// the insert (nor be rewritten).
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -- -o BatchMode=no", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes -- -o BatchMode=no",
+	)
 }
 
 @(test)

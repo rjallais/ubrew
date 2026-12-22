@@ -11,6 +11,7 @@
 
 package main
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -412,7 +413,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	if len(candidates) == 2 {
 		testing.expect(t, strings.has_suffix(candidates[0], "foo-4242.json"), "oldest payload first")
 		testing.expect(t, strings.has_suffix(candidates[1], "foo-4243.json"), "newer payload second")
-		loaded, ok := load_deferred_recovery(candidates[0], "foo")
+		loaded, ok, _ := load_deferred_recovery(candidates[0], "foo")
 		testing.expect(t, ok, "load persisted payload")
 		if ok {
 			defer destroy_deferred_recovery_payload(&loaded)
@@ -426,8 +427,19 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		// A payload is never consumed for a different formula, and a
 		// path-escaping version is rejected rather than joined into
 		// a Cellar path.
-		_, wrong_name_ok := load_deferred_recovery(candidates[0], "bar")
+		_, wrong_name_ok, wrong_read_failed := load_deferred_recovery(candidates[0], "bar")
 		testing.expect(t, !wrong_name_ok, "payload rejected for other formula")
+		testing.expect(t, !wrong_read_failed, "invalid payload is not a read failure")
+		// A missing payload is neither usable nor a read failure
+		// (nothing to retain); an existing but unreadable one is a
+		// read failure the caller must retain. A directory at the
+		// payload path exists but cannot be read as a file.
+		_, missing_ok, missing_read_failed := load_deferred_recovery(fmt.tprintf("%s/nope-1.json", base), "foo")
+		testing.expect(t, !missing_ok && !missing_read_failed, "missing payload is not a read failure")
+		dir_path := fmt.tprintf("%s/dir-1.json", base)
+		testing.expect(t, os.make_directory(dir_path, os.perm(0o755)) == nil, "create directory payload fixture")
+		_, dir_ok, dir_read_failed := load_deferred_recovery(dir_path, "foo")
+		testing.expect(t, !dir_ok && dir_read_failed, "unreadable existing payload is a read failure")
 	}
 	escaping := payload
 	escaping.pid = 4245
