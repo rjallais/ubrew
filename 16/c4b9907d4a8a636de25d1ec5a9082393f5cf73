@@ -1,0 +1,45 @@
+src/main.odin
+  s_3cea1e13706282::t_bb4b38c2b04b35 225
+  s_3cea1e13706282::t_5b915ffee17236 5635-5643
+  s_3cea1e13706282::t_dac08c553b9185 186
+src/install_repair.odin
+  s_3cea1e13706282::t_d17e0c70410109 149-150,155,161,167,172,176,180,185,187,191
+  s_3cea1e13706282::t_a66cef729fa079 214-222,224,231,237,239,245,250,280-282,292-294,307-309,329,341,344-345,350
+src/tina_install.odin
+  s_3cea1e13706282::t_cdbc74ae52e494 402,404,416,418-424
+  s_3cea1e13706282::t_6fc60b13b0ba05 854-859,866,871
+  s_3cea1e13706282::t_cb7569677e017a 1468,1470,1472-1478,1481,1483-1487
+  s_3cea1e13706282::t_577884d6f20011 837,839,841-846,849-852,867-870
+  s_3cea1e13706282::t_c485a469a15916 501-522
+  s_3cea1e13706282::t_e98da4cb3d7f56 654-659,663-665,672-674,678-679,682-690
+src/main_test.odin
+  s_3cea1e13706282::t_64b07a0ce201ea 95-106
+src/tap/tap_test.odin
+  s_3cea1e13706282::t_e2db82b503cf8d 116-122
+src/tap/tap.odin
+  s_3cea1e13706282::t_5be6d209d906c5 961-967,969
+  s_3cea1e13706282::t_8c6d047ece76cc 1374-1380,1382
+src/installer/installer.odin
+  s_3cea1e13706282::t_055c16fd5efdd8 1257-1258,1266-1268
+  s_3cea1e13706282::t_8d5ca7e5e4896d 1260-1263,1265
+  s_3cea1e13706282::t_3f52a29fb5cbfb 1264
+src/parallel_install.odin
+  s_3cea1e13706282::t_4b16a002c59d98 198-204
+  s_3cea1e13706282::t_c0599674a5ead3 220-229
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "16c4b9907d4a8a636de25d1ec5a9082393f5cf73",
+  "prompts": {},
+  "sessions": {
+    "s_3cea1e13706282": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "airy-lotus",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
