@@ -101,13 +101,14 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	sort_version_strings(versions)
 	testing.expect_value(t, versions[0], "1.11.1")
 	testing.expect_value(t, versions[1], "1.11.1_4")
-	testing.expect_value(t, versions[2], "2.0")
-	testing.expect_value(t, versions[3], "10.0")
-	testing.expect_value(t, versions[4], "1a")
-	// Letter-suffixed releases rank newer than the bare version, and
-	// trailing-zero equivalence stays consistent with that order
-	// ("1" == "1.0" < "1.0a").
-	testing.expect(t, compare_versions("1.1.1a", "1.1.1") == .GT, "letter suffix is newer")
+	testing.expect_value(t, versions[2], "1a")
+	testing.expect_value(t, versions[3], "2.0")
+	testing.expect_value(t, versions[4], "10.0")
+	// Letter-suffixed releases rank between the bare version and the
+	// next numeric one (1.1.1 < 1.1.1a < 1.1.2), and trailing-zero
+	// equivalence stays consistent with that order.
+	testing.expect(t, compare_versions("1.1.1", "1.1.1a") == .LT, "bare before letter suffix")
+	testing.expect(t, compare_versions("1.1.1a", "1.1.2") == .LT, "letter suffix before next release")
 	testing.expect(t, compare_versions("1", "1.0") == .EQ, "trailing zero equivalent")
 	testing.expect(t, compare_versions("1.0a", "1.0") == .GT, "mixed segment newer than release")
 	testing.expect(t, compare_versions("1.0a", "1") == .GT, "mixed segment consistent with EQ tail")

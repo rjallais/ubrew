@@ -5632,6 +5632,48 @@ Upgrade_Item :: struct {
  	return s[start:pos^], true
  }
  
+// version_segment_split separates a version segment into its leading
+// digit run and the remaining suffix, so "1a" compares as (1, "a"):
+// numeric prefixes order numerically before suffixes are considered.
+version_segment_split :: proc(seg: string) -> (num, suffix: string) {
+	i := 0
+	for i < len(seg) && seg[i] >= '0' && seg[i] <= '9' {
+		i += 1
+	}
+	return seg[:i], seg[i:]
+}
+
+// compare_version_numbers orders two digit strings numerically without
+// parsing, so arbitrarily long runs cannot overflow. Empty means 0.
+compare_version_numbers :: proc(a, b: string) -> Order {
+	ia, ib := 0, 0
+	for ia < len(a) && a[ia] == '0' { ia += 1 }
+	for ib < len(b) && b[ib] == '0' { ib += 1 }
+	ta, tb := a[ia:], b[ib:]
+	if len(ta) != len(tb) {
+		if len(ta) < len(tb) { return .LT }
+		return .GT
+	}
+	if ta == tb { return .EQ }
+	if ta < tb { return .LT }
+	return .GT
+}
+
+// compare_version_segments orders single segments by (numeric prefix,
+// suffix): "1" < "1a" < "2" < "10", and "1.1.1a" lands between "1.1.1"
+// and "1.1.2". This is a total order, so version sorting stays a strict
+// weak ordering.
+compare_version_segments :: proc(a, b: string) -> Order {
+	anum, asuf := version_segment_split(a)
+	bnum, bsuf := version_segment_split(b)
+	if ord := compare_version_numbers(anum, bnum); ord != .EQ {
+		return ord
+	}
+	if asuf == bsuf { return .EQ }
+	if asuf < bsuf { return .LT }
+	return .GT
+}
+
  // sort_version_strings orders version strings numerically segment by
 // segment; plain lexicographic sort puts "2.0" after "10.0".
 sort_version_strings :: proc(list: []string) {
@@ -5677,24 +5719,8 @@ compare_versions :: proc(a, b: string) -> Order {
  			continue
  		}
  
- 		val_a, is_num_a := strconv.parse_u64(sa)
- 		val_b, is_num_b := strconv.parse_u64(sb)
- 
- 		if is_num_a && is_num_b {
- 			if val_a < val_b { return .LT }
- 			if val_a > val_b { return .GT }
- 		} else if is_num_a != is_num_b {
- 			// Fixed kind order: numeric segments sort before text ones,
- 			// so letter-suffixed releases (1.1.1a) rank newer. A lexical
- 			// fallback here is not transitive (2 < 10 < 1a < 2), which
- 			// breaks slice.sort_by's strict weak ordering; the exhausted-
- 			// segment branches above already treat a missing tail as 0,
- 			// keeping "1" == "1.0" consistent with this order.
- 			if is_num_a { return .LT }
- 			return .GT
- 		} else {
- 			if sa < sb { return .LT }
- 			if sa > sb { return .GT }
+ 		if ord := compare_version_segments(sa, sb); ord != .EQ {
+ 			return ord
  		}
  	}
  }
