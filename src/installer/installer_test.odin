@@ -438,6 +438,19 @@ test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: pro
 }
 
 @(test)
+test_promote_staged_bottle_direct_layout_when_name_matches_version :: proc(t: ^testing.T) {
+	base := test_cellar(t, "formula-version-direct")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/2026/2026", base)
+	// Archive rooted at "<version>/...": stage/2026 is the keg root, not a rack.
+	mkdir_p(t, fmt.tprintf("%s/2026/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2026/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "2026", "2026", dest), "direct stage/<version> layout should be promoted")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted keg keeps bin/tool layout")
+}
+
+@(test)
 test_promote_staged_bottle_normalizes_wrong_named_version_dir :: proc(t: ^testing.T) {
 	base := test_cellar(t, "wrong-named-version")
 	defer os.remove_all(base)

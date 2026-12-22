@@ -39,8 +39,13 @@ test_cask_entry_installed_dir :: proc(t: ^testing.T) {
 	// Empty basename falls through to a real flattened install.
 	_ = os.make_directory_all(strings.concatenate({base, "/projectbluefin-chairlift/2.0"}, context.temp_allocator), os.perm(0o755))
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "projectbluefin-chairlift"), "flattened dir found")
-	// A version subdir makes the basename form count.
+	// A version subdir makes the basename form count, but the qualified
+	// flattened form wins when both exist: "projectbluefin/chairlift"
+	// must not resolve to an unrelated "chairlift" install.
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "projectbluefin-chairlift"), "qualified flattened preferred over basename")
+	// Basename remains the fallback when no qualified form exists.
+	_ = os.remove_all(strings.concatenate({base, "/projectbluefin-chairlift"}, context.temp_allocator))
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "/chairlift"), "basename dir found")
 	// Path-only entries never select the Caskroom root, even though a
 	// digit-prefixed cask dir (1password) looks like a version dir

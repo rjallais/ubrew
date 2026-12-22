@@ -101,14 +101,14 @@ test_homebrew_repo_name :: proc(t: ^testing.T) {
 test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
     // Qualified tap token: the repository follows the homebrew-<tap>
     // convention, so both repos are candidates (literal first).
-    urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap", branch = "main"}, "chairlift")
+    urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap"}, "chairlift", "main")
     testing.expect_value(t, len(urls), 4)
     if len(urls) == 4 {
         testing.expect_value(t, urls[0], "https://raw.githubusercontent.com/projectbluefin/tap/main/Casks/chairlift.rb")
         testing.expect_value(t, urls[2], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/main/Casks/chairlift.rb")
     }
     // Explicit convention URL: no duplicate candidate.
-    urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap", branch = "main"}, "antigravity-linux")
+    urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap"}, "antigravity-linux", "main")
     testing.expect_value(t, len(urls2), 2)
     if len(urls2) == 2 {
         testing.expect_value(t, urls2[0], "https://raw.githubusercontent.com/ublue-os/homebrew-tap/main/Casks/antigravity-linux.rb")

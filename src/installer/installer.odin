@@ -674,8 +674,18 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 
 	// Direct stage/<version>/ layout (e.g. archive rooted at "1.2/...").
 	direct := fmt.tprintf("%s/%s", stage_dir, version)
-	if os.is_dir(direct) && !os.is_dir(fmt.tprintf("%s/%s", stage_dir, formula_name)) {
-		return promote_staged_keg(direct, keg_dir, stage_dir)
+	if os.is_dir(direct) {
+		if formula_name == version {
+			// stage/<name> is ambiguous: it can be the extracted keg
+			// itself (archive rooted at "<version>/...") or a rack
+			// holding "<name>/<version>/...". A rack holds only
+			// version-named directories; a keg root holds bin/, lib/.
+			if !holds_only_version_dirs(direct) {
+				return promote_staged_keg(direct, keg_dir, stage_dir)
+			}
+		} else if !os.is_dir(fmt.tprintf("%s/%s", stage_dir, formula_name)) {
+			return promote_staged_keg(direct, keg_dir, stage_dir)
+		}
 	}
 
 	// Locate the formula rack: stage/<formula_name> when present, otherwise a
@@ -795,6 +805,24 @@ link_targets_formula :: proc(abs_target, formula_dir, canon_formula_dir: string)
 		return true
 	}
 	return len(canon_formula_dir) > 0 && strings.has_prefix(abs_target, canon_formula_dir)
+}
+
+// link_target_replaceable reports whether an existing link target belongs
+// to formula_dir and may be replaced. During repair (repair_failed_dir
+// non-empty) only links resolving inside that keg — the failed attempt's —
+// are replaceable; links to other versions of the same formula are external
+// selections to preserve. repair_failed_dir/repair_canon follow the same
+// trailing-"/" convention as formula_dir/canon_formula_dir.
+@(private)
+link_target_replaceable :: proc(abs, formula_dir, canon, repair_failed_dir, repair_canon: string) -> (same_formula, replaceable: bool) {
+	same := link_targets_formula(abs, formula_dir, canon)
+	if !same {
+		return false, false
+	}
+	if len(repair_failed_dir) == 0 {
+		return true, true
+	}
+	return true, link_targets_formula(abs, repair_failed_dir, repair_canon)
 }
 
 // link_belongs_to_formula reports whether the symlink at link_path
@@ -936,9 +964,15 @@ should_skip_top_level :: proc(name: string, type: os.File_Type) -> bool {
 // this formula's own kegs (formula_dir) are replaced — that is the
 // upgrade/reinstall path. Foreign conflicts are replaced only when
 // overwrite is set, otherwise they are reported via failed.
+// repair_failed_dir, when non-empty, narrows same-formula replacement to
+// links resolving inside that keg (the failed attempt's): links to other
+// versions of the same formula are preserved as external selections
+// instead of being rewritten. Used by post-failure repair, which must not
+// clobber a concurrent `brew link`/install that already re-selected a
+// different version.
 // Must be called after relocate_keg_placeholders; canon_formula_dir
 // invariant (trailing "/") is handled internally.
-link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
+link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run: bool, linked, deleted, failed: ^int, repair_failed_dir := "") {
 	canon := ""
 	canon_owned := false
 	if canon_c := canonical_realpath(formula_dir); canon_c != nil {
@@ -951,13 +985,28 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 	}
 	defer if canon_owned { delete(canon) }
 
-	link_one :: proc(src_path, dst_path, formula_dir, canon: string, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
+	repair_canon := ""
+	repair_canon_owned := false
+	if len(repair_failed_dir) > 0 {
+		if canon_c := canonical_realpath(repair_failed_dir); canon_c != nil {
+			defer posix.free(canon_c)
+			repair_canon = strings.clone(fmt.tprintf("%s/", string(canon_c)), context.allocator)
+			repair_canon_owned = true
+		}
+	}
+	defer if repair_canon_owned { delete(repair_canon) }
+
+	link_one :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
 		if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 			abs := resolve_link_absolute(dst_path, target)
 			if abs == src_path {
 				return // already linked to the exact keg file
 			}
-			if link_targets_formula(abs, formula_dir, canon) || overwrite {
+			same_formula, replaceable := link_target_replaceable(abs, formula_dir, canon, repair_failed_dir, repair_canon)
+			if same_formula && !replaceable && !overwrite {
+				return // repair: preserve a link to another version of this formula
+			}
+			if replaceable || overwrite {
 				if dry_run {
 					fmt.printf("Would delete: %s\n", dst_path)
 					deleted^ += 1
@@ -1004,7 +1053,7 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 		linked^ += 1
 	}
 
-	walk :: proc(src_dir, dst_dir, formula_dir, canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
+	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed: ^int) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
 			return
@@ -1022,7 +1071,11 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 			if info.type == .Directory {
 				if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 					abs := resolve_link_absolute(dst_path, target)
-					if link_targets_formula(abs, formula_dir, canon) || overwrite {
+					same_formula, replaceable := link_target_replaceable(abs, formula_dir, canon, repair_failed_dir, repair_canon)
+					if same_formula && !replaceable && !overwrite {
+						continue // repair: preserve a dir link to another version
+					}
+					if replaceable || overwrite {
 						if dry_run {
 							fmt.printf("Would delete: %s\n", dst_path)
 							deleted^ += 1
@@ -1059,14 +1112,14 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				if !dry_run {
 					_ = os.make_directory_all(dst_path, os.perm(0o755))
 				}
-				walk(src_path, dst_path, formula_dir, canon, false, overwrite, dry_run, linked, deleted, failed)
+				walk(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, false, overwrite, dry_run, linked, deleted, failed)
 			} else if info.type == .Regular || info.type == .Symlink {
-				link_one(src_path, dst_path, formula_dir, canon, overwrite, dry_run, linked, deleted, failed)
+				link_one(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, dry_run, linked, deleted, failed)
 			}
 		}
 	}
 
-	walk(keg_root, prefix, formula_dir, canon, true, overwrite, dry_run, linked, deleted, failed)
+	walk(keg_root, prefix, formula_dir, canon, repair_failed_dir, repair_canon, true, overwrite, dry_run, linked, deleted, failed)
 }
 
 // unlink_keg_files removes prefix symlinks that point at one of name's

@@ -1350,14 +1350,14 @@ tap_cask_cache_path :: proc(t: Tap, cask_name: string) -> string {
 // convention variant is tried alongside the literal repo path (an
 // explicit tap URL may already name the real repo). Casks/ first, then
 // the repo root, mirroring fetch_formula_ruby. Temp-allocated.
-tap_cask_ruby_urls :: proc(t: Tap, cask_name: string) -> []string {
+tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string) -> []string {
 	repo := tap_repo_path(t)
 	if len(repo) == 0 {
 		repo = t.name
 	}
-	branch := t.branch
-	if len(branch) == 0 {
-		branch = "HEAD"
+	use_branch := branch
+	if len(use_branch) == 0 {
+		use_branch = "HEAD"
 	}
 	repos := make([dynamic]string, context.temp_allocator)
 	append(&repos, repo)
@@ -1371,10 +1371,43 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string) -> []string {
 	}
 	urls := make([dynamic]string, context.temp_allocator)
 	for r in repos {
-		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Casks/%s.rb", r, branch, cask_name))
-		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", r, branch, cask_name))
+		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Casks/%s.rb", r, use_branch, cask_name))
+		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", r, use_branch, cask_name))
 	}
 	return urls[:]
+}
+
+@(private)
+try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool) {
+	tmp_f, terr := os.create_temp_file("", "cask-rb-")
+	if terr != nil {
+		return "", false
+	}
+	tmp_name := strings.clone(os.name(tmp_f), context.allocator)
+	os.close(tmp_f)
+	fetched := http.fetch_to_file(url, tmp_name)
+	fetched_data: []u8
+	ferr: os.Error
+	if fetched {
+		fetched_data, ferr = os.read_entire_file(tmp_name, context.allocator)
+	}
+	_ = os.remove(tmp_name)
+	delete(tmp_name)
+	if !fetched || ferr != nil || len(fetched_data) == 0 {
+		if fetched_data != nil {
+			delete(fetched_data, context.allocator)
+		}
+		return "", false
+	}
+	trimmed := strings.trim_space(string(fetched_data))
+	if len(trimmed) == 0 || trimmed[0] == '<' {
+		// HTML error page, not a cask.
+		delete(fetched_data, context.allocator)
+		return "", false
+	}
+	_ = os.make_directory_all(fmt.tprintf("%s/%s/Casks", TAPS_CACHE_DIR, t.name), os.perm(0o755))
+	_ = os.write_entire_file(tap_cask_cache_path(t, cask_name), fetched_data)
+	return string(fetched_data), true
 }
 
 fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
@@ -1389,36 +1422,21 @@ fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	}
 	// Fallback: try fetching from GitHub (literal repo, then the
 	// homebrew-<tap> convention repo) via the in-process HTTP client.
-	for url in tap_cask_ruby_urls(t, cask_name) {
-		tmp_f, terr := os.create_temp_file("", "cask-rb-")
-		if terr != nil {
-			return "", false
+	// The selected branch is tried first; when it was derived from a
+	// failed API probe it may name a branch the repo does not have, so
+	// HEAD is retried afterwards as the unversioned fallback.
+	branch := t.branch
+	for url in tap_cask_ruby_urls(t, cask_name, branch) {
+		if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
+			return src, true
 		}
-		tmp_name := strings.clone(os.name(tmp_f), context.allocator)
-		os.close(tmp_f)
-		fetched := http.fetch_to_file(url, tmp_name)
-		fetched_data: []u8
-		ferr: os.Error
-		if fetched {
-			fetched_data, ferr = os.read_entire_file(tmp_name, context.allocator)
-		}
-		_ = os.remove(tmp_name)
-		delete(tmp_name)
-		if !fetched || ferr != nil || len(fetched_data) == 0 {
-			if fetched_data != nil {
-				delete(fetched_data, context.allocator)
+	}
+	if len(branch) > 0 && branch != "HEAD" {
+		for url in tap_cask_ruby_urls(t, cask_name, "HEAD") {
+			if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
+				return src, true
 			}
-			continue
 		}
-		trimmed := strings.trim_space(string(fetched_data))
-		if len(trimmed) == 0 || trimmed[0] == '<' {
-			// HTML error page, not a cask.
-			delete(fetched_data, context.allocator)
-			continue
-		}
-		_ = os.make_directory_all(fmt.tprintf("%s/%s/Casks", TAPS_CACHE_DIR, t.name), os.perm(0o755))
-		_ = os.write_entire_file(cache_path, fetched_data)
-		return string(fetched_data), true
 	}
 	return "", false
 }

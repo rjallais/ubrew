@@ -408,7 +408,8 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	other.snapshot_name = "foo-bar"
 	testing.expect(t, persist_deferred_recovery(base, other), "persist other formula payload")
 
-	candidates := deferred_recovery_candidate_paths(base, "foo")
+	candidates, scan_ok := deferred_recovery_candidate_paths(base, "foo")
+	testing.expect(t, scan_ok, "candidate scan succeeds")
 	testing.expect_value(t, len(candidates), 2)
 	if len(candidates) == 2 {
 		testing.expect(t, strings.has_suffix(candidates[0], "foo-4242.json"), "oldest payload first")
@@ -445,5 +446,10 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	escaping.pid = 4245
 	escaping.version = "../escape"
 	testing.expect(t, !persist_deferred_recovery(base, escaping), "escaping version rejected")
-	testing.expect_value(t, len(deferred_recovery_candidate_paths(base, "foo")), 2)
+	missing_candidates, missing_scan_ok := deferred_recovery_candidate_paths(fmt.tprintf("%s/does-not-exist", base), "foo")
+	testing.expect(t, missing_scan_ok, "missing recovery dir scans as empty")
+	testing.expect_value(t, len(missing_candidates), 0)
+	tail_candidates, tail_scan_ok := deferred_recovery_candidate_paths(base, "foo")
+	testing.expect(t, tail_scan_ok, "candidate scan still succeeds")
+	testing.expect_value(t, len(tail_candidates), 2)
 }

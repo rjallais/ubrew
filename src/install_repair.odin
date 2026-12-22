@@ -82,7 +82,14 @@ Parked_Keg_Restore :: enum {
 restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string) -> Parked_Keg_Restore {
 	data, merr := os.read_entire_file(marker_path, context.allocator)
 	if merr != nil {
-		return .Not_Owned
+		if merr == .Not_Exist {
+			return .Not_Owned
+		}
+		// The marker exists but cannot be read: ownership is unproven.
+		// Report failure so recovery is retained and retried instead of
+		// treating the backup as foreign and leaving the keg parked.
+		fmt.eprintf("Warning: could not read ownership marker %s: %v\n", marker_path, merr)
+		return .Failed
 	}
 	owned := strings.trim_space(string(data)) == expected_pid
 	delete(data, context.allocator)
@@ -109,12 +116,13 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		)
 		return .Occupied
 	case .Unsupported:
-		// No atomic primitive on this OS/filesystem: fall back to plain
-		// rename (the exists-check above already ran).
-		if rerr := os.rename(bak_path, orig_path); rerr != nil {
-			fmt.eprintf("Warning: failed to restore backup keg %s -> %s: %v\n", bak_path, orig_path, rerr)
-			return .Failed
-		}
+		// No atomic no-replace primitive on this OS/filesystem: plain
+		// rename could replace a destination recreated after the
+		// exists-check (rename(2) replaces an empty directory). Retain
+		// the backup and marker so recovery can retry instead of
+		// reporting a restoration that may have clobbered a racer.
+		fmt.eprintf("Warning: cannot safely restore backup keg %s -> %s without an atomic no-replace rename; backup retained at %s\n", bak_path, orig_path, bak_path)
+		return .Failed
 	case .Failed:
 		fmt.eprintf("Warning: failed to restore backup keg %s -> %s\n", bak_path, orig_path)
 		return .Failed
@@ -239,6 +247,13 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 		if os.is_dir(old_linked_path) {
 			old_linked_keg_exists = true
 			linked_cnt, deleted_cnt, failed := 0, 0, 0
+			// Scope replacement to the failed keg: a concurrent process
+			// may have re-selected another version after the snapshot,
+			// and its links must survive this repair.
+			repair_scope := ""
+			if len(failed_keg_path) > 0 {
+				repair_scope = fmt.tprintf("%s/", failed_keg_path)
+			}
 			installer.link_keg_files(
 				old_linked_path,
 				installer.HOMEBREW_PREFIX,
@@ -248,6 +263,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) {
 				&linked_cnt,
 				&deleted_cnt,
 				&failed,
+				repair_scope,
 			)
 			// Recheck immediately before mutating: link_keg_files above is
 			// a long window in which a concurrent install/link (or brew,

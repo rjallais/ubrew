@@ -308,17 +308,28 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	return strings.join(words[:], " ", context.temp_allocator)
 }
 
-// tap_is_batch_mode_assignment reports whether s is a BatchMode=<value>
-// option assignment (case-insensitive keyword, spaces around '=' allowed,
-// as OpenSSH accepts).
+// tap_is_batch_mode_assignment reports whether s is a BatchMode option
+// assignment (case-insensitive keyword). OpenSSH accepts both
+// "BatchMode=value" and whitespace-separated "BatchMode value" (the
+// latter only survives as one -o word when quoted), with optional
+// spaces around the separator.
 @(private)
 tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 	lower := strings.to_lower(s, context.temp_allocator)
 	if !strings.has_prefix(lower, "batchmode") {
 		return false
 	}
-	rest := strings.trim_space(lower[len("batchmode"):])
-	return len(rest) > 1 && rest[0] == '=' && len(strings.trim_space(rest[1:])) > 0
+	rest := lower[len("batchmode"):]
+	if len(rest) == 0 {
+		return false
+	}
+	if rest[0] == '=' {
+		return len(strings.trim_space(rest[1:])) > 0
+	}
+	if rest[0] == ' ' || rest[0] == '\t' {
+		return len(strings.trim_space(rest)) > 0
+	}
+	return false
 }
 
 // tap_ssh_ensure_batch_flag appends plink/putty's -batch unless present.
@@ -523,6 +534,11 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 		platform.kill_live_process_group(slot.pid, .SIGTERM)
 		any_active = true
 	}
+	// Leaders reaped during the TERM grace may still have descendants
+	// ignoring SIGTERM; keep their group ids so the SIGKILL escalation
+	// below can reach the orphaned group (killpg needs no live leader).
+	orphan_pgids := make([dynamic]posix.pid_t, 0, 8, context.temp_allocator)
+	defer delete(orphan_pgids)
 	if any_active {
 		term_start := time.tick_now()
 		for time.tick_since(term_start) < 200 * time.Millisecond {
@@ -531,6 +547,7 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 				if !slot.active do continue
 				reaped, _ := platform.try_reap_pid(slot.pid)
 				if reaped {
+					append(&orphan_pgids, slot.pid)
 					results[slot.job] = false
 					sup.done_count += 1
 					slot.active = false
@@ -546,6 +563,9 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 			if slot.active {
 				platform.kill_live_process_group(slot.pid, .SIGKILL)
 			}
+		}
+		for pgid in orphan_pgids {
+			_ = platform.kill_orphaned_process_group(pgid, .SIGKILL)
 		}
 		reap_start := time.tick_now()
 		for {

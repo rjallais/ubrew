@@ -288,9 +288,12 @@ load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recover
 
 // deferred_recovery_candidate_paths lists persisted payload files for
 // name, oldest first. The <name>-<digits>.json shape keeps another
-// formula's files (foo-bar-123.json for foo) out of the scan.
+// formula's files (foo-bar-123.json for foo) out of the scan. A missing
+// directory yields an empty list; any other enumeration failure returns
+// ok=false so the caller blocks installation instead of skipping
+// recovery that may still be required.
 @(private)
-deferred_recovery_candidate_paths :: proc(root, name: string) -> []string {
+deferred_recovery_candidate_paths :: proc(root, name: string) -> (paths: []string, ok: bool) {
 	Candidate :: struct {
 		path:  string,
 		mtime: i64,
@@ -299,31 +302,37 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> []string {
 	prefix := fmt.tprintf("%s-", safe)
 	candidates := make([dynamic]Candidate, context.temp_allocator)
 	dir := deferred_recovery_dir(root)
-	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
-		for info in infos {
-			if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
-			   !strings.has_suffix(info.name, ".json") {
-				continue
-			}
-			pid_part := info.name[len(prefix):len(info.name) - len(".json")]
-			if len(pid_part) == 0 {
-				continue
-			}
-			digits := true
-			for i in 0 ..< len(pid_part) {
-				if pid_part[i] < '0' || pid_part[i] > '9' {
-					digits = false
-					break
-				}
-			}
-			if !digits {
-				continue
-			}
-			append(&candidates, Candidate{
-				path = strings.clone(info.fullpath, context.temp_allocator),
-				mtime = time.time_to_unix_nano(info.modification_time),
-			})
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		if err == .Not_Exist {
+			return paths, true
 		}
+		return nil, false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	for info in infos {
+		if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
+		   !strings.has_suffix(info.name, ".json") {
+			continue
+		}
+		pid_part := info.name[len(prefix):len(info.name) - len(".json")]
+		if len(pid_part) == 0 {
+			continue
+		}
+		digits := true
+		for i in 0 ..< len(pid_part) {
+			if pid_part[i] < '0' || pid_part[i] > '9' {
+				digits = false
+				break
+			}
+		}
+		if !digits {
+			continue
+		}
+		append(&candidates, Candidate{
+			path = strings.clone(info.fullpath, context.temp_allocator),
+			mtime = time.time_to_unix_nano(info.modification_time),
+		})
 	}
 	slice.sort_by(candidates[:], proc(i, j: Candidate) -> bool {
 		if i.mtime != j.mtime {
@@ -331,11 +340,11 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> []string {
 		}
 		return i.path < j.path
 	})
-	paths := make([]string, len(candidates), context.temp_allocator)
+	paths = make([]string, len(candidates), context.temp_allocator)
 	for candidate, i in candidates {
 		paths[i] = candidate.path
 	}
-	return paths
+	return paths, true
 }
 
 @(private)
@@ -359,7 +368,16 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		return true
 	}
 	complete := true
-	for path in deferred_recovery_candidate_paths(installer.UBREW_ROOT, name) {
+	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
+	if !scan_ok {
+		// The recovery directory could not be enumerated: persisted
+		// payloads may exist that this scan never saw. Block the install
+		// rather than let the already-installed check mistake an
+		// incomplete keg for a completed one.
+		fmt.eprintf("Error: could not enumerate deferred recovery directory for %s; refusing to install until recovery state can be inspected\n", name)
+		return false
+	}
+	for path in candidate_paths {
 		payload, ok, read_failed := load_deferred_recovery(path, name)
 		if !ok {
 			if read_failed {
@@ -559,7 +577,15 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 
 	if len(version) > 0 {
 		target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version)
-		if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+		tdata, terr := os.read_entire_file(target_marker, context.allocator)
+		if terr != nil && terr != .Not_Exist {
+			// The marker exists but cannot be read: ownership of the
+			// target keg is unproven, so recovery must be retained
+			// rather than letting the already-installed check accept
+			// a possibly incomplete keg.
+			rec.incomplete = true
+		}
+		if terr == nil {
 			matches := strings.trim_space(string(tdata)) == expected_pid
 			rec.target_marker_owned = matches
 			delete(tdata, context.allocator)
@@ -631,7 +657,8 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 	// Restore all parked backup directories first (forced installs only)
 	// so link repair never depends on directory enumeration order.
 	if force {
-		if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+		infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator)
+		if rerr == nil {
 			defer os.file_info_slice_delete(infos, context.allocator)
 			prefix :: ".ubrew_bak_"
 			for info in infos {
@@ -679,6 +706,12 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					rec.restored_backup = true
 				}
 			}
+		} else if rerr != .Not_Exist {
+			// The cellar could not be enumerated: parked backups this
+			// scan never saw may exist, so recovery is incomplete and
+			// the payload must be retained for a later retry. A missing
+			// cellar simply means there is nothing parked.
+			rec.incomplete = true
 		}
 	}
 

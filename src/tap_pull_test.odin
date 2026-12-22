@@ -237,6 +237,13 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -obatchmode=no -i ~/.ssh/id_tap", "", ""),
 		"core.sshCommand=ssh -oBatchMode=yes -i ~/.ssh/id_tap",
 	)
+	// Whitespace-separated BatchMode is also an assignment OpenSSH
+	// honors; leaving it would keep the pull interactive.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -o 'BatchMode no'", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes",
+	)
 	// "BatchMode" inside an identity filename is not a setting.
 	testing.expect_value(
 		t,

@@ -196,7 +196,8 @@ get_latest_version :: proc(name: string, cellar: string) -> string {
 get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 	list: [dynamic]string
 	dir := fmt.tprintf("%s/%s", caskroom, name)
-	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
+	if infos, err := os.read_directory_by_path(dir, -1, context.allocator); err == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
 		for info in infos {
 			// Skip the .metadata dir Homebrew keeps alongside version dirs.
 			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") {
@@ -211,7 +212,8 @@ get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 		// cask as uninstalled. Only metadata versions holding this
 		// cask's own caskfile count; empty shells do not.
 		meta_dir := fmt.tprintf("%s/.metadata", dir)
-		if infos, err := os.read_directory_by_path(meta_dir, -1, context.temp_allocator); err == nil {
+		if infos, err := os.read_directory_by_path(meta_dir, -1, context.allocator); err == nil {
+			defer os.file_info_slice_delete(infos, context.allocator)
 			for info in infos {
 				if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
 				   cask_metadata_dir_has_caskfile(info.fullpath, name) {
@@ -856,12 +858,15 @@ add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name: string) {
 cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 	candidates := [4]string{entry_name, "", "", ""}
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
-		candidates[1] = entry_name[idx + 1:]
-		candidates[2] = installer.flatten_token(entry_name)
+		// Probe qualified forms before the ambiguous basename: with both
+		// Caskroom/foo and Caskroom/alice-foo installed, "alice/foo" must
+		// resolve to alice-foo, not foo.
+		candidates[1] = installer.flatten_token(entry_name)
 		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
 			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
-			candidates[3] = installer.flatten_token(user_name)
+			candidates[2] = installer.flatten_token(user_name)
 		}
+		candidates[3] = entry_name[idx + 1:]
 	}
 	for cand in candidates {
 		// Never select the Caskroom root (or a path escaping it): a
@@ -9443,10 +9448,7 @@ is_ubrew_owned :: proc(keg_dir: string) -> bool {
     if err != nil {
         return false
     }
-    // No `delete(data)` — the buffer came from the temp arena (see AGENTS.md
-    // "Temp Arena Directory Walks"). Manual `delete` on a temp-allocated
-    // buffer crashes with `free(): invalid pointer`; the temp arena
-    // reclaims it at the end of the temp scope.
+    defer delete(data, context.temp_allocator)
 
     s := strings.trim_space(string(data))
     // Skip the leading '{' if present (always present for receipts).
