@@ -504,3 +504,17 @@ test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {
 		testing.expect(t, os.is_file(fmt.tprintf("%s/%s/bin/tool", base, name)), "unrelated contents preserved")
 	}
 }
+
+@(test)
+test_cask_token_safe_rejects_path_only_tokens :: proc(t: ^testing.T) {
+	// Path-only / root-resolving tokens must never reach a Caskroom
+	// join: "/" would select the Caskroom root itself.
+	unsafe := []string{"", "/", ".", "..", "a/", "/a", "a//b", "./a", "a/./b", "a/../b", "a..b"}
+	for token in unsafe {
+		testing.expect(t, !cask_token_safe(token), token)
+	}
+	safe := []string{"chairlift", "projectbluefin/chairlift", "user/tap/name", "1password"}
+	for token in safe {
+		testing.expect(t, cask_token_safe(token), token)
+	}
+}

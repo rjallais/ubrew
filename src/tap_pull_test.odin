@@ -229,3 +229,17 @@ test_tap_ssh_command_from :: proc(t: ^testing.T) {
 		"core.sshCommand=ssh -o BatchMode=no",
 	)
 }
+
+@(test)
+test_tap_ssh_config_argv_reads_target_tap :: proc(t: ^testing.T) {
+	// core.sshCommand must be read in the target tap's context (-C
+	// dest), not ubrew's current directory, or tap-local and
+	// includeIf.gitdir settings are masked by the override.
+	argv := tap_ssh_config_argv("/tmp/some-tap")
+	testing.expect_value(t, argv[0], "git")
+	testing.expect_value(t, argv[1], "-C")
+	testing.expect_value(t, argv[2], "/tmp/some-tap")
+	testing.expect_value(t, argv[3], "config")
+	testing.expect_value(t, argv[4], "--get")
+	testing.expect_value(t, argv[5], "core.sshCommand")
+}

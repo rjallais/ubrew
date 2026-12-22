@@ -1756,18 +1756,33 @@ flatten_token :: proc(token: string) -> string {
     return out
 }
 
-// cask_token_safe rejects tokens that would escape the Caskroom when
-// flattened into a directory path ("", ".", "..", or anything containing
-// ".."), matching the guard used for formula names.
+// cask_token_safe rejects tokens that would escape the Caskroom or
+// resolve to the Caskroom root itself when joined into a directory
+// path: any empty, "." or ".." slash-separated component (so "/",
+// "a/", "/a", "a//b", "./a" and "a/../b" are all unsafe), or anything
+// containing "..". Valid qualified forms (user/tap/name) stay safe.
 cask_token_safe :: proc(token: string) -> bool {
 	if len(token) == 0 {
 		return false
 	}
-	if token == "." || token == ".." {
-		return false
-	}
 	if strings.contains(token, "..") {
 		return false
+	}
+	rest := token
+	for {
+		component := rest
+		last := true
+		if idx := strings.index_byte(rest, '/'); idx >= 0 {
+			component = rest[:idx]
+			rest = rest[idx + 1:]
+			last = false
+		}
+		if len(component) == 0 || component == "." || component == ".." {
+			return false
+		}
+		if last {
+			break
+		}
 	}
 	return true
 }

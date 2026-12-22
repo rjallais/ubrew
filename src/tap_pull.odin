@@ -132,11 +132,35 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 // legacy path forever. BatchMode makes ssh fail fast instead. A
 // configured core.sshCommand (identity file, wrapper) is preserved with
 // BatchMode appended; GIT_SSH_COMMAND still takes precedence over it.
+// tap_ssh_config_argv reads core.sshCommand in the target tap's own
+// repository context, so tap-local config and includeIf.gitdir-selected
+// settings are honoured instead of ubrew's current directory. Pure, so
+// tests can pin the dest scoping.
 @(private)
-tap_ssh_command :: proc() -> string {
-	buf: [1024]u8
-	out, _ := platform.exec_cmd_capture("git", []string{"git", "config", "--get", "core.sshCommand"}, buf[:])
-	return tap_ssh_command_from(strings.trim_space(out))
+tap_ssh_config_argv :: proc(dest: string) -> [6]string {
+	return {"git", "-C", dest, "config", "--get", "core.sshCommand"}
+}
+
+@(private)
+tap_ssh_command :: proc(dest: string) -> string {
+	argv := tap_ssh_config_argv(dest)
+	// A configured command longer than the capture buffer would be
+	// truncated into a broken override (e.g. an unmatched quote), so
+	// retry with larger buffers until the complete value fits. If it
+	// still does not fit, fall back to the default rather than pass
+	// an incomplete command.
+	sizes := [3]int{1024, 16384, 65536}
+	for size, i in sizes {
+		buf := make([]u8, size, context.temp_allocator)
+		out, truncated := platform.exec_cmd_capture("git", argv[:], buf)
+		if !truncated {
+			return tap_ssh_command_from(strings.trim_space(out))
+		}
+		if i == len(sizes) - 1 {
+			return tap_ssh_command_from("")
+		}
+	}
+	return tap_ssh_command_from("")
 }
 
 // tap_ssh_command_from builds the -c core.sshCommand value from a
@@ -160,7 +184,7 @@ tap_pull_argv :: proc(dest: string) -> [16]string {
 		"-c", "http.lowSpeedLimit=1000",
 		"-c", "http.lowSpeedTime=30",
 		"-c", "core.askPass=true",
-		"-c", tap_ssh_command(),
+		"-c", tap_ssh_command(dest),
 		"-C", dest,
 		"pull",
 		"--ff-only",

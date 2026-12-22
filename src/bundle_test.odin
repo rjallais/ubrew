@@ -42,6 +42,13 @@ test_cask_entry_installed_dir :: proc(t: ^testing.T) {
 	// A version subdir makes the basename form count.
 	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "/chairlift"), "basename dir found")
+	// Path-only entries never select the Caskroom root, even though a
+	// digit-prefixed cask dir (1password) looks like a version dir
+	// when the root itself is scanned.
+	_ = os.make_directory_all(strings.concatenate({base, "/1password/1.0"}, context.temp_allocator), os.perm(0o755))
+	testing.expect_value(t, cask_entry_installed_dir(base, "/"), "")
+	testing.expect_value(t, cask_entry_installed_dir(base, "."), "")
+	testing.expect_value(t, cask_entry_installed_dir(base, "x/.."), "")
 }
 
 @(test)
@@ -77,4 +84,31 @@ test_add_cask_keep_forms :: proc(t: ^testing.T) {
 	bare := make(map[string]bool, context.temp_allocator)
 	add_cask_keep_forms(&bare, "chairlift")
 	testing.expect(t, bare["chairlift"] && len(bare) == 1, "bare entry keeps only itself")
+}
+
+@(test)
+test_cask_metadata_has_caskfile_accepts_rb_and_json :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-caskmeta-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	meta := strings.concatenate({base, "/chairlift/.metadata/1.0/20260101000000.000/Casks"}, context.temp_allocator)
+	_ = os.make_directory_all(meta, os.perm(0o755))
+	cask_dir := strings.concatenate({base, "/chairlift"}, context.temp_allocator)
+	// Empty .metadata shell does not count.
+	testing.expect(t, !cask_metadata_has_caskfile(cask_dir, "chairlift"), "empty metadata rejected")
+	// Ruby caskfile form counts, as does the JSON form.
+	rb := strings.concatenate({meta, "/chairlift.rb"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(rb, "cask")
+	testing.expect(t, cask_metadata_has_caskfile(cask_dir, "chairlift"), "rb caskfile accepted")
+	_ = os.remove(rb)
+	json := strings.concatenate({meta, "/chairlift.json"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(json, "{}")
+	testing.expect(t, cask_metadata_has_caskfile(cask_dir, "chairlift"), "json caskfile accepted")
+	// Another cask's caskfile does not count.
+	testing.expect(t, !cask_metadata_has_caskfile(cask_dir, "other"), "other cask rejected")
 }

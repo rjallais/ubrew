@@ -3,6 +3,7 @@ package main
 import "core:testing"
 import "core:os"
 import "core:fmt"
+import "core:strings"
 import "installer"
 
 // test_cask_is_installed exercises the cask installation-state predicate
@@ -63,4 +64,27 @@ test_cask_is_installed :: proc(t: ^testing.T) {
 	mkdir(fmt.tprintf("%s/spoof/3.5.0/Casks", root))
 	write_file(fmt.tprintf("%s/spoof/3.5.0/Casks/spoof.json", root), "{}\n")
 	testing.expect(t, !cask_is_installed("spoof"), "metadata-less cask with spoofed version-dir caskfile must not be installed")
+}
+
+@(test)
+test_is_ubrew_owned_receipt_fingerprint :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-keg-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	receipt := fmt.tprintf("%s/INSTALL_RECEIPT.json", base)
+	// ubrew's stripped receipt (no homebrew_version first key) is owned;
+	// reading it must not free the temp-arena buffer through the heap
+	// allocator (that crashed with `free(): invalid pointer`).
+	_ = os.write_entire_file_from_string(receipt, "{\"installed_as_dependency\": false}\n")
+	testing.expect(t, is_ubrew_owned(base), "ubrew receipt owned")
+	_ = os.write_entire_file_from_string(receipt, "{\"homebrew_version\": \"4.6.0\"}\n")
+	testing.expect(t, !is_ubrew_owned(base), "homebrew receipt not owned")
+	_ = os.remove(receipt)
+	testing.expect(t, !is_ubrew_owned(base), "missing receipt not owned")
 }

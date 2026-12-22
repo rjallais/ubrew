@@ -848,7 +848,10 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		}
 	}
 	for cand in candidates {
-		if len(cand) == 0 do continue
+		// Never select the Caskroom root (or a path escaping it): a
+		// path-only entry such as "/" would otherwise resolve to the
+		// root, whose digit-prefixed cask dirs look like version dirs.
+		if !installer.cask_token_safe(cand) do continue
 		dir := fmt.tprintf("%s/%s", caskroom_dir, cand)
 		// An empty leftover directory from an interrupted install is not
 		// an installed cask; require real contents (version dir or
@@ -3400,8 +3403,10 @@ cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 }
 
 // cask_metadata_has_caskfile reports whether Homebrew metadata for a cask
-// contains a caskfile (`.metadata/<version>/<timestamp>/Casks/<flat>.json`),
-// which is what brew uses to consider a cask installed.
+// contains a caskfile (`.metadata/<version>/<timestamp>/Casks/<flat>.json`
+// or the Ruby form `Casks/<flat>.rb`; Homebrew supports both), which is
+// what brew uses to consider a cask installed. An empty `.metadata`
+// directory holds neither and does not count.
 cask_metadata_has_caskfile :: proc(cask_dir, flat: string) -> bool {
 	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
 	if !os.is_dir(meta_dir) {
@@ -3409,9 +3414,12 @@ cask_metadata_has_caskfile :: proc(cask_dir, flat: string) -> bool {
 	}
 	w := os.walker_create(meta_dir)
 	defer os.walker_destroy(&w)
-	target := fmt.tprintf("Casks/%s.json", flat)
+	target_json := fmt.tprintf("Casks/%s.json", flat)
+	target_rb := fmt.tprintf("Casks/%s.rb", flat)
 	for info in os.walker_walk(&w) {
-		if info.type == .Regular && strings.has_suffix(info.fullpath, target) {
+		if info.type == .Regular &&
+		   (strings.has_suffix(info.fullpath, target_json) ||
+			   strings.has_suffix(info.fullpath, target_rb)) {
 			return true
 		}
 	}
@@ -9376,8 +9384,8 @@ is_ubrew_owned :: proc(keg_dir: string) -> bool {
     }
     // No `delete(data)` — the buffer came from the temp arena (see AGENTS.md
     // "Temp Arena Directory Walks"). Manual `delete` on a temp-allocated
-    // buffer crashes with `free(): invalid pointer`.
-    defer delete(data)
+    // buffer crashes with `free(): invalid pointer`; the temp arena
+    // reclaims it at the end of the temp scope.
 
     s := strings.trim_space(string(data))
     // Skip the leading '{' if present (always present for receipts).
