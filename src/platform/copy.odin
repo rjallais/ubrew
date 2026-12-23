@@ -248,6 +248,25 @@ restore_sigxfsz_default :: proc() {
 	posix.signal(.SIGXFSZ, auto_cast posix.SIG_DFL)
 }
 
+// ignore_sigpipe makes writes to a closed pipe/socket return EPIPE
+// instead of terminating the process. libcurl transfers set
+// CURLOPT_NOSIGNAL, which leaves SIGPIPE handling to the application:
+// without this, a closed-peer write in a TLS backend that does not
+// suppress SIGPIPE itself would kill ubrew mid-transfer instead of
+// returning a transfer failure that cleans up its stage file. Called
+// once at startup; forked children reset the disposition in
+// reset_child_signals.
+ignore_sigpipe :: proc() {
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+}
+
+// restore_sigpipe_default undoes ignore_sigpipe before an exec that
+// replaces this process, for the same reason as
+// restore_sigxfsz_default: ignored dispositions survive exec.
+restore_sigpipe_default :: proc() {
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+}
+
 @(private)
 reset_child_signals :: proc() {
 	empty: posix.sigset_t

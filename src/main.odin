@@ -919,6 +919,26 @@ cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []str
 	return get_all_versions_cask(base, caskroom_dir)
 }
 
+// cask_entry_latest_installed_version returns the newest installed
+// version for a Brewfile cask entry ("" when not installed), resolving
+// metadata-only installs through cask_entry_installed_versions so the
+// Brewfile lock records their actual version instead of "latest".
+cask_entry_latest_installed_version :: proc(caskroom_dir, entry_name: string) -> string {
+	versions := cask_entry_installed_versions(caskroom_dir, entry_name)
+	latest := ""
+	for v in versions {
+		if latest == "" || is_newer(v, latest) {
+			latest = v
+		}
+	}
+	result := strings.clone(latest, context.temp_allocator)
+	for v in versions {
+		delete(v, context.allocator)
+	}
+	delete(versions, context.allocator)
+	return result
+}
+
 bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	satisfied := true
 
@@ -1083,19 +1103,8 @@ write_brewfile_lock :: proc(brewfile_path: string, entries: []Brewfile_Entry) {
 					if latest != "" do ver = latest
 				}
 			} else if e.kind == "cask" {
-				cask_dir := cask_entry_installed_dir(platform.get_caskroom_dir(), e.name)
-				allocator := context.allocator
-				if infos, err := os.read_directory_by_path(cask_dir, -1, allocator); err == nil {
-					defer os.file_info_slice_delete(infos, allocator)
-					latest := ""
-					for info in infos {
-						if info.type == .Directory && is_version_dir(info.name) {
-							if latest == "" || is_newer(info.name, latest) {
-								latest = info.name
-							}
-						}
-					}
-					if latest != "" do ver = latest
+				if latest := cask_entry_latest_installed_version(platform.get_caskroom_dir(), e.name); latest != "" {
+					ver = latest
 				}
 			}
 			strings.write_string(&b, fmt.tprintf("      \"%s\": {{\n        \"version\": \"%s\"\n      }}", e.name, ver))
@@ -1625,6 +1634,7 @@ run_bundle :: proc(args: []string) {
 		argv[1] = nil
 
 		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(shell_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", shell, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1682,6 +1692,7 @@ run_bundle :: proc(args: []string) {
 
 		exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
 		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(exe_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1731,6 +1742,7 @@ run_bundle :: proc(args: []string) {
 		argv[2] = nil
 
 		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(editor_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", editor, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -3130,8 +3142,15 @@ cleanup_kernel_failed_attempt :: proc(
     if len(target_marker) > 0 && kernel_marker_pid_matches(target_marker, expected_pid) {
         target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
         if os.is_dir(target_path) {
-            installer.cleanup_failed_keg_links(target_path, f.name, f.version)
-            if err := os.remove_all(target_path); err != nil {
+            if !installer.cleanup_failed_keg_links(target_path, f.name, f.version) {
+                // Owned links survive: retain keg and marker so
+                // deferred recovery retries cleanup; deleting the keg
+                // would strand dangling links and let the parked
+                // backup restore under a broken selection.
+                fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
+                complete = false
+                target_retained = true
+            } else if err := os.remove_all(target_path); err != nil {
                 fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", target_path, err)
                 complete = false
                 target_retained = true
@@ -3172,7 +3191,13 @@ cleanup_source_old_kegs :: proc(name, keep_version: string) -> bool {
         // and dangle after deletion. link_targets_keg also matches the
         // canonical spelling, so both link forms are removed. Deletion
         // below keeps info.fullpath.
-        installer.cleanup_failed_keg_links(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, info.name), name, info.name)
+        if !installer.cleanup_failed_keg_links(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, info.name), name, info.name) {
+            // Owned links survive: keep the old keg they point at
+            // rather than leaving them dangling; a later forced
+            // install retries the cleanup.
+            fmt.eprintf("Warning: link cleanup incomplete for old keg %s %s; retaining it\n", name, info.name)
+            continue
+        }
         if err := os.remove_all(info.fullpath); err != nil {
             fmt.eprintf("Warning: failed to remove old keg %s: %v\n", info.fullpath, err)
         } else {
@@ -10031,6 +10056,7 @@ run_exec :: proc(args: []string) {
 
     exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
     platform.restore_sigxfsz_default()
+    platform.restore_sigpipe_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     // execve only returns on failure.
     fmt.eprintf("ubrew exec: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
@@ -10446,6 +10472,11 @@ main :: proc() {
     // files, which a signal death would skip. Forked children reset it to
     // the default in platform.reset_child_signals.
     platform.ignore_sigxfsz()
+    // Ignore SIGPIPE likewise: libcurl transfers run with NOSIGNAL, so
+    // a closed-peer write must surface as a transfer error (EPIPE),
+    // not terminate ubrew before stage cleanup. Forked children reset
+    // it to the default in platform.reset_child_signals.
+    platform.ignore_sigpipe()
     when ODIN_DEBUG {
         track: mem.Tracking_Allocator
         mem.tracking_allocator_init(&track, context.allocator)
@@ -11518,6 +11549,7 @@ run_mirror :: proc(args: []string) {
 
     exe_cstr := strings.clone_to_cstring(stout_path, context.allocator)
     platform.restore_sigxfsz_default()
+    platform.restore_sigpipe_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     
     // execve only returns on failure

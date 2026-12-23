@@ -583,3 +583,103 @@ test_relocate_single_file_elf_probe_failure_fails :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(path, data)
 	testing.expect(t, !relocate_single_file(path), "failed patchelf probe must fail relocation")
 }
+
+@(test)
+test_relocate_single_file_elf_without_dynamic_skips_patchelf :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	// Static executables and relocatable objects have no PT_DYNAMIC,
+	// hence no RPATH: patchelf --print-rpath exits nonzero on them, so
+	// relocation must skip the probe instead of failing the install.
+	// A header that does carry PT_DYNAMIC still goes through the probe
+	// (and this synthetic one fails it, as a dangling patchelf would).
+	base := test_cellar(t, "elf-no-dynamic")
+	defer os.remove_all(base)
+	mkdir_p(t, fmt.tprintf("%s/bin", base))
+	make_elf :: proc(path: string, phdr_types: []u32) {
+		data := make([dynamic]u8, 0, 64 + 56 * len(phdr_types), context.temp_allocator)
+		append(&data, 0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		for _ in 0 ..< 48 { append(&data, 0) }
+		// e_phoff=64 (offset 32), e_phentsize=56 (54), e_phnum (56).
+		data[32] = 64
+		data[54] = 56
+		data[56] = u8(len(phdr_types))
+		for p_type in phdr_types {
+			append(&data, u8(p_type), 0, 0, 0)
+			for _ in 0 ..< 52 { append(&data, 0) }
+		}
+		_ = os.write_entire_file(path, data[:])
+	}
+	static_path := fmt.tprintf("%s/bin/static-tool", base)
+	make_elf(static_path, []u32{1}) // PT_LOAD only
+	testing.expect(t, relocate_single_file(static_path), "static ELF without PT_DYNAMIC relocates cleanly")
+	reloc_path := fmt.tprintf("%s/bin/part.o", base)
+	make_elf(reloc_path, []u32{})
+	testing.expect(t, relocate_single_file(reloc_path), "relocatable object without program headers relocates cleanly")
+	dynamic_path := fmt.tprintf("%s/bin/dynamic-tool", base)
+	make_elf(dynamic_path, []u32{1, PT_DYNAMIC})
+	testing.expect(t, !relocate_single_file(dynamic_path), "ELF with PT_DYNAMIC still requires a successful patchelf probe")
+}
+
+@(test)
+test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
+	// Owned-link cleanup must report incompleteness so callers retain
+	// the keg: an uninspectable link path (parent is a regular file)
+	// is unknown, not absent. Owned links are removed; foreign and
+	// absent links are preserved and complete.
+	base := test_cellar(t, "remove-owned-link")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	owned := fmt.tprintf("%s/opt-app", base)
+	_ = os.symlink(keg, owned)
+	testing.expect(t, remove_owned_link(owned, keg), "owned link cleanup complete")
+	testing.expect(t, !os.exists(owned), "owned link removed")
+
+	other_link := fmt.tprintf("%s/opt-other", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/2.0", base), other_link)
+	testing.expect(t, remove_owned_link(other_link, keg), "foreign link preserved complete")
+	if _, lerr := os.read_link(other_link, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "foreign link still present")
+	}
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-missing", base), keg), "absent link complete")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/app", blocker), keg), "uninspectable link is incomplete, not absent")
+
+	// Staging-bin enumeration failure likewise propagates.
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/app", keg), "bin")
+	_, bin_complete := unlink_keg_bin_links(keg, fmt.tprintf("%s/bin", blocker))
+	testing.expect(t, !bin_complete, "uninspectable staging bin link is incomplete")
+	_, empty_complete := unlink_keg_bin_links(fmt.tprintf("%s/Cellar/app/9.9", base), fmt.tprintf("%s/bin", base))
+	testing.expect(t, empty_complete, "keg without bin dir has nothing to clean")
+}
+
+@(test)
+test_linked_keg_record_state_at :: proc(t: ^testing.T) {
+	// An unreadable or non-symlink linked record is not absent:
+	// repair must preserve external state and keep unknown state
+	// pending instead of deleting or replacing the entry.
+	base := test_cellar(t, "linked-record-state")
+	defer os.remove_all(base)
+	record := fmt.tprintf("%s/linked-app", base)
+	ver, state := linked_keg_record_state_at(record)
+	testing.expect(t, ver == "" && state == .Absent, "missing record is absent")
+
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/1.0", base), record)
+	ver, state = linked_keg_record_state_at(record)
+	testing.expect(t, ver == "1.0" && state == .Symlink, "dangling symlink record version known")
+	_ = os.remove(record)
+
+	write_test_file(t, record, "not a symlink")
+	ver, state = linked_keg_record_state_at(record)
+	testing.expect(t, ver == "" && state == .External, "regular file record is external state")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	ver, state = linked_keg_record_state_at(fmt.tprintf("%s/app", blocker))
+	testing.expect(t, ver == "" && state == .Unknown, "uninspectable record is unknown, not absent")
+}

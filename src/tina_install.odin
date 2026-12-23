@@ -272,7 +272,14 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool, read_failed: bool) {
 	data, rerr := os.read_entire_file(path, context.allocator)
 	if rerr != nil {
-		return {}, false, os.exists(path)
+		// Decide from the read error itself: os.exists folds every
+		// stat failure into "absent", so a valid payload whose read
+		// and stat both fail (e.g. a parent directory without search
+		// permission) would be discarded as unusable and an
+		// incomplete target could read as completed. Only a
+		// confirmed Not_Exist is absence; every other error retains
+		// the payload and blocks proceeding.
+		return {}, false, rerr != .Not_Exist
 	}
 	defer delete(data, context.allocator)
 	if uerr := json.unmarshal(data, &payload); uerr != nil {
@@ -657,6 +664,42 @@ remove_owned_opt_link :: proc(opt_link, target_path: string) -> bool {
 	return false
 }
 
+// path_confirmed_absent reports whether lstat proves path does not
+// exist. os.is_dir/os.exists fold every stat error into "absent", so
+// recovery decisions that delete markers or payloads must use this:
+// only Not_Exist is absence, anything else is unknown.
+@(private)
+path_confirmed_absent :: proc(path: string) -> bool {
+	if fi, err := os.lstat(path, context.temp_allocator); err == nil {
+		os.file_info_delete(fi, context.temp_allocator)
+		return false
+	} else {
+		return err == .Not_Exist
+	}
+}
+
+// dir_inspection classifies path for recovery: present directory,
+// confirmed absent (or a confirmed non-directory), or unknown when
+// stat fails for a reason other than Not_Exist.
+@(private)
+Dir_Inspection :: enum {
+	Directory,
+	Absent,
+	Unknown,
+}
+
+@(private)
+inspect_dir :: proc(path: string) -> Dir_Inspection {
+	if fi, err := os.stat(path, context.temp_allocator); err == nil {
+		is_dir := fi.type == .Directory
+		os.file_info_delete(fi, context.temp_allocator)
+		return is_dir ? .Directory : .Absent
+	} else if err == .Not_Exist {
+		return .Absent
+	}
+	return .Unknown
+}
+
 // recover_marker_owned_kegs removes the incomplete target keg and restores
 // parked backups owned by expected_pid. Caller must hold the formula
 // install lock. Shared by parent recovery after a failed child and by the
@@ -699,19 +742,31 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 				// mid-opt-link would declare an unlinked keg committed
 				// and skip repair.
 				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
+				// Error-bearing target inspection: os.is_dir folds a
+				// stat failure into "absent", which would skip link
+				// cleanup and keg removal, drop the marker below, and
+				// consume the recovery payload — leaving an incomplete
+				// target the next install accepts as completed. Only
+				// confirmed absence is absent; unknown retains
+				// recovery (marker and payload) for retry.
+				target_state := inspect_dir(target_path)
+				if target_state == .Unknown {
+					fmt.eprintf("Warning: could not inspect target keg %s; retaining recovery for retry\n", target_path)
+					rec.incomplete = true
+				}
 				// Receipt required too: linked record + opt links are
 				// written during linking; without receipt evidence a
 				// kill in that window (or a failed receipt write) would
 				// strand a keg autoremove cannot see dependency edges
 				// for. Receipt is written before linking, so its
 				// presence is completion evidence.
-				if len(old_version) > 0 && os.is_dir(target_path) && !os.is_dir(parked_path) &&
+				if len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
 				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
 				   installer.linked_keg_record_version(name) == version &&
 				   opt_links_point_to_keg(name, target_path) {
 					rec.committed_target = true
 					_ = os.remove(target_marker)
-				} else if os.is_dir(target_path) {
+				} else if target_state == .Directory {
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs
 					// and upgrades alike).
@@ -743,10 +798,14 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 						fmt.eprintf("Warning: could not remove all links for incomplete target keg %s; retaining keg and marker for retry\n", target_path)
 						rec.incomplete = true
 					} else {
+						record_removed := true
 						if installer.linked_keg_record_version(name) == version {
-							installer.remove_linked_keg_record(name)
+							record_removed = installer.remove_linked_keg_record(name)
 						}
-						if rem_err := os.remove_all(target_path); rem_err != nil {
+						if !record_removed {
+							fmt.eprintf("Warning: could not remove linked record for %s; retaining keg and marker for retry\n", name)
+							rec.incomplete = true
+						} else if rem_err := os.remove_all(target_path); rem_err != nil {
 							fmt.eprintf("Warning: failed to remove incomplete target keg %s: %v\n", target_path, rem_err)
 							rec.incomplete = true
 						} else {
@@ -754,7 +813,7 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 						}
 					}
 				}
-				if !os.is_dir(target_path) {
+				if inspect_dir(target_path) == .Absent {
 					_ = os.remove(target_marker)
 				}
 				// rmdir(2) removes cellar_dir only if it is now empty.

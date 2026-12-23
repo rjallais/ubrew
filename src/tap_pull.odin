@@ -215,7 +215,12 @@ tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string
 		command = tap_shell_quote(git_ssh)
 	}
 	if len(command) == 0 {
-		return "core.sshCommand=ssh -o BatchMode=yes"
+		// Default to plain ssh and fall through variant dispatch: an
+		// explicit simple variant (GIT_SSH_VARIANT/ssh.variant) may
+		// select an ssh wrapper from PATH that accepts only host +
+		// remote command, so embedding -o BatchMode=yes here would
+		// break it; normal OpenSSH still gets BatchMode below.
+		command = "ssh"
 	}
 	switch tap_ssh_variant(command, variant) {
 	case "ssh":

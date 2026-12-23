@@ -218,6 +218,13 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 	// Nothing configured: plain ssh with BatchMode.
 	testing.expect_value(t, tap_ssh_command_resolved("", "", ""), "core.sshCommand=ssh -o BatchMode=yes")
+	// Nothing configured but an explicit variant: the default ssh
+	// command still goes through variant dispatch, so a simple
+	// wrapper selected from PATH gets no -o options, while plink
+	// gets its -batch flag.
+	testing.expect_value(t, tap_ssh_command_resolved("", "", "simple"), "core.sshCommand=ssh")
+	testing.expect_value(t, tap_ssh_command_resolved("", "", "plink"), "core.sshCommand=ssh -batch")
+	testing.expect_value(t, tap_ssh_command_resolved("", "", "ssh"), "core.sshCommand=ssh -o BatchMode=yes")
 	// Configured core.sshCommand is preserved with BatchMode appended.
 	testing.expect_value(
 		t,

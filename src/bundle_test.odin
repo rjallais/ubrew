@@ -182,3 +182,27 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 	testing.expect(t, found_visible, "visible cask listed")
 	testing.expect(t, found_mixed, "metadata version wins over stray dir")
 }
+
+@(test)
+test_cask_entry_latest_installed_version_metadata_only :: proc(t: ^testing.T) {
+	// The Brewfile lock must record a metadata-only install's actual
+	// version, not "latest": version resolution goes through
+	// cask_entry_installed_versions, not visible version dirs only.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-casklock-")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	meta_casks := strings.concatenate({base, "/app/.metadata/1.0/20260101000000.000/Casks"}, context.temp_allocator)
+	_ = os.make_directory_all(meta_casks, os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({meta_casks, "/app.json"}, context.temp_allocator), "{}")
+	testing.expect_value(t, cask_entry_latest_installed_version(base, "user/repo/app"), "1.0")
+	testing.expect_value(t, cask_entry_latest_installed_version(base, "user/repo/missing"), "")
+	// Newest visible version wins when several are installed.
+	_ = os.make_directory_all(strings.concatenate({base, "/app/1.9"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/app/1.10"}, context.temp_allocator), os.perm(0o755))
+	testing.expect_value(t, cask_entry_latest_installed_version(base, "user/repo/app"), "1.10")
+}

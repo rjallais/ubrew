@@ -260,6 +260,25 @@ linked_record_repair_allowed :: proc(cur_linked, failed_version, old_linked_vers
 	return len(old_linked_version) > 0 && cur_linked == old_linked_version
 }
 
+// linked_record_repair_check classifies the current record for a
+// repair mutation: allowed only for a confirmed absent record or a
+// readable symlink at a state this repair owns. A non-symlink record
+// is external state to preserve; an uninspectable record is unknown
+// and must keep recovery pending rather than read as absent.
+@(private)
+linked_record_repair_check :: proc(name, failed_version, old_linked_version: string) -> (allowed: bool, unknown: bool) {
+	cur_linked, state := installer.linked_keg_record_state(name)
+	switch state {
+	case .Unknown:
+		return false, true
+	case .External:
+		return false, false
+	case .Absent, .Symlink:
+		return linked_record_repair_allowed(cur_linked, failed_version, old_linked_version), false
+	}
+	return false, true
+}
+
 // repair_prefix_links_after_failure restores the previous link selection
 // after a failed install. Opt links are restored independently from the
 // linked-keg record. Shared-prefix and staging-bin links are only rewritten
@@ -299,8 +318,11 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 		) && complete
 	}
 
-	cur_linked := installer.linked_keg_record_version(snap.name)
-	if !linked_record_repair_allowed(cur_linked, snap.failed_version, snap.old_linked_version) {
+	if allowed, unknown := linked_record_repair_check(snap.name, snap.failed_version, snap.old_linked_version); !allowed {
+		if unknown {
+			fmt.eprintf("Warning: could not inspect linked record for %s; link recovery remains pending\n", snap.name)
+			return false
+		}
 		return complete // record now points at a third version: external selection
 	}
 
@@ -356,14 +378,13 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 			// a long window in which a concurrent install/link (or brew,
 			// sharing the prefix) may have selected a third version.
 			// Preserve that selection instead of overwriting it.
-			if linked_record_repair_allowed(
-				installer.linked_keg_record_version(snap.name),
-				snap.failed_version,
-				snap.old_linked_version,
-			) {
+			if allowed, unknown := linked_record_repair_check(snap.name, snap.failed_version, snap.old_linked_version); allowed {
 				if !installer.write_linked_keg_record(snap.name, snap.old_linked_version) {
 					complete = false
 				}
+			} else if unknown {
+				fmt.eprintf("Warning: could not inspect linked record for %s; link recovery remains pending\n", snap.name)
+				complete = false
 			}
 		}
 	}
@@ -371,14 +392,13 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 	if !old_linked_keg_exists && !old_linked_unknown {
 		// Same recheck before removal: only drop a record that still
 		// points at the failed/old version (or is already absent).
-		if linked_record_repair_allowed(
-			installer.linked_keg_record_version(snap.name),
-			snap.failed_version,
-			snap.old_linked_version,
-		) {
+		if allowed, unknown := linked_record_repair_check(snap.name, snap.failed_version, snap.old_linked_version); allowed {
 			if !installer.remove_linked_keg_record(snap.name) {
 				complete = false
 			}
+		} else if unknown {
+			fmt.eprintf("Warning: could not inspect linked record for %s; link recovery remains pending\n", snap.name)
+			complete = false
 		}
 	}
 

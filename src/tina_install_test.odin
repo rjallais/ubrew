@@ -441,6 +441,14 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		testing.expect(t, os.make_directory(dir_path, os.perm(0o755)) == nil, "create directory payload fixture")
 		_, dir_ok, dir_read_failed := load_deferred_recovery(dir_path, "foo")
 		testing.expect(t, !dir_ok && dir_read_failed, "unreadable existing payload is a read failure")
+		// A payload under a regular file fails both read and stat
+		// with ENOTDIR: os.exists would call it absent and the
+		// payload would be discarded, but the read error itself is
+		// not Not_Exist, so it must be retained as a read failure.
+		blocker := fmt.tprintf("%s/blocker", base)
+		_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+		_, blocked_ok, blocked_read_failed := load_deferred_recovery(fmt.tprintf("%s/foo-1.json", blocker), "foo")
+		testing.expect(t, !blocked_ok && blocked_read_failed, "stat-failing payload is a read failure, not absent")
 	}
 	escaping := payload
 	escaping.pid = 4245
@@ -515,4 +523,30 @@ test_remove_owned_opt_link_inspection_failure :: proc(t: ^testing.T) {
 		remove_owned_opt_link(fmt.tprintf("%s/opt/foo", blocker), target),
 		"inspection failure retains recovery",
 	)
+}
+
+@(test)
+test_inspect_dir_distinguishes_unknown_from_absent :: proc(t: ^testing.T) {
+	// Recovery must not fold a stat failure into absence: a target
+	// under a regular file (ENOTDIR) is Unknown and retains recovery,
+	// while a missing path is confirmed Absent.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-inspect-dir-")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	testing.expect_value(t, inspect_dir(base), Dir_Inspection.Directory)
+	testing.expect_value(t, inspect_dir(fmt.tprintf("%s/missing", base)), Dir_Inspection.Absent)
+	testing.expect(t, path_confirmed_absent(fmt.tprintf("%s/missing", base)), "missing path confirmed absent")
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	testing.expect_value(t, inspect_dir(blocker), Dir_Inspection.Absent)
+	testing.expect_value(t, inspect_dir(fmt.tprintf("%s/keg", blocker)), Dir_Inspection.Unknown)
+	testing.expect(t, !path_confirmed_absent(fmt.tprintf("%s/keg", blocker)), "stat-failing path is not confirmed absent")
+	testing.expect(t, !path_confirmed_absent(blocker), "existing file is not absent")
 }

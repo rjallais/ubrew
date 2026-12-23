@@ -237,8 +237,12 @@ is_macho_file :: proc(path: string) -> bool {
 	return false
 }
 
-// ELF constant for program header type "interpreter request".
-PT_INTERP :: 3
+// ELF program header types: interpreter request and dynamic linking
+// information. A file without PT_DYNAMIC (static executable,
+// relocatable object) has no RPATH for patchelf to print or rewrite —
+// patchelf --print-rpath exits nonzero on such valid files.
+PT_INTERP  :: 3
+PT_DYNAMIC :: 2
 
 // Read the file's ELF header and program headers in a single syscall pair
 // and return true iff the file is an ELF executable (or PIE) that carries
@@ -248,9 +252,21 @@ PT_INTERP :: 3
 // such files prints a noisy "cannot find section '.interp'" warning
 // and forks a child process for nothing.
 elf_has_interp :: proc(path: string) -> bool {
+	found, _ := elf_program_header_state(path, PT_INTERP)
+	return found
+}
+
+// elf_program_header_state reports whether the ELF64 little-endian
+// header at path carries a program header of the given type.
+// parsed=false means the header could not be classified (not
+// ELF64-LE, truncated, absurd table): callers that must not guess
+// (RPATH relocation) fall back to probing with patchelf and treat a
+// failed probe as fatal, while a parsed header with no PT_DYNAMIC
+// proves there is no RPATH to relocate.
+elf_program_header_state :: proc(path: string, wanted: u32) -> (found: bool, parsed: bool) {
 	f, err := os.open(path, os.O_RDONLY)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer os.close(f)
 
@@ -260,19 +276,19 @@ elf_has_interp :: proc(path: string) -> bool {
 	ident: [16]u8
 	n, read_err := os.read(f, ident[:])
 	if read_err != nil || n != 16 {
-		return false
+		return false, false
 	}
 	if ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F' {
-		return false
+		return false, false
 	}
 	is_64 := ident[4] == 2
 	is_le  := ident[5] == 1
 	if !is_64 {
 		// We only build for 64-bit Linux; 32-bit ELFs are out of scope.
-		return false
+		return false, false
 	}
 	if !is_le {
-		return false
+		return false, false
 	}
 
 	// Read the rest of the ELF header (up through e_phnum). For 64-bit,
@@ -280,7 +296,7 @@ elf_has_interp :: proc(path: string) -> bool {
 	rest: [48]u8
 	n2, read_err2 := os.read(f, rest[:])
 	if read_err2 != nil || n2 != 48 {
-		return false
+		return false, false
 	}
 
 	read_u16 :: proc(b: []u8, off: int) -> u16 {
@@ -309,33 +325,38 @@ elf_has_interp :: proc(path: string) -> bool {
 	e_phentsize := read_u16(rest[:], 38)  // header offset 54
 	e_phnum     := read_u16(rest[:], 40)  // header offset 56
 
-	if e_phnum == 0 || e_phentsize != 56 {
-		return false
+	if e_phnum == 0 {
+		// No program headers (relocatable object): parsed, and no
+		// segment of any type is present.
+		return false, true
+	}
+	if e_phentsize != 56 || e_phoff == 0 {
+		return false, false
 	}
 	// Guard against absurd header tables (corrupt or maliciously small
 	// files claiming a huge table). 1024 program headers is more than
 	// any real Linux binary has.
 	if e_phnum > 1024 {
-		return false
+		return false, false
 	}
 
 	// Seek to e_phoff and walk program headers.
 	if _, seek_err := os.seek(f, i64(e_phoff), io.Seek_From.Start); seek_err != nil {
-		return false
+		return false, false
 	}
 
 	phdr: [56]u8
 	for _ in 0..<int(e_phnum) {
 		n3, perr := os.read(f, phdr[:])
 		if perr != nil || n3 != 56 {
-			return false
+			return false, false
 		}
 		p_type := u32(phdr[0]) | (u32(phdr[1]) << 8) | (u32(phdr[2]) << 16) | (u32(phdr[3]) << 24)
-		if p_type == PT_INTERP {
-			return true
+		if p_type == wanted {
+			return true, true
 		}
 	}
-	return false
+	return false, true
 }
 
 // relocate_keg_binaries rewrites ELF interpreters under dir. Returns
@@ -422,6 +443,13 @@ relocate_single_file :: proc(path: string) -> bool {
 		when ODIN_OS != .Linux {
 			// ELF RPATH placeholders do not apply off Linux, where
 			// patchelf is not a required tool.
+			return true
+		}
+		if has_dynamic, parsed := elf_program_header_state(path, PT_DYNAMIC); parsed && !has_dynamic {
+			// Static executable or relocatable object: no dynamic
+			// section, hence no RPATH placeholders. patchelf
+			// --print-rpath exits nonzero on these valid files, so
+			// probing would fail the whole install.
 			return true
 		}
 		rpath_buf: [2048]u8
@@ -921,48 +949,108 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 	return link_targets_keg(abs, keg_dir)
 }
 
-// unlink_keg_bin_links removes staging bin symlinks that point at keg_dir.
-unlink_keg_bin_links :: proc(keg_dir, bin_dir: string) -> int {
+// remove_owned_link removes link_path only when inspection proves it
+// points into keg_dir. Returns false when cleanup is incomplete and
+// the keg must be retained: a removal error, or an inspection failure
+// that cannot distinguish a missing/foreign link from this keg's link
+// (deleting the keg then would leave a dangling link with no recovery
+// evidence). Confirmed absence, a confirmed non-symlink entry, and a
+// link proven to belong elsewhere are preserved and return true.
+remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
+	if _, lerr := os.read_link(link_path, context.temp_allocator); lerr != nil {
+		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
+			is_symlink := fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+			if !is_symlink {
+				return true // non-symlink entry: external state
+			}
+			fmt.eprintf("Warning: could not read link %s: %v; retaining keg for retry\n", link_path, lerr)
+			return false
+		} else if ferr == .Not_Exist {
+			return true // confirmed missing: nothing to remove
+		} else {
+			fmt.eprintf("Warning: could not inspect link %s: %v; retaining keg for retry\n", link_path, ferr)
+			return false
+		}
+	}
+	if link_points_to_keg(link_path, keg_dir) {
+		if rerr := os.remove(link_path); rerr != nil {
+			fmt.eprintf("Warning: could not remove link %s: %v\n", link_path, rerr)
+			return false
+		}
+	}
+	return true
+}
+
+// unlink_keg_bin_links removes staging bin symlinks that point at
+// keg_dir. complete is false when any owned link could not be removed
+// or inspected, or the keg bin dir could not be enumerated for a
+// reason other than absence.
+unlink_keg_bin_links :: proc(keg_dir, bin_dir: string) -> (removed: int, complete: bool) {
 	keg_bin := fmt.tprintf("%s/bin", keg_dir)
 	infos, err := os.read_directory_by_path(keg_bin, -1, context.allocator)
 	if err != nil {
-		return 0
+		if err == .Not_Exist {
+			return 0, true // library-only keg: nothing staged
+		}
+		fmt.eprintf("Warning: could not enumerate %s for link cleanup: %v\n", keg_bin, err)
+		return 0, false
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
 
-	removed := 0
+	complete = true
 	for info in infos {
 		if info.type != .Regular && info.type != .Symlink {
 			continue
 		}
 		dst := fmt.tprintf("%s/%s", bin_dir, info.name)
-		if link_points_to_keg(dst, keg_dir) {
-			if os.remove(dst) == nil {
-				removed += 1
-			}
+		was_owned := link_points_to_keg(dst, keg_dir)
+		if !remove_owned_link(dst, keg_dir) {
+			complete = false
+		} else if was_owned {
+			removed += 1
 		}
 	}
-	return removed
+	return removed, complete
 }
 
 // cleanup_failed_keg_links removes only the links created from a failed keg
 // attempt: staging bins, shared-prefix file links, opt links, and the
 // linked-keg record, each guarded by an exact target check against keg_dir.
 // The failed keg directory must still exist for the file-list walk.
-cleanup_failed_keg_links :: proc(keg_dir, name, version: string) {
+// Returns false when any owned link could not be removed or inspected:
+// callers must then retain the keg and its ownership evidence instead
+// of deleting it under a surviving dangling link.
+cleanup_failed_keg_links :: proc(keg_dir, name, version: string) -> bool {
 	if len(keg_dir) == 0 || len(name) == 0 {
-		return
+		return false
 	}
-	_ = unlink_keg_bin_links(keg_dir, fmt.tprintf("%s/bin", PREFIX))
+	complete := true
+	if _, bin_complete := unlink_keg_bin_links(keg_dir, fmt.tprintf("%s/bin", PREFIX)); !bin_complete {
+		complete = false
+	}
 
 	keg_prefix := fmt.tprintf("%s/", keg_dir)
-	if os.is_dir(keg_dir) {
-		unlinked, failed := 0, 0
-		unlink_keg_files(keg_dir, HOMEBREW_PREFIX, keg_prefix, false, &unlinked, &failed)
-		if PREFIX != HOMEBREW_PREFIX {
-			unlinked, failed = 0, 0
-			unlink_keg_files(keg_dir, PREFIX, keg_prefix, false, &unlinked, &failed)
+	if fi, serr := os.stat(keg_dir, context.temp_allocator); serr == nil {
+		is_dir := fi.type == .Directory
+		os.file_info_delete(fi, context.temp_allocator)
+		if is_dir {
+			unlinked, failed := 0, 0
+			unlink_keg_files(keg_dir, HOMEBREW_PREFIX, keg_prefix, false, &unlinked, &failed)
+			if PREFIX != HOMEBREW_PREFIX {
+				unlink_keg_files(keg_dir, PREFIX, keg_prefix, false, &unlinked, &failed)
+			}
+			if failed > 0 {
+				complete = false
+			}
+		} else {
+			complete = false
 		}
+	} else {
+		// Without the keg's file list the prefix links cannot be
+		// enumerated; absence here is not proof they are gone.
+		fmt.eprintf("Warning: could not inspect keg %s for link cleanup: %v\n", keg_dir, serr)
+		complete = false
 	}
 
 	opt_dirs := [2]string{
@@ -970,15 +1058,32 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) {
 		fmt.tprintf("%s/opt", HOMEBREW_PREFIX),
 	}
 	for opt_dir in opt_dirs {
-		link_path := fmt.tprintf("%s/%s", opt_dir, name)
-		if link_points_to_keg(link_path, keg_dir) {
-			_ = os.remove(link_path)
+		if !remove_owned_link(fmt.tprintf("%s/%s", opt_dir, name), keg_dir) {
+			complete = false
 		}
 	}
 
 	record_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
-	if link_points_to_keg(record_path, keg_dir) {
-		_ = os.remove(record_path)
+	if !remove_owned_link(record_path, keg_dir) {
+		complete = false
+	}
+	return complete
+}
+
+// ensure_recovery_marker writes the kernel ownership marker for a
+// retained incomplete keg when none exists, so deferred recovery can
+// prove ownership and retry cleanup instead of the next install's
+// already-installed check accepting the keg.
+ensure_recovery_marker :: proc(name, version: string) {
+	if len(version) == 0 || strings.contains(name, "/") {
+		return
+	}
+	marker := fmt.tprintf("%s/%s/.ubrew_target_%s.active", CELLAR_DIR, name, version)
+	if !os.exists(marker) {
+		marker_text := fmt.tprintf("%d\n", os.get_pid())
+		if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+			fmt.eprintf("Warning: failed to write recovery marker %s: %v\n", marker, werr)
+		}
 	}
 }
 
@@ -993,15 +1098,7 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) {
 remove_failed_keg :: proc(keg_dir, name, version: string) -> bool {
 	if err := os.remove_all(keg_dir); err != nil {
 		fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", keg_dir, err)
-		if len(version) > 0 && !strings.contains(name, "/") {
-			marker := fmt.tprintf("%s/%s/.ubrew_target_%s.active", CELLAR_DIR, name, version)
-			if !os.exists(marker) {
-				marker_text := fmt.tprintf("%d\n", os.get_pid())
-				if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
-					fmt.eprintf("Warning: failed to write recovery marker %s: %v\n", marker, werr)
-				}
-			}
-		}
+		ensure_recovery_marker(name, version)
 		return false
 	}
 	return true
@@ -1210,6 +1307,9 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 	walk :: proc(src_dir, dst_dir, formula_dir, canon: string, top_level: bool, dry_run: bool, unlinked, failed: ^int) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
+			if err != .Not_Exist {
+				failed^ += 1
+			}
 			return
 		}
 		defer os.file_info_slice_delete(infos, context.allocator)
@@ -1239,6 +1339,23 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 					}
 					continue
 				}
+				// dst is not a readable symlink. A confirmed real
+				// directory (or absence) is walked; an unreadable
+				// symlink must not be walked through (children would
+				// resolve into its target) and its ownership is
+				// unknown, so count it failed. Other inspection
+				// errors are likewise unknown, except absence.
+				if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+					is_symlink := fi.type == .Symlink
+					os.file_info_delete(fi, context.temp_allocator)
+					if is_symlink {
+						failed^ += 1
+						continue
+					}
+				} else if ferr != .Not_Exist {
+					failed^ += 1
+					continue
+				}
 				walk(src_path, dst_path, formula_dir, canon, false, dry_run, unlinked, failed)
 				if !top_level && !dry_run && os.is_dir(dst_path) {
 					if _, lerr := os.read_link(dst_path, context.temp_allocator); lerr != nil {
@@ -1248,6 +1365,18 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 			} else if info.type == .Regular || info.type == .Symlink {
 				target, lerr := os.read_link(dst_path, context.temp_allocator)
 				if lerr != nil {
+					// Absent or a foreign regular file is nothing to
+					// unlink; an unreadable symlink may be this keg's
+					// link, and other inspection errors are unknown.
+					if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+						is_symlink := fi.type == .Symlink
+						os.file_info_delete(fi, context.temp_allocator)
+						if is_symlink {
+							failed^ += 1
+						}
+					} else if ferr != .Not_Exist {
+						failed^ += 1
+					}
 					continue
 				}
 				abs := resolve_link_absolute(dst_path, target)
@@ -1340,18 +1469,51 @@ remove_linked_keg_record :: proc(name: string) -> bool {
 	return os.remove(link_path) == nil
 }
 
-// linked_keg_record_version returns the version component of the keg
-// brew's linked-keg record for name points at, or "" when there is no
-// record. It works even when the record is dangling — which is exactly
-// when callers need to know which keg it used to reference.
-linked_keg_record_version :: proc(name: string) -> string {
-	link_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
+// Linked_Keg_Record_State classifies brew's linked-keg record:
+// Absent (confirmed missing), Symlink (readable, version known),
+// External (a non-symlink entry someone else placed there), or
+// Unknown (inspection failed). Repair must not fold Unknown or
+// External into "absent": doing so deletes or replaces state it does
+// not own, including a selection made after its snapshot.
+Linked_Keg_Record_State :: enum {
+	Absent,
+	Symlink,
+	External,
+	Unknown,
+}
+
+linked_keg_record_state_at :: proc(link_path: string) -> (version: string, state: Linked_Keg_Record_State) {
+	fi, lerr := os.lstat(link_path, context.temp_allocator)
+	if lerr != nil {
+		return "", lerr == .Not_Exist ? .Absent : .Unknown
+	}
+	is_symlink := fi.type == .Symlink
+	os.file_info_delete(fi, context.temp_allocator)
+	if !is_symlink {
+		return "", .External
+	}
 	target, err := os.read_link(link_path, context.temp_allocator)
 	if err != nil {
-		return ""
+		return "", .Unknown
 	}
 	idx := strings.last_index(target, "/")
-	return idx < 0 ? target : target[idx+1:]
+	return idx < 0 ? target : target[idx + 1:], .Symlink
+}
+
+linked_keg_record_state :: proc(name: string) -> (string, Linked_Keg_Record_State) {
+	return linked_keg_record_state_at(fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name))
+}
+
+// linked_keg_record_version returns the version component of the keg
+// brew's linked-keg record for name points at, or "" when there is no
+// readable record. It works even when the record is dangling — which
+// is exactly when callers need to know which keg it used to reference.
+// Callers that mutate based on absence must use
+// linked_keg_record_state instead: "" alone cannot distinguish a
+// missing record from an unreadable or non-symlink one.
+linked_keg_record_version :: proc(name: string) -> string {
+	version, _ := linked_keg_record_state(name)
+	return version
 }
 
 // write_opt_links points opt/<name> at the keg in both ubrew's own prefix
@@ -1613,8 +1775,16 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	_ = write_homebrew_tab(keg_dir, f, true, on_request)
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
-		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = remove_failed_keg(keg_dir, f.name, f.version)
+		if cleanup_failed_keg_links(keg_dir, f.name, f.version) {
+			_ = remove_failed_keg(keg_dir, f.name, f.version)
+		} else {
+			// Owned links survive: deleting the keg would leave them
+			// dangling with no recovery evidence. Retain keg and
+			// marker; kernel/deferred recovery retries cleanup
+			// before any parked backup is restored.
+			fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
+			ensure_recovery_marker(f.name, f.version)
+		}
 		return false
 	}
 
@@ -1899,8 +2069,16 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	_ = write_homebrew_tab(keg_dir, f, false, on_request)
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
-		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = remove_failed_keg(keg_dir, f.name, f.version)
+		if cleanup_failed_keg_links(keg_dir, f.name, f.version) {
+			_ = remove_failed_keg(keg_dir, f.name, f.version)
+		} else {
+			// Owned links survive: deleting the keg would leave them
+			// dangling with no recovery evidence. Retain keg and
+			// marker; kernel/deferred recovery retries cleanup
+			// before any parked backup is restored.
+			fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
+			ensure_recovery_marker(f.name, f.version)
+		}
 		return false
 	}
 

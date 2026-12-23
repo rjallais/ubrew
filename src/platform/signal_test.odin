@@ -52,3 +52,35 @@ test_ignore_sigxfsz_write_returns_error :: proc(t: ^testing.T) {
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expect(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "child survived SIGXFSZ")
 }
+
+@(test)
+test_ignore_sigpipe_write_returns_epipe :: proc(t: ^testing.T) {
+	// Fork: the child ignores SIGPIPE, closes the pipe read end, and
+	// writes. With the ignore it sees EPIPE and exits 0; without it,
+	// SIGPIPE kills the child mid-write (the libcurl NOSIGNAL case).
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK {
+		testing.expect(t, false, "pipe failed")
+		return
+	}
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		ignore_sigpipe()
+		posix.close(fds[0])
+		buf: [16]u8
+		n := posix.write(fds[1], &buf[0], len(buf))
+		if n != -1 || posix.errno() != .EPIPE {
+			posix._exit(4)
+		}
+		posix._exit(0)
+	}
+	posix.close(fds[0])
+	posix.close(fds[1])
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expect(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "child survived SIGPIPE")
+}
