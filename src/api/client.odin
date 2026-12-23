@@ -3311,7 +3311,8 @@ search_casks :: proc(query: string, limit: int = 25) -> (out: []Cask_Search_Resu
 // on failure (e.g. HTTP 4xx with the -f flag) the file is NOT touched.
 // `headers` is a list of "Name: value" pairs applied to every request.
 //
-// Returns true iff curl exited 0. Use per-file checks (e.g.
+// Returns true iff every transfer succeeded (HTTP error statuses
+// fail and their bodies are not written). Use per-file checks (e.g.
 // verify_tap_cache) to inspect individual outputs.
 fetch_urls_parallel_http2 :: proc(urls, out_files: []string, headers: []string, z_files: []string = nil) -> bool {
 	if len(urls) != len(out_files) || len(urls) == 0 {
@@ -3320,6 +3321,17 @@ fetch_urls_parallel_http2 :: proc(urls, out_files: []string, headers: []string, 
 	// In-process HTTP/2 multiplexed fetch (libcurl multi). Same semantics:
 	// successful responses land on disk; callers inspect per-file on failure.
 	return http.fetch_parallel(urls, out_files, headers, z_files)
+}
+
+// fetch_urls_parallel_http2_outcomes additionally classifies each
+// transfer (see http.Fetch_Parallel_Outcome) so speculative-probe
+// callers can tell completed 404 candidate misses from transport
+// failures. HTTP error bodies never reach the destination files.
+fetch_urls_parallel_http2_outcomes :: proc(urls, out_files: []string, headers: []string, outcomes: []http.Fetch_Parallel_Outcome) -> bool {
+	if len(urls) != len(out_files) || len(urls) == 0 || len(outcomes) != len(urls) {
+		return false
+	}
+	return http.fetch_parallel_outcomes(urls, out_files, headers, outcomes = outcomes)
 }
 
 // fetch_single_with_etag downloads a single URL to out_file using curl's

@@ -227,6 +227,10 @@ Tap :: struct {
 	name:   string, // "user/repo" e.g. "justrach/nanobrew"
 	url:    string, // e.g. "https://github.com/justrach/nanobrew"
 	branch: string, // e.g. "main" or "master"
+	// branch_confirmed: branch came from a successful default-branch
+	// probe. When false, branch is only the "main" fallback/placeholder
+	// and must not be treated as the remote default (use HEAD).
+	branch_confirmed: bool,
 }
 
 destroy_tap :: proc(t: Tap) {
@@ -656,13 +660,16 @@ tap_remove :: proc(name: string) -> bool {
 }
 
 // derive_branch_from_url attempts to determine the default branch of a GitHub
-// repository by querying the GitHub API. Returns "main" as a fallback if the
-// query fails. This is best-effort; callers should fall back to "main" on any
-// fetch failure regardless of what this returns. The returned string is
-// always heap-allocated so callers can pass it to `delete()`.
-derive_branch_from_url :: proc(url: string) -> string {
+// repository by querying the GitHub API. The second result reports
+// whether discovery was confirmed: on any failure it returns the
+// "main" fallback with confirmed=false, and callers that need the
+// remote default must use HEAD rather than treating that fallback as
+// the default branch (a tap defaulting to master may still carry a
+// stale main). The returned string is always heap-allocated so
+// callers can pass it to `delete()`.
+derive_branch_from_url :: proc(url: string) -> (string, bool) {
 	if !strings.contains(url, "github.com") {
-		return strings.clone("main", context.allocator)
+		return strings.clone("main", context.allocator), false
 	}
 
 	repo := ""
@@ -675,7 +682,7 @@ derive_branch_from_url :: proc(url: string) -> string {
 	}
 
 	if len(repo) == 0 {
-		return strings.clone("main", context.allocator)
+		return strings.clone("main", context.allocator), false
 	}
 	if strings.has_suffix(repo, ".git") {
 		repo = repo[:len(repo) - 4]
@@ -717,11 +724,11 @@ derive_branch_from_url :: proc(url: string) -> string {
 		if quote_start < 0 do continue
 		rest = rest[quote_start + 1:]
 		quote_end := strings.index(rest, "\"")
-		if quote_end < 0 do continue
-		return strings.clone(rest[:quote_end], context.allocator)
+		if quote_end <= 0 do continue
+		return strings.clone(rest[:quote_end], context.allocator), true
 	}
 
-	return strings.clone("main", context.allocator)
+	return strings.clone("main", context.allocator), false
 }
 
 // derive_branches_batch fetches all GitHub URLs using ubrew’s in-process libcurl client
@@ -833,6 +840,7 @@ tap_from_entry :: proc(e: Read_Tap_Entry) -> Tap {
 		url = strings.clone(e.url, context.allocator)
 	}
 	branch: string
+	branch_confirmed := false
 	if mode() == .Shared && os.is_dir(shared_tap_dir(e.name)) {
 		// Shared mode with a local clone reads Ruby straight from the
 		// working tree, so skip the GitHub API probe entirely.
@@ -841,12 +849,13 @@ tap_from_entry :: proc(e: Read_Tap_Entry) -> Tap {
 		// Standalone mode — or shared mode without a local clone (clone
 		// failed or not yet migrated): the raw-URL fallback needs the real
 		// default branch.
-		branch = derive_branch_from_url(url)
+		branch, branch_confirmed = derive_branch_from_url(url)
 	}
 	return Tap{
-		name   = strings.clone(e.name, context.allocator),
-		url    = url,
-		branch = branch,
+		name             = strings.clone(e.name, context.allocator),
+		url              = url,
+		branch           = branch,
+		branch_confirmed = branch_confirmed,
 	}
 }
 
@@ -949,11 +958,14 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 	}
 
 	// Build candidate raw URLs. Order: primary repo Formula/, primary repo root,
-	// homebrew- variant Formula/, homebrew- variant root.
+	// homebrew- variant Formula/, homebrew- variant root. An
+	// unconfirmed branch resolves to HEAD (the remote default), as in
+	// fetch_cask_ruby.
+	branch := tap_remote_branch(t)
 	candidates := make([dynamic]string, context.temp_allocator)
 	defer delete(candidates)
-	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", repo, t.branch, formula_name))
-	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", repo, t.branch, formula_name))
+	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", repo, branch, formula_name))
+	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", repo, branch, formula_name))
 
 	if slash := strings.index(t.name, "/"); slash >= 0 {
 		user := t.name[:slash]
@@ -967,8 +979,8 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 		}
 		hb := fmt.tprintf("%s/homebrew-%s", user, rest)
 		if strings.equal_fold(repo_owner, user) && hb != repo {
-			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, t.branch, formula_name))
-			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, t.branch, formula_name))
+			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, branch, formula_name))
+			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, branch, formula_name))
 		}
 	}
 
@@ -1433,15 +1445,17 @@ try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool
 	return string(fetched_data), true
 }
 
-// tap_cask_remote_branch picks the branch for the network cask
-// fallback. In shared mode t.branch is the "main" placeholder assigned
+// tap_remote_branch picks the branch for the network formula/cask
+// fallbacks. In shared mode t.branch is the "main" placeholder assigned
 // when a local clone exists (tap_from_entry never probed the remote
-// default), so a successful fetch from a non-default main would return
-// the wrong definition and the HEAD retry would never run. HEAD always
-// names the remote default; standalone taps keep their derived branch.
+// default), and in standalone mode an unconfirmed branch is the same
+// "main" fallback from a failed probe: a successful fetch from a
+// non-default main would return the wrong definition and the HEAD
+// retry would never run. HEAD always names the remote default;
+// only a confirmed derived branch is used as-is.
 @(private)
-tap_cask_remote_branch :: proc(t: Tap) -> string {
-	if mode() == .Shared {
+tap_remote_branch :: proc(t: Tap) -> string {
+	if mode() == .Shared || !t.branch_confirmed || len(t.branch) == 0 {
 		return "HEAD"
 	}
 	return t.branch
@@ -1460,7 +1474,7 @@ fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	// Fallback: try fetching from GitHub via the in-process HTTP
 	// client. tap_cask_ruby_urls orders candidates per repository
 	// (selected branch, then HEAD) before the convention repository.
-	branch := tap_cask_remote_branch(t)
+	branch := tap_remote_branch(t)
 	for url in tap_cask_ruby_urls(t, cask_name, branch) {
 		if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
 			return src, true

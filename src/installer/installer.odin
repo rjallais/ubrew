@@ -1184,7 +1184,20 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				if conflicts != nil { conflicts^ += 1 }
 				return
 			}
-		} else if os.exists(dst_path) {
+		} else if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+			is_symlink := fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+			if is_symlink {
+				// read_link failed on an existing symlink: its target
+				// is unknown, so preserve it and count a real (non-
+				// conflict) failure, as unlink_keg_files does, so
+				// post-failure repair keeps recovery pending instead
+				// of treating the destination as a foreign conflict
+				// (or removing it under overwrite).
+				fmt.printf("ubrew: could not read symlink %s: %v\n", dst_path, lerr)
+				failed^ += 1
+				return
+			}
 			if !overwrite {
 				fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 				failed^ += 1
@@ -1201,6 +1214,11 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 			} else {
 				deleted^ += 1
 			}
+		} else if ferr != .Not_Exist {
+			// Destination state unknown: do not link over it.
+			fmt.printf("ubrew: could not inspect %s: %v\n", dst_path, ferr)
+			failed^ += 1
+			return
 		}
 
 		if dry_run {
@@ -1259,23 +1277,48 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 						if conflicts != nil { conflicts^ += 1 }
 						continue
 					}
-				} else if os.exists(dst_path) && !os.is_dir(dst_path) {
-					if !overwrite {
-						fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
-						failed^ += 1
-						if conflicts != nil { conflicts^ += 1 }
-						continue
-					}
-					if dry_run {
-						fmt.printf("Would delete: %s\n", dst_path)
-						deleted^ += 1
-					} else if err := os.remove(dst_path); err != nil {
-						fmt.printf("ubrew: failed to remove %s: %v\n", dst_path, err)
-						failed^ += 1
-						continue
+				} else if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+					is_directory := fi.type == .Directory
+					is_symlink := fi.type == .Symlink
+					os.file_info_delete(fi, context.temp_allocator)
+					if is_directory {
+						// Confirmed real directory: walk it below.
 					} else {
-						deleted^ += 1
+						if is_symlink {
+							// read_link failed on an existing symlink: never
+							// walk through it (children would resolve into
+							// its unknown target, possibly another keg).
+							// Preserve it and count a real (non-conflict)
+							// failure, as unlink_keg_files does, so repair
+							// keeps recovery pending. Only a destination
+							// lstat confirms is a real directory (or absent)
+							// is walked below.
+							fmt.printf("ubrew: could not read symlink %s: %v\n", dst_path, lerr)
+							failed^ += 1
+							continue
+						}
+						if !overwrite {
+							fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
+							failed^ += 1
+							if conflicts != nil { conflicts^ += 1 }
+							continue
+						}
+						if dry_run {
+							fmt.printf("Would delete: %s\n", dst_path)
+							deleted^ += 1
+						} else if err := os.remove(dst_path); err != nil {
+							fmt.printf("ubrew: failed to remove %s: %v\n", dst_path, err)
+							failed^ += 1
+							continue
+						} else {
+							deleted^ += 1
+						}
 					}
+				} else if ferr != .Not_Exist {
+					// Destination state unknown: do not walk into it.
+					fmt.printf("ubrew: could not inspect %s: %v\n", dst_path, ferr)
+					failed^ += 1
+					continue
 				}
 
 				if !dry_run {

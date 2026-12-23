@@ -32,10 +32,10 @@ test_derive_branch_non_github_returns_main :: proc(t: ^testing.T) {
         "https://example.com/my-tap",
     }
     for url in non_gh_cases {
-        branch := derive_branch_from_url(url)
+        branch, confirmed := derive_branch_from_url(url)
         defer delete(branch)
-        if branch != "main" {
-            testing.expectf(t, false, "derive_branch_from_url(%q): expected \"main\", got %q", url, branch)
+        if branch != "main" || confirmed {
+            testing.expectf(t, false, "derive_branch_from_url(%q): expected unconfirmed \"main\" fallback, got %q confirmed=%v", url, branch, confirmed)
         }
     }
 }
@@ -168,7 +168,7 @@ test_mode_detection :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_tap_cask_remote_branch :: proc(t: ^testing.T) {
+test_tap_remote_branch :: proc(t: ^testing.T) {
     sync.mutex_lock(&tap_state_mutex)
     defer sync.mutex_unlock(&tap_state_mutex)
     old_override := taps_dir_override
@@ -176,11 +176,16 @@ test_tap_cask_remote_branch :: proc(t: ^testing.T) {
     base_dir := temp_test_dir(t, "ubrew-branch-*")
     defer os.remove_all(base_dir)
     taps_dir_override = fmt.tprintf("%s/Homebrew/Library/Taps", base_dir)
-    // Standalone: derived branch kept.
-    testing.expect_value(t, tap_cask_remote_branch(Tap{branch = "master"}), "master")
+    // Standalone: a confirmed derived branch is kept, even "main".
+    testing.expect_value(t, tap_remote_branch(Tap{branch = "master", branch_confirmed = true}), "master")
+    testing.expect_value(t, tap_remote_branch(Tap{branch = "main", branch_confirmed = true}), "main")
+    // Standalone with failed discovery: the "main" fallback is not
+    // the confirmed default, so HEAD must be used instead.
+    testing.expect_value(t, tap_remote_branch(Tap{branch = "main"}), "HEAD")
+    testing.expect_value(t, tap_remote_branch(Tap{branch = "master"}), "HEAD")
     // Shared: "main" is an unprobed placeholder; HEAD names the default.
     os.make_directory_all(taps_dir_override, os.perm(0o755))
-    testing.expect_value(t, tap_cask_remote_branch(Tap{branch = "main"}), "HEAD")
+    testing.expect_value(t, tap_remote_branch(Tap{branch = "main"}), "HEAD")
 }
 
 // ---------------------------------------------------------------------------

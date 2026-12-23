@@ -59,6 +59,78 @@ test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
 	testing.expect(t, !fetch_parallel([]string{"https://example.com"}, nil), "mismatched lengths must return false")
 }
 
+// Completed 404 candidate misses classify as Not_Found (and their
+// error bodies never reach the destination), transport failures as
+// Failed, and successes as Ok, so speculative-probe callers can
+// reuse a stale cache after all-404 without masking network errors.
+@(test)
+test_fetch_parallel_outcomes_classify :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+	dir, derr := os.make_directory_temp("", "ubrew-http-outcomes-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "listing.json"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(out_path, "[cached]") == nil, "seed cache file")
+
+	// 404: completed miss, destination untouched.
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"message\":\"Not Found\"}"},
+	)
+	if !sok do return
+	outcomes := make([]Fetch_Parallel_Outcome, 1, context.allocator)
+	defer delete(outcomes)
+	ok := fetch_parallel_outcomes(
+		[]string{fmt.tprintf("http://127.0.0.1:%d/listing.json", port)},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	stop_loopback_server(server, state)
+	testing.expect(t, !ok, "404 batch must not report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Not_Found)
+	data, rerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, rerr == nil, "destination should still exist")
+	if rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "[cached]")
+	}
+
+	// Transport failure (nothing listening): Failed, not Not_Found.
+	ok = fetch_parallel_outcomes(
+		[]string{"http://127.0.0.1:1/listing.json"},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	testing.expect(t, !ok, "transport failure must not report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Failed)
+
+	// Success: Ok and the body is promoted.
+	port, server, state, sok = start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n[]"},
+	)
+	if !sok do return
+	ok = fetch_parallel_outcomes(
+		[]string{fmt.tprintf("http://127.0.0.1:%d/listing.json", port)},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	stop_loopback_server(server, state)
+	testing.expect(t, ok, "200 batch should report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Ok)
+}
+
 // no_proxy_with_loopback returns existing with 127.0.0.1 added unless it
 // (or the "*" proxy bypass) is already listed.
 @(private)

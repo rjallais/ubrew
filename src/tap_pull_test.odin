@@ -463,6 +463,56 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`ssh -F -o"BatchMode=no" --`, "", ""),
 		`core.sshCommand=ssh -F -o"BatchMode=no" -o BatchMode=yes --`,
 	)
+	// Shell expansions are opaque: $UBREW_SSH_OPTIONS could expand to
+	// '-o BatchMode=no', and OpenSSH keeps the first value, so the
+	// enforced option must precede the expandable word.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh $UBREW_SSH_OPTIONS", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes $UBREW_SSH_OPTIONS",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i key \"$UBREW_SSH_OPTIONS\"", "", ""),
+		"core.sshCommand=ssh -i key -o BatchMode=yes \"$UBREW_SSH_OPTIONS\"",
+	)
+	// An explicit setting after the expansion is rewritten too, but
+	// only the inserted value is guaranteed to come first.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh $UBREW_SSH_OPTIONS -o BatchMode=no", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes $UBREW_SSH_OPTIONS -o BatchMode=yes",
+	)
+	// An explicit setting before the expansion already wins once
+	// rewritten; no duplicate is inserted.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -o BatchMode=no $UBREW_SSH_OPTIONS", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes $UBREW_SSH_OPTIONS",
+	)
+	// An expandable operand keeps its option: insertion goes before
+	// the consuming option word, not between it and its operand.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i $UBREW_SSH_KEY", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes -i $UBREW_SSH_KEY",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -v -i${UBREW_SSH_KEY}", "", ""),
+		"core.sshCommand=ssh -v -o BatchMode=yes -i${UBREW_SSH_KEY}",
+	)
+	// Single-quoted and escaped dollars are literal, not expansions.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -i '$UBREW_SSH_KEY'", "", ""),
+		"core.sshCommand=ssh -i '$UBREW_SSH_KEY' -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -i \$UBREW_SSH_KEY`, "", ""),
+		`core.sshCommand=ssh -i \$UBREW_SSH_KEY -o BatchMode=yes`,
+	)
 	// plink: -pw's operand "-batch" is a password, not the flag.
 	testing.expect_value(
 		t,

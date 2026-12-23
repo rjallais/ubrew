@@ -3309,8 +3309,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     defer delete(owner_pid, context.allocator)
 
     // Set when recovery evidence was persisted before the forced
-    // removal below; removed again after a successful replacement.
-    recovery_persisted_before_removal := false
+    // removal/parking below; removed again after a successful
+    // replacement.
+    recovery_persisted_before_mutation := false
 
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
@@ -3330,7 +3331,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
-                recovery_persisted_before_removal = true
+                recovery_persisted_before_mutation = true
                 if !remove_formula(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
@@ -3415,6 +3416,37 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
             defer os.file_info_slice_delete(infos, context.allocator)
+            // Persist recovery evidence before the first parking
+            // rename (still under the formula lock): the exact-target
+            // persistence above does not cover a version switch to an
+            // absent target, and a kill during the download/extraction
+            // that follows would otherwise leave the old keg parked at
+            // .ubrew_bak_<version> with dangling links and no payload
+            // for consume_deferred_recovery to restore it from. Abort
+            // before parking anything if the evidence cannot be
+            // persisted. Kegs whose backup/marker already exist are
+            // left unparked below, so they need no payload.
+            if !recovery_persisted_before_mutation {
+                parkable := false
+                for info in infos {
+                    if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
+                        strings.has_prefix(info.name, ".ubrew_stage_") {
+                        continue
+                    }
+                    bak := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, info.name)
+                    if !os.exists(bak) && !os.exists(fmt.tprintf("%s.active", bak)) {
+                        parkable = true
+                        break
+                    }
+                }
+                if parkable {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                        fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
+                        return .Failed
+                    }
+                    recovery_persisted_before_mutation = true
+                }
+            }
             for info in infos {
                 if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
                     strings.has_prefix(info.name, ".ubrew_stage_") {
@@ -3660,8 +3692,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Outcome is preserved on write failure (final report/exit code
     // carries it), matching mark_removed_existing after completion.
     _ = mark_committed_replacement(rep, f.version)
-    if recovery_persisted_before_removal {
-        // Replacement committed; the pre-removal payload has served
+    if recovery_persisted_before_mutation {
+        // Replacement committed; the pre-mutation payload has served
         // its purpose. (A kill before this line is still safe: the
         // next consume sees the committed keg and skips repair.)
         remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
@@ -6768,9 +6800,13 @@ run_update :: proc(args: []string) -> bool {
 
 		urls := make([dynamic]string, context.temp_allocator)
 		out_files := make([dynamic]string, context.temp_allocator)
+		// url_tap_indices[i] is the job_taps index urls[i] probes, so
+		// per-transfer outcomes can be attributed to their tap.
+		url_tap_indices := make([dynamic]int, context.temp_allocator)
 		defer {
 			delete(urls)
 			delete(out_files)
+			delete(url_tap_indices)
 		}
 
 		token := platform.get_gh_token()
@@ -7144,12 +7180,13 @@ run_update :: proc(args: []string) -> bool {
 			if len(branch_url) == 0 {
 				branch_url = fmt.tprintf("https://github.com/%s", entry.name)
 			}
-			branch := tap.derive_branch_from_url(branch_url)
+			branch, branch_confirmed := tap.derive_branch_from_url(branch_url)
 			t_ptr := new(tap.Tap)
 			t_ptr^ = tap.Tap{
-				name   = strings.clone(entry.name, context.allocator),
-				url    = strings.clone(branch_url, context.allocator),
-				branch = strings.clone(branch, context.allocator),
+				name             = strings.clone(entry.name, context.allocator),
+				url              = strings.clone(branch_url, context.allocator),
+				branch           = strings.clone(branch, context.allocator),
+				branch_confirmed = branch_confirmed,
 			}
 			delete(branch)
 			append(&job_taps, t_ptr)
@@ -7188,6 +7225,7 @@ run_update :: proc(args: []string) -> bool {
 				_ = os.remove(tmp_path)
 				append(&urls, api.tap_api_url(t, candidates[hit_c_idx], suffixes[hit_s_idx]))
 				append(&out_files, strings.clone(tmp_path, context.temp_allocator))
+				append(&url_tap_indices, len(job_taps) - 1)
 			} else {
 				// No cached hit: probe all candidates
 				for c, c_idx in candidates {
@@ -7196,6 +7234,7 @@ run_update :: proc(args: []string) -> bool {
 						_ = os.remove(tmp_path)
 						append(&urls, api.tap_api_url(t, c, suffix))
 						append(&out_files, strings.clone(tmp_path, context.temp_allocator))
+						append(&url_tap_indices, len(job_taps) - 1)
 					}
 				}
 			}
@@ -7203,10 +7242,12 @@ run_update :: proc(args: []string) -> bool {
 
 
 
-		// Execute the parallel HTTP/2 download
-		curl_ok := len(urls) == 0 // no work = no error
+		// Execute the parallel HTTP/2 download, keeping per-transfer
+		// outcomes: a completed 404 candidate miss must not block
+		// stale-cache reuse the way a transport failure does.
+		probe_outcomes := make([]http.Fetch_Parallel_Outcome, len(urls), context.temp_allocator)
 		if len(urls) > 0 {
-			curl_ok = api.fetch_urls_parallel_http2(urls[:], out_files[:], headers[:])
+			_ = api.fetch_urls_parallel_http2_outcomes(urls[:], out_files[:], headers[:], probe_outcomes)
 		}
 
 		// Compute New Formulae / New Casks diffs (Homebrew parity) BEFORE the
@@ -7368,7 +7409,7 @@ run_update :: proc(args: []string) -> bool {
 
 		// Post-process Formula listings for each tap
 		ok_count := 0
-		for t_ptr in job_taps {
+		for t_ptr, tap_idx in job_taps {
 			t := t_ptr^
 			cache_dir := fmt.tprintf("%s/cache/taps/%s", installer.UBREW_ROOT, t.name)
 			cache_path := fmt.tprintf("%s/Formula_listing.json", cache_dir)
@@ -7395,7 +7436,23 @@ run_update :: proc(args: []string) -> bool {
 					}
 				}
 			}
-			if !promoted && os.is_file(cache_path) && curl_ok {
+			// Stale-cache reuse is allowed when every probe for this
+			// tap completed (success or a 404 candidate miss) but none
+			// promoted a listing; a transport/other failure keeps the
+			// tap failed so the fallback below can retry. The cached
+			// listing itself must still validate.
+			probes_completed := false
+			for outcome, url_idx in probe_outcomes {
+				if url_tap_indices[url_idx] != tap_idx {
+					continue
+				}
+				if outcome == .Failed {
+					probes_completed = false
+					break
+				}
+				probes_completed = true
+			}
+			if !promoted && probes_completed && api.verify_tap_cache(t) {
 				// Keep old cache, infer .hit if missing so future runs skip probes
 				if !os.is_file(hit_path) {
 					if data, rerr := os.read_entire_file(cache_path, context.temp_allocator); rerr == nil {

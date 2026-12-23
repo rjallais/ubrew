@@ -285,6 +285,12 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // (any case, optional spaces around '=') is rewritten in place rather
 // than appended after; a "BatchMode" substring elsewhere (e.g. an
 // identity filename) is not a setting and does not suppress the append.
+// Shell expansions are opaque to that scan: `ssh $UBREW_SSH_OPTIONS`
+// with UBREW_SSH_OPTIONS='-o BatchMode=no' would put the expanded
+// setting first, so when an expandable word precedes any explicit
+// setting (or there is none) the enforced option is inserted before
+// that word instead of appended after it. An expandable operand keeps
+// its option: insertion goes before the option word consuming it.
 // tap_ssh_scan walks option words (skipping the program at index 0)
 // tracking options that consume an operand, so operands are never
 // mistaken for options or for the "--" terminator: in
@@ -345,12 +351,73 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool) -> (insert_at: int, is
 	return insert_at, is_operand
 }
 
+// tap_shell_word_expandable reports whether the shell would expand
+// part of word: an unquoted or double-quoted $parameter/$(...) or
+// backtick substitution. Single-quoted spans and backslash-escaped
+// characters are literal. The expansion's value is unknowable here,
+// so callers must assume it can introduce whole option words.
+@(private)
+tap_shell_word_expandable :: proc(word: string) -> bool {
+	quote: u8 = 0
+	for i := 0; i < len(word); i += 1 {
+		c := word[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' && i + 1 < len(word) {
+			// Inside double quotes a backslash escapes only $, `,
+			// ", \\ and newline; before anything else both bytes
+			// stay literal and the next byte cannot start an
+			// expansion either way.
+			i += 1
+			continue
+		}
+		if quote == 0 && (c == '\'' || c == '"') {
+			quote = c
+			continue
+		}
+		if quote == '"' && c == '"' {
+			quote = 0
+			continue
+		}
+		if c == '`' {
+			return true
+		}
+		if c == '$' && i + 1 < len(word) {
+			n := word[i + 1]
+			if n == '{' || n == '(' || n == '*' || n == '@' || n == '#' ||
+			   n == '?' || n == '-' || n == '$' || n == '!' || n == '_' ||
+			   (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') ||
+			   (n >= '0' && n <= '9') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
 	insert_at, is_operand := tap_ssh_scan(words, false)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
+	found_at := -1
+	// First expandable word before the terminator, and where an
+	// inserted option must go to precede its expansion without
+	// splitting an option from its operand.
+	expandable_at := -1
+	expandable_insert_at := -1
+	for i := 1; i < insert_at; i += 1 {
+		if tap_shell_word_expandable(words[i]) {
+			expandable_at = i
+			expandable_insert_at = i - 1 if is_operand[i] else i
+			break
+		}
+	}
 	for i := 0; i < insert_at; i += 1 {
 		if is_operand[i] {
 			continue
@@ -370,10 +437,12 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 					if i + 1 < len(words) && tap_is_batch_mode_assignment(tap_shell_decode(words[i + 1])) {
 						words[i + 1] = "BatchMode=yes"
 						found = true
+						found_at = i
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
 					words[i] = tap_shell_quote(strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
 					found = true
+					found_at = i
 				}
 				break
 			}
@@ -382,7 +451,11 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			}
 		}
 	}
-	if !found {
+	if expandable_at >= 0 && !(found && found_at < expandable_at) {
+		// The expansion may introduce BatchMode=no ahead of any
+		// explicit setting; the enforced value must come first.
+		inject_at(&words, expandable_insert_at, "-o", "BatchMode=yes")
+	} else if !found {
 		inject_at(&words, insert_at, "-o", "BatchMode=yes")
 	}
 	return strings.join(words[:], " ", context.temp_allocator)

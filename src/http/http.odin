@@ -592,6 +592,18 @@ head_status :: proc(
 	return 0
 }
 
+// Fetch_Parallel_Outcome classifies one fetch_parallel transfer.
+// Not_Found is a completed HTTP 404: the candidate simply does not
+// exist, which speculative-probe callers must tell apart from a
+// transport failure (Failed: DNS/connect/TLS/timeout, another HTTP
+// error status, or a local staging failure). Error bodies are never
+// promoted to the destination in either case.
+Fetch_Parallel_Outcome :: enum {
+	Failed,
+	Ok,
+	Not_Found,
+}
+
 fetch_parallel :: proc(
 	urls, out_files: []string,
 	headers: []string = nil,
@@ -600,8 +612,31 @@ fetch_parallel :: proc(
 	timeout: c.long = 0,
 	accept_encoding: bool = true,
 ) -> bool {
+	return fetch_parallel_outcomes(urls, out_files, headers, z_files, connect_timeout, timeout, accept_encoding, nil)
+}
+
+// fetch_parallel_outcomes is fetch_parallel plus per-transfer
+// classification: when outcomes is non-nil it must have one entry per
+// URL and is filled for every transfer (Failed unless proven Ok or a
+// completed 404). The bool result keeps fetch_parallel's contract:
+// true only when every transfer succeeded.
+fetch_parallel_outcomes :: proc(
+	urls, out_files: []string,
+	headers: []string = nil,
+	z_files: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+	accept_encoding: bool = true,
+	outcomes: []Fetch_Parallel_Outcome = nil,
+) -> bool {
 	if len(urls) != len(out_files) || len(urls) == 0 {
 		return false
+	}
+	if outcomes != nil && len(outcomes) != len(urls) {
+		return false
+	}
+	for &outcome in outcomes {
+		outcome = .Failed
 	}
 	api, aok := ensure_curl()
 	if !aok {
@@ -632,6 +667,7 @@ fetch_parallel :: proc(
 		out_path:  string,
 		sink:      file_sink_state,
 		active:    bool,
+		idx:       int, // index into urls/outcomes
 	}
 	window := min(len(urls), MAX_PARALLEL_WINDOW)
 	slots := make([]Parallel_Slot, window, context.allocator)
@@ -768,6 +804,8 @@ fetch_parallel :: proc(
 			idx := next_idx^
 			next_idx^ += 1
 			z_file := z_files[idx] if len(z_files) > idx else ""
+			// A spawn failure keeps the pre-filled Failed outcome.
+			slot.idx = idx
 			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout, accept_encoding) {
 				active_count^ += 1
 			} else {
@@ -794,18 +832,26 @@ fetch_parallel :: proc(
 			}
 			if msg.msg == .DONE {
 				completed += 1
-				transfer_ok := msg.data.result == .E_OK
+				curl_ok := msg.data.result == .E_OK
+				transfer_ok := curl_ok
 				status: c.long = 0
+				status_known := false
 				cond_unmet: c.long = 0
 				if transfer_ok && msg.easy_handle != nil {
-					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK || (status != 0 && (status < 200 || status >= 400)) {
+					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK {
 						transfer_ok = false
 					} else {
-						_ = api.easy_getinfo(msg.easy_handle, .CONDITION_UNMET, &cond_unmet)
+						status_known = true
+						if status != 0 && (status < 200 || status >= 400) {
+							transfer_ok = false
+						} else {
+							_ = api.easy_getinfo(msg.easy_handle, .CONDITION_UNMET, &cond_unmet)
+						}
 					}
 				} else {
 					transfer_ok = false
 				}
+				is_not_found := curl_ok && status_known && status == 404
 				if !transfer_ok {
 					all_ok = false
 				}
@@ -815,6 +861,7 @@ fetch_parallel :: proc(
 						api.easy_cleanup(slot.handle)
 						slot.handle = nil
 						close_err: os.Error = nil
+						promotion_failed := false
 						if slot.file != nil {
 							close_err = os.close(slot.file)
 							slot.file = nil
@@ -838,6 +885,17 @@ fetch_parallel :: proc(
 							delete(slot.part_path, context.allocator)
 							slot.part_path = ""
 							slot.out_path = ""
+						}
+						if outcomes != nil {
+							if promotion_failed {
+								outcomes[slot.idx] = .Failed
+							} else if transfer_ok {
+								outcomes[slot.idx] = .Ok
+							} else if is_not_found {
+								outcomes[slot.idx] = .Not_Found
+							} else {
+								outcomes[slot.idx] = .Failed
+							}
 						}
 						slot.active = false
 						active_count -= 1
