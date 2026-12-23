@@ -114,3 +114,55 @@ test_linked_record_repair_allowed :: proc(t: ^testing.T) {
 	testing.expect(t, !linked_record_repair_allowed("3.0", "2.0", "1.0"), "third version is an external selection")
 	testing.expect(t, !linked_record_repair_allowed("3.0", "", ""), "any record is external without snapshot")
 }
+
+@(test)
+test_restore_inspection_errors_retain_recovery :: proc(t: ^testing.T) {
+	// A path through a regular file fails inspection with ENOTDIR,
+	// not Not_Exist: deterministic stand-in for a transient I/O or
+	// permission error, including when tests run as root.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-inspect-repair-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file(blocker, transmute([]u8)string("file"))
+
+	// Parked backup cannot be inspected: Failed, marker retained
+	// (not Stale_Cleaned, which would orphan the backup).
+	marker := fmt.tprintf("%s/.ubrew_bak_1.0.active", base)
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", blocker)
+	orig := fmt.tprintf("%s/1.0", base)
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Failed)
+	testing.expect(t, os.exists(marker), "marker retained when backup inspection fails")
+
+	// Opt link absent but snapshot target cannot be inspected:
+	// incomplete (false), and no link is created.
+	opt_dir := fmt.tprintf("%s/opt", base)
+	_ = os.make_directory_all(opt_dir, os.perm(0o755))
+	testing.expect(
+		t,
+		!restore_opt_snapshot(opt_dir, "foo", "../blocker/Cellar/foo/1.0", fmt.tprintf("%s/Cellar/foo/2.0", base), true),
+		"uninspectable opt target keeps recovery pending",
+	)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/foo", opt_dir)), "no opt link created on inspection failure")
+	// Confirmed-missing snapshot target remains a deliberate skip.
+	testing.expect(
+		t,
+		restore_opt_snapshot(opt_dir, "foo", "../Cellar/foo/1.0", fmt.tprintf("%s/Cellar/foo/2.0", base), true),
+		"missing opt target is a deliberate skip",
+	)
+	// Opt link path itself cannot be inspected: incomplete.
+	testing.expect(
+		t,
+		!restore_opt_snapshot(fmt.tprintf("%s/opt", blocker), "foo", "../Cellar/foo/1.0", "", true),
+		"uninspectable opt link keeps recovery pending",
+	)
+}

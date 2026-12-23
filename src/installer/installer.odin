@@ -338,42 +338,67 @@ elf_has_interp :: proc(path: string) -> bool {
 	return false
 }
 
-relocate_keg_binaries :: proc(dir: string, relocated_count: ^int) {
-	if fd, fd_err := os.open(dir); fd_err == nil {
-		defer os.close(fd)
-		if infos, read_err := os.read_directory_by_path(dir, -1, context.allocator); read_err == nil {
-			defer os.file_info_slice_delete(infos, context.allocator)
-			for info in infos {
-				if info.type == .Directory {
-					relocate_keg_binaries(info.fullpath, relocated_count)
-				} else if info.type == .Regular {
-					is_exec := .Execute_User in info.mode || .Execute_Group in info.mode || .Execute_Other in info.mode
-					if is_exec && elf_has_interp(info.fullpath) {
-						// Probe the current interpreter. patchelf forks a
-						// child process to print it; if it already matches
-						// the target we skip the write entirely. This
-						// eliminates redundant writes for x86_64 Linux
-						// bottles that ship with the right ld.so path
-						// (which is most of them, since Homebrew targets
-						// the same path on x86_64 Linux).
-						print_buf: [512]u8
-						print_args := []string{"patchelf", "--print-interpreter", info.fullpath}
-						current, _ := platform.exec_cmd_capture("patchelf", print_args, print_buf[:])
-						current = strings.trim_space(current)
-						if current == INTERPRETER {
-							continue
-						}
-						chmod_args := []string{"chmod", "+w", info.fullpath}
-						platform.exec_cmd("chmod", chmod_args)
-						patch_args := []string{"patchelf", "--set-interpreter", INTERPRETER, info.fullpath}
-						if platform.exec_cmd("patchelf", patch_args) {
-							relocated_count^ += 1
-						}
-					}
+// relocate_keg_binaries rewrites ELF interpreters under dir. Returns
+// false when relocation could not be verified/completed on Linux:
+// patchelf is a required tool there, and a failed probe (e.g. patchelf
+// resolved only through a parked old keg, so PREFIX/bin/patchelf
+// dangles during a forced install) must fail the install — with the
+// caller's rollback restoring the parked keg — instead of reporting
+// success with unrelocated placeholders. On non-Linux platforms ELF
+// interpreter rewriting does not apply and this is a no-op success.
+relocate_keg_binaries :: proc(dir: string, relocated_count: ^int) -> bool {
+	when ODIN_OS != .Linux {
+		return true
+	}
+	infos, read_err := os.read_directory_by_path(dir, -1, context.allocator)
+	if read_err != nil {
+		fmt.eprintf("Error: could not read %s for ELF relocation: %v\n", dir, read_err)
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	for info in infos {
+		if info.type == .Directory {
+			if !relocate_keg_binaries(info.fullpath, relocated_count) {
+				return false
+			}
+		} else if info.type == .Regular {
+			is_exec := .Execute_User in info.mode || .Execute_Group in info.mode || .Execute_Other in info.mode
+			if is_exec && elf_has_interp(info.fullpath) {
+				// Probe the current interpreter. patchelf forks a
+				// child process to print it; if it already matches
+				// the target we skip the write entirely. This
+				// eliminates redundant writes for x86_64 Linux
+				// bottles that ship with the right ld.so path
+				// (which is most of them, since Homebrew targets
+				// the same path on x86_64 Linux). A failed probe is
+				// not "already correct": empty output from a tool
+				// that could not run must fail relocation.
+				print_buf: [512]u8
+				print_args := []string{"patchelf", "--print-interpreter", info.fullpath}
+				current, _, probe_ok := platform.exec_cmd_capture_status("patchelf", print_args, print_buf[:])
+				if !probe_ok {
+					fmt.eprintf("Error: patchelf --print-interpreter failed for %s (patchelf unavailable?)\n", info.fullpath)
+					return false
 				}
+				current = strings.trim_space(current)
+				if current == INTERPRETER {
+					continue
+				}
+				chmod_args := []string{"chmod", "+w", info.fullpath}
+				if !platform.exec_cmd("chmod", chmod_args) {
+					fmt.eprintf("Error: chmod +w failed for %s\n", info.fullpath)
+					return false
+				}
+				patch_args := []string{"patchelf", "--set-interpreter", INTERPRETER, info.fullpath}
+				if !platform.exec_cmd("patchelf", patch_args) {
+					fmt.eprintf("Error: patchelf --set-interpreter failed for %s\n", info.fullpath)
+					return false
+				}
+				relocated_count^ += 1
 			}
 		}
 	}
+	return true
 }
 
 relocate_single_file :: proc(path: string) -> bool {
@@ -394,9 +419,23 @@ relocate_single_file :: proc(path: string) -> bool {
 
 	// 2. If it's a regular file
 	if is_elf_file(path) {
+		when ODIN_OS != .Linux {
+			// ELF RPATH placeholders do not apply off Linux, where
+			// patchelf is not a required tool.
+			return true
+		}
 		rpath_buf: [2048]u8
 		rpath_args := []string{"patchelf", "--print-rpath", path}
-		rpath, rpath_truncated := platform.exec_cmd_capture("patchelf", rpath_args, rpath_buf[:], true)
+		// Empty output is success only when patchelf actually ran
+		// (no RPATH). A failed probe — e.g. patchelf dangling through
+		// a parked old keg during a forced install — must fail
+		// relocation instead of reading as "no placeholders" and
+		// shipping @@HOMEBREW_*@@ RPATHs.
+		rpath, rpath_truncated, rpath_ok := platform.exec_cmd_capture_status("patchelf", rpath_args, rpath_buf[:], true)
+		if !rpath_ok {
+			fmt.eprintf("Error: patchelf --print-rpath failed for %s (patchelf unavailable?)\n", path)
+			return false
+		}
 		if rpath_truncated {
 			fmt.eprintf("Error: rpath for %s exceeded buffer\n", path)
 			return false
@@ -1525,7 +1564,11 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 
 	if !already_relocated {
 		relocated_bin_count := 0
-		relocate_keg_binaries(keg_dir, &relocated_bin_count)
+		if !relocate_keg_binaries(keg_dir, &relocated_bin_count) {
+			fmt.println("Error: Keg ELF relocation failed.")
+			_ = remove_failed_keg(keg_dir, f.name, f.version)
+			return false
+		}
 		if relocated_bin_count > 0 {
 			fmt.printf("==> Relocated %d binary interpreter(s)!\n", relocated_bin_count)
 		}

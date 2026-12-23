@@ -99,7 +99,15 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 	if !owned {
 		return .Not_Owned
 	}
-	if !os.exists(bak_path) {
+	// Error-bearing backup inspection: os.exists folds inspection
+	// errors into absence, and removing the marker on a transient
+	// I/O error would orphan the still-parked backup (later recovery
+	// would see .Not_Owned). Only confirmed absence is stale.
+	if bak_fi, bak_err := os.lstat(bak_path, context.temp_allocator); bak_err != nil {
+		if bak_err != .Not_Exist {
+			fmt.eprintf("Warning: could not inspect parked backup %s: %v; marker retained for retry\n", bak_path, bak_err)
+			return .Failed
+		}
 		// Marker is written before the park rename; a kill in between
 		// leaves no backup and orig_path was never moved. Remove the
 		// stale marker instead of failing recovery forever.
@@ -108,6 +116,8 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 			return .Failed // marker kept; the retry removes it
 		}
 		return .Stale_Cleaned
+	} else {
+		os.file_info_delete(bak_fi, context.temp_allocator)
 	}
 	if fi, lerr := os.lstat(orig_path, context.temp_allocator); lerr == nil {
 		os.file_info_delete(fi, context.temp_allocator)
@@ -117,6 +127,10 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 			bak_path,
 		)
 		return .Occupied
+	} else if lerr != .Not_Exist {
+		// Destination state unknown: do not rename into it.
+		fmt.eprintf("Warning: could not inspect restore destination %s: %v; backup retained for retry\n", orig_path, lerr)
+		return .Failed
 	}
 	switch platform.rename_no_replace(bak_path, orig_path) {
 	case .Ok:
@@ -162,7 +176,7 @@ raw_target_version :: proc(target: string) -> string {
 // concurrent replacement. The raw pre-install target spelling is
 // preserved; a snapshot whose target no longer exists is skipped. A failed-keg
 // symlink is left in place rather than risking removal of a racing replacement.
-// Returns false only on a retryable I/O failure (mkdir/symlink); deliberate
+// Returns false only on a retryable I/O failure (inspection, mkdir/symlink); deliberate
 // preservation of external state returns true.
 @(private)
 restore_opt_snapshot :: proc(
@@ -173,10 +187,25 @@ restore_opt_snapshot :: proc(
 	_, lerr := os.read_link(link_path, context.temp_allocator)
 	absent := false
 	if lerr != nil {
-		if os.exists(link_path) {
-			return true // non-symlink entry: external state
+		// Distinguish confirmed absence from an inspection failure:
+		// treating the latter as absent (or as external state) would
+		// report success and let recovery consume its payload without
+		// restoring the link. A confirmed non-symlink entry is
+		// external state and is preserved.
+		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
+			is_symlink := fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+			if !is_symlink {
+				return true // non-symlink entry: external state
+			}
+			fmt.eprintf("Warning: could not read opt link %s: %v; link recovery remains pending\n", link_path, lerr)
+			return false
+		} else if ferr == .Not_Exist {
+			absent = true
+		} else {
+			fmt.eprintf("Warning: could not inspect opt link %s: %v; link recovery remains pending\n", link_path, ferr)
+			return false
 		}
-		absent = true
 	}
 	if absent {
 		if !allow_absent {
@@ -188,8 +217,17 @@ restore_opt_snapshot :: proc(
 			return true
 		}
 		abs := installer.resolve_link_absolute(link_path, snapshot_target)
-		if !os.exists(abs) {
-			return true
+		// Only a confirmed-missing snapshot target is a deliberate
+		// skip; an inspection error keeps recovery pending so the
+		// payload is retained for retry.
+		if target_fi, terr := os.stat(abs, context.temp_allocator); terr != nil {
+			if terr == .Not_Exist {
+				return true
+			}
+			fmt.eprintf("Warning: could not inspect opt target %s: %v; link recovery remains pending\n", abs, terr)
+			return false
+		} else {
+			os.file_info_delete(target_fi, context.temp_allocator)
 		}
 		if merr := os.make_directory_all(opt_dir, os.perm(0o755)); merr != nil && merr != .Exist {
 			fmt.eprintf("Warning: failed to create opt dir %s: %v\n", opt_dir, merr)
@@ -356,7 +394,18 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 	}
 	if len(restore_ver) > 0 {
 		old_keg_path := fmt.tprintf("%s/%s", cellar_dir, restore_ver)
-		if os.is_dir(old_keg_path) {
+		// Error-bearing inspection, as above: os.is_dir folds stat
+		// errors into absence, which would skip staging restoration
+		// and still report complete, consuming the recovery payload.
+		old_keg_is_dir := false
+		if keg_fi, keg_err := os.stat(old_keg_path, context.temp_allocator); keg_err == nil {
+			old_keg_is_dir = keg_fi.type == .Directory
+			os.file_info_delete(keg_fi, context.temp_allocator)
+		} else if keg_err != .Not_Exist {
+			fmt.eprintf("Warning: could not stat old keg %s: %v; staging recovery remains pending\n", old_keg_path, keg_err)
+			complete = false
+		}
+		if old_keg_is_dir {
 			bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
 			if merr := os.make_directory_all(bin_dir, os.perm(0o755)); merr != nil && merr != .Exist {
 				fmt.eprintf("Warning: failed to create staging bin dir %s: %v\n", bin_dir, merr)

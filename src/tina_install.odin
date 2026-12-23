@@ -621,6 +621,42 @@ opt_links_point_to_keg :: proc(name, target_path: string) -> bool {
 	return opt_links_point_to_keg_in([]string{installer.PREFIX, installer.HOMEBREW_PREFIX}, name, target_path)
 }
 
+// remove_owned_opt_link removes opt_link only when inspection proves it
+// points at target_path. Returns true when cleanup failed and recovery
+// must be retained: a removal error, or an inspection failure that
+// cannot distinguish a missing link / another selection's link from
+// this attempt's link (deleting the target then would leave a dangling
+// opt symlink restore_opt_snapshot deliberately preserves, consuming
+// the recovery payload without restoring the previous selection).
+// Confirmed absence, a confirmed non-symlink entry, and a link proven
+// to belong to another selection are preserved and return false.
+@(private)
+remove_owned_opt_link :: proc(opt_link, target_path: string) -> bool {
+	if _, lerr := os.read_link(opt_link, context.temp_allocator); lerr != nil {
+		if fi, ferr := os.lstat(opt_link, context.temp_allocator); ferr == nil {
+			is_symlink := fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+			if !is_symlink {
+				return false // non-symlink entry: external state
+			}
+			fmt.eprintf("Warning: could not read opt link %s: %v; retaining recovery for retry\n", opt_link, lerr)
+			return true
+		} else if ferr == .Not_Exist {
+			return false // confirmed missing: nothing to remove
+		} else {
+			fmt.eprintf("Warning: could not inspect opt link %s: %v; retaining recovery for retry\n", opt_link, ferr)
+			return true
+		}
+	}
+	if installer.link_points_to_keg(opt_link, target_path) {
+		if rerr := os.remove(opt_link); rerr != nil {
+			fmt.eprintf("Warning: could not remove opt link %s: %v\n", opt_link, rerr)
+			return true
+		}
+	}
+	return false
+}
+
 // recover_marker_owned_kegs removes the incomplete target keg and restores
 // parked backups owned by expected_pid. Caller must hold the formula
 // install lock. Shared by parent recovery after a failed child and by the
@@ -694,21 +730,13 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					// selection either.
 					cleanup_failed := ufailed > 0
 					opt_link := fmt.tprintf("%s/opt/%s", installer.PREFIX, name)
-					if lt, lerr := os.read_link(opt_link, context.temp_allocator); lerr == nil {
-						if installer.link_points_to_keg(opt_link, target_path) {
-							if rerr := os.remove(opt_link); rerr != nil {
-								cleanup_failed = true
-							}
-						}
+					if remove_owned_opt_link(opt_link, target_path) {
+						cleanup_failed = true
 					}
 					if installer.HOMEBREW_PREFIX != installer.PREFIX {
 						hb_opt_link := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, name)
-						if lt, lerr := os.read_link(hb_opt_link, context.temp_allocator); lerr == nil {
-							if installer.link_points_to_keg(hb_opt_link, target_path) {
-								if rerr := os.remove(hb_opt_link); rerr != nil {
-									cleanup_failed = true
-								}
-							}
+						if remove_owned_opt_link(hb_opt_link, target_path) {
+							cleanup_failed = true
 						}
 					}
 					if cleanup_failed {

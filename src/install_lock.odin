@@ -53,6 +53,15 @@ lock_flock :: proc() -> posix.flock {
 	}
 }
 
+// lock_contention_errno reports whether a SETLK failure means another
+// process holds the lock (EACCES/EAGAIN) rather than a real lock error
+// such as ENOLCK, which must surface as ok=false instead of a false
+// "waiting for another process" / deferred-retry-as-held outcome.
+@(private)
+lock_contention_errno :: proc(err: posix.Errno) -> bool {
+	return err == .EACCES || err == .EAGAIN
+}
+
 // try_file_lock attempts a non-blocking exclusive lock; acquired=false means
 // another process holds it (not an error). Used by tests and by the
 // blocking acquire to decide whether to print a waiting message.
@@ -64,8 +73,13 @@ try_file_lock :: proc(path: string) -> (fd: posix.FD, acquired: bool, ok: bool) 
 	}
 	fl := lock_flock()
 	if posix.fcntl(fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
+		// Read errno before close, which can change it.
+		err := posix.errno()
 		posix.close(fd)
-		return -1, false, true
+		if lock_contention_errno(err) {
+			return -1, false, true
+		}
+		return -1, false, false
 	}
 	return fd, true, true
 }

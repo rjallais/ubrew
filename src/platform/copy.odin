@@ -398,7 +398,13 @@ try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 	return true, status
 }
 
-exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool) {
+// exec_cmd_capture_status is exec_cmd_capture plus ok: false when the
+// command could not run (fork/pipe failure, exec failure such as a
+// dangling PATH symlink) or exited nonzero. Callers for whom empty
+// output is a meaningful success (e.g. patchelf --print-rpath on a
+// file with no RPATH) must use this form, or a missing tool reads as
+// "nothing to do".
+exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool, ok: bool) {
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0..<len(args) {
 		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
@@ -409,7 +415,7 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 
 	pipe_fds: [2]posix.FD
 	if posix.pipe(&pipe_fds) != .OK {
-		return "", false
+		return "", false, false
 	}
 
 	pid := posix.fork()
@@ -463,14 +469,19 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 		status: c.int
 		posix.waitpid(pid, &status, nil)
 		if status != 0 {
-			return "", truncated
+			return "", truncated, false
 		}
 
-		return strings.trim_space(string(buf[:total])), truncated
+		return strings.trim_space(string(buf[:total])), truncated, true
 	}
 	posix.close(pipe_fds[0])
 	posix.close(pipe_fds[1])
-	return "", false
+	return "", false, false
+}
+
+exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool) {
+	output, truncated, _ = exec_cmd_capture_status(bin, args, buf, suppress_stderr)
+	return output, truncated
 }
 
 exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {

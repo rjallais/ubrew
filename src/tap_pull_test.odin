@@ -322,6 +322,34 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("tortoiseplink -i key.ppk", "", ""),
 		"core.sshCommand=tortoiseplink -i key.ppk",
 	)
+	// Exact Git-recognized basenames only (optional .exe): wrappers
+	// merely containing plink/putty/tortoiseplink are unknown programs
+	// under auto detection and keep their argument contract exactly.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("plink.exe -i key.ppk", "", ""),
+		"core.sshCommand=plink.exe -i key.ppk -batch",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("putty.exe -i key.ppk", "", ""),
+		"core.sshCommand=putty.exe -i key.ppk -batch",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("myplinkwrapper -i key.ppk", "", ""),
+		"core.sshCommand=myplinkwrapper -i key.ppk",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("/opt/wrappers/putty-ssh", "", ""),
+		"core.sshCommand=/opt/wrappers/putty-ssh",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("my-tortoiseplink-helper", "", ""),
+		"core.sshCommand=my-tortoiseplink-helper",
+	)
 	// An explicit variant overrides basename detection.
 	testing.expect_value(
 		t,

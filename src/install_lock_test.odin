@@ -55,3 +55,15 @@ test_formula_lock_excludes_other_processes :: proc(t: ^testing.T) {
 		posix.close(fd2)
 	}
 }
+
+@(test)
+test_lock_contention_errno_classification :: proc(t: ^testing.T) {
+	// Only EACCES/EAGAIN mean another process holds the lock; other
+	// SETLK errors (ENOLCK, EBADF, ...) are real failures (ok=false),
+	// not contention to wait/defer on.
+	testing.expect(t, lock_contention_errno(.EACCES))
+	testing.expect(t, lock_contention_errno(.EAGAIN))
+	testing.expect(t, !lock_contention_errno(.ENOLCK))
+	testing.expect(t, !lock_contention_errno(.EBADF))
+	testing.expect(t, !lock_contention_errno(.EINVAL))
+}

@@ -473,3 +473,46 @@ test_version_report_matches :: proc(t: ^testing.T) {
 	testing.expect(t, !version_report_matches("", "2.0"), "missing report path does not match")
 	testing.expect(t, !version_report_matches(fmt.tprintf("%s.missing", path), "2.0"), "missing report file does not match")
 }
+
+@(test)
+test_remove_owned_opt_link_inspection_failure :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-opt-remove-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(fmt.tprintf("%s/opt", base), os.perm(0o755))
+	target := fmt.tprintf("%s/Cellar/foo/2.0", base)
+	other := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(target, os.perm(0o755))
+	_ = os.make_directory_all(other, os.perm(0o755))
+	link := fmt.tprintf("%s/opt/foo", base)
+
+	// Confirmed missing: no cleanup failure.
+	testing.expect(t, !remove_owned_opt_link(link, target), "missing opt link")
+	// Another selection's link: preserved, no failure.
+	_ = os.symlink(other, link)
+	testing.expect(t, !remove_owned_opt_link(link, target), "other selection preserved")
+	testing.expect(t, os.exists(link), "other link remains")
+	_ = os.remove(link)
+	// This attempt's link: removed.
+	_ = os.symlink(target, link)
+	testing.expect(t, !remove_owned_opt_link(link, target), "owned link removed")
+	testing.expect(t, !os.exists(link), "owned link gone")
+	// Non-symlink entry: external state, preserved.
+	_ = os.write_entire_file(link, transmute([]u8)string("file"))
+	testing.expect(t, !remove_owned_opt_link(link, target), "non-symlink preserved")
+	testing.expect(t, os.exists(link), "non-symlink remains")
+	// Uninspectable link path (through a regular file: ENOTDIR, not
+	// Not_Exist): cleanup failure so recovery is retained.
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file(blocker, transmute([]u8)string("file"))
+	testing.expect(
+		t,
+		remove_owned_opt_link(fmt.tprintf("%s/opt/foo", blocker), target),
+		"inspection failure retains recovery",
+	)
+}

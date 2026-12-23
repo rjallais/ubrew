@@ -3165,7 +3165,14 @@ cleanup_source_old_kegs :: proc(name, keep_version: string) -> bool {
         if info.type != .Directory || !is_version_dir(info.name) || info.name == keep_version {
             continue
         }
-        installer.cleanup_failed_keg_links(info.fullpath, name, info.name)
+        // Construct the cleanup path from the configured Cellar spelling:
+        // info.fullpath may carry the canonical spelling (symlinked
+        // Cellar prefix), and an old-only link targeting the configured
+        // spelling would then fail unlink_keg_files' target comparison
+        // and dangle after deletion. link_targets_keg also matches the
+        // canonical spelling, so both link forms are removed. Deletion
+        // below keeps info.fullpath.
+        installer.cleanup_failed_keg_links(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, info.name), name, info.name)
         if err := os.remove_all(info.fullpath); err != nil {
             fmt.eprintf("Warning: failed to remove old keg %s: %v\n", info.fullpath, err)
         } else {

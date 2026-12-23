@@ -234,7 +234,10 @@ tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string
 
 // tap_ssh_variant resolves the effective variant: an explicit variant
 // wins; ""/"auto" detects from the command's program basename the way
-// Git does (tortoiseplink/plink/putty substrings, ssh/ssh.exe exactly).
+// Git does: exact tortoiseplink/plink/putty/ssh names (each optionally
+// .exe), never substrings — a wrapper named e.g. myplinkwrapper is an
+// unknown program Git probes and may classify simple, so it must not
+// receive plink's -batch here.
 // Any other program is "auto": Git probes unknown programs with -G
 // during the pull and falls back to simple when the probe fails, so
 // treating them as OpenSSH here would append -o options a simple
@@ -259,14 +262,14 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 	if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
 		program = program[idx + 1:]
 	}
-	switch {
-	case strings.contains(program, "tortoiseplink"):
+	switch program {
+	case "tortoiseplink", "tortoiseplink.exe":
 		return "tortoiseplink"
-	case strings.contains(program, "plink"):
+	case "plink", "plink.exe":
 		return "plink"
-	case strings.contains(program, "putty"):
+	case "putty", "putty.exe":
 		return "putty"
-	case program == "ssh" || program == "ssh.exe":
+	case "ssh", "ssh.exe":
 		return "ssh"
 	}
 	return "auto"

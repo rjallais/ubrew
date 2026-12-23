@@ -566,3 +566,20 @@ test_remove_failed_keg_reports_incomplete_removal :: proc(t: ^testing.T) {
 	write_test_file(t, blocker, "file, not a directory")
 	testing.expect(t, !remove_failed_keg(fmt.tprintf("%s/1.0", blocker), "test/app", "1.0"), "unremovable keg reports incomplete")
 }
+
+@(test)
+test_relocate_single_file_elf_probe_failure_fails :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	// An ELF-magic file patchelf cannot probe (truncated/invalid, or
+	// patchelf itself unavailable through a parked keg) must fail
+	// relocation: empty probe output is not "no placeholders".
+	base := test_cellar(t, "elf-probe-failure")
+	defer os.remove_all(base)
+	path := fmt.tprintf("%s/bin/tool", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", base))
+	data := []u8{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	_ = os.write_entire_file(path, data)
+	testing.expect(t, !relocate_single_file(path), "failed patchelf probe must fail relocation")
+}
