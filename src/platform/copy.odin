@@ -1,5 +1,6 @@
 package platform
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -184,6 +185,11 @@ register_active_child_pid :: proc(pid: posix.pid_t) {
 	if pid <= 0 do return
 	sync.mutex_lock(&active_child_pids_mu)
 	defer sync.mutex_unlock(&active_child_pids_mu)
+	if active_child_pids.allocator.procedure == nil {
+		// Process-lifetime registry: never capture a caller's (test)
+		// allocator, whose storage may be freed while capacity remains.
+		active_child_pids = make([dynamic]posix.pid_t, 0, 8, runtime.heap_allocator())
+	}
 	append(&active_child_pids, pid)
 }
 

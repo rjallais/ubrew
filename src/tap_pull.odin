@@ -242,7 +242,7 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 	if len(words) == 0 {
 		return "auto"
 	}
-	program := strings.to_lower(tap_shell_unquote(words[0]), context.temp_allocator)
+	program := strings.to_lower(tap_shell_decode(words[0]), context.temp_allocator)
 	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
 		program = program[idx + 1:]
 	}
@@ -288,7 +288,7 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool) -> (insert_at: int, is
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
 	i := 1
 	for i < len(words) {
-		word := tap_shell_unquote(words[i])
+		word := tap_shell_decode(words[i])
 		if word == "--" {
 			insert_at = i
 			break
@@ -338,7 +338,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		if is_operand[i] {
 			continue
 		}
-		word := tap_shell_unquote(words[i])
+		word := tap_shell_decode(words[i])
 		if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 			continue
 		}
@@ -355,7 +355,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 						found = true
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
-					words[i] = strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator)
+					words[i] = tap_shell_quote(strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
 					found = true
 				}
 				break
@@ -404,7 +404,7 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 		if is_operand[i] {
 			continue
 		}
-		if strings.to_lower(tap_shell_unquote(word), context.temp_allocator) == "-batch" {
+		if strings.to_lower(tap_shell_decode(word), context.temp_allocator) == "-batch" {
 			return command
 		}
 	}
@@ -453,17 +453,6 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 		append(&words, command[start:i])
 	}
 	return words
-}
-
-// tap_shell_unquote strips one layer of surrounding matching quotes.
-@(private)
-tap_shell_unquote :: proc(word: string) -> string {
-	if len(word) >= 2 &&
-	   (word[0] == '\'' || word[0] == '"') &&
-	   word[len(word) - 1] == word[0] {
-		return word[1:len(word) - 1]
-	}
-	return word
 }
 
 // tap_shell_decode resolves shell quoting anywhere in a word, not just

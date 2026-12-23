@@ -3066,6 +3066,29 @@ kernel_marker_pid_matches :: proc(marker_path, expected_pid: string) -> bool {
     return strings.trim_space(string(data)) == expected_pid
 }
 
+// persist_standalone_recovery queues deferred recovery for this
+// process's own attempt (standalone callers have no parent supervisor):
+// an unrestored parked backup or pending marker cleanup must survive
+// process exit so the next install's consume_deferred_recovery retries
+// it under the formula lock with this PID as marker owner.
+@(private)
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots) -> bool {
+    return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+        pid = i64(os.get_pid()),
+        name = name,
+        version = version,
+        old_version = old_version,
+        force = force,
+        attempt_mutated = true,
+        snapshot_name = snap.name,
+        snapshot_failed_version = snap.failed_version,
+        snapshot_old_linked_version = snap.old_linked_version,
+        snapshot_old_prefix_opt = snap.old_prefix_opt_target,
+        snapshot_old_hb_opt = snap.old_hb_opt_target,
+        snapshot_old_version = snap.old_version,
+    })
+}
+
 // cleanup_kernel_failed_attempt removes a failed attempt's target keg
 // and repairs prefix links. complete is false when cleanup could not
 // finish (target keg not removable, or link repair incomplete): the
@@ -3235,17 +3258,29 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         delete(old_backups)
     }
-    restore_old_kegs :: proc(backups: []Old_Keg_Backup, expected_owner_pid: string) -> bool {
+    // Returns (restored, incomplete): incomplete when any owned backup
+    // remains parked (.Failed/.Occupied) or its marker cleanup is
+    // pending, so callers persist deferred recovery instead of leaving
+    // the old keg hidden with no retry.
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup, expected_owner_pid: string) -> (bool, bool) {
         restored := false
+        incomplete := false
         for b in backups {
             // Only restore backups owned by this process, and only when
             // nobody replaced the destination while the keg was parked;
             // restore_parked_keg retains both kegs on a conflict.
-            if restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, expected_owner_pid) == .Restored {
+            switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, expected_owner_pid) {
+            case .Restored:
                 restored = true
+            case .Restored_Marker_Pending:
+                restored = true
+                incomplete = true
+            case .Failed, .Occupied:
+                incomplete = true
+            case .Not_Owned, .Stale_Cleaned:
             }
         }
-        return restored
+        return restored, incomplete
     }
     if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
@@ -3278,8 +3313,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     delete(orig, context.allocator)
                     delete(bak, context.allocator)
                     delete(marker, context.allocator)
-                    if restore_old_kegs(old_backups[:], owner_pid) {
+                    restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                    if restored {
                         rep.rollback = true
+                    }
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                        fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                     }
                     return .Failed
                 }
@@ -3333,8 +3372,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             had_cellar := os.is_dir(cellar_dir)
             if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
                 fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
-                if restore_old_kegs(old_backups[:], owner_pid) {
+                restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                if restored {
                     rep.rollback = true
+                }
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
             }
@@ -3347,8 +3390,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                 fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
                 delete(marker, context.allocator)
-                if restore_old_kegs(old_backups[:], owner_pid) {
+                restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                if restored {
                     rep.rollback = true
+                }
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
             }
@@ -3366,7 +3413,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
 
     if !install_ok {
-        if restore_old_kegs(old_backups[:], owner_pid) {
+        restored, restore_incomplete := restore_old_kegs(old_backups[:], owner_pid)
+        if restored {
             rep.rollback = true
         }
         // Adopt an ownership marker the installer retained when its own
@@ -3382,7 +3430,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             }
         }
         cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
-        if !cleanup_complete {
+        if !cleanup_complete || restore_incomplete {
             // Persist pending recovery before the marker is dropped,
             // and retain the marker while the incomplete keg survives:
             // standalone callers have no parent to queue recovery, so
@@ -3448,6 +3496,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         fmt.printf("==> Verification: Staged binary found at %s\n", binary_path)
     }
 
+    // Persist committed evidence before returning: the deferred target
+    // marker removal runs on return, and a kill after it but before the
+    // child's version report must not erase proof of the replacement.
+    // Outcome is preserved on write failure (final report/exit code
+    // carries it), matching mark_removed_existing after completion.
+    _ = mark_committed_replacement(rep, f.version)
     return .Success
 }
 
@@ -5979,7 +6033,10 @@ list_installed_casks_in :: proc(caskroom: string) -> [dynamic]Installed_Pkg {
 
 		if latest_ver == "" {
 			meta_vers := get_all_versions_cask(pkg_name_base, caskroom)
-			if len(meta_vers) > 0 {
+			// get_all_versions_cask returns any non-hidden child dir;
+			// a stray non-version dir (stale/whatever) must not list
+			// as installed when cask_dir_is_installed rejects it.
+			if len(meta_vers) > 0 && cask_dir_is_installed(v_dir, pkg_name_base) {
 				latest_ver = strings.clone(meta_vers[len(meta_vers) - 1], context.temp_allocator)
 			}
 			for v in meta_vers {

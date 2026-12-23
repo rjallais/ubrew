@@ -60,6 +60,11 @@ Install_Kernel_Report :: struct {
 	// prior_version: version installed when the child started (after
 	// dependency wait), authoritative for parent history decisions.
 	prior_version: string,
+	// committed_version: target version the kernel committed, persisted
+	// to result_file before the kernel returns (and before its target
+	// marker is removed), so a child killed before writing the version
+	// report still leaves attempt-owned completion evidence.
+	committed_version: string,
 	// result_file, when set, is where removal evidence is persisted the
 	// moment it becomes true (see mark_removed_existing), so a child killed
 	// mid-install still leaves the parent proof of the completed removal.
@@ -106,7 +111,7 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	removed_val := "1" if report.removed_existing else "0"
 	rollback_val := "1" if report.rollback else "0"
 	owned_val := "1" if report.removed_ubrew_owned else "0"
-	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\n", removed_val, rollback_val, owned_val, report.prior_version)
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\ncommitted_version=%s\n", removed_val, rollback_val, owned_val, report.prior_version, report.committed_version)
 	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
 	// killed mid-write (deadline SIGKILL) would destroy the early
 	// removed_existing evidence this report exists to preserve. The result
@@ -150,6 +155,24 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 // their outcome; the final write/exit code carries the removal fact.
 mark_removed_existing :: proc(rep: ^Install_Kernel_Report) -> bool {
 	rep.removed_existing = true
+	if len(rep.result_file) == 0 {
+		return true
+	}
+	if !write_install_result_file(rep.result_file, rep^) {
+		rep.report_write_failed = true
+		return false
+	}
+	rep.report_write_failed = false
+	return true
+}
+
+// mark_committed_replacement records the committed target version and
+// persists it immediately, before the kernel's deferred target-marker
+// removal. Without it, a kill after marker removal but before the
+// child's version report leaves no attempt-owned evidence and the
+// parent records neither the Install nor the replaced Uninstall.
+mark_committed_replacement :: proc(rep: ^Install_Kernel_Report, version: string) -> bool {
+	rep.committed_version = version
 	if len(rep.result_file) == 0 {
 		return true
 	}
@@ -214,6 +237,8 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 			report.removed_ubrew_owned = line[len("removed_ubrew_owned="):] == "1"
 		} else if strings.has_prefix(line, "prior_version=") {
 			report.prior_version = strings.clone(line[len("prior_version="):], context.allocator)
+		} else if strings.has_prefix(line, "committed_version=") {
+			report.committed_version = strings.clone(line[len("committed_version="):], context.allocator)
 		}
 	}
 	return report, present

@@ -154,6 +154,8 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/empty/.metadata/1.0"}, context.temp_allocator), os.perm(0o755))
 	_ = os.make_directory_all(strings.concatenate({base, "/shell"}, context.temp_allocator), os.perm(0o755))
 	_ = os.make_directory_all(strings.concatenate({base, "/visible/2.0"}, context.temp_allocator), os.perm(0o755))
+	// Stray non-version dir must not list as an installed cask.
+	_ = os.make_directory_all(strings.concatenate({base, "/stale/whatever"}, context.temp_allocator), os.perm(0o755))
 
 	pkgs := list_installed_casks_in(base)
 	defer {

@@ -395,6 +395,13 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`ssh -o "BatchMode"="no"`, "", ""),
 		"core.sshCommand=ssh -o BatchMode=yes",
 	)
+	// Quoting inside the option cluster itself: -'o'BatchMode=no decodes
+	// to -oBatchMode=no; rewriting must not leave an unmatched quote.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -'o'BatchMode=no", "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes",
+	)
 	// A quoted attached operand that is another option's operand is
 	// still skipped, and insertion stays before a real "--".
 	testing.expect_value(

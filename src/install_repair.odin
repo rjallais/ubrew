@@ -63,6 +63,7 @@ destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := c
 
 Parked_Keg_Restore :: enum {
 	Restored,      // backup renamed back to orig_path, marker removed
+	Restored_Marker_Pending, // restored, but marker removal failed; retry must remove it
 	Occupied,      // orig_path was recreated by someone else; backup+marker retained
 	Failed,        // rename failed; backup+marker retained
 	Not_Owned,     // marker missing or owned by another attempt; untouched
@@ -102,7 +103,10 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		// Marker is written before the park rename; a kill in between
 		// leaves no backup and orig_path was never moved. Remove the
 		// stale marker instead of failing recovery forever.
-		_ = os.remove(marker_path)
+		if rerr := os.remove(marker_path); rerr != nil {
+			fmt.eprintf("Warning: could not remove stale backup marker %s: %v\n", marker_path, rerr)
+			return .Failed // marker kept; the retry removes it
+		}
 		return .Stale_Cleaned
 	}
 	if fi, lerr := os.lstat(orig_path, context.temp_allocator); lerr == nil {
@@ -136,7 +140,10 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		fmt.eprintf("Warning: failed to restore backup keg %s -> %s\n", bak_path, orig_path)
 		return .Failed
 	}
-	_ = os.remove(marker_path)
+	if rerr := os.remove(marker_path); rerr != nil {
+		fmt.eprintf("Warning: restored %s but could not remove backup marker %s: %v\n", orig_path, marker_path, rerr)
+		return .Restored_Marker_Pending
+	}
 	return .Restored
 }
 

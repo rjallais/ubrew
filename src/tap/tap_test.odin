@@ -164,6 +164,22 @@ test_mode_detection :: proc(t: ^testing.T) {
     testing.expect_value(t, mode(), Tap_Mode.Shared)
 }
 
+@(test)
+test_tap_cask_remote_branch :: proc(t: ^testing.T) {
+    sync.mutex_lock(&tap_state_mutex)
+    defer sync.mutex_unlock(&tap_state_mutex)
+    old_override := taps_dir_override
+    defer taps_dir_override = old_override
+    base_dir := temp_test_dir(t, "ubrew-branch-*")
+    defer os.remove_all(base_dir)
+    taps_dir_override = fmt.tprintf("%s/Homebrew/Library/Taps", base_dir)
+    // Standalone: derived branch kept.
+    testing.expect_value(t, tap_cask_remote_branch(Tap{branch = "master"}), "master")
+    // Shared: "main" is an unprobed placeholder; HEAD names the default.
+    os.make_directory_all(taps_dir_override, os.perm(0o755))
+    testing.expect_value(t, tap_cask_remote_branch(Tap{branch = "main"}), "HEAD")
+}
+
 // ---------------------------------------------------------------------------
 // Local clone reads — flat, letter-nested, root; HTML/empty rejected
 // ---------------------------------------------------------------------------

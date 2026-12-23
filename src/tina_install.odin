@@ -765,7 +765,12 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					}
 				case .Occupied:
 					// A keg of this version exists again; do not record
-					// an Uninstall for it. Backup stays parked (warned).
+					// an Uninstall for it. Backup stays parked (warned)
+					// and recovery is incomplete: retaining the payload
+					// is the only retry that can restore it once the
+					// destination is resolved, instead of leaving the
+					// old keg hidden with no record.
+					rec.incomplete = true
 					if ver == old_version {
 						rec.old_keg_preserved = true
 					}
@@ -779,11 +784,18 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 					if ver == old_version {
 						rec.old_keg_corrupted = true
 					}
-				case .Restored:
+				case .Restored, .Restored_Marker_Pending:
 					if ver == old_version {
 						rec.restored_old_version = true
 					}
 					rec.restored_backup = true
+					if outcome == .Restored_Marker_Pending {
+						// Keg is back but its marker survives: retain
+						// recovery so the retry (stale-marker path,
+						// same owner PID) removes it instead of a
+						// later forced install skipping parking.
+						rec.incomplete = true
+					}
 				case .Stale_Cleaned:
 					// Killed before the park rename: orig keg never
 					// moved, stale marker removed. Nothing restored,
@@ -1462,6 +1474,20 @@ run_parallel_install_tina :: proc(
 		}
 		if version_report_committed {
 			committed_replacement = true
+		}
+		// Committed evidence persisted by the kernel before its target
+		// marker was removed: covers a kill after marker removal but
+		// before the version report. The result file is unique to this
+		// job, so only attempt-owned evidence counts; the target keg
+		// and receipt must still be present.
+		if outcomes[i] == .Failed && len(jobs[i].version) > 0 &&
+		   child_report.committed_version == jobs[i].version &&
+		   !strings.contains(jobs[i].name, "/") {
+			target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].version)
+			if os.is_dir(target_keg) &&
+			   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg)) {
+				committed_replacement = true
+			}
 		}
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			// Stage dirs are scoped to this child's PID+version, so removing

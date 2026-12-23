@@ -1424,6 +1424,20 @@ try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool
 	return string(fetched_data), true
 }
 
+// tap_cask_remote_branch picks the branch for the network cask
+// fallback. In shared mode t.branch is the "main" placeholder assigned
+// when a local clone exists (tap_from_entry never probed the remote
+// default), so a successful fetch from a non-default main would return
+// the wrong definition and the HEAD retry would never run. HEAD always
+// names the remote default; standalone taps keep their derived branch.
+@(private)
+tap_cask_remote_branch :: proc(t: Tap) -> string {
+	if mode() == .Shared {
+		return "HEAD"
+	}
+	return t.branch
+}
+
 fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	if src, found := read_tap_ruby_from_clone(t, "Casks", cask_name); found {
 		return src, true
@@ -1439,7 +1453,7 @@ fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	// The selected branch is tried first; when it was derived from a
 	// failed API probe it may name a branch the repo does not have, so
 	// HEAD is retried afterwards as the unversioned fallback.
-	branch := t.branch
+	branch := tap_cask_remote_branch(t)
 	for url in tap_cask_ruby_urls(t, cask_name, branch) {
 		if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
 			return src, true

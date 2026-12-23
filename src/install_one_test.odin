@@ -123,6 +123,12 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, present2 && parsed2.removed_existing, "evidence survives stale temp")
 
 	// No result file configured: in-memory only, no crash.
+	// Committed evidence persists before kernel return / marker removal.
+	mark_committed_replacement(&rep, "2.0")
+	parsed3, present3 := parse_install_result_file(path)
+	testing.expect(t, present3 && parsed3.committed_version == "2.0", "committed version persisted")
+	testing.expect(t, parsed3.removed_existing, "removal evidence retained alongside committed")
+
 	rep2: Install_Kernel_Report
 	testing.expect(t, mark_removed_existing(&rep2), "no result file is not a failure")
 	testing.expect(t, rep2.removed_existing, "removal fact set without file")
