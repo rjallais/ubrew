@@ -166,3 +166,47 @@ test_restore_inspection_errors_retain_recovery :: proc(t: ^testing.T) {
 		"uninspectable opt link keeps recovery pending",
 	)
 }
+
+@(test)
+test_read_raw_link_target_conclusive :: proc(t: ^testing.T) {
+	// Snapshot inspection must keep absence and non-symlink entries
+	// (conclusive: nothing to restore) distinct from inspection
+	// failures (inconclusive: snapshot incomplete, mutation gated).
+	tmp, tmp_err := os.create_temp_file("", "ubrew-raw-link-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+
+	// Readable symlink: raw target, conclusive.
+	link := fmt.tprintf("%s/foo", base)
+	_ = os.symlink("../Cellar/foo/1.0", link)
+	target, conclusive := read_raw_link_target(link, context.temp_allocator)
+	testing.expect_value(t, target, "../Cellar/foo/1.0")
+	testing.expect(t, conclusive, "readable symlink is conclusive")
+
+	// Confirmed absence: empty, conclusive.
+	target, conclusive = read_raw_link_target(fmt.tprintf("%s/missing", base), context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, conclusive, "confirmed absence is conclusive")
+
+	// Non-symlink entry: empty, conclusive (external state repair
+	// preserves, not a selection to restore).
+	regular := fmt.tprintf("%s/regular", base)
+	_ = os.write_entire_file(regular, transmute([]u8)string("file"))
+	target, conclusive = read_raw_link_target(regular, context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, conclusive, "non-symlink entry is conclusive")
+
+	// Path through a regular file fails with ENOTDIR, not
+	// Not_Exist: inconclusive, never folded into absence.
+	target, conclusive = read_raw_link_target(fmt.tprintf("%s/foo", regular), context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, !conclusive, "inspection failure is inconclusive")
+}

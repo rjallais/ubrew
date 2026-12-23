@@ -113,6 +113,10 @@ Deferred_Install_Reap :: struct {
 	old_version:     string, // owned clone
 	force:           bool,
 	attempt_mutated: bool, // report evidence captured at queue time
+	// target_retained: the failed target keg survived cleanup and
+	// must never pass the committed-replacement check (its links may
+	// have been repaired back onto it in a same-version reinstall).
+	target_retained: bool,
 	snapshot:        Keg_Repair_Snapshots, // all strings owned clones
 	attempts:        int,
 }
@@ -143,6 +147,7 @@ clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Sna
 		old_prefix_opt_target = strings.clone(snap.old_prefix_opt_target, context.allocator),
 		old_hb_opt_target = strings.clone(snap.old_hb_opt_target, context.allocator),
 		old_version = strings.clone(snap.old_version, context.allocator),
+		inspection_failed = snap.inspection_failed,
 	}
 }
 
@@ -184,6 +189,18 @@ Deferred_Recovery_Payload :: struct {
 	snapshot_old_prefix_opt:      string `json:"snapshot_old_prefix_opt"`,
 	snapshot_old_hb_opt:          string `json:"snapshot_old_hb_opt"`,
 	snapshot_old_version:         string `json:"snapshot_old_version"`,
+	// target_retained: cleanup could not remove the failed target
+	// keg, so recovery must keep it pending until removal succeeds
+	// and must not accept it as a committed replacement — in a
+	// forced same-version reinstall, repair restores the linked
+	// record and opt links onto the failed keg, which otherwise
+	// satisfies every committed check. Payloads persisted before
+	// this field existed unmarshal it as false.
+	target_retained:              bool   `json:"target_retained"`,
+	// snapshot_inspection_failed mirrors
+	// Keg_Repair_Snapshots.inspection_failed for the persisted
+	// snapshot; absent in older payloads (false).
+	snapshot_inspection_failed:   bool   `json:"snapshot_inspection_failed"`,
 }
 
 @(private)
@@ -417,6 +434,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		rec := recover_marker_owned_kegs(
 			name, payload.version, payload.old_version,
 			fmt.tprintf("%d", payload.pid), payload.force,
+			payload.target_retained,
 		)
 		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
@@ -432,6 +450,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				old_prefix_opt_target = payload.snapshot_old_prefix_opt,
 				old_hb_opt_target = payload.snapshot_old_hb_opt,
 				old_version = payload.snapshot_old_version,
+				inspection_failed = payload.snapshot_inspection_failed,
 			})
 		}
 		if rec.removed_target || rec.restored_backup {
@@ -444,6 +463,11 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				// the persisted payload must carry the mutation evidence
 				// itself or the retry would skip the pending repair.
 				payload.attempt_mutated = true
+				if rec.removed_target {
+					// The retained keg is gone; only the link
+					// repair is still pending.
+					payload.target_retained = false
+				}
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 			}
 			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
@@ -468,23 +492,61 @@ queue_deferred_recovery :: proc(
 	name, version, old_version: string,
 	force, attempt_mutated: bool,
 	snapshot: Keg_Repair_Snapshots,
+	target_retained := false,
 ) {
-	persisted := persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
-		pid = i64(pid),
-		name = name,
-		version = version,
-		old_version = old_version,
-		force = force,
-		attempt_mutated = attempt_mutated,
-		snapshot_name = snapshot.name,
-		snapshot_failed_version = snapshot.failed_version,
-		snapshot_old_linked_version = snapshot.old_linked_version,
-		snapshot_old_prefix_opt = snapshot.old_prefix_opt_target,
-		snapshot_old_hb_opt = snapshot.old_hb_opt_target,
-		snapshot_old_version = snapshot.old_version,
-	})
-	if !persisted {
-		fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
+	// The child kernel may already have persisted its own payload
+	// for this attempt (same pid file) carrying evidence the parent
+	// cannot see: a retained failed target, or a complete snapshot
+	// where the parent's pre-batch snapshot inspection failed.
+	// Merge that evidence instead of overwriting it with the
+	// parent's weaker view. An unreadable existing payload is
+	// retained untouched for the same reason.
+	effective_snapshot := snapshot
+	effective_mutated := attempt_mutated
+	effective_retained := target_retained
+	existing, existing_ok, existing_read_failed := load_deferred_recovery(
+		deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
+	)
+	// effective_snapshot may borrow existing's strings; it is freed
+	// manually after the persist and entry clone below (a defer in
+	// this scope would run before those uses).
+	if existing_ok {
+		effective_retained = effective_retained || existing.target_retained
+		effective_mutated = effective_mutated || existing.attempt_mutated
+		if snapshot.inspection_failed && !existing.snapshot_inspection_failed {
+			effective_snapshot = Keg_Repair_Snapshots{
+				name = existing.snapshot_name,
+				failed_version = existing.snapshot_failed_version,
+				old_linked_version = existing.snapshot_old_linked_version,
+				old_prefix_opt_target = existing.snapshot_old_prefix_opt,
+				old_hb_opt_target = existing.snapshot_old_hb_opt,
+				old_version = existing.snapshot_old_version,
+			}
+		}
+	}
+	persisted := false
+	if existing_read_failed {
+		fmt.eprintf("Warning: existing deferred recovery payload for %s unreadable; retaining it untouched\n", name)
+	} else {
+		persisted = persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+			pid = i64(pid),
+			name = name,
+			version = version,
+			old_version = old_version,
+			force = force,
+			attempt_mutated = effective_mutated,
+			snapshot_name = effective_snapshot.name,
+			snapshot_failed_version = effective_snapshot.failed_version,
+			snapshot_old_linked_version = effective_snapshot.old_linked_version,
+			snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
+			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
+			snapshot_old_version = effective_snapshot.old_version,
+			target_retained = effective_retained,
+			snapshot_inspection_failed = effective_snapshot.inspection_failed,
+		})
+		if !persisted {
+			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
+		}
 	}
 	sync.mutex_lock(&deferred_install_reap_mu)
 	defer sync.mutex_unlock(&deferred_install_reap_mu)
@@ -503,8 +565,12 @@ queue_deferred_recovery :: proc(
 			entry.recovery_persisted = persisted
 			entry.old_version = strings.clone(old_version, context.allocator)
 			entry.force = force
-			entry.attempt_mutated = attempt_mutated
-			entry.snapshot = clone_keg_repair_snapshots(snapshot)
+			entry.attempt_mutated = effective_mutated
+			entry.target_retained = entry.target_retained || effective_retained
+			entry.snapshot = clone_keg_repair_snapshots(effective_snapshot)
+			if existing_ok {
+				destroy_deferred_recovery_payload(&existing)
+			}
 			return
 		}
 	}
@@ -517,9 +583,13 @@ queue_deferred_recovery :: proc(
 		child_reaped = true,
 		old_version = strings.clone(old_version, context.allocator),
 		force = force,
-		attempt_mutated = attempt_mutated,
-		snapshot = clone_keg_repair_snapshots(snapshot),
+		attempt_mutated = effective_mutated,
+		target_retained = effective_retained,
+		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
+	if existing_ok {
+		destroy_deferred_recovery_payload(&existing)
+	}
 }
 
 // persist_deferred_entry_recovery writes an in-memory deferred entry's
@@ -541,6 +611,8 @@ persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
 		snapshot_old_prefix_opt = entry.snapshot.old_prefix_opt_target,
 		snapshot_old_hb_opt = entry.snapshot.old_hb_opt_target,
 		snapshot_old_version = entry.snapshot.old_version,
+		target_retained = entry.target_retained,
+		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 	})
 }
 
@@ -602,6 +674,10 @@ Marker_Recovery :: struct {
 	// already-installed check mistake an incomplete target for a
 	// completed keg, or leave a parked keg hidden forever.
 	incomplete: bool,
+	// retained_target: the failed target keg is still present after
+	// this pass, so retained-target evidence must be persisted with
+	// any queued recovery (see Deferred_Recovery_Payload).
+	retained_target: bool,
 }
 
 // opt_links_point_to_keg_in reports whether opt/<name> under every given
@@ -706,7 +782,11 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // deferred-reap drain, where a child that outlived the kill grace finally
 // dies: without the drain pass, its parked old keg would stay hidden.
 @(private)
-recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: string, force: bool) -> (rec: Marker_Recovery) {
+recover_marker_owned_kegs :: proc(
+	name, version, old_version, expected_pid: string,
+	force: bool,
+	target_retained := false,
+) -> (rec: Marker_Recovery) {
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
 	// First remove an incomplete target keg created by this attempt
 	// (only when its ownership marker matches this child's PID), for
@@ -760,7 +840,15 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 				// strand a keg autoremove cannot see dependency edges
 				// for. Receipt is written before linking, so its
 				// presence is completion evidence.
-				if len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
+				// A retained failed target must never take the
+				// committed branch: in a forced same-version
+				// reinstall the snapshot's old version equals the
+				// failed version, so repair restored the record
+				// and opt links onto the failed keg and every
+				// committed signal below is satisfied by the
+				// failure itself. Keep it pending until the
+				// cleanup in the else branch succeeds.
+				if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
 				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
 				   installer.linked_keg_record_version(name) == version &&
 				   opt_links_point_to_keg(name, target_path) {
@@ -819,6 +907,29 @@ recover_marker_owned_kegs :: proc(name, version, old_version, expected_pid: stri
 				// rmdir(2) removes cellar_dir only if it is now empty.
 				_ = os.remove(cellar_dir)
 			}
+		}
+	}
+
+	// A target cleanup already proved could not be removed stays
+	// pending while it is present, even if its marker has since
+	// become foreign or vanished (ownership to delete it is then
+	// unproven): consuming the recovery here would let the
+	// already-installed check accept the failed keg. Confirmed
+	// absence satisfies the retained evidence.
+	if target_retained && len(version) > 0 && !rec.removed_target && !rec.committed_target {
+		target_path := fmt.tprintf("%s/%s", cellar_dir, version)
+		if inspect_dir(target_path) != .Absent {
+			rec.incomplete = true
+			rec.retained_target = true
+		}
+	}
+	if rec.incomplete && len(version) > 0 && !rec.removed_target && !rec.committed_target &&
+	   rec.target_marker_owned {
+		// Owned target survived this pass (cleanup or inspection
+		// failed): callers queueing recovery must persist the
+		// retained-target evidence with it.
+		if inspect_dir(fmt.tprintf("%s/%s", cellar_dir, version)) != .Absent {
+			rec.retained_target = true
 		}
 	}
 
@@ -986,7 +1097,15 @@ drain_deferred_install_reaps :: proc() {
 				continue
 			}
 			force := entry.force if entry.has_recovery else true
-			rec := recover_marker_owned_kegs(entry.name, entry.version, entry.old_version, fmt.tprintf("%d", entry.pid), force)
+			rec := recover_marker_owned_kegs(
+				entry.name, entry.version, entry.old_version,
+				fmt.tprintf("%d", entry.pid), force, entry.target_retained,
+			)
+			if rec.removed_target {
+				entry.target_retained = false
+			} else if rec.retained_target {
+				entry.target_retained = true
+			}
 			attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
 				rec.target_marker_owned || rec.parked_marker_owned
 			repair_pending := false
@@ -1429,7 +1548,12 @@ run_parallel_install_tina :: proc(
 	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
-		repair_snapshots[i] = snapshot_keg_repair(formulas[i].name, formulas[i].version, old_versions[i], context.allocator)
+		// The parent snapshot only feeds parent-side repair; the
+		// child kernel re-snapshots under the formula lock and stops
+		// before mutating when its inspection fails. An incomplete
+		// parent snapshot is marked inspection_failed and never
+		// replayed (see parent recovery below).
+		repair_snapshots[i], _ = snapshot_keg_repair(formulas[i].name, formulas[i].version, old_versions[i], context.allocator)
 		if len(formulas[i].tap) > 0 && !strings.has_prefix(formulas[i].tap, "homebrew/") && !strings.contains(formulas[i].name, "/") {
 			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
 		}
@@ -1627,9 +1751,38 @@ run_parallel_install_tina :: proc(
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
 
+				// The child kernel may have persisted retained-
+				// target evidence (and a complete snapshot) for
+				// this attempt; honor it here too, or parent
+				// recovery could accept the retained failed keg
+				// as committed before queueing ever merges it.
+				child_target_retained := false
+				effective_snapshot := repair_snapshots[i]
+				// effective_snapshot may borrow existing's strings;
+				// freed manually after repair/queue below.
+				existing, existing_ok, _ := load_deferred_recovery(
+					deferred_recovery_path(installer.UBREW_ROOT, jobs[i].name, jobs[i].child_pid),
+					jobs[i].name,
+				)
+				if existing_ok {
+					child_target_retained = existing.target_retained
+					if effective_snapshot.inspection_failed && !existing.snapshot_inspection_failed {
+						effective_snapshot = Keg_Repair_Snapshots{
+							name = existing.snapshot_name,
+							failed_version = existing.snapshot_failed_version,
+							old_linked_version = existing.snapshot_old_linked_version,
+							old_prefix_opt_target = existing.snapshot_old_prefix_opt,
+							old_hb_opt_target = existing.snapshot_old_hb_opt,
+							old_version = existing.snapshot_old_version,
+						}
+					}
+				}
 				rec: Marker_Recovery
 				if !version_report_committed {
-					rec = recover_marker_owned_kegs(jobs[i].name, jobs[i].version, jobs[i].old_version, expected_pid, jobs[i].force)
+					rec = recover_marker_owned_kegs(
+						jobs[i].name, jobs[i].version, jobs[i].old_version,
+						expected_pid, jobs[i].force, child_target_retained,
+					)
 				}
 				committed_replacement = committed_replacement || rec.committed_target
 				restored_backup = rec.restored_backup
@@ -1657,7 +1810,18 @@ run_parallel_install_tina :: proc(
 				// repair delete the committed replacement's record.
 				repair_pending := false
 				if attempt_mutated && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
-					repair_pending = !repair_prefix_links_after_failure(repair_snapshots[i])
+					if effective_snapshot.inspection_failed {
+						// Never replay an incomplete snapshot: it
+						// could discard the uninspected selection.
+						// The child kernel gates mutation on its
+						// own complete snapshot and repairs from
+						// it, so parent replay is redundant when
+						// the child returned; if it was killed,
+						// warn rather than guess.
+						fmt.eprintf("Warning: link repair snapshot for %s incomplete (inspection failed); skipping parent link repair\n", jobs[i].name)
+					} else {
+						repair_pending = !repair_prefix_links_after_failure(effective_snapshot)
+					}
 				}
 				if rec.incomplete || repair_pending {
 					// Owned incomplete target not removable, or link/record
@@ -1668,13 +1832,17 @@ run_parallel_install_tina :: proc(
 					// this attempt's markers are gone.
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-						jobs[i].force, attempt_mutated || repair_pending, repair_snapshots[i],
+						jobs[i].force, attempt_mutated || repair_pending, effective_snapshot,
+						rec.retained_target || child_target_retained,
 					)
 					if repair_pending && !rec.incomplete {
 						fmt.eprintf("Warning: link/record repair for %s incomplete; recovery left in %s for deferred retry by a later install\n", jobs[i].name, cellar_dir)
 					} else {
 						fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 					}
+				}
+				if existing_ok {
+					destroy_deferred_recovery_payload(&existing)
 				}
 				posix.close(lock_fd)
 			}

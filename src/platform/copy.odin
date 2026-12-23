@@ -485,9 +485,23 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 		}
 		posix.close(pipe_fds[0])
 
+		// Reap the child, retrying on EINTR (a caught signal does not
+		// change the child's state). The wait result must be checked:
+		// on failure (e.g. SIGCHLD inherited as SIG_IGN, so the child
+		// was auto-reaped) status is unset, and reading it could
+		// report a failed command as an empty-output success.
 		status: c.int
-		posix.waitpid(pid, &status, nil)
-		if status != 0 {
+		for {
+			res := posix.waitpid(pid, &status, {})
+			if res == pid {
+				break
+			}
+			if res < 0 && posix.errno() == .EINTR {
+				continue
+			}
+			return "", truncated, false
+		}
+		if !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 {
 			return "", truncated, false
 		}
 

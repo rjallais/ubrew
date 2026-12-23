@@ -3089,14 +3089,35 @@ is_compatible_version_installed :: proc(name, version: string) -> bool {
     return false
 }
 
+// Kernel_Marker_Ownership is the error-bearing result of inspecting an
+// ownership marker: only .Foreign (readable, another attempt's PID) and
+// .Absent (confirmed Not_Exist) prove the marker is not this attempt's.
+// .Unknown (marker exists but cannot be read) must never fold into
+// "not owned": skipping cleanup on it while reporting completion lets
+// the caller drop the marker and recovery evidence, and a retained
+// incomplete keg then passes the next already-installed check.
 @(private)
-kernel_marker_pid_matches :: proc(marker_path, expected_pid: string) -> bool {
+Kernel_Marker_Ownership :: enum {
+    Owned,
+    Foreign,
+    Absent,
+    Unknown,
+}
+
+@(private)
+kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Marker_Ownership {
     data, rerr := os.read_entire_file(marker_path, context.allocator)
     if rerr != nil {
-        return false
+        if rerr == .Not_Exist {
+            return .Absent
+        }
+        return .Unknown
     }
     defer delete(data, context.allocator)
-    return strings.trim_space(string(data)) == expected_pid
+    if strings.trim_space(string(data)) == expected_pid {
+        return .Owned
+    }
+    return .Foreign
 }
 
 // persist_standalone_recovery queues deferred recovery for this
@@ -3119,6 +3140,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_old_prefix_opt = snap.old_prefix_opt_target,
         snapshot_old_hb_opt = snap.old_hb_opt_target,
         snapshot_old_version = snap.old_version,
+        snapshot_inspection_failed = snap.inspection_failed,
     })
 }
 
@@ -3139,22 +3161,46 @@ cleanup_kernel_failed_attempt :: proc(
 ) -> (bool, bool) {
     complete := true
     target_retained := false
-    if len(target_marker) > 0 && kernel_marker_pid_matches(target_marker, expected_pid) {
-        target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
-        if os.is_dir(target_path) {
-            if !installer.cleanup_failed_keg_links(target_path, f.name, f.version) {
-                // Owned links survive: retain keg and marker so
-                // deferred recovery retries cleanup; deleting the keg
-                // would strand dangling links and let the parked
-                // backup restore under a broken selection.
-                fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
-                complete = false
-                target_retained = true
-            } else if err := os.remove_all(target_path); err != nil {
-                fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", target_path, err)
+    if len(target_marker) > 0 {
+        // Error-bearing inspections throughout: an unreadable marker or
+        // an uninspectable target is inconclusive, not absence. Only
+        // confirmed foreign ownership, a confirmed-absent marker, or a
+        // confirmed-absent target may skip removal successfully;
+        // anything else retains the keg and marker and reports
+        // incomplete so the caller persists deferred recovery instead
+        // of dropping the evidence (a retained incomplete keg would
+        // otherwise pass the next already-installed check).
+        switch kernel_marker_ownership(target_marker, expected_pid) {
+        case .Owned:
+            target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
+            switch inspect_dir(target_path) {
+            case .Directory:
+                if !installer.cleanup_failed_keg_links(target_path, f.name, f.version) {
+                    // Owned links survive: retain keg and marker so
+                    // deferred recovery retries cleanup; deleting the keg
+                    // would strand dangling links and let the parked
+                    // backup restore under a broken selection.
+                    fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
+                    complete = false
+                    target_retained = true
+                } else if err := os.remove_all(target_path); err != nil {
+                    fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", target_path, err)
+                    complete = false
+                    target_retained = true
+                }
+            case .Absent:
+                // Confirmed gone; nothing to remove.
+            case .Unknown:
+                fmt.eprintf("Warning: could not inspect incomplete keg %s; retaining keg and marker for recovery\n", target_path)
                 complete = false
                 target_retained = true
             }
+        case .Unknown:
+            fmt.eprintf("Warning: could not read ownership marker %s; retaining keg and marker for recovery\n", target_marker)
+            complete = false
+            target_retained = true
+        case .Foreign, .Absent:
+            // Confirmed not this attempt's keg; skip removal.
         }
     }
     if f.version != "" && !strings.contains(f.name, "/") {
@@ -3247,8 +3293,17 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     rep.prior_version = strings.clone(old_version, context.temp_allocator) if len(old_version) > 0 else ""
     rep.removed_ubrew_owned = len(old_version) > 0 &&
         is_ubrew_owned(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, old_version))
-    keg_snap := snapshot_keg_repair(f.name, f.version, old_version, context.allocator)
+    keg_snap, keg_snap_complete := snapshot_keg_repair(f.name, f.version, old_version, context.allocator)
     defer destroy_keg_repair_snapshots(&keg_snap, context.allocator)
+    if force && !keg_snap_complete {
+        // A forced install mutates links/record (removal, parking,
+        // relinking); without a complete rollback snapshot a later
+        // failure could discard a selection repair cannot restore.
+        // Stop before any mutation. Non-forced installs gate below,
+        // after the already-installed NoOp checks.
+        fmt.eprintf("Error: could not inspect current link selection for %s; refusing forced install without a complete rollback snapshot\n", f.name)
+        return .Failed
+    }
 
     owner_pid := fmt.aprintf("%d", os.get_pid(), allocator = context.allocator)
     defer delete(owner_pid, context.allocator)
@@ -3303,6 +3358,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
 
     if !has_install_url {
         fmt.println("Error: No bottle or source URL available for this formula.")
+        return .Failed
+    }
+    if !keg_snap_complete {
+        // Same gate as the forced path above, for non-forced installs
+        // that got past the already-installed checks and are about to
+        // mutate links: an incomplete snapshot cannot roll back.
+        fmt.eprintf("Error: could not inspect current link selection for %s; refusing to install without a complete rollback snapshot\n", f.name)
         return .Failed
     }
 
@@ -3490,7 +3552,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // defer above must all see the same marker.
         if len(target_marker) == 0 && f.version != "" && !strings.contains(f.name, "/") {
             candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
-            if kernel_marker_pid_matches(candidate, owner_pid) {
+            // Adopt on .Unknown too: a marker that exists but cannot be
+            // read may be this attempt's, and cleanup must treat it as
+            // inconclusive (retain + persist) rather than never seeing
+            // it and reporting completion while it strands on disk.
+            ownership := kernel_marker_ownership(candidate, owner_pid)
+            if ownership == .Owned || ownership == .Unknown {
                 target_marker = candidate
             } else {
                 delete(candidate, context.allocator)
@@ -3518,6 +3585,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 snapshot_old_prefix_opt = keg_snap.old_prefix_opt_target,
                 snapshot_old_hb_opt = keg_snap.old_hb_opt_target,
                 snapshot_old_version = keg_snap.old_version,
+                // Persist retained-target evidence with the payload:
+                // link repair may already have restored the record/opt
+                // links onto the failed keg (same-version reinstall),
+                // and recovery must not then accept it as committed.
+                target_retained = target_retained,
+                snapshot_inspection_failed = keg_snap.inspection_failed,
             })
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
@@ -3537,15 +3610,33 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if installer.HOMEBREW_PREFIX != installer.PREFIX {
             installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
         }
+        if failed > 0 {
+            // Old-only prefix links could not be removed; deleting the
+            // parked keg would leave them dangling at a removed
+            // version. Restore the old keg to its original path (the
+            // surviving links resolve again) instead. A later forced
+            // install retries the cleanup. No deferred-recovery
+            // payload: that machinery rolls back a failed attempt,
+            // and this install succeeded.
+            fmt.eprintf("Warning: could not remove all links for old keg %s; restoring it instead of deleting\n", b.orig_path)
+            switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, owner_pid) {
+            case .Restored, .Stale_Cleaned:
+            case .Restored_Marker_Pending, .Occupied, .Failed, .Not_Owned:
+                fmt.eprintf("Warning: old keg retained at %s with marker %s for manual recovery\n", b.bak_path, b.marker_path)
+            }
+            continue
+        }
         if rerr := os.remove_all(b.bak_path); rerr != nil {
-            fmt.eprintf("Warning: failed to remove parked keg %s: %v\n", b.bak_path, rerr)
+            // Keep the marker: without it the parked keg is orphaned
+            // (recovery cannot prove ownership).
+            fmt.eprintf("Warning: failed to remove parked keg %s: %v; marker retained\n", b.bak_path, rerr)
         } else {
             // Install already completed: preserve the outcome even if the
             // early report write fails; the final write/exit code carries
             // the removal fact (rep.report_write_failed records it).
             _ = mark_removed_existing(rep)
+            _ = os.remove(b.marker_path)
         }
-        _ = os.remove(b.marker_path)
     }
 
     // Forced source installs into a version whose target directory did not

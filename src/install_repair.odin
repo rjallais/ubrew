@@ -18,34 +18,80 @@ Keg_Repair_Snapshots :: struct {
 	old_prefix_opt_target: string,
 	old_hb_opt_target:    string,
 	old_version:          string,
+	// inspection_failed: some pre-install selection could not be
+	// inspected (I/O error), so the empty fields above may mean
+	// "unknown", not "absent". Mutation must not start from such a
+	// snapshot, and repair must not replay it: doing either can
+	// discard a selection rollback can no longer restore.
+	inspection_failed:    bool,
 }
 
+// read_raw_link_target returns the raw symlink target and whether the
+// inspection was conclusive. Confirmed absence and a confirmed
+// non-symlink entry both return ("", true): there is no link target to
+// restore, and repair preserves a non-symlink entry as external state.
+// An inspection failure returns ("", false) so callers never fold an
+// I/O error into absence.
 @(private)
-read_raw_link_target :: proc(link_path: string, allocator := context.allocator) -> string {
+read_raw_link_target :: proc(link_path: string, allocator := context.allocator) -> (string, bool) {
 	target, lerr := os.read_link(link_path, allocator)
-	if lerr != nil {
-		return ""
+	if lerr == nil {
+		return target, true
 	}
-	return target
+	if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_symlink {
+			return "", true // non-symlink entry: external state
+		}
+		return "", false // symlink exists but cannot be read
+	} else if ferr == .Not_Exist {
+		return "", true // confirmed absent
+	}
+	return "", false
 }
 
+// snapshot_keg_repair captures the pre-install link selection. The
+// second result is false when any part of the selection could not be
+// inspected: the snapshot is then incomplete (inspection_failed set)
+// and the caller must stop before mutating links, because rollback
+// from it could discard the uninspected selection.
 snapshot_keg_repair :: proc(
 	name, failed_version, old_version: string,
 	allocator := context.allocator,
-) -> Keg_Repair_Snapshots {
+) -> (Keg_Repair_Snapshots, bool) {
 	snap := Keg_Repair_Snapshots{
 		name           = name,
 		failed_version = failed_version,
 		old_version    = old_version,
 	}
-	if lv := installer.linked_keg_record_version(name); len(lv) > 0 {
-		snap.old_linked_version = strings.clone(lv, allocator)
+	complete := true
+	lv, lv_state := installer.linked_keg_record_state(name)
+	switch lv_state {
+	case .Unknown:
+		complete = false
+	case .Absent, .External:
+		// Confirmed no record, or a non-symlink entry repair
+		// preserves as external state: nothing to restore.
+	case .Symlink:
+		if len(lv) > 0 {
+			snap.old_linked_version = strings.clone(lv, allocator)
+		} else {
+			// A readable record whose version component is empty
+			// cannot be restored faithfully; treat as unknown.
+			complete = false
+		}
 	}
 	prefix_opt := fmt.tprintf("%s/opt/%s", installer.PREFIX, name)
-	snap.old_prefix_opt_target = read_raw_link_target(prefix_opt, allocator)
+	prefix_ok: bool
+	snap.old_prefix_opt_target, prefix_ok = read_raw_link_target(prefix_opt, allocator)
+	complete = complete && prefix_ok
 	hb_opt := fmt.tprintf("%s/opt/%s", installer.HOMEBREW_PREFIX, name)
-	snap.old_hb_opt_target = read_raw_link_target(hb_opt, allocator)
-	return snap
+	hb_ok: bool
+	snap.old_hb_opt_target, hb_ok = read_raw_link_target(hb_opt, allocator)
+	complete = complete && hb_ok
+	snap.inspection_failed = !complete
+	return snap, complete
 }
 
 destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := context.allocator) {
@@ -295,6 +341,15 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 	complete := true
 	if len(snap.name) == 0 {
 		return complete
+	}
+	if snap.inspection_failed {
+		// The snapshot never captured the full pre-install
+		// selection; replaying it could remove a linked record or
+		// skip restoring an opt link whose prior target is unknown.
+		// Stay pending so recovery evidence is retained instead of
+		// reporting a rollback that discarded the selection.
+		fmt.eprintf("Warning: link repair snapshot for %s is incomplete (inspection failed); recovery remains pending\n", snap.name)
+		return false
 	}
 	failed_keg_path := ""
 	if len(snap.failed_version) > 0 {

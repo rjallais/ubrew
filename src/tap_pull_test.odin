@@ -244,6 +244,19 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -obatchmode=no -i ~/.ssh/id_tap", "", ""),
 		"core.sshCommand=ssh -oBatchMode=yes -i ~/.ssh/id_tap",
 	)
+	// The "-o=BatchMode=no" attached form is also an assignment:
+	// missing it and appending BatchMode=yes would leave the first
+	// (interactive) value in force.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -o=BatchMode=no -i ~/.ssh/id_tap", "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes -i ~/.ssh/id_tap",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -vo=BatchMode=no", "", ""),
+		"core.sshCommand=ssh -voBatchMode=yes",
+	)
 	// Whitespace-separated BatchMode is also an assignment OpenSSH
 	// honors; leaving it would keep the pull interactive.
 	// Leading whitespace in the -o operand is trimmed by OpenSSH.

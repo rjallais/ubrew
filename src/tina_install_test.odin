@@ -395,6 +395,8 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		snapshot_old_prefix_opt = "../Cellar/foo/1.0",
 		snapshot_old_hb_opt = "",
 		snapshot_old_version = "1.0",
+		target_retained = true,
+		snapshot_inspection_failed = true,
 	}
 	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload")
 	// A second attempt for the same formula gets its own file, and
@@ -424,7 +426,25 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			testing.expect_value(t, loaded.old_version, "1.0")
 			testing.expect(t, loaded.force && loaded.attempt_mutated, "flags round-trip")
 			testing.expect_value(t, loaded.snapshot_old_prefix_opt, "../Cellar/foo/1.0")
+			testing.expect(t, loaded.target_retained, "retained-target evidence round-trips")
+			testing.expect(t, loaded.snapshot_inspection_failed, "snapshot inspection flag round-trips")
 		}
+		// A payload persisted before target_retained /
+		// snapshot_inspection_failed existed must still load, with
+		// both flags false (no retained-target evidence was
+		// recorded by the older writer).
+		legacy_path := fmt.tprintf("%s/foo-4240.json", base)
+		legacy_json := `{"pid":4240,"name":"foo","version":"2.0","old_version":"1.0","force":true,"attempt_mutated":true,"snapshot_name":"foo","snapshot_failed_version":"2.0","snapshot_old_linked_version":"1.0","snapshot_old_prefix_opt":"../Cellar/foo/1.0","snapshot_old_hb_opt":"","snapshot_old_version":"1.0"}`
+		testing.expect(t, os.write_entire_file_from_string(legacy_path, legacy_json) == nil, "write legacy payload fixture")
+		legacy, legacy_ok, legacy_read_failed := load_deferred_recovery(legacy_path, "foo")
+		testing.expect(t, legacy_ok && !legacy_read_failed, "legacy payload without new fields loads")
+		if legacy_ok {
+			defer destroy_deferred_recovery_payload(&legacy)
+			testing.expect(t, !legacy.target_retained, "legacy payload has no retained-target evidence")
+			testing.expect(t, !legacy.snapshot_inspection_failed, "legacy payload snapshot flag defaults false")
+			testing.expect_value(t, legacy.version, "2.0")
+		}
+		_ = os.remove(legacy_path)
 		// A payload is never consumed for a different formula, and a
 		// path-escaping version is rejected rather than joined into
 		// a Cellar path.

@@ -392,11 +392,17 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 // assignment (case-insensitive keyword). OpenSSH accepts both
 // "BatchMode=value" and whitespace-separated "BatchMode value" (the
 // latter only survives as one -o word when quoted), with optional
-// spaces around the separator.
+// spaces around the separator. The attached form may also carry the
+// "=" separator directly after -o ("-o=BatchMode=no"), so one leading
+// "=" in the operand is normalized away before matching.
 @(private)
 tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 	// OpenSSH trims leading whitespace in -o operands (' BatchMode=no').
-	lower := strings.to_lower(strings.trim_left(s, " \t"), context.temp_allocator)
+	operand := strings.trim_left(s, " \t")
+	if len(operand) > 0 && operand[0] == '=' {
+		operand = strings.trim_left(operand[1:], " \t")
+	}
+	lower := strings.to_lower(operand, context.temp_allocator)
 	if !strings.has_prefix(lower, "batchmode") {
 		return false
 	}
