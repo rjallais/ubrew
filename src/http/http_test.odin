@@ -100,10 +100,23 @@ isolate_loopback_from_proxy_init :: proc "contextless" () {
 	isolate_loopback_from_proxy()
 }
 
+// effective_no_proxy seeds an unset/blank spelling from the other:
+// libcurl prefers lowercase no_proxy, so writing loopback-only there
+// would shadow an inherited NO_PROXY bypass list entirely.
+@(private)
+effective_no_proxy :: proc(primary, fallback: string) -> string {
+	if len(strings.trim_space(primary)) == 0 {
+		return fallback
+	}
+	return primary
+}
+
 @(private)
 isolate_loopback_from_proxy :: proc() {
-	_ = os.set_env("no_proxy", no_proxy_with_loopback(os.get_env("no_proxy", context.temp_allocator)))
-	_ = os.set_env("NO_PROXY", no_proxy_with_loopback(os.get_env("NO_PROXY", context.temp_allocator)))
+	lower := os.get_env("no_proxy", context.temp_allocator)
+	upper := os.get_env("NO_PROXY", context.temp_allocator)
+	_ = os.set_env("no_proxy", no_proxy_with_loopback(effective_no_proxy(lower, upper)))
+	_ = os.set_env("NO_PROXY", no_proxy_with_loopback(effective_no_proxy(upper, lower)))
 }
 
 @(test)
@@ -112,6 +125,9 @@ test_no_proxy_with_loopback :: proc(t: ^testing.T) {
 	testing.expect_value(t, no_proxy_with_loopback("example.com"), "example.com,127.0.0.1")
 	testing.expect_value(t, no_proxy_with_loopback("example.com, 127.0.0.1"), "example.com, 127.0.0.1")
 	testing.expect_value(t, no_proxy_with_loopback("*"), "*")
+	testing.expect_value(t, effective_no_proxy("", "example.com"), "example.com")
+	testing.expect_value(t, effective_no_proxy("  ", "example.com"), "example.com")
+	testing.expect_value(t, effective_no_proxy("a.com", "b.com"), "a.com")
 }
 
 @(private)

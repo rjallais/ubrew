@@ -1385,8 +1385,17 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string) -> []strin
 	}
 	urls := make([dynamic]string, context.temp_allocator)
 	for r in repos {
+		// Each repository's selected branch, then its HEAD (the remote
+		// default, when the branch was derived from a failed probe),
+		// before advancing to the convention repository: otherwise a
+		// convention-repo definition could win over the primary
+		// repository's own default-branch definition.
 		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Casks/%s.rb", r, use_branch, cask_name))
 		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", r, use_branch, cask_name))
+		if use_branch != "HEAD" {
+			append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/HEAD/Casks/%s.rb", r, cask_name))
+			append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/HEAD/%s.rb", r, cask_name))
+		}
 	}
 	return urls[:]
 }
@@ -1448,22 +1457,13 @@ fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	if rerr == nil && len(data) > 0 {
 		return string(data), true
 	}
-	// Fallback: try fetching from GitHub (literal repo, then the
-	// homebrew-<tap> convention repo) via the in-process HTTP client.
-	// The selected branch is tried first; when it was derived from a
-	// failed API probe it may name a branch the repo does not have, so
-	// HEAD is retried afterwards as the unversioned fallback.
+	// Fallback: try fetching from GitHub via the in-process HTTP
+	// client. tap_cask_ruby_urls orders candidates per repository
+	// (selected branch, then HEAD) before the convention repository.
 	branch := tap_cask_remote_branch(t)
 	for url in tap_cask_ruby_urls(t, cask_name, branch) {
 		if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
 			return src, true
-		}
-	}
-	if len(branch) > 0 && branch != "HEAD" {
-		for url in tap_cask_ruby_urls(t, cask_name, "HEAD") {
-			if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
-				return src, true
-			}
 		}
 	}
 	return "", false

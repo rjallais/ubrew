@@ -159,23 +159,31 @@ tap_ssh_config_argv :: proc(dest: string) -> [6]string {
 	return tap_git_config_argv(dest, "core.sshCommand")
 }
 
+// tap_ssh_command returns the -c core.sshCommand override, or
+// ok=false when the configured transport could not be read whole:
+// the caller then omits the override so Git keeps its original
+// transport selection instead of a plain-ssh substitute. A failed
+// capture must never read as "key absent".
 @(private)
-tap_ssh_command :: proc(dest: string) -> string {
+tap_ssh_command :: proc(dest: string) -> (string, bool) {
 	argv := tap_ssh_config_argv(dest)
 	configured := ""
 	// A configured command longer than the capture buffer would be
 	// truncated into a broken override (e.g. an unmatched quote), so
-	// retry with larger buffers until the complete value fits. If it
-	// still does not fit, treat it as unset rather than pass an
-	// incomplete command.
-	sizes := [3]int{1024, 16384, 65536}
+	// retry with larger buffers until the complete value fits.
+	sizes := [4]int{1024, 16384, 65536, 1048576}
+	captured := false
 	for size in sizes {
 		buf := make([]u8, size, context.temp_allocator)
 		out, truncated := platform.exec_cmd_capture("git", argv[:], buf)
 		if !truncated {
 			configured = strings.trim_space(out)
+			captured = true
 			break
 		}
+	}
+	if !captured {
+		return "", false
 	}
 	// Variant: GIT_SSH_VARIANT wins over ssh.variant config, as in Git.
 	variant := strings.trim_space(os.get_env("GIT_SSH_VARIANT", context.temp_allocator))
@@ -183,12 +191,13 @@ tap_ssh_command :: proc(dest: string) -> string {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
 		buf := make([]u8, 256, context.temp_allocator)
 		out, truncated := platform.exec_cmd_capture("git", variant_argv[:], buf)
-		if !truncated {
-			variant = strings.trim_space(out)
+		if truncated {
+			return "", false
 		}
+		variant = strings.trim_space(out)
 	}
 	git_ssh := strings.trim_space(os.get_env("GIT_SSH", context.temp_allocator))
-	return tap_ssh_command_resolved(configured, git_ssh, variant)
+	return tap_ssh_command_resolved(configured, git_ssh, variant), true
 }
 
 // tap_ssh_command_resolved builds the -c core.sshCommand value from the
@@ -378,7 +387,8 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 // spaces around the separator.
 @(private)
 tap_is_batch_mode_assignment :: proc(s: string) -> bool {
-	lower := strings.to_lower(s, context.temp_allocator)
+	// OpenSSH trims leading whitespace in -o operands (' BatchMode=no').
+	lower := strings.to_lower(strings.trim_left(s, " \t"), context.temp_allocator)
 	if !strings.has_prefix(lower, "batchmode") {
 		return false
 	}
@@ -530,19 +540,18 @@ tap_shell_quote :: proc(s: string) -> string {
 	return strings.concatenate({"'", escaped, "'"}, context.temp_allocator)
 }
 
-tap_pull_argv :: proc(dest: string) -> [16]string {
-	return {
-		"git",
-		"-c", "http.connectTimeout=10",
-		"-c", "http.lowSpeedLimit=1000",
-		"-c", "http.lowSpeedTime=30",
-		"-c", "core.askPass=true",
-		"-c", tap_ssh_command(dest),
-		"-C", dest,
-		"pull",
-		"--ff-only",
-		"--quiet",
+tap_pull_argv :: proc(dest: string) -> []string {
+	argv := make([dynamic]string, context.temp_allocator)
+	append(&argv, "git")
+	append(&argv, "-c", "http.connectTimeout=10")
+	append(&argv, "-c", "http.lowSpeedLimit=1000")
+	append(&argv, "-c", "http.lowSpeedTime=30")
+	append(&argv, "-c", "core.askPass=true")
+	if ssh_override, ok := tap_ssh_command(dest); ok {
+		append(&argv, "-c", ssh_override)
 	}
+	append(&argv, "-C", dest, "pull", "--ff-only", "--quiet")
+	return argv[:]
 }
 
 // pull_spawn_wave forks pulls for queued jobs while slots are free.

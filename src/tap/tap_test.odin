@@ -102,30 +102,33 @@ test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
     // Qualified tap token: the repository follows the homebrew-<tap>
     // convention, so both repos are candidates (literal first).
     urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap"}, "chairlift", "main")
-    testing.expect_value(t, len(urls), 4)
-    if len(urls) == 4 {
+    testing.expect_value(t, len(urls), 8)
+    if len(urls) == 8 {
         testing.expect_value(t, urls[0], "https://raw.githubusercontent.com/projectbluefin/tap/main/Casks/chairlift.rb")
-        testing.expect_value(t, urls[2], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/main/Casks/chairlift.rb")
+        // Primary repo's HEAD before the convention repository.
+        testing.expect_value(t, urls[2], "https://raw.githubusercontent.com/projectbluefin/tap/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls[4], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/main/Casks/chairlift.rb")
     }
     // Explicit convention URL: no duplicate candidate.
     urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap"}, "antigravity-linux", "main")
-    testing.expect_value(t, len(urls2), 2)
-    if len(urls2) == 2 {
+    testing.expect_value(t, len(urls2), 4)
+    if len(urls2) == 4 {
         testing.expect_value(t, urls2[0], "https://raw.githubusercontent.com/ublue-os/homebrew-tap/main/Casks/antigravity-linux.rb")
     }
     // URL naming another owner's repo: the tap-name owner's
     // homebrew- convention repo is not a candidate.
     urls3 := tap_cask_ruby_urls(Tap{name = "vetted-org/tools", url = "https://github.com/alice/homebrew-tools"}, "chairlift", "main")
-    testing.expect_value(t, len(urls3), 2)
-    if len(urls3) == 2 {
+    testing.expect_value(t, len(urls3), 4)
+    if len(urls3) == 4 {
         testing.expect_value(t, urls3[0], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
     }
     // GitHub owners are case-insensitive: Alice/tools is alice's repo,
     // so the convention candidate stays.
     urls4 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/Alice/tools"}, "chairlift", "main")
-    testing.expect_value(t, len(urls4), 4)
-    if len(urls4) == 4 {
-        testing.expect_value(t, urls4[2], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+    testing.expect_value(t, len(urls4), 8)
+    if len(urls4) == 8 {
+        testing.expect_value(t, urls4[2], "https://raw.githubusercontent.com/Alice/tools/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls4[4], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
     }
 }
 

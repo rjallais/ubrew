@@ -443,14 +443,18 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 			}
 			total += int(n)
 		}
-		// If we filled the buffer, the child may have written more that we
-		// couldn't fit. Probe with one more read; if it returns >0 the
-		// output was definitely truncated. The read blocks until data or EOF.
+		// If we filled the buffer, the child may have written more that
+		// couldn't fit. Drain the rest instead of closing the pipe:
+		// closing early SIGPIPEs a still-writing child, whose nonzero
+		// status then masqueraded as "no output" and hid truncation.
 		truncated = false
 		if total >= len(buf) - 1 {
-			extra: [1]u8
-			n := posix.read(pipe_fds[0], &extra[0], 1)
-			if n > 0 {
+			extra: [4096]u8
+			for {
+				n := posix.read(pipe_fds[0], &extra[0], uint(len(extra)))
+				if n <= 0 {
+					break
+				}
 				truncated = true
 			}
 		}
@@ -459,7 +463,7 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 		status: c.int
 		posix.waitpid(pid, &status, nil)
 		if status != 0 {
-			return "", false
+			return "", truncated
 		}
 
 		return strings.trim_space(string(buf[:total])), truncated

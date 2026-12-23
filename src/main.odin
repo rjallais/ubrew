@@ -205,21 +205,42 @@ get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 			}
 		}
 	}
-	if len(list) == 0 {
+	has_version_dir := false
+	for v in list {
+		if is_version_dir(v) {
+			has_version_dir = true
+			break
+		}
+	}
+	if !has_version_dir {
 		// Metadata-only install: cask_dir_is_installed counts a valid
 		// .metadata caskfile even without a visible version dir, so
 		// version resolution must agree or bundle/upgrade treat the
-		// cask as uninstalled. Only metadata versions holding this
-		// cask's own caskfile count; empty shells do not.
+		// cask as uninstalled. A stray non-version directory must not
+		// block that fallback (it would read as the installed
+		// version). Only metadata versions holding this cask's own
+		// caskfile count; empty shells do not. When no metadata
+		// version exists, keep the visible list so nonnumeric
+		// installs (nightly/stable) stay visible.
+		meta_versions := make([dynamic]string, context.allocator)
 		meta_dir := fmt.tprintf("%s/.metadata", dir)
 		if infos, err := os.read_directory_by_path(meta_dir, -1, context.allocator); err == nil {
 			defer os.file_info_slice_delete(infos, context.allocator)
 			for info in infos {
 				if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
 				   cask_metadata_dir_has_caskfile(info.fullpath, name) {
-					append(&list, strings.clone(info.name, context.allocator))
+					append(&meta_versions, strings.clone(info.name, context.allocator))
 				}
 			}
+		}
+		if len(meta_versions) > 0 {
+			for v in list {
+				delete(v, context.allocator)
+			}
+			delete(list)
+			list = meta_versions
+		} else {
+			delete(meta_versions)
 		}
 	}
 	sort_version_strings(list[:])
@@ -3200,6 +3221,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     owner_pid := fmt.aprintf("%d", os.get_pid(), allocator = context.allocator)
     defer delete(owner_pid, context.allocator)
 
+    // Set when recovery evidence was persisted before the forced
+    // removal below; removed again after a successful replacement.
+    recovery_persisted_before_removal := false
+
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
@@ -3209,6 +3234,16 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.println("Error: No bottle or source URL available for this formula.")
                     return .Failed
                 }
+                // Persist recovery evidence before the removal starts:
+                // a kill during/after it (before mark_removed_existing)
+                // otherwise leaves no payload for the next install to
+                // repair links/record from. Abort before mutating if
+                // the evidence cannot be persisted.
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
+                    return .Failed
+                }
+                recovery_persisted_before_removal = true
                 if !remove_formula(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
@@ -3502,6 +3537,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Outcome is preserved on write failure (final report/exit code
     // carries it), matching mark_removed_existing after completion.
     _ = mark_committed_replacement(rep, f.version)
+    if recovery_persisted_before_removal {
+        // Replacement committed; the pre-removal payload has served
+        // its purpose. (A kill before this line is still safe: the
+        // next consume sees the committed keg and skips repair.)
+        remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+    }
     return .Success
 }
 
@@ -3892,10 +3933,6 @@ run_install :: proc(args: []string) {
 	}
 
 	visit :: proc(name: string, resolved_formulae: ^map[string]formula.Formula, temp_visited, perm_visited: ^map[string]bool, install_order: ^[dynamic]string) {
-		if name in perm_visited^ do return
-		if name in temp_visited^ do return
-		temp_visited[name] = true
-
 		canonical := name
 		for k, v in resolved_formulae^ {
 			if k == name {
@@ -3909,6 +3946,13 @@ run_install :: proc(args: []string) {
 				}
 			}
 		}
+		// Key visited by canonical name: requesting an alias and its
+		// canonical name must schedule one job, not two workers for
+		// the same formula (whose per-process fcntl lock one worker
+		// closing would drop for both).
+		if canonical in perm_visited^ do return
+		if canonical in temp_visited^ do return
+		temp_visited[canonical] = true
 
 		if f, ok := resolved_formulae[canonical]; ok {
 			for dep in f.dependencies {
@@ -3920,8 +3964,8 @@ run_install :: proc(args: []string) {
 				}
 			}
 		}
-		temp_visited[name] = false
-		perm_visited[name] = true
+		temp_visited[canonical] = false
+		perm_visited[canonical] = true
 		append(install_order, canonical)
 	}
 
@@ -3974,10 +4018,24 @@ run_install :: proc(args: []string) {
 			on_request = is_target,
 		}
 
-		if is_installed && !job.force {
+		if is_installed && !job.force && !has_pending_deferred_recovery(f.name) {
 			continue
 		}
-		append(&formula_jobs, job)
+		// Belt-and-braces canonical dedupe (visit already keys by
+		// canonical name): merge force/on_request into the first job
+		// so one formula never gets two concurrent workers.
+		duplicate := false
+		for &existing in formula_jobs {
+			if existing.f.name == job.f.name {
+				existing.force = existing.force || job.force
+				existing.on_request = existing.on_request || job.on_request
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			append(&formula_jobs, job)
+		}
 	}
 
 	// 7. Build the list of actual cask jobs to install
@@ -8616,10 +8674,30 @@ run_link :: proc(args: []string) {
             }
         }
 
+        // Serialize with installs and post-failure repair on the
+        // formula lock: repair's scoped link replacement must not
+        // delete a selection this command just made (or vice versa).
+        // Dry runs mutate nothing and take no lock.
+        lock_fd := posix.FD(-1)
+        if !flags.dry_run {
+            lock_name := name
+            if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+                lock_name = name[idx + 1:]
+            }
+            fd, lock_ok := acquire_formula_lock(lock_name)
+            if !lock_ok {
+                fmt.eprintf("Error: could not acquire install lock for %s\n", name)
+                failed = true
+                continue
+            }
+            lock_fd = fd
+        }
+
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8627,6 +8705,7 @@ run_link :: proc(args: []string) {
         if err != nil || len(infos) == 0 {
             fmt.printf("ubrew: '%s' has no kegs\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8643,6 +8722,7 @@ run_link :: proc(args: []string) {
             if version_to_link == "" {
                 fmt.printf("ubrew: HEAD version of '%s' is not installed\n", name)
                 failed = true
+                posix.close(lock_fd)
                 continue
             }
         } else {
@@ -8672,6 +8752,7 @@ run_link :: proc(args: []string) {
         if version_to_link == "" {
             fmt.printf("ubrew: '%s' has no kegs\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8692,6 +8773,7 @@ run_link :: proc(args: []string) {
 
         if local_failed > 0 {
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8709,6 +8791,7 @@ run_link :: proc(args: []string) {
                 failed = true
             }
         }
+        posix.close(lock_fd)
     }
 
     if failed {
@@ -8755,10 +8838,27 @@ run_unlink :: proc(args: []string) {
         unlinked_count := 0
         local_failed := 0
 
+        // Same formula lock as link/install/repair (see run_link).
+        lock_fd := posix.FD(-1)
+        if !dry_run {
+            lock_name := name
+            if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+                lock_name = name[idx + 1:]
+            }
+            fd, lock_ok := acquire_formula_lock(lock_name)
+            if !lock_ok {
+                fmt.eprintf("Error: could not acquire install lock for %s\n", name)
+                failed = true
+                continue
+            }
+            lock_fd = fd
+        }
+
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8779,6 +8879,7 @@ run_unlink :: proc(args: []string) {
 
         if local_failed > 0 {
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8789,6 +8890,7 @@ run_unlink :: proc(args: []string) {
             unlink_formula_opt_links(name)
             fmt.printf("==> Unlinked %s (%d link(s))\n", name, unlinked_count)
         }
+        posix.close(lock_fd)
     }
 
     if failed {

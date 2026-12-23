@@ -853,6 +853,12 @@ fetch_parallel :: proc(
 		if running == 0 && active_count == 0 && next_idx >= len(urls) {
 			break
 		}
+		if active_count == 0 && next_idx < len(urls) {
+			// No transfers in flight (stage creation failed for the
+			// whole window): polling an empty multi handle waits the
+			// full timeout per refill. Loop to schedule the rest.
+			continue
+		}
 		if api.multi_poll != nil {
 			numfds: c.int = 0
 			pmc := api.multi_poll(multi, nil, 0, 1000, &numfds)

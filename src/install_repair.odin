@@ -270,9 +270,23 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 	formula_dir := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, snap.name)
 
 	old_linked_keg_exists := false
+	old_linked_unknown := false
 	if len(snap.old_linked_version) > 0 {
 		old_linked_path := fmt.tprintf("%s/%s", cellar_dir, snap.old_linked_version)
-		if os.is_dir(old_linked_path) {
+		// os.is_dir folds every stat error into "absent": a keg that
+		// exists but cannot be stat'd (rack search permission, I/O
+		// error) would lose its linked record and consume recovery.
+		// Only Not_Exist (or a non-directory) is absence; anything
+		// else is unknown: keep the record, retain recovery.
+		old_linked_fi, old_linked_err := os.stat(old_linked_path, context.temp_allocator)
+		if old_linked_err == nil {
+			defer os.file_info_delete(old_linked_fi, context.temp_allocator)
+		}
+		if old_linked_err != nil && old_linked_err != .Not_Exist {
+			fmt.eprintf("Warning: could not stat old linked keg %s: %v\n", old_linked_path, old_linked_err)
+			old_linked_unknown = true
+			complete = false
+		} else if old_linked_err == nil && old_linked_fi.type == .Directory {
 			old_linked_keg_exists = true
 			linked_cnt, deleted_cnt, failed, conflicts := 0, 0, 0, 0
 			// Scope replacement to the failed keg: a concurrent process
@@ -316,7 +330,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 		}
 	}
 
-	if !old_linked_keg_exists {
+	if !old_linked_keg_exists && !old_linked_unknown {
 		// Same recheck before removal: only drop a record that still
 		// points at the failed/old version (or is already absent).
 		if linked_record_repair_allowed(

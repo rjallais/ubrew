@@ -352,6 +352,20 @@ remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
 	_ = os.remove(deferred_recovery_path(root, name, pid))
 }
 
+// has_pending_deferred_recovery reports whether persisted recovery
+// payloads exist for name (or the directory cannot be enumerated, in
+// which case payloads may exist unseen). The install job filter uses
+// it so an incomplete keg accepted as already installed cannot skip
+// recovery: affected jobs stay queued and the kernel consumes the
+// payload under the formula lock before its installed check.
+has_pending_deferred_recovery :: proc(name: string) -> bool {
+	if len(name) == 0 || strings.contains(name, "/") {
+		return false
+	}
+	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
+	return !scan_ok || len(candidate_paths) > 0
+}
+
 // consume_deferred_recovery applies persisted recovery payloads for
 // name. The caller must hold the formula install lock: that is what
 // makes the marker ownership checks sound against a competitor, and
@@ -1610,7 +1624,11 @@ run_parallel_install_tina :: proc(
 			if data, rerr := os.read_entire_file(jobs[i].version_file, context.allocator); rerr == nil {
 				defer delete(data, context.allocator)
 				reported := strings.trim_space(string(data))
-				if len(reported) > 0 {
+				// A partial write can leave a nonempty prefix ("2." for
+				// 2.0): only accept the report when it matches the
+				// expected version, else fall through to the
+				// validated-keg check below.
+				if len(reported) > 0 && (len(jobs[i].version) == 0 || reported == jobs[i].version) {
 					rec_version = strings.clone(reported, context.temp_allocator)
 					have_version = true
 				}

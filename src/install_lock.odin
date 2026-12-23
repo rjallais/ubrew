@@ -12,8 +12,10 @@
 // across processes. The kernel releases it on process death (including
 // SIGKILL), so there is no stale-lock state to reclaim. POSIX fcntl locks
 // are per-process: legacy-pool threads in one process do not serialize
-// against each other, which is acceptable because a batch must not contain
-// the same formula twice. `brew` does not honor this lock.
+// against each other, and closing any descriptor for the file drops the
+// process's lock, so a batch must never contain the same canonical
+// formula twice (job building dedupes alias+canonical requests).
+// `brew` does not honor this lock.
 
 package main
 

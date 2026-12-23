@@ -156,6 +156,12 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/visible/2.0"}, context.temp_allocator), os.perm(0o755))
 	// Stray non-version dir must not list as an installed cask.
 	_ = os.make_directory_all(strings.concatenate({base, "/stale/whatever"}, context.temp_allocator), os.perm(0o755))
+	// Stray dir beside valid metadata: metadata version wins, the
+	// stray name must not read as the installed version.
+	mixed_meta := strings.concatenate({base, "/mixed/.metadata/1.5/20260101000000.000/Casks"}, context.temp_allocator)
+	_ = os.make_directory_all(mixed_meta, os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({mixed_meta, "/mixed.json"}, context.temp_allocator), "{}")
+	_ = os.make_directory_all(strings.concatenate({base, "/mixed/whatever"}, context.temp_allocator), os.perm(0o755))
 
 	pkgs := list_installed_casks_in(base)
 	defer {
@@ -165,12 +171,14 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 		}
 		delete(pkgs)
 	}
-	testing.expect_value(t, len(pkgs), 2)
-	found_app, found_visible := false, false
+	testing.expect_value(t, len(pkgs), 3)
+	found_app, found_visible, found_mixed := false, false, false
 	for pkg in pkgs {
 		if pkg.name == "app" && pkg.version == "1.0" do found_app = true
 		if pkg.name == "visible" && pkg.version == "2.0" do found_visible = true
+		if pkg.name == "mixed" && pkg.version == "1.5" do found_mixed = true
 	}
 	testing.expect(t, found_app, "metadata-only cask listed")
 	testing.expect(t, found_visible, "visible cask listed")
+	testing.expect(t, found_mixed, "metadata version wins over stray dir")
 }

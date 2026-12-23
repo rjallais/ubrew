@@ -239,6 +239,12 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 	)
 	// Whitespace-separated BatchMode is also an assignment OpenSSH
 	// honors; leaving it would keep the pull interactive.
+	// Leading whitespace in the -o operand is trimmed by OpenSSH.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -o ' BatchMode=no'", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes",
+	)
 	testing.expect_value(
 		t,
 		tap_ssh_command_resolved("ssh -o 'BatchMode no'", "", ""),
