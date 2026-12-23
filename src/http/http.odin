@@ -876,10 +876,18 @@ fetch_parallel_outcomes :: proc(
 									}
 								} else if os.rename(slot.part_path, slot.out_path) != nil {
 									_ = os.remove(slot.part_path)
+									promotion_failed = true
 									all_ok = false
 								}
 							} else {
 								_ = os.remove(slot.part_path)
+								// A close failure means the promoted bytes cannot
+								// be trusted; report .Failed for this transfer. A
+								// pure transfer failure (e.g. 404) keeps its own
+								// outcome below.
+								if close_err != nil {
+									promotion_failed = true
+								}
 								all_ok = false
 							}
 							delete(slot.part_path, context.allocator)

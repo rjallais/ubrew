@@ -65,6 +65,15 @@ Install_Kernel_Report :: struct {
 	// marker is removed), so a child killed before writing the version
 	// report still leaves attempt-owned completion evidence.
 	committed_version: string,
+	// repair_complete: the kernel's own failed-attempt cleanup
+	// finished, including link repair from its lock-time
+	// snapshot. The parent must not replay its pre-batch snapshot
+	// then: that snapshot predates any selection change (e.g. an
+	// unlink) the child already accounted for, and replaying it
+	// would reverse that change. False when cleanup was
+	// incomplete or the child died before reporting, so parent
+	// recovery still runs for killed/incomplete children.
+	repair_complete: bool,
 	// result_file, when set, is where removal evidence is persisted the
 	// moment it becomes true (see mark_removed_existing), so a child killed
 	// mid-install still leaves the parent proof of the completed removal.
@@ -111,7 +120,8 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	removed_val := "1" if report.removed_existing else "0"
 	rollback_val := "1" if report.rollback else "0"
 	owned_val := "1" if report.removed_ubrew_owned else "0"
-	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\ncommitted_version=%s\n", removed_val, rollback_val, owned_val, report.prior_version, report.committed_version)
+	repair_val := "1" if report.repair_complete else "0"
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\ncommitted_version=%s\nrepair_complete=%s\n", removed_val, rollback_val, owned_val, report.prior_version, report.committed_version, repair_val)
 	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
 	// killed mid-write (deadline SIGKILL) would destroy the early
 	// removed_existing evidence this report exists to preserve. The result
@@ -239,6 +249,8 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 			report.prior_version = strings.clone(line[len("prior_version="):], context.allocator)
 		} else if strings.has_prefix(line, "committed_version=") {
 			report.committed_version = strings.clone(line[len("committed_version="):], context.allocator)
+		} else if strings.has_prefix(line, "repair_complete=") {
+			report.repair_complete = line[len("repair_complete="):] == "1"
 		}
 	}
 	return report, present

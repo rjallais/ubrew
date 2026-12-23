@@ -509,8 +509,91 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	return strings.join(words[:], " ", context.temp_allocator)
 }
 
+// tap_shell_skip_substitution returns the index just past a shell
+// substitution starting at i — $(...), ${...}, or `...` — or i itself
+// when none starts there. The span is opaque: spaces, quotes and
+// option-looking text inside it belong to the substituted command,
+// so word splitting and option rewriting must never reach inside
+// (splitting `ssh $(printf '%s' '-oBatchMode=no')` at the inner
+// spaces let the BatchMode rewrite replace the closing fragment and
+// drop the ')'). Nested substitutions and quoted spans inside are
+// skipped with their own quoting rules; an unterminated substitution
+// runs to the end of the command.
+@(private)
+tap_shell_skip_substitution :: proc(command: string, start: int) -> int {
+	i := start
+	if i >= len(command) {
+		return i
+	}
+	if command[i] == '`' {
+		i += 1
+		for i < len(command) {
+			if command[i] == '\\' && i + 1 < len(command) &&
+			   (command[i + 1] == '$' || command[i + 1] == '`' || command[i + 1] == '\\') {
+				i += 2
+				continue
+			}
+			if command[i] == '`' {
+				return i + 1
+			}
+			i += 1
+		}
+		return i
+	}
+	if command[i] != '$' || i + 1 >= len(command) ||
+	   (command[i + 1] != '(' && command[i + 1] != '{') {
+		return i
+	}
+	open := command[i + 1]
+	close: u8 = ')' if open == '(' else '}'
+	depth := 1
+	i += 2
+	quote: u8 = 0
+	for i < len(command) {
+		c := command[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if c == '\\' && i + 1 < len(command) {
+			// Inside double quotes a backslash escapes only
+			// $, `, ", \ and newline; either way the next byte
+			// cannot start a substitution or close this one.
+			i += 2
+			continue
+		}
+		if end := tap_shell_skip_substitution(command, i); end > i {
+			i = end
+			continue
+		}
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+		} else if c == open {
+			depth += 1
+		} else if c == close {
+			depth -= 1
+			if depth == 0 {
+				return i + 1
+			}
+		}
+		i += 1
+	}
+	return i
+}
+
 // tap_shell_words splits a shell command into words without splitting
-// inside single/double quotes or after a backslash escape. Words keep
+// inside single/double quotes, shell substitutions, or after a
+// backslash escape. Words keep
 // their original quoting; joining with single spaces preserves meaning
 // for the option rewriting above.
 @(private)
@@ -528,6 +611,12 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 		quote: u8 = 0
 		for i < len(command) {
 			c := command[i]
+			if quote != '\'' {
+				if end := tap_shell_skip_substitution(command, i); end > i {
+					i = end
+					continue
+				}
+			}
 			if quote == '\'' {
 				if c == '\'' {
 					quote = 0

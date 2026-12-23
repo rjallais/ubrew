@@ -3211,7 +3211,7 @@ fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
             // The HTML view of /contents/... returns a 200 with an HTML
             // page even for missing files. The Contents API at
             // https://api.github.com/repos/.../contents/... is what we want.
-            api_url := fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, t.branch)
+            api_url := fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, tap.tap_branch_for_repo(t, owner_repo))
             // Optional GitHub token bumps the rate limit from 60/hr (per IP,
             // unauthenticated) to 5000/hr. We only add the header when a
             // token is available via `gh auth token` or $GH_TOKEN.
@@ -3902,7 +3902,7 @@ tap_primary_candidates :: proc(t: tap.Tap, allocator := context.allocator) -> []
 }
 
 tap_api_url :: proc(t: tap.Tap, owner_repo: string, suffix: string) -> string {
-	return fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, t.branch)
+	return fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, tap.tap_branch_for_repo(t, owner_repo))
 }
 
 verify_tap_cache :: proc(t: tap.Tap) -> bool {

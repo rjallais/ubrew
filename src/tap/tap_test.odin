@@ -32,9 +32,10 @@ test_derive_branch_non_github_returns_main :: proc(t: ^testing.T) {
         "https://example.com/my-tap",
     }
     for url in non_gh_cases {
-        branch, confirmed := derive_branch_from_url(url)
+        branch, confirmed, branch_repo := derive_branch_from_url(url)
         defer delete(branch)
-        if branch != "main" || confirmed {
+        defer delete(branch_repo)
+        if branch != "main" || confirmed || branch_repo != "" {
             testing.expectf(t, false, "derive_branch_from_url(%q): expected unconfirmed \"main\" fallback, got %q confirmed=%v", url, branch, confirmed)
         }
     }
@@ -101,34 +102,46 @@ test_homebrew_repo_name :: proc(t: ^testing.T) {
 test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
     // Qualified tap token: the repository follows the homebrew-<tap>
     // convention, so both repos are candidates (literal first).
-    urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap"}, "chairlift", "main")
-    testing.expect_value(t, len(urls), 8)
-    if len(urls) == 8 {
+    urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap"}, "chairlift", "main", "projectbluefin/tap")
+    testing.expect_value(t, len(urls), 6)
+    if len(urls) == 6 {
         testing.expect_value(t, urls[0], "https://raw.githubusercontent.com/projectbluefin/tap/main/Casks/chairlift.rb")
         // Primary repo's HEAD before the convention repository.
         testing.expect_value(t, urls[2], "https://raw.githubusercontent.com/projectbluefin/tap/HEAD/Casks/chairlift.rb")
-        testing.expect_value(t, urls[4], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/main/Casks/chairlift.rb")
+        testing.expect_value(t, urls[4], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/HEAD/Casks/chairlift.rb")
     }
     // Explicit convention URL: no duplicate candidate.
-    urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap"}, "antigravity-linux", "main")
+    urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap"}, "antigravity-linux", "main", "ublue-os/homebrew-tap")
     testing.expect_value(t, len(urls2), 4)
     if len(urls2) == 4 {
         testing.expect_value(t, urls2[0], "https://raw.githubusercontent.com/ublue-os/homebrew-tap/main/Casks/antigravity-linux.rb")
     }
     // URL naming another owner's repo: the tap-name owner's
     // homebrew- convention repo is not a candidate.
-    urls3 := tap_cask_ruby_urls(Tap{name = "vetted-org/tools", url = "https://github.com/alice/homebrew-tools"}, "chairlift", "main")
+    urls3 := tap_cask_ruby_urls(Tap{name = "vetted-org/tools", url = "https://github.com/alice/homebrew-tools"}, "chairlift", "main", "alice/homebrew-tools")
     testing.expect_value(t, len(urls3), 4)
     if len(urls3) == 4 {
         testing.expect_value(t, urls3[0], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
     }
     // GitHub owners are case-insensitive: Alice/tools is alice's repo,
     // so the convention candidate stays.
-    urls4 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/Alice/tools"}, "chairlift", "main")
-    testing.expect_value(t, len(urls4), 8)
-    if len(urls4) == 8 {
+    urls4 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/Alice/tools"}, "chairlift", "main", "Alice/tools")
+    testing.expect_value(t, len(urls4), 6)
+    if len(urls4) == 6 {
         testing.expect_value(t, urls4[2], "https://raw.githubusercontent.com/Alice/tools/HEAD/Casks/chairlift.rb")
-        testing.expect_value(t, urls4[4], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+        testing.expect_value(t, urls4[4], "https://raw.githubusercontent.com/alice/homebrew-tools/HEAD/Casks/chairlift.rb")
+    }
+    // Branch confirmed by the convention repo only (the configured
+    // repo's probe failed): the configured repo must be fetched at
+    // HEAD, never at the convention repo's branch — its own default
+    // may differ, and a stale branch definition would win over the
+    // HEAD retry.
+    urls5 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/alice/tools"}, "chairlift", "main", "alice/homebrew-tools")
+    testing.expect_value(t, len(urls5), 6)
+    if len(urls5) == 6 {
+        testing.expect_value(t, urls5[0], "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls5[2], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+        testing.expect_value(t, urls5[4], "https://raw.githubusercontent.com/alice/homebrew-tools/HEAD/Casks/chairlift.rb")
     }
 }
 
@@ -168,7 +181,7 @@ test_mode_detection :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_tap_remote_branch :: proc(t: ^testing.T) {
+test_tap_branch_for_repo :: proc(t: ^testing.T) {
     sync.mutex_lock(&tap_state_mutex)
     defer sync.mutex_unlock(&tap_state_mutex)
     old_override := taps_dir_override
@@ -177,15 +190,17 @@ test_tap_remote_branch :: proc(t: ^testing.T) {
     defer os.remove_all(base_dir)
     taps_dir_override = fmt.tprintf("%s/Homebrew/Library/Taps", base_dir)
     // Standalone: a confirmed derived branch is kept, even "main".
-    testing.expect_value(t, tap_remote_branch(Tap{branch = "master", branch_confirmed = true}), "master")
-    testing.expect_value(t, tap_remote_branch(Tap{branch = "main", branch_confirmed = true}), "main")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master", branch_confirmed = true, branch_repo = "alice/tools"}, "alice/tools"), "master")
+    // Confirmed for another repository: HEAD for this one.
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master", branch_confirmed = true, branch_repo = "alice/homebrew-tools"}, "alice/tools"), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main", branch_confirmed = true, branch_repo = "alice/tools"}, "Alice/tools"), "main")
     // Standalone with failed discovery: the "main" fallback is not
     // the confirmed default, so HEAD must be used instead.
-    testing.expect_value(t, tap_remote_branch(Tap{branch = "main"}), "HEAD")
-    testing.expect_value(t, tap_remote_branch(Tap{branch = "master"}), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main"}, "alice/tools"), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master"}, "alice/tools"), "HEAD")
     // Shared: "main" is an unprobed placeholder; HEAD names the default.
     os.make_directory_all(taps_dir_override, os.perm(0o755))
-    testing.expect_value(t, tap_remote_branch(Tap{branch = "main"}), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main"}, "alice/tools"), "HEAD")
 }
 
 // ---------------------------------------------------------------------------

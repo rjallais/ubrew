@@ -210,3 +210,46 @@ test_read_raw_link_target_conclusive :: proc(t: ^testing.T) {
 	testing.expect_value(t, target, "")
 	testing.expect(t, !conclusive, "inspection failure is inconclusive")
 }
+
+@(test)
+test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-selection-gen-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+
+	// No marker yet: generation 0, conclusive (a snapshot taken
+	// now records 0).
+	gen, ok := read_selection_generation(base, "foo")
+	testing.expect(t, ok, "missing marker is conclusive")
+	testing.expect_value(t, gen, i64(0))
+
+	// A standalone unlink bumps it, so the snapshot's generation
+	// no longer matches and repair must skip replay.
+	testing.expect(t, bump_selection_generation(base, "foo"), "bump succeeds")
+	gen, ok = read_selection_generation(base, "foo")
+	testing.expect(t, ok, "bumped marker readable")
+	testing.expect_value(t, gen, i64(1))
+	testing.expect(t, bump_selection_generation(base, "foo"), "second bump succeeds")
+	gen, _ = read_selection_generation(base, "foo")
+	testing.expect_value(t, gen, i64(2))
+
+	// Other formulae are unaffected.
+	gen, ok = read_selection_generation(base, "bar")
+	testing.expect(t, ok && gen == 0, "other formula still at generation 0")
+
+	// A corrupt marker is inconclusive, never folded into 0
+	// (which would let a stale snapshot replay), and bumping
+	// over it fails so the caller refuses to mutate.
+	_ = os.write_entire_file_from_string(selection_generation_path(base, "foo"), "garbage\n")
+	_, ok = read_selection_generation(base, "foo")
+	testing.expect(t, !ok, "corrupt marker is inconclusive")
+	testing.expect(t, !bump_selection_generation(base, "foo"), "bump over corrupt marker fails")
+}

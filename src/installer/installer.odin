@@ -1390,9 +1390,18 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 				// errors are likewise unknown, except absence.
 				if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
 					is_symlink := fi.type == .Symlink
+					is_dir := fi.type == .Directory
 					os.file_info_delete(fi, context.temp_allocator)
 					if is_symlink {
 						failed^ += 1
+						continue
+					}
+					if !is_dir {
+						// Confirmed non-directory (e.g. a foreign regular
+						// file where the keg has a directory): nothing of
+						// this keg's can live under it, so skip instead of
+						// walking into it and failing every child
+						// inspection with ENOTDIR.
 						continue
 					}
 				} else if ferr != .Not_Exist {

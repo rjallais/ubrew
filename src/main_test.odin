@@ -118,4 +118,12 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	testing.expect(t, compare_versions("1.0", "V2.0") == .LT, "V-prefixed newer")
 	testing.expect(t, compare_versions("v2.0", "2.0") == .EQ, "prefix alone is not a difference")
 	testing.expect(t, compare_versions("v1.0a", "v1.0") == .GT, "prefix with suffix ordering")
+	// Empty segments count as zero in the exhausted-input branches,
+	// like an explicit trailing ".0"; a non-numeric segment still
+	// ranks above the exhausted side.
+	testing.expect(t, compare_versions("1.", "1") == .EQ, "trailing empty segment is zero")
+	testing.expect(t, compare_versions("1", "1.") == .EQ, "trailing empty segment is zero (reversed)")
+	testing.expect(t, compare_versions("1..0", "1") == .EQ, "inner empty segment is zero")
+	testing.expect(t, compare_versions("1.a", "1") == .GT, "non-numeric tail segment is newer")
+	testing.expect(t, compare_versions("1", "1.a") == .LT, "non-numeric tail segment is newer (reversed)")
 }

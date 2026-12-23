@@ -3141,6 +3141,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_old_hb_opt = snap.old_hb_opt_target,
         snapshot_old_version = snap.old_version,
         snapshot_inspection_failed = snap.inspection_failed,
+        snapshot_selection_generation = snap.selection_generation,
     })
 }
 
@@ -3376,6 +3377,14 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     is_bottle_install := !build_from_source && len(f.bottle_url) > 0
     Old_Keg_Backup :: struct {
         orig_path:   string,
+        // canon_orig_path: orig_path resolved through symlinks,
+        // captured before parking. Prefix links may target either
+        // spelling (a symlinked Cellar component makes the
+        // canonical spelling the one read_directory_by_path
+        // produced); after parking, neither spelling resolves, so
+        // cleanup must match both explicitly or canonical-spelled
+        // old-only links dangle. "" when resolution failed.
+        canon_orig_path: string,
         bak_path:    string,
         marker_path: string,
     }
@@ -3383,6 +3392,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     defer {
         for b in old_backups {
             delete(b.orig_path, context.allocator)
+            if len(b.canon_orig_path) > 0 {
+                delete(b.canon_orig_path, context.allocator)
+            }
             delete(b.bak_path, context.allocator)
             delete(b.marker_path, context.allocator)
         }
@@ -3483,9 +3495,17 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     }
                     return .Failed
                 }
+                canon_orig := ""
+                if canon_c := installer.canonical_realpath(orig); canon_c != nil {
+                    canon_orig = strings.clone(string(canon_c), context.allocator)
+                    posix.free(canon_c)
+                }
                 if os.rename(orig, bak) == nil {
-                    append(&old_backups, Old_Keg_Backup{orig_path = orig, bak_path = bak, marker_path = marker})
+                    append(&old_backups, Old_Keg_Backup{orig_path = orig, canon_orig_path = canon_orig, bak_path = bak, marker_path = marker})
                 } else {
+                    if len(canon_orig) > 0 {
+                        delete(canon_orig, context.allocator)
+                    }
                     _ = os.remove(marker)
                     delete(orig, context.allocator)
                     delete(bak, context.allocator)
@@ -3596,6 +3616,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             }
         }
         cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
+        // Report a clean rollback: cleanup repaired links from
+        // this lock-time snapshot, so the parent must not replay
+        // its stale pre-batch snapshot over a selection change
+        // (e.g. an unlink) that landed before this child took
+        // the lock.
+        rep.repair_complete = cleanup_complete && !restore_incomplete
         if !cleanup_complete || restore_incomplete {
             // Persist pending recovery before the marker is dropped,
             // and retain the marker while the incomplete keg survives:
@@ -3623,11 +3649,18 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // and recovery must not then accept it as committed.
                 target_retained = target_retained,
                 snapshot_inspection_failed = keg_snap.inspection_failed,
+                snapshot_selection_generation = keg_snap.selection_generation,
             })
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
                 retain_target_marker = len(target_marker) > 0
             }
+        } else if recovery_persisted_before_mutation {
+            // Clean rollback: the pre-mutation payload has served
+            // its purpose. Leaving it would let the next install
+            // replay this snapshot as deferred recovery, reversing
+            // any selection change (e.g. an unlink) made meanwhile.
+            remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
         }
         return .Failed
     }
@@ -3637,10 +3670,22 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // delete the parked backup directories.
     for b in old_backups {
         unlinked, failed := 0, 0
+        // Trailing slash on each spelling enforces the directory
+        // boundary (1.2 never matches 1.20). The parked keg no
+        // longer resolves under either spelling, so both the
+        // configured and the pre-parking canonical spelling are
+        // matched explicitly in both prefixes.
         orig_dir := fmt.tprintf("%s/", b.orig_path)
         installer.unlink_keg_files(b.bak_path, installer.PREFIX, orig_dir, false, &unlinked, &failed)
         if installer.HOMEBREW_PREFIX != installer.PREFIX {
             installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
+        }
+        if len(b.canon_orig_path) > 0 && b.canon_orig_path != b.orig_path {
+            canon_dir := fmt.tprintf("%s/", b.canon_orig_path)
+            installer.unlink_keg_files(b.bak_path, installer.PREFIX, canon_dir, false, &unlinked, &failed)
+            if installer.HOMEBREW_PREFIX != installer.PREFIX {
+                installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, canon_dir, false, &unlinked, &failed)
+            }
         }
         if failed > 0 {
             // Old-only prefix links could not be removed; deleting the
@@ -6051,6 +6096,12 @@ compare_versions :: proc(a_in, b_in: string) -> Order {
  		sb := seg_b if ok_b else ""
  
  		if !ok_a {
+ 			// An empty segment ("1.") counts as zero, like an
+ 			// explicit trailing ".0"; a non-numeric segment
+ 			// still ranks above the exhausted side.
+ 			if len(sb) == 0 {
+ 				continue
+ 			}
  			val_b, is_num_b := strconv.parse_u64(sb)
  			if is_num_b && val_b > 0 {
  				return .LT
@@ -6061,6 +6112,9 @@ compare_versions :: proc(a_in, b_in: string) -> Order {
  		}
  
  		if !ok_b {
+ 			if len(sa) == 0 {
+ 				continue
+ 			}
  			val_a, is_num_a := strconv.parse_u64(sa)
  			if is_num_a && val_a > 0 {
  				return .GT
@@ -7180,15 +7234,17 @@ run_update :: proc(args: []string) -> bool {
 			if len(branch_url) == 0 {
 				branch_url = fmt.tprintf("https://github.com/%s", entry.name)
 			}
-			branch, branch_confirmed := tap.derive_branch_from_url(branch_url)
+			branch, branch_confirmed, branch_repo := tap.derive_branch_from_url(branch_url)
 			t_ptr := new(tap.Tap)
 			t_ptr^ = tap.Tap{
 				name             = strings.clone(entry.name, context.allocator),
 				url              = strings.clone(branch_url, context.allocator),
 				branch           = strings.clone(branch, context.allocator),
 				branch_confirmed = branch_confirmed,
+				branch_repo      = strings.clone(branch_repo, context.allocator),
 			}
 			delete(branch)
+			delete(branch_repo)
 			append(&job_taps, t_ptr)
 			t := t_ptr^
 			cache_dir = fmt.tprintf("%s/cache/taps/%s", installer.UBREW_ROOT, t.name)
@@ -8859,11 +8915,11 @@ run_link :: proc(args: []string) {
         // delete a selection this command just made (or vice versa).
         // Dry runs mutate nothing and take no lock.
         lock_fd := posix.FD(-1)
+        lock_name := name
+        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+            lock_name = name[idx + 1:]
+        }
         if !flags.dry_run {
-            lock_name := name
-            if idx := strings.last_index_byte(name, '/'); idx >= 0 {
-                lock_name = name[idx + 1:]
-            }
             fd, lock_ok := acquire_formula_lock(lock_name)
             if !lock_ok {
                 fmt.eprintf("Error: could not acquire install lock for %s\n", name)
@@ -8931,6 +8987,18 @@ run_link :: proc(args: []string) {
 
         if version_to_link == "" {
             fmt.printf("ubrew: '%s' has no kegs\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
+        // Invalidate repair snapshots taken before this selection
+        // change (under the formula lock): a pending deferred
+        // recovery must not replay its older snapshot over the
+        // selection this command is about to make. Abort before
+        // mutating if the invalidation cannot be recorded.
+        if !flags.dry_run && !bump_selection_generation(installer.UBREW_ROOT, lock_name) {
+            fmt.eprintf("Error: could not record selection change for %s; refusing to link\n", name)
             failed = true
             posix.close(lock_fd)
             continue
@@ -9020,11 +9088,11 @@ run_unlink :: proc(args: []string) {
 
         // Same formula lock as link/install/repair (see run_link).
         lock_fd := posix.FD(-1)
+        lock_name := name
+        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+            lock_name = name[idx + 1:]
+        }
         if !dry_run {
-            lock_name := name
-            if idx := strings.last_index_byte(name, '/'); idx >= 0 {
-                lock_name = name[idx + 1:]
-            }
             fd, lock_ok := acquire_formula_lock(lock_name)
             if !lock_ok {
                 fmt.eprintf("Error: could not acquire install lock for %s\n", name)
@@ -9037,6 +9105,18 @@ run_unlink :: proc(args: []string) {
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
+        // Invalidate repair snapshots taken before this unlink
+        // (under the formula lock): a pending deferred recovery
+        // must not recreate the opt links / linked record this
+        // command removes. Abort before mutating if the
+        // invalidation cannot be recorded.
+        if !dry_run && !bump_selection_generation(installer.UBREW_ROOT, lock_name) {
+            fmt.eprintf("Error: could not record selection change for %s; refusing to unlink\n", name)
             failed = true
             posix.close(lock_fd)
             continue

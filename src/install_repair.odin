@@ -7,6 +7,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "installer"
 import "platform"
@@ -24,6 +25,77 @@ Keg_Repair_Snapshots :: struct {
 	// snapshot, and repair must not replay it: doing either can
 	// discard a selection rollback can no longer restore.
 	inspection_failed:    bool,
+	// selection_generation: the formula's selection generation
+	// (see bump_selection_generation) when the snapshot was taken.
+	// A standalone link/unlink bumps it, so repair can tell that
+	// the selection changed after the snapshot — e.g. the user
+	// unlinked the formula while a deferred-recovery payload was
+	// pending — and must not replay the snapshot over that newer
+	// selection. The install attempt's own link mutations do not
+	// bump it, so rollback repair still runs.
+	selection_generation: i64,
+}
+
+// selection_generation_path is the per-formula invalidation marker
+// for repair snapshots, beside the locks and deferred-recovery
+// payloads under db/.
+@(private)
+selection_generation_path :: proc(root, name: string) -> string {
+	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	return fmt.tprintf("%s/db/selection-generation/%s", root, safe)
+}
+
+// read_selection_generation returns the current generation and
+// whether the read was conclusive. A missing marker is generation
+// 0 (no standalone link/unlink has invalidated a snapshot yet);
+// any other read or parse failure is inconclusive, never folded
+// into 0, which could let a stale snapshot replay.
+@(private)
+read_selection_generation :: proc(root, name: string) -> (i64, bool) {
+	data, rerr := os.read_entire_file(selection_generation_path(root, name), context.allocator)
+	if rerr != nil {
+		if rerr == .Not_Exist {
+			return 0, true
+		}
+		return 0, false
+	}
+	defer delete(data, context.allocator)
+	gen, ok := strconv.parse_i64(strings.trim_space(string(data)))
+	if !ok || gen < 0 {
+		return 0, false
+	}
+	return gen, true
+}
+
+// bump_selection_generation records that a standalone link/unlink
+// changed the formula's selection, invalidating every repair
+// snapshot taken before it. Callers hold the formula lock, which
+// serializes the bump against snapshot repair; the write itself
+// is atomic (temp + rename) because parent snapshots read the
+// marker without the lock. Returns false when the marker cannot
+// be updated: the caller must not mutate the selection then, or
+// a pending snapshot could replay over the change.
+bump_selection_generation :: proc(root, name: string) -> bool {
+	gen, ok := read_selection_generation(root, name)
+	if !ok {
+		return false
+	}
+	path := selection_generation_path(root, name)
+	if idx := strings.last_index_byte(path, '/'); idx > 0 {
+		if merr := os.make_directory_all(path[:idx], os.perm(0o755)); merr != nil && merr != .Exist {
+			return false
+		}
+	}
+	tmp := fmt.tprintf("%s.tmp-%d", path, os.get_pid())
+	if werr := os.write_entire_file_from_string(tmp, fmt.tprintf("%d\n", gen + 1)); werr != nil {
+		_ = os.remove(tmp)
+		return false
+	}
+	if rerr := os.rename(tmp, path); rerr != nil {
+		_ = os.remove(tmp)
+		return false
+	}
+	return true
 }
 
 // read_raw_link_target returns the raw symlink target and whether the
@@ -90,6 +162,9 @@ snapshot_keg_repair :: proc(
 	hb_ok: bool
 	snap.old_hb_opt_target, hb_ok = read_raw_link_target(hb_opt, allocator)
 	complete = complete && hb_ok
+	gen, gen_ok := read_selection_generation(installer.UBREW_ROOT, name)
+	snap.selection_generation = gen
+	complete = complete && gen_ok
 	snap.inspection_failed = !complete
 	return snap, complete
 }
@@ -350,6 +425,22 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 		// reporting a rollback that discarded the selection.
 		fmt.eprintf("Warning: link repair snapshot for %s is incomplete (inspection failed); recovery remains pending\n", snap.name)
 		return false
+	}
+	if cur_gen, gen_ok := read_selection_generation(installer.UBREW_ROOT, snap.name); !gen_ok {
+		// Cannot tell whether the selection changed after the
+		// snapshot; stay pending rather than replay over a
+		// possible intervening unlink.
+		fmt.eprintf("Warning: could not inspect selection generation for %s; link recovery remains pending\n", snap.name)
+		return false
+	} else if cur_gen != snap.selection_generation {
+		// A standalone link/unlink changed the selection after
+		// this snapshot (e.g. the user unlinked the formula
+		// while deferred recovery was pending). That newer
+		// selection wins: recreating the snapshot's opt links
+		// or linked record would reverse it. Deliberate
+		// preservation, not a failure.
+		fmt.eprintf("Warning: link selection for %s changed after the repair snapshot; skipping snapshot replay\n", snap.name)
+		return true
 	}
 	failed_keg_path := ""
 	if len(snap.failed_version) > 0 {

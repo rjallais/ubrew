@@ -513,6 +513,34 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`ssh -i \$UBREW_SSH_KEY`, "", ""),
 		`core.sshCommand=ssh -i \$UBREW_SSH_KEY -o BatchMode=yes`,
 	)
+	// Command substitutions are opaque spans: the BatchMode text
+	// inside is the substituted command's argument, not an ssh
+	// option. Splitting inside $() let the rewrite replace the
+	// closing fragment and drop the ')', breaking the command;
+	// the enforced option is inserted before the substitution
+	// with its contents and delimiter intact.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh $(printf '%s' '-oBatchMode=no')", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes $(printf '%s' '-oBatchMode=no')",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh "$(printf '%s' '-oBatchMode=no')"`, "", ""),
+		`core.sshCommand=ssh -o BatchMode=yes "$(printf '%s' '-oBatchMode=no')"`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh `printf '%s' '-oBatchMode=no'`", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes `printf '%s' '-oBatchMode=no'`",
+	)
+	// An explicit setting after the substitution is still
+	// rewritten; the inserted value comes first either way.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh $(printf '%s' '-oBatchMode=no') -o BatchMode=no", "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes $(printf '%s' '-oBatchMode=no') -o BatchMode=yes",
+	)
 	// plink: -pw's operand "-batch" is a password, not the flag.
 	testing.expect_value(
 		t,

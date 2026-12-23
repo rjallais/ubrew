@@ -200,6 +200,31 @@ test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: 
 	testing.expect(t, os.exists(fmt.tprintf("%s/include/appstream_foreign_file", prefix)), "foreign file must not be deleted")
 }
 
+@(test)
+test_unlink_keg_files_skips_confirmed_non_directory_destination :: proc(t: ^testing.T) {
+	base := test_cellar(t, "unlink-non-dir-dst")
+	defer os.remove_all(base)
+
+	prefix := fmt.tprintf("%s/prefix", base)
+	cellar := fmt.tprintf("%s/Cellar", base)
+	formula_dir := fmt.tprintf("%s/app/1.0/", cellar)
+	old_keg := fmt.tprintf("%s/app/1.0", cellar)
+	mkdir_p(t, fmt.tprintf("%s/include/app", old_keg))
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", old_keg), "/* 1.0 */")
+
+	// A foreign regular file sits where the keg has a directory:
+	// nothing of this keg's can live under it, so traversal skips
+	// it instead of walking in and failing every child inspection.
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	write_test_file(t, fmt.tprintf("%s/include/app", prefix), "foreign")
+
+	unlinked, failed := 0, 0
+	unlink_keg_files(old_keg, prefix, formula_dir, false, &unlinked, &failed)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, unlinked, 0)
+	testing.expect(t, os.is_file(fmt.tprintf("%s/include/app", prefix)), "foreign regular file preserved")
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

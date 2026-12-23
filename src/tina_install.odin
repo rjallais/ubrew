@@ -148,6 +148,7 @@ clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Sna
 		old_hb_opt_target = strings.clone(snap.old_hb_opt_target, context.allocator),
 		old_version = strings.clone(snap.old_version, context.allocator),
 		inspection_failed = snap.inspection_failed,
+		selection_generation = snap.selection_generation,
 	}
 }
 
@@ -201,6 +202,12 @@ Deferred_Recovery_Payload :: struct {
 	// Keg_Repair_Snapshots.inspection_failed for the persisted
 	// snapshot; absent in older payloads (false).
 	snapshot_inspection_failed:   bool   `json:"snapshot_inspection_failed"`,
+	// snapshot_selection_generation mirrors
+	// Keg_Repair_Snapshots.selection_generation; absent in older
+	// payloads (0, the generation before any standalone
+	// link/unlink bumped the marker, so a later unlink still
+	// invalidates them).
+	snapshot_selection_generation: i64   `json:"snapshot_selection_generation"`,
 }
 
 @(private)
@@ -451,6 +458,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				old_hb_opt_target = payload.snapshot_old_hb_opt,
 				old_version = payload.snapshot_old_version,
 				inspection_failed = payload.snapshot_inspection_failed,
+				selection_generation = payload.snapshot_selection_generation,
 			})
 		}
 		if rec.removed_target || rec.restored_backup {
@@ -513,7 +521,13 @@ queue_deferred_recovery :: proc(
 	if existing_ok {
 		effective_retained = effective_retained || existing.target_retained
 		effective_mutated = effective_mutated || existing.attempt_mutated
-		if snapshot.inspection_failed && !existing.snapshot_inspection_failed {
+		if (snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
+		   existing.snapshot_selection_generation > snapshot.selection_generation {
+			// The child's snapshot is the lock-time view; when
+			// its generation is newer, a standalone link/unlink
+			// landed between the parent snapshot and the child
+			// taking the lock, and the parent's snapshot must
+			// not overwrite the child's in the payload.
 			effective_snapshot = Keg_Repair_Snapshots{
 				name = existing.snapshot_name,
 				failed_version = existing.snapshot_failed_version,
@@ -521,6 +535,8 @@ queue_deferred_recovery :: proc(
 				old_prefix_opt_target = existing.snapshot_old_prefix_opt,
 				old_hb_opt_target = existing.snapshot_old_hb_opt,
 				old_version = existing.snapshot_old_version,
+				inspection_failed = existing.snapshot_inspection_failed,
+				selection_generation = existing.snapshot_selection_generation,
 			}
 		}
 	}
@@ -543,6 +559,7 @@ queue_deferred_recovery :: proc(
 			snapshot_old_version = effective_snapshot.old_version,
 			target_retained = effective_retained,
 			snapshot_inspection_failed = effective_snapshot.inspection_failed,
+			snapshot_selection_generation = effective_snapshot.selection_generation,
 		})
 		if !persisted {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
@@ -613,6 +630,7 @@ persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
 		snapshot_old_version = entry.snapshot.old_version,
 		target_retained = entry.target_retained,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
+		snapshot_selection_generation = entry.snapshot.selection_generation,
 	})
 }
 
@@ -1745,7 +1763,7 @@ run_parallel_install_tina :: proc(
 				// already-reaped child has no other retry path.
 				queue_deferred_recovery(
 					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-					jobs[i].force, child_report.removed_existing || child_report.rollback,
+					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
 					repair_snapshots[i],
 				)
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
@@ -1766,7 +1784,8 @@ run_parallel_install_tina :: proc(
 				)
 				if existing_ok {
 					child_target_retained = existing.target_retained
-					if effective_snapshot.inspection_failed && !existing.snapshot_inspection_failed {
+					if (effective_snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
+					   existing.snapshot_selection_generation > effective_snapshot.selection_generation {
 						effective_snapshot = Keg_Repair_Snapshots{
 							name = existing.snapshot_name,
 							failed_version = existing.snapshot_failed_version,
@@ -1774,6 +1793,8 @@ run_parallel_install_tina :: proc(
 							old_prefix_opt_target = existing.snapshot_old_prefix_opt,
 							old_hb_opt_target = existing.snapshot_old_hb_opt,
 							old_version = existing.snapshot_old_version,
+							inspection_failed = existing.snapshot_inspection_failed,
+							selection_generation = existing.snapshot_selection_generation,
 						}
 					}
 				}
@@ -1809,7 +1830,14 @@ run_parallel_install_tina :: proc(
 				// incomplete: a kill after kernel success must not let
 				// repair delete the committed replacement's record.
 				repair_pending := false
-				if attempt_mutated && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
+				// A child that reported a clean rollback already
+				// repaired links from its lock-time snapshot;
+				// replaying the parent's pre-batch snapshot here
+				// could reverse a selection change (e.g. an
+				// unlink) that landed before the child took the
+				// lock. Parent repair remains for killed or
+				// incomplete children, which never report it.
+				if attempt_mutated && !child_report.repair_complete && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
 					if effective_snapshot.inspection_failed {
 						// Never replay an incomplete snapshot: it
 						// could discard the uninspected selection.
@@ -1832,7 +1860,7 @@ run_parallel_install_tina :: proc(
 					// this attempt's markers are gone.
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-						jobs[i].force, attempt_mutated || repair_pending, effective_snapshot,
+						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained,
 					)
 					if repair_pending && !rec.incomplete {

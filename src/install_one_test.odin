@@ -128,6 +128,14 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	parsed3, present3 := parse_install_result_file(path)
 	testing.expect(t, present3 && parsed3.committed_version == "2.0", "committed version persisted")
 	testing.expect(t, parsed3.removed_existing, "removal evidence retained alongside committed")
+	// A clean-rollback report carries repair_complete so the
+	// parent skips replaying its pre-batch snapshot; an early
+	// report (removal evidence only) must not claim it.
+	testing.expect(t, !parsed3.repair_complete, "early report does not claim repair complete")
+	rep.repair_complete = true
+	testing.expect(t, write_install_result_file(path, rep), "final report writes")
+	parsed4, present4 := parse_install_result_file(path)
+	testing.expect(t, present4 && parsed4.repair_complete, "repair_complete round-trips")
 
 	rep2: Install_Kernel_Report
 	testing.expect(t, mark_removed_existing(&rep2), "no result file is not a failure")

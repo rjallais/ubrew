@@ -397,6 +397,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		snapshot_old_version = "1.0",
 		target_retained = true,
 		snapshot_inspection_failed = true,
+		snapshot_selection_generation = 7,
 	}
 	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload")
 	// A second attempt for the same formula gets its own file, and
@@ -428,6 +429,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			testing.expect_value(t, loaded.snapshot_old_prefix_opt, "../Cellar/foo/1.0")
 			testing.expect(t, loaded.target_retained, "retained-target evidence round-trips")
 			testing.expect(t, loaded.snapshot_inspection_failed, "snapshot inspection flag round-trips")
+			testing.expect_value(t, loaded.snapshot_selection_generation, i64(7))
 		}
 		// A payload persisted before target_retained /
 		// snapshot_inspection_failed existed must still load, with
@@ -442,6 +444,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			defer destroy_deferred_recovery_payload(&legacy)
 			testing.expect(t, !legacy.target_retained, "legacy payload has no retained-target evidence")
 			testing.expect(t, !legacy.snapshot_inspection_failed, "legacy payload snapshot flag defaults false")
+			testing.expect_value(t, legacy.snapshot_selection_generation, i64(0))
 			testing.expect_value(t, legacy.version, "2.0")
 		}
 		_ = os.remove(legacy_path)
