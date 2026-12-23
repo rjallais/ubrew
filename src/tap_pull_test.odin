@@ -372,6 +372,36 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -O BatchMode=no", "", ""),
 		"core.sshCommand=ssh -O BatchMode=no -o BatchMode=yes",
 	)
+	// Attached quoted operands decode before matching: OpenSSH keeps
+	// the first BatchMode, so missing -o"BatchMode=no" and appending
+	// BatchMode=yes would leave the pull interactive.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -o"BatchMode=no"`, "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("ssh -o'BatchMode=no'", "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -oBatchMode\=no`, "", ""),
+		"core.sshCommand=ssh -oBatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -o "BatchMode"="no"`, "", ""),
+		"core.sshCommand=ssh -o BatchMode=yes",
+	)
+	// A quoted attached operand that is another option's operand is
+	// still skipped, and insertion stays before a real "--".
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -F -o"BatchMode=no" --`, "", ""),
+		`core.sshCommand=ssh -F -o"BatchMode=no" -o BatchMode=yes --`,
+	)
 	// plink: -pw's operand "-batch" is a password, not the flag.
 	testing.expect_value(
 		t,

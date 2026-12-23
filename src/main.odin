@@ -3066,24 +3066,42 @@ kernel_marker_pid_matches :: proc(marker_path, expected_pid: string) -> bool {
     return strings.trim_space(string(data)) == expected_pid
 }
 
+// cleanup_kernel_failed_attempt removes a failed attempt's target keg
+// and repairs prefix links. complete is false when cleanup could not
+// finish (target keg not removable, or link repair incomplete): the
+// caller must persist deferred recovery before the ownership marker
+// is dropped, and retain the marker while target_retained so the next
+// install's consume_deferred_recovery can prove ownership, retry the
+// removal, and block the already-installed check meanwhile. Dropping
+// the marker after a failed removal would strand an incomplete keg
+// that the next non-forced install accepts as completed.
 @(private)
 cleanup_kernel_failed_attempt :: proc(
     f: formula.Formula,
     snap: Keg_Repair_Snapshots,
     target_marker, expected_pid: string,
-) {
+) -> (bool, bool) {
+    complete := true
+    target_retained := false
     if len(target_marker) > 0 && kernel_marker_pid_matches(target_marker, expected_pid) {
         target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
         if os.is_dir(target_path) {
             installer.cleanup_failed_keg_links(target_path, f.name, f.version)
-            _ = os.remove_all(target_path)
+            if err := os.remove_all(target_path); err != nil {
+                fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", target_path, err)
+                complete = false
+                target_retained = true
+            }
         }
     }
     if f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid)
     }
-    repair_prefix_links_after_failure(snap)
+    if !repair_prefix_links_after_failure(snap) {
+        complete = false
+    }
+    return complete, target_retained
 }
 
 // cleanup_source_old_kegs removes every other version keg in the rack after a
@@ -3278,17 +3296,23 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
 
     target_marker := ""
+    retain_target_marker := false
     created_cellar_dir := false
     target_rack_dir := ""
     defer {
         if len(target_marker) > 0 {
             // Remove the marker only while it still belongs to this attempt;
-            // a concurrent install may have re-created it.
-            if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
-                owned := strings.trim_space(string(tdata)) == owner_pid
-                delete(tdata, context.allocator)
-                if owned {
-                    _ = os.remove(target_marker)
+            // a concurrent install may have re-created it. A retained
+            // marker stays: failed-install cleanup was incomplete and
+            // deferred recovery needs it to prove ownership of the
+            // surviving incomplete keg.
+            if !retain_target_marker {
+                if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+                    owned := strings.trim_space(string(tdata)) == owner_pid
+                    delete(tdata, context.allocator)
+                    if owned {
+                        _ = os.remove(target_marker)
+                    }
                 }
             }
             delete(target_marker, context.allocator)
@@ -3339,18 +3363,52 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
         fmt.println("Error: No bottle or source URL available for this formula.")
-        if restore_old_kegs(old_backups[:], owner_pid) {
-            rep.rollback = true
-        }
-        cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
-        return .Failed
     }
 
     if !install_ok {
         if restore_old_kegs(old_backups[:], owner_pid) {
             rep.rollback = true
         }
-        cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
+        // Adopt an ownership marker the installer retained when its own
+        // failed-keg removal failed and the kernel had not written one
+        // (target directory pre-existed): cleanup, persistence and the
+        // defer above must all see the same marker.
+        if len(target_marker) == 0 && f.version != "" && !strings.contains(f.name, "/") {
+            candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
+            if kernel_marker_pid_matches(candidate, owner_pid) {
+                target_marker = candidate
+            } else {
+                delete(candidate, context.allocator)
+            }
+        }
+        cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
+        if !cleanup_complete {
+            // Persist pending recovery before the marker is dropped,
+            // and retain the marker while the incomplete keg survives:
+            // standalone callers have no parent to queue recovery, so
+            // without the payload consume_deferred_recovery would never
+            // retry, and without the marker it could not prove the
+            // surviving keg is this attempt's to remove.
+            retain_target_marker = target_retained && len(target_marker) > 0
+            persisted := persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+                pid = i64(os.get_pid()),
+                name = f.name,
+                version = f.version,
+                old_version = old_version,
+                force = force,
+                attempt_mutated = true,
+                snapshot_name = keg_snap.name,
+                snapshot_failed_version = keg_snap.failed_version,
+                snapshot_old_linked_version = keg_snap.old_linked_version,
+                snapshot_old_prefix_opt = keg_snap.old_prefix_opt_target,
+                snapshot_old_hb_opt = keg_snap.old_hb_opt_target,
+                snapshot_old_version = keg_snap.old_version,
+            })
+            if !persisted {
+                fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
+                retain_target_marker = len(target_marker) > 0
+            }
+        }
         return .Failed
     }
 

@@ -75,6 +75,7 @@ option :: enum c.int {
 	FOLLOWLOCATION   = OPTTYPE_LONG          + 52,
 	XFERINFODATA     = OPTTYPE_OBJECTPOINT   + 57,
 	CAINFO           = OPTTYPE_OBJECTPOINT   + 65,
+	CAPATH           = OPTTYPE_OBJECTPOINT   + 97,
 	MAXREDIRS        = OPTTYPE_LONG          + 68,
 	CONNECTTIMEOUT   = OPTTYPE_LONG          + 78,
 	HEADERFUNCTION   = OPTTYPE_FUNCTIONPOINT + 79,
@@ -277,21 +278,36 @@ ca_bundle_from_env :: proc(curl_ca_bundle, ssl_cert_file: string) -> string {
 	return ssl_cert_file
 }
 
+// ca_path_from_env picks the CA directory to forward as CURLOPT_CAPATH.
+// SSL_CERT_DIR is honoured only by some TLS backends, and setting
+// CAINFO can suppress a backend's default directory lookup, so the
+// directory must be forwarded explicitly alongside any bundle or
+// certificates trusted only through it fail verification. Pure.
+ca_path_from_env :: proc(ssl_cert_dir: string) -> string {
+	return ssl_cert_dir
+}
+
 @(private)
 apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
 	bundle := ca_bundle_from_env(
 		os.get_env("CURL_CA_BUNDLE", context.temp_allocator),
 		os.get_env("SSL_CERT_FILE", context.temp_allocator),
 	)
-	if len(bundle) == 0 {
-		return
+	if len(bundle) > 0 {
+		bundle_c, err := strings.clone_to_cstring(bundle, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, .CAINFO, bundle_c)
+			delete(bundle_c, context.allocator)
+		}
 	}
-	bundle_c, err := strings.clone_to_cstring(bundle, context.allocator)
-	if err != nil {
-		return
+	ca_path := ca_path_from_env(os.get_env("SSL_CERT_DIR", context.temp_allocator))
+	if len(ca_path) > 0 {
+		ca_path_c, err := strings.clone_to_cstring(ca_path, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, .CAPATH, ca_path_c)
+			delete(ca_path_c, context.allocator)
+		}
 	}
-	api.easy_setopt(h, .CAINFO, bundle_c)
-	delete(bundle_c, context.allocator)
 }
 
 configure_common :: proc(

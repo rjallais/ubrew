@@ -547,3 +547,22 @@ test_link_keg_files_unreadable_tree_counts_failed :: proc(t: ^testing.T) {
 	testing.expect_value(t, conflicts, 0)
 	testing.expect_value(t, linked, 0)
 }
+
+@(test)
+test_remove_failed_keg_reports_incomplete_removal :: proc(t: ^testing.T) {
+	// A removable keg is gone and reports complete; a keg whose
+	// removal fails reports incomplete so the caller retains recovery
+	// evidence instead of dropping the ownership marker. The slash
+	// name keeps the marker write out of the real Cellar in this test.
+	base := test_cellar(t, "remove-failed-keg")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/app/1.0", base)
+	mkdir_p(t, keg)
+	write_test_file(t, fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	testing.expect(t, remove_failed_keg(keg, "test/app", "1.0"), "removable keg reports complete")
+	testing.expect(t, !os.exists(keg), "removable keg is gone")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, !remove_failed_keg(fmt.tprintf("%s/1.0", blocker), "test/app", "1.0"), "unremovable keg reports incomplete")
+}

@@ -47,6 +47,10 @@ test_ca_bundle_from_env :: proc(t: ^testing.T) {
 	testing.expect_value(t, ca_bundle_from_env("", "/etc/ssl-cert.pem"), "/etc/ssl-cert.pem")
 	testing.expect_value(t, ca_bundle_from_env("/etc/custom-ca.pem", ""), "/etc/custom-ca.pem")
 	testing.expect_value(t, ca_bundle_from_env("", ""), "")
+	// SSL_CERT_DIR forwards as CAPATH alongside any bundle, so setting
+	// CAINFO cannot lose directory trust; unset means no CAPATH.
+	testing.expect_value(t, ca_path_from_env("/etc/ssl/certs"), "/etc/ssl/certs")
+	testing.expect_value(t, ca_path_from_env(""), "")
 }
 
 @(test)

@@ -943,6 +943,31 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) {
 	}
 }
 
+// remove_failed_keg removes a failed attempt's keg. When removal
+// fails, the incomplete keg must not lose its recovery evidence: the
+// kernel's ownership marker (.ubrew_target_<version>.active, same
+// process) is retained — created here when the kernel did not write
+// one — so the kernel cleanup retry and deferred recovery can still
+// prove ownership and remove the keg instead of the next install's
+// already-installed check accepting it. Returns true when the keg is
+// gone.
+remove_failed_keg :: proc(keg_dir, name, version: string) -> bool {
+	if err := os.remove_all(keg_dir); err != nil {
+		fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", keg_dir, err)
+		if len(version) > 0 && !strings.contains(name, "/") {
+			marker := fmt.tprintf("%s/%s/.ubrew_target_%s.active", CELLAR_DIR, name, version)
+			if !os.exists(marker) {
+				marker_text := fmt.tprintf("%d\n", os.get_pid())
+				if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+					fmt.eprintf("Warning: failed to write recovery marker %s: %v\n", marker, werr)
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
 // should_skip_top_level reports whether a top-level keg entry should be
 // excluded from link/unlink passes. Brew never links keg-root metadata
 // (INSTALL_RECEIPT.json, TAB_FORMULA.json, sbom.spdx.json, CHANGES.md…)
@@ -1506,6 +1531,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		}
 		if !relocate_keg_placeholders(keg_dir) {
 			fmt.println("Error: Keg relocation failed.")
+			_ = remove_failed_keg(keg_dir, f.name, f.version)
 			return false
 		}
 		if h, err := os.open(marker_path, os.O_CREATE | os.O_WRONLY, os.Permissions_Default_File); err == nil {
@@ -1538,14 +1564,14 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	}
 	if !write_install_receipt(keg_dir, receipt) {
 		fmt.printf("Error: failed to write install receipt for %s %s\n", f.name, f.version)
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 	_ = write_homebrew_tab(keg_dir, f, true, on_request)
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
 		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 
@@ -1779,7 +1805,7 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 
 	if !build_ok {
 		fmt.printf("Error: Build failed for %s from source.\n", f.name)
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 
@@ -1795,7 +1821,7 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 
 	if !relocate_keg_placeholders(keg_dir) {
 		fmt.println("Error: Keg relocation failed.")
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 
@@ -1824,14 +1850,14 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 	}
 	if !write_install_receipt(keg_dir, receipt) {
 		fmt.printf("Error: failed to write install receipt for %s %s\n", f.name, f.version)
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 	_ = write_homebrew_tab(keg_dir, f, false, on_request)
 
 	if !link_formula_keg(f.name, f.version, f.keg_only) {
 		cleanup_failed_keg_links(keg_dir, f.name, f.version)
-		_ = os.remove_all(keg_dir)
+		_ = remove_failed_keg(keg_dir, f.name, f.version)
 		return false
 	}
 

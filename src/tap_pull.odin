@@ -350,11 +350,11 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			if word[j] == 'o' {
 				rest := word[j + 1:]
 				if len(rest) == 0 {
-					if i + 1 < len(words) && tap_is_batch_mode_assignment(tap_shell_unquote(words[i + 1])) {
+					if i + 1 < len(words) && tap_is_batch_mode_assignment(tap_shell_decode(words[i + 1])) {
 						words[i + 1] = "BatchMode=yes"
 						found = true
 					}
-				} else if tap_is_batch_mode_assignment(rest) {
+				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
 					words[i] = strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator)
 					found = true
 				}
@@ -464,6 +464,60 @@ tap_shell_unquote :: proc(word: string) -> string {
 		return word[1:len(word) - 1]
 	}
 	return word
+}
+
+// tap_shell_decode resolves shell quoting anywhere in a word, not just
+// one surrounding layer: -o"BatchMode=no", -o'BatchMode=no' and
+// -oBatchMode\=no all decode to the operand OpenSSH receives.
+// Single-quoted spans are literal; inside double quotes a backslash
+// escapes only $, `, ", \ and newline; elsewhere it escapes the next
+// character. Unterminated quotes decode what is present.
+@(private)
+tap_shell_decode :: proc(word: string) -> string {
+	builder := strings.builder_make(context.temp_allocator)
+	i := 0
+	for i < len(word) {
+		c := word[i]
+		switch c {
+		case '\'':
+			i += 1
+			for i < len(word) && word[i] != '\'' {
+				strings.write_byte(&builder, word[i])
+				i += 1
+			}
+			i += 1 // closing quote, or past the end if unterminated
+		case '"':
+			i += 1
+			for i < len(word) && word[i] != '"' {
+				if word[i] == '\\' && i + 1 < len(word) &&
+				   (word[i + 1] == '$' || word[i + 1] == '`' || word[i + 1] == '"' ||
+				    word[i + 1] == '\\' || word[i + 1] == '\n') {
+					if word[i + 1] != '\n' {
+						strings.write_byte(&builder, word[i + 1])
+					}
+					i += 2
+				} else {
+					strings.write_byte(&builder, word[i])
+					i += 1
+				}
+			}
+			i += 1
+		case '\\':
+			if i + 1 < len(word) {
+				if word[i + 1] != '\n' {
+					strings.write_byte(&builder, word[i + 1])
+				}
+				i += 2
+			} else {
+				strings.write_byte(&builder, c)
+				i += 1
+			}
+		case:
+			strings.write_byte(&builder, c)
+			i += 1
+		}
+	}
+	return strings.to_string(builder)
 }
 
 // tap_shell_quote returns s unchanged when it is a plain shell word,
