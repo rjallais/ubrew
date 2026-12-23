@@ -341,6 +341,48 @@ test_fetch_to_file_keeps_destination_on_304 :: proc(t: ^testing.T) {
 	}
 }
 
+// A 404 must fail the fetch and leave the destination untouched
+// (FAILONERROR aborts at the status line; the error body never
+// reaches the destination or a leftover staging file).
+@(test)
+test_fetch_to_file_rejects_404 :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+
+	dir, derr := os.make_directory_temp("", "ubrew-http-404-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "cached.json"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(out_path, "cached") == nil, "seed cache file")
+
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"message\":\"Not Found\"}"},
+	)
+	if !sok do return
+	defer stop_loopback_server(server, state)
+
+	url := fmt.tprintf("http://127.0.0.1:%d/missing.json", port)
+	ok := fetch_to_file(url, out_path, connect_timeout = 5, timeout = 10)
+	testing.expect(t, !ok, "404 fetch must fail")
+
+	data, rerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, rerr == nil, "destination should still exist")
+	if rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "cached")
+	}
+	infos, ierr := os.read_directory_by_path(dir, -1, context.allocator)
+	if ierr == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
+		testing.expect_value(t, len(infos), 1) // no leftover .part staging file
+	}
+}
+
 // Live HTTPS integration tests — opt-in via UBREW_LIVE_TESTS=1 (`mise run test-http-live`).
 @(test)
 test_fetch_to_file_downloads_over_https :: proc(t: ^testing.T) {

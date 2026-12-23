@@ -439,6 +439,10 @@ run_list :: proc(args: []string) {
 			argv[len(ls_args)] = nil
 
 			bin_cstr := strings.clone_to_cstring("ls", context.temp_allocator)
+			// Ignored dispositions survive exec: restore SIGPIPE
+			// so delegated ls dies quietly on a closed pipe
+			// instead of reporting a broken-pipe write error.
+			platform.restore_sigpipe_default()
 			posix.execvp(bin_cstr, &argv[0])
 			os.exit(1)
 		}
@@ -3784,6 +3788,26 @@ cask_is_installed :: proc(flat: string) -> bool {
 	return cask_dir_is_installed(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat), flat)
 }
 
+// is_named_cask_version_dir reports whether name is a supported
+// non-numeric cask version directory: nightly/stable channel
+// versions, or the font installer's "unknown" fallback when the
+// cask carries no version. Cask-scoped on purpose: is_version_dir
+// also gates formula keg pruning, where these names are not kegs.
+is_named_cask_version_dir :: proc(name: string) -> bool {
+	return name == "nightly" || name == "stable" || name == "unknown"
+}
+
+// dir_has_entries reports whether dir contains at least one entry.
+// An unreadable directory is not evidence of an install.
+dir_has_entries :: proc(dir: string) -> bool {
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	return len(infos) > 0
+}
+
 // cask_dir_is_installed is cask_is_installed against an explicit Caskroom
 // entry directory, so bundle candidate probing can validate each name form.
 cask_dir_is_installed :: proc(dir, flat: string) -> bool {
@@ -3804,6 +3828,16 @@ cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 		if info.name == ".metadata" {
 			has_metadata = true
 		} else if is_version_dir(info.name) {
+			has_version = true
+		} else if is_named_cask_version_dir(info.name) && dir_has_entries(info.fullpath) {
+			// Named-version casks (nightly/stable, and the font
+			// installer's "unknown" fallback) extract into a
+			// non-numeric visible directory. When metadata
+			// writing then fails, that directory is the only
+			// installation evidence: rejecting it makes
+			// uninstall report "not installed" and strand the
+			// installed artifacts. Require contents so an
+			// empty stray directory still does not count.
 			has_version = true
 		}
 	}

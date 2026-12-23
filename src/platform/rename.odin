@@ -9,13 +9,17 @@ package platform
 //           released binaries do not gain a hard dependency on glibc's
 //           renameat2 wrapper symbol (glibc 2.28+).
 //   Darwin: renameatx_np(RENAME_EXCL)
-//   other:  Unsupported — callers fall back to check-then-rename.
+//   other:  Unsupported — no atomic primitive. Callers must fail
+//           closed (the parked-keg restore retains the backup and
+//           marker and returns .Failed); a check-then-rename
+//           fallback would reopen the race this exists to close.
 //
 // Unsupported is also returned for ENOSYS/EINVAL/ENOTSUP (old kernel, or a
-// filesystem without no-replace support) so the fallback still applies.
+// filesystem without no-replace support), with the same fail-closed
+// handling.
 Rename_No_Replace_Result :: enum {
 	Ok,
 	Exists,      // dst already exists; nothing was moved
-	Unsupported, // primitive unavailable; caller may fall back
+	Unsupported, // primitive unavailable; caller must fail closed
 	Failed,      // other error; nothing was moved
 }

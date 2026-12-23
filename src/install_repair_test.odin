@@ -1,9 +1,12 @@
 package main
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:testing"
 import "core:strings"
+import "core:sys/posix"
+import "installer"
 
 @(test)
 test_restore_opt_snapshot_does_not_replace_existing_link :: proc(t: ^testing.T) {
@@ -252,4 +255,82 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	_, ok = read_selection_generation(base, "foo")
 	testing.expect(t, !ok, "corrupt marker is inconclusive")
 	testing.expect(t, !bump_selection_generation(base, "foo"), "bump over corrupt marker fails")
+}
+
+// A parent snapshot taken while another process holds the formula
+// lock (e.g. a standalone unlink between its generation bump and
+// link removal) cannot pair selection links with a consistent
+// generation, so it must come back inspection_failed and never
+// replay. Once the lock is free, the capture succeeds normally.
+@(test)
+test_snapshot_keg_repair_parent_requires_formula_lock :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parent-snap-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	installer.UBREW_ROOT = base
+	defer installer.UBREW_ROOT = old_root
+
+	name := "ubrew-parent-snap-test"
+	// Create the lock file so the child can open it.
+	fd, acquired, ok := try_acquire_formula_lock(name)
+	testing.expect(t, ok && acquired, "lock initially free")
+	if !acquired do return
+	posix.close(fd)
+	lock_path_cstr := strings.clone_to_cstring(formula_lock_path(name), context.temp_allocator)
+
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK {
+		testing.expect(t, false, "pipe failed")
+		return
+	}
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return
+	}
+	if pid == 0 {
+		// Async-signal-safe calls only post-fork (threaded runner).
+		posix.close(fds[0])
+		child_fd := posix.open(lock_path_cstr, {.RDWR}, {})
+		if child_fd == -1 {
+			posix._exit(2)
+		}
+		fl := lock_flock()
+		if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
+			posix._exit(3)
+		}
+		ready := [1]u8{'r'}
+		_ = posix.write(fds[1], &ready[0], 1)
+		for {
+			posix.pause()
+		}
+	}
+	posix.close(fds[1])
+	ready: [1]u8
+	n := posix.read(fds[0], &ready[0], 1)
+	posix.close(fds[0])
+	testing.expect(t, n == 1, "lock holder child ready")
+
+	snap := snapshot_keg_repair_parent(name, "2.0", "1.0", context.allocator)
+	testing.expect(t, snap.inspection_failed, "snapshot under a held lock must be inspection_failed")
+	destroy_keg_repair_snapshots(&snap, context.allocator)
+
+	posix.kill(pid, .SIGKILL)
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid lock holder")
+
+	snap = snapshot_keg_repair_parent(name, "2.0", "1.0", context.allocator)
+	testing.expect(t, !snap.inspection_failed, "snapshot with a free lock must capture normally")
+	destroy_keg_repair_snapshots(&snap, context.allocator)
 }

@@ -1114,6 +1114,59 @@ drain_deferred_install_reaps :: proc() {
 				}
 				continue
 			}
+			if entry.has_recovery {
+				// The persisted payload may carry evidence this
+				// entry could not see when it was queued (it was
+				// unreadable then): merge it now, and never run
+				// recovery while it is still unreadable — with
+				// target_retained unknown, the committed-target
+				// check could accept a retained failed keg and
+				// the payload deletion below would consume the
+				// only retry evidence.
+				existing, existing_ok, existing_read_failed := load_deferred_recovery(
+					deferred_recovery_path(installer.UBREW_ROOT, entry.name, entry.pid),
+					entry.name,
+				)
+				if existing_read_failed {
+					entry.attempts += 1
+					posix.close(lock_fd)
+					if entry.attempts >= 32 {
+						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+						destroy_deferred_entry(&entry)
+					} else {
+						entry.child_reaped = true
+						sync.mutex_lock(&deferred_install_reap_mu)
+						append(&deferred_install_reaps, entry)
+						sync.mutex_unlock(&deferred_install_reap_mu)
+					}
+					continue
+				}
+				if existing_ok {
+					entry.target_retained = entry.target_retained || existing.target_retained
+					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
+					if (entry.snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
+					   existing.snapshot_selection_generation > entry.snapshot.selection_generation {
+						merged := clone_keg_repair_snapshots(Keg_Repair_Snapshots{
+							name = existing.snapshot_name,
+							failed_version = existing.snapshot_failed_version,
+							old_linked_version = existing.snapshot_old_linked_version,
+							old_prefix_opt_target = existing.snapshot_old_prefix_opt,
+							old_hb_opt_target = existing.snapshot_old_hb_opt,
+							old_version = existing.snapshot_old_version,
+							inspection_failed = existing.snapshot_inspection_failed,
+							selection_generation = existing.snapshot_selection_generation,
+						})
+						delete(entry.snapshot.name, context.allocator)
+						delete(entry.snapshot.failed_version, context.allocator)
+						delete(entry.snapshot.old_linked_version, context.allocator)
+						delete(entry.snapshot.old_prefix_opt_target, context.allocator)
+						delete(entry.snapshot.old_hb_opt_target, context.allocator)
+						delete(entry.snapshot.old_version, context.allocator)
+						entry.snapshot = merged
+					}
+					destroy_deferred_recovery_payload(&existing)
+				}
+			}
 			force := entry.force if entry.has_recovery else true
 			rec := recover_marker_owned_kegs(
 				entry.name, entry.version, entry.old_version,
@@ -1568,10 +1621,13 @@ run_parallel_install_tina :: proc(
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
 		// The parent snapshot only feeds parent-side repair; the
 		// child kernel re-snapshots under the formula lock and stops
-		// before mutating when its inspection fails. An incomplete
-		// parent snapshot is marked inspection_failed and never
-		// replayed (see parent recovery below).
-		repair_snapshots[i], _ = snapshot_keg_repair(formulas[i].name, formulas[i].version, old_versions[i], context.allocator)
+		// before mutating when its inspection fails. Capture it
+		// under the same lock (non-blocking): an unlocked capture
+		// could pair pre-unlink links with the post-unlink
+		// generation and slip past repair's generation guard.
+		// When the lock is held, the snapshot is inspection_failed
+		// and never replayed (see parent recovery below).
+		repair_snapshots[i] = snapshot_keg_repair_parent(formulas[i].name, formulas[i].version, old_versions[i], context.allocator)
 		if len(formulas[i].tap) > 0 && !strings.has_prefix(formulas[i].tap, "homebrew/") && !strings.contains(formulas[i].name, "/") {
 			lookup_tokens[i] = fmt.aprintf("%s/%s", formulas[i].tap, formulas[i].name, allocator = context.allocator)
 		}
@@ -1778,7 +1834,7 @@ run_parallel_install_tina :: proc(
 				effective_snapshot := repair_snapshots[i]
 				// effective_snapshot may borrow existing's strings;
 				// freed manually after repair/queue below.
-				existing, existing_ok, _ := load_deferred_recovery(
+				existing, existing_ok, existing_read_failed := load_deferred_recovery(
 					deferred_recovery_path(installer.UBREW_ROOT, jobs[i].name, jobs[i].child_pid),
 					jobs[i].name,
 				)
@@ -1799,7 +1855,23 @@ run_parallel_install_tina :: proc(
 					}
 				}
 				rec: Marker_Recovery
-				if !version_report_committed {
+				if existing_read_failed && !version_report_committed {
+					// The payload may carry target_retained=true
+					// (and the child's complete snapshot), but it
+					// cannot be read right now. Running recovery
+					// with child_target_retained=false could
+					// accept the retained failed keg as committed
+					// and drop its marker; guessing true could
+					// delete a committed replacement whose
+					// payload only persisted pre-mutation
+					// evidence. Skip this pass instead: mark
+					// recovery incomplete so it is queued below
+					// (queue_deferred_recovery retains the
+					// unreadable payload untouched) and a later
+					// install consumes it under the lock.
+					fmt.eprintf("Warning: deferred recovery payload for %s unreadable; retaining recovery for retry\n", jobs[i].name)
+					rec.incomplete = true
+				} else if !version_report_committed {
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, jobs[i].old_version,
 						expected_pid, jobs[i].force, child_target_retained,
@@ -1812,8 +1884,8 @@ run_parallel_install_tina :: proc(
 				old_keg_corrupted = rec.old_keg_corrupted
 
 				// Repair prefix links only with attempt-owned mutation
-				// evidence: the parent snapshot predates the batch and is
-				// taken without the lock, so replaying it for a child that
+				// evidence: the parent snapshot predates the batch, so
+				// replaying it for a child that
 				// never mutated anything (fetch error, metadata drift)
 				// could resurrect links or flip them back from a newer
 				// external selection. Markers, removal/rollback report

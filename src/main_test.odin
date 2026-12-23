@@ -68,6 +68,29 @@ test_cask_is_installed :: proc(t: ^testing.T) {
 	mkdir(fmt.tprintf("%s/spoof/3.5.0/Casks", root))
 	write_file(fmt.tprintf("%s/spoof/3.5.0/Casks/spoof.json", root), "{}\n")
 	testing.expect(t, cask_is_installed("spoof"), "version dir must count as installed even with empty metadata")
+
+	// 8. named-version dir with contents but no metadata -> installed:
+	// a font cask that installed its files and then failed to write
+	// metadata must stay removable.
+	mkdir(fmt.tprintf("%s/nightlyfont/nightly", root))
+	write_file(fmt.tprintf("%s/nightlyfont/nightly/font.ttf", root), "font")
+	testing.expect(t, cask_is_installed("nightlyfont"), "non-empty nightly dir must count as installed")
+
+	// 9. "unknown" fallback dir with contents, incomplete metadata
+	// beside it -> installed, same reasoning.
+	mkdir(fmt.tprintf("%s/unknownfont/unknown", root))
+	write_file(fmt.tprintf("%s/unknownfont/unknown/font.ttf", root), "font")
+	mkdir(fmt.tprintf("%s/unknownfont/.metadata", root))
+	testing.expect(t, cask_is_installed("unknownfont"), "non-empty unknown dir must count as installed")
+
+	// 10. empty named-version dir -> not installed (no evidence).
+	mkdir(fmt.tprintf("%s/emptynightly/nightly", root))
+	testing.expect(t, !cask_is_installed("emptynightly"), "empty nightly dir must not be installed")
+
+	// 11. arbitrary stray dir with contents -> still not installed.
+	mkdir(fmt.tprintf("%s/strayfull/whatever", root))
+	write_file(fmt.tprintf("%s/strayfull/whatever/file", root), "x")
+	testing.expect(t, !cask_is_installed("strayfull"), "arbitrary child dir with contents must not count as installed")
 }
 
 @(test)

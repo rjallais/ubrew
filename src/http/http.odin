@@ -72,6 +72,7 @@ option :: enum c.int {
 	TIMECONDITION    = OPTTYPE_LONG          + 33,
 	NOPROGRESS       = OPTTYPE_LONG          + 43,
 	NOBODY           = OPTTYPE_LONG          + 44,
+	FAILONERROR      = OPTTYPE_LONG          + 45,
 	FOLLOWLOCATION   = OPTTYPE_LONG          + 52,
 	XFERINFODATA     = OPTTYPE_OBJECTPOINT   + 57,
 	CAINFO           = OPTTYPE_OBJECTPOINT   + 65,
@@ -478,6 +479,13 @@ fetch_to_file :: proc(
 
 	api.easy_setopt(h, .WRITEDATA, &ss)
 	api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+	// Abort 4xx/5xx at the status line instead of transferring the
+	// error body into the staging file only to discard it after the
+	// status check below. fetch_to_file only: fetch_parallel must
+	// keep completed 404s classifiable as .Not_Found, which a
+	// FAILONERROR transfer error would mask as a transport failure.
+	// 304 is below 400, so conditional fetches are unaffected.
+	api.easy_setopt(h, .FAILONERROR, c.long(1))
 
 	ps := progress_state{last_pct = -100}
 	if show_progress {

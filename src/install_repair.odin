@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 import "installer"
 import "platform"
 
@@ -70,9 +71,9 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 // bump_selection_generation records that a standalone link/unlink
 // changed the formula's selection, invalidating every repair
 // snapshot taken before it. Callers hold the formula lock, which
-// serializes the bump against snapshot repair; the write itself
-// is atomic (temp + rename) because parent snapshots read the
-// marker without the lock. Returns false when the marker cannot
+// serializes the bump against snapshot capture and repair; the
+// write itself is atomic (temp + rename) so a concurrent reader
+// never sees a torn marker. Returns false when the marker cannot
 // be updated: the caller must not mutate the selection then, or
 // a pending snapshot could replay over the change.
 bump_selection_generation :: proc(root, name: string) -> bool {
@@ -167,6 +168,38 @@ snapshot_keg_repair :: proc(
 	complete = complete && gen_ok
 	snap.inspection_failed = !complete
 	return snap, complete
+}
+
+// snapshot_keg_repair_parent is snapshot_keg_repair for a caller that
+// does not already hold the formula lock (the batch parent, before any
+// child spawns). Selection links and their generation must be captured
+// atomically with respect to a standalone link/unlink, which bumps the
+// generation under the lock before mutating links: an unlocked capture
+// can pair pre-unlink links with the post-unlink generation, and the
+// generation guard in repair would then accept that stale snapshot and
+// recreate the removed selection. Take the lock non-blockingly for
+// the capture; when another process holds it, consistency cannot be
+// established, so return an inspection_failed snapshot that repair
+// never replays (the child kernel re-snapshots under its blocking
+// lock). Must not be called while this process already holds the
+// lock: fcntl locks are per-process, so closing the try-lock fd
+// would drop the caller's lock.
+snapshot_keg_repair_parent :: proc(
+	name, failed_version, old_version: string,
+	allocator := context.allocator,
+) -> Keg_Repair_Snapshots {
+	lock_fd, acquired, _ := try_acquire_formula_lock(name)
+	if !acquired {
+		return Keg_Repair_Snapshots{
+			name              = name,
+			failed_version    = failed_version,
+			old_version       = old_version,
+			inspection_failed = true,
+		}
+	}
+	defer posix.close(lock_fd)
+	snap, _ := snapshot_keg_repair(name, failed_version, old_version, allocator)
+	return snap
 }
 
 destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := context.allocator) {
