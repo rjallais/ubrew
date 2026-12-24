@@ -641,8 +641,14 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 		}
 		linked = raw_target_version(opt_target)
 	}
+	// The snapshot's opt selections are pre-existing selections, not
+	// a third one committed after this attempt: a keg-only selection
+	// the snapshot already saw (opt target version, no record) must
+	// not discard recovery for the failed target.
 	if len(linked) == 0 || strings.contains(linked, "/") || linked == payload.version ||
-	   linked == payload.old_version || linked == payload.snapshot_old_linked_version {
+	   linked == payload.old_version || linked == payload.snapshot_old_linked_version ||
+	   (len(payload.snapshot_old_prefix_opt) > 0 && linked == raw_target_version(payload.snapshot_old_prefix_opt)) ||
+	   (len(payload.snapshot_old_hb_opt) > 0 && linked == raw_target_version(payload.snapshot_old_hb_opt)) {
 		return false
 	}
 	if owned, unknown := deferred_recovery_markers_owned(name, payload.version, payload.old_version, posix.pid_t(payload.pid)); owned || unknown {
@@ -936,7 +942,15 @@ install_committed :: proc(name, version, version_file: string, rec: Marker_Recov
 		return false
 	}
 	target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version)
-	return keg_record_or_keg_only(name, version, target_keg) && os.is_dir(target_keg) &&
+	// A linked record at the target is positive evidence linking
+	// reached the record step. For keg-only there is no record, and
+	// its absence plus a receipt (written before linking) does not
+	// prove linking finished: require the opt links, the last link
+	// step, as in keg_selection_committed.
+	linked_ok := installer.linked_keg_record_version(name) == version
+	keg_only_ok := keg_record_or_keg_only(name, version, target_keg) &&
+		opt_links_point_to_keg(name, target_keg)
+	return (linked_ok || keg_only_ok) && os.is_dir(target_keg) &&
 		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
 }
 

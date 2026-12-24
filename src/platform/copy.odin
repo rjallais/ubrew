@@ -476,19 +476,21 @@ exec_candidate_usable :: proc(candidate: string) -> bool {
 }
 
 // exec_error_continues_search reports whether execvp would try the
-// next PATH candidate after this execve error. Only candidate-local
-// lookup failures continue: the file vanished or is unreachable
-// through this directory (ENOENT/ENOTDIR/ELOOP/ENAMETOOLONG), is not
-// executable (EACCES), or has a missing/bad interpreter or format
-// (ENOEXEC is handled by the shell fallback before this check;
-// EINVAL covers malformed binaries). Anything else — ETXTBSY
-// (candidate open for writing), ENOMEM, EFAULT, EIO — is fatal:
-// execvp reports it instead of silently running a lower-priority
-// program the caller did not select.
+// next PATH candidate after this execve error. glibc/POSIX execvp
+// continues only for candidate-local lookup failures: the file
+// vanished or its interpreter is missing (ENOENT), a path component
+// is not a directory (ENOTDIR), the candidate is not executable
+// (EACCES, remembered and reported if no candidate works), a stale
+// NFS handle (ESTALE), or a directory candidate (EISDIR on systems
+// that report it instead of EACCES). ENOEXEC is handled by the
+// shell fallback before this check. Anything else — ETXTBSY
+// (candidate open for writing), ELOOP, EINVAL, ENOMEM, EIO — is
+// fatal: execvp reports it instead of silently running a
+// lower-priority program the caller did not select.
 @(private)
 exec_error_continues_search :: proc(err: posix.Errno) -> bool {
 	#partial switch err {
-	case .ENOENT, .ENOTDIR, .ELOOP, .ENAMETOOLONG, .EACCES, .EINVAL:
+	case .ENOENT, .ENOTDIR, .EACCES, .EISDIR, .ESTALE:
 		return true
 	case:
 		return false
@@ -873,16 +875,65 @@ exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr
 	return output, truncated
 }
 
+// Capture children killed at the bound that outlive the reap grace
+// (uninterruptible I/O) stay registered here and are drained
+// non-blockingly by later bounded captures, so they do not stay
+// zombies for the process lifetime.
+@(private)
+deferred_capture_reap_mu: sync.Mutex
+@(private)
+deferred_capture_reap_pids: [dynamic]posix.pid_t
+
+@(private)
+defer_capture_reap_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&deferred_capture_reap_mu)
+	defer sync.mutex_unlock(&deferred_capture_reap_mu)
+	if deferred_capture_reap_pids.allocator.procedure == nil {
+		deferred_capture_reap_pids = make([dynamic]posix.pid_t, 0, 4, runtime.heap_allocator())
+	}
+	append(&deferred_capture_reap_pids, pid)
+}
+
+@(private)
+drain_deferred_capture_reaps :: proc() {
+	sync.mutex_lock(&deferred_capture_reap_mu)
+	defer sync.mutex_unlock(&deferred_capture_reap_mu)
+	i := 0
+	for i < len(deferred_capture_reap_pids) {
+		reaped, _ := try_reap_pid(deferred_capture_reap_pids[i])
+		if reaped {
+			unordered_remove(&deferred_capture_reap_pids, i)
+		} else {
+			i += 1
+		}
+	}
+}
+
 // exec_cmd_capture_bounded is exec_cmd_capture with a hard bound:
 // the read polls instead of blocking, so a command that hangs (e.g.
-// `git config` following an include.path to a FIFO) cannot prevent
-// the caller from honouring its deadline or a captured cancellation
-// signal. On timeout or cancellation the child's process group is
-// killed and reaped, and completed=false. A command that runs to
-// completion reports completed=true whatever its exit status, with
-// its output (possibly empty) — matching exec_cmd_capture, whose
-// callers read a missing git config key as empty output.
+// `git config` following an include.path to a FIFO or to
+// /proc/self/fd/0) cannot prevent the caller from honouring its
+// deadline or a captured cancellation signal. The child runs in
+// its own process group with stdin from /dev/null (a captured
+// config read must never consume or block on the terminal), and is
+// registered for cancellation forwarding. On timeout or
+// cancellation the child's process group is killed and reaped
+// (deferred if it outlives the grace), and completed=false: the
+// caller must not read that as empty output. A command that runs
+// to completion reports completed=true whatever its exit status,
+// with its output (possibly empty) — matching exec_cmd_capture,
+// whose callers read a missing git config key as empty output.
+// timeout <= 0 or an already-captured cancellation completes
+// nothing and spawns nothing.
 exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool) {
+	drain_deferred_capture_reaps()
+	if timeout <= 0 {
+		return "", false, false
+	}
+	if _, cancelled := cancellation_requested(); cancelled {
+		return "", false, false
+	}
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0 ..< len(args) {
 		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
@@ -894,24 +945,42 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	if posix.pipe(&pipe_fds) != .OK {
 		return "", false, false
 	}
+	// Cloexec on both ends: a concurrent sibling spawn must not
+	// inherit the write end and hold this capture's pipe open past
+	// the child's exit. dup2 clears it on the child's stdout.
+	for fd in pipe_fds {
+		if fd_flags := posix.fcntl(fd, .GETFD); fd_flags >= 0 {
+			_ = posix.fcntl(fd, .SETFD, fd_flags | posix.FD_CLOEXEC)
+		}
+	}
+	// Block cancellation signals around fork, as exec_cmd_async
+	// does: a signal forwarded into the fork/exec window stays
+	// pending until reset_child_signals restores SIG_DFL, instead
+	// of being consumed by the inherited cancellation handler.
+	block_mask, old_mask: posix.sigset_t
+	posix.sigemptyset(&block_mask)
+	posix.sigaddset(&block_mask, .SIGINT)
+	posix.sigaddset(&block_mask, .SIGTERM)
+	posix.pthread_sigmask(.BLOCK, &block_mask, &old_mask)
 	pid := posix.fork()
 	if pid == 0 {
 		_ = posix.setpgid(0, 0)
 		posix.close(pipe_fds[0])
 		posix.dup2(pipe_fds[1], posix.FD(1))
 		posix.close(pipe_fds[1])
-		if suppress_stderr {
-			null_handle, open_err := os.open("/dev/null", os.O_WRONLY)
-			if open_err == nil {
-				null_fd := posix.FD(os.fd(null_handle))
+		if null_handle, open_err := os.open("/dev/null", os.O_RDWR); open_err == nil {
+			null_fd := posix.FD(os.fd(null_handle))
+			posix.dup2(null_fd, posix.FD(0))
+			if suppress_stderr {
 				posix.dup2(null_fd, posix.FD(2))
-				posix.close(null_fd)
 			}
+			posix.close(null_fd)
 		}
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
 		posix._exit(1)
 	}
+	posix.pthread_sigmask(.SETMASK, &old_mask, nil)
 	if pid < 0 {
 		posix.close(pipe_fds[0])
 		posix.close(pipe_fds[1])
@@ -920,7 +989,6 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	posix.close(pipe_fds[1])
 	_ = posix.setpgid(pid, pid)
 	register_active_child_pid(pid)
-	defer unregister_active_child_pid(pid)
 	flags := posix.fcntl(pipe_fds[0], .GETFL)
 	if flags >= 0 {
 		_ = posix.fcntl(pipe_fds[0], .SETFL, flags | posix.O_NONBLOCK)
@@ -946,6 +1014,12 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 					break
 				}
 				time.sleep(5 * time.Millisecond)
+			}
+			if !reaped {
+				// Still unreaped past the grace (uninterruptible
+				// I/O): keep it registered and drain it on a later
+				// bounded capture instead of leaking the zombie.
+				defer_capture_reap_pid(pid)
 			}
 			posix.close(pipe_fds[0])
 			return "", truncated, false

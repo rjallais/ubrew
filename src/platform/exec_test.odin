@@ -1,5 +1,6 @@
 package platform
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -169,13 +170,13 @@ test_exec_cmd_async_env_enoexec_shell_fallback :: proc(t: ^testing.T) {
 @(test)
 test_exec_error_continues_search :: proc(t: ^testing.T) {
 	// Candidate-local lookup failures: execvp tries the next PATH entry.
-	continuing := []posix.Errno{.ENOENT, .ENOTDIR, .ELOOP, .ENAMETOOLONG, .EACCES, .EINVAL}
+	continuing := []posix.Errno{.ENOENT, .ENOTDIR, .EACCES, .EISDIR, .ESTALE}
 	for err in continuing {
 		testing.expect(t, exec_error_continues_search(err), "candidate-local error continues search")
 	}
 	// Fatal errors stop the search instead of running a lower-priority
 	// program: ETXTBSY (selected candidate open for writing) above all.
-	fatal := []posix.Errno{.ETXTBSY, .ENOMEM, .EFAULT, .EIO, .ENOEXEC}
+	fatal := []posix.Errno{.ETXTBSY, .ENOMEM, .EFAULT, .EIO, .ENOEXEC, .ELOOP, .EINVAL, .ENAMETOOLONG, .EPERM}
 	for err in fatal {
 		testing.expect(t, !exec_error_continues_search(err), "fatal error stops search")
 	}
@@ -206,4 +207,67 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, !completed, "hanging command does not complete")
 	testing.expect(t, time.tick_since(start) < 5 * time.Second, "timeout returns promptly")
+	// Raw capture preserves significant whitespace, as git config
+	// values require.
+	out, _, completed = exec_cmd_capture_bounded("printf", []string{"printf", "value \n"}, buf[:], 5 * time.Second, true, false)
+	testing.expect(t, completed, "raw printf completes")
+	testing.expect_value(t, out, "value \n")
+	// Output past the buffer reports truncation and still completes
+	// (the child is drained, not SIGPIPEd).
+	small: [8]u8
+	_, truncated, completed2 := exec_cmd_capture_bounded("printf", []string{"printf", "0123456789abcdef"}, small[:], 5 * time.Second)
+	testing.expect(t, completed2 && truncated, "oversized output truncates and completes")
+}
+
+@(test)
+test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
+	// Fork: the child arms the cancellation guard (as the pull
+	// supervisors do), a signaler delivers SIGTERM while a hanging
+	// capture is in flight, and the capture must abort promptly
+	// instead of blocking until its timeout. Running this in the
+	// test process would install a process-wide handler.
+	register_active_child_pid(posix.getpid())
+	unregister_active_child_pid(posix.getpid())
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		posix.signal(.SIGINT, auto_cast posix.SIG_DFL)
+		posix.signal(.SIGTERM, auto_cast posix.SIG_DFL)
+		guard := install_cancellation_handler()
+		signaler := posix.fork()
+		if signaler == 0 {
+			// Async-signal-safe calls only post-fork.
+			ts := posix.timespec{tv_sec = 0, tv_nsec = 200_000_000}
+			_ = posix.nanosleep(&ts, nil)
+			posix.kill(posix.getppid(), .SIGTERM)
+			posix._exit(0)
+		}
+		if signaler < 0 {
+			posix._exit(2)
+		}
+		buf: [256]u8
+		start := time.tick_now()
+		_, _, completed := exec_cmd_capture_bounded("sleep", []string{"sleep", "30"}, buf[:], 30 * time.Second)
+		elapsed := time.tick_since(start)
+		status: c.int
+		_ = posix.waitpid(signaler, &status, nil)
+		if completed {
+			posix._exit(3)
+		}
+		if elapsed >= 10 * time.Second {
+			posix._exit(4) // blocked past the cancellation
+		}
+		if _, cancelled := cancellation_requested(); !cancelled {
+			posix._exit(5)
+		}
+		_, _ = restore_cancellation_handler(guard)
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation (status %d)", status)
 }

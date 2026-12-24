@@ -28,8 +28,8 @@ PULL_TICK_DURATION :: 20 * time.Millisecond
 // SIGKILLed (no lock-holding orphans) and marked failed — partial results,
 // never a hang.
 PULL_DEADLINE :: 10 * time.Minute
-// Bound for each synchronous git-config capture before spawning a
-// pull. Config reads are normally instant; a blocking include.path
+// Budget for the synchronous git-config captures before spawning
+// one pull (shared across both reads and any buffer retries). Config reads are normally instant; a blocking include.path
 // (FIFO, hung filesystem) must not stall the supervisor past its
 // cancellation/deadline checks.
 TAP_CONFIG_CAPTURE_TIMEOUT :: 5 * time.Second
@@ -178,16 +178,26 @@ tap_ssh_config_argv :: proc(dest: string) -> [6]string {
 	return tap_git_config_argv(dest, "core.sshCommand")
 }
 
+// tap_config_remaining returns the preparation budget left: the
+// per-spawn config timeout, further capped by the batch deadline
+// when the caller threaded one through. Each capture in one spawn
+// preparation shares the budget, so retries and the second config
+// read cannot push preparation past the deadline.
+@(private)
+tap_config_remaining :: proc(start: time.Tick, budget: time.Duration) -> time.Duration {
+	return budget - time.tick_since(start)
+}
+
 // tap_ssh_variant_for resolves the ssh variant for dest: GIT_SSH_VARIANT
 // wins over ssh.variant config, as in Git. ok=false when the configured
-// variant could not be read whole.
+// variant could not be read whole within timeout.
 @(private)
-tap_ssh_variant_for :: proc(dest: string) -> (string, bool) {
+tap_ssh_variant_for :: proc(dest: string, timeout: time.Duration) -> (string, bool) {
 	variant := strings.trim_space(os.get_env("GIT_SSH_VARIANT", context.temp_allocator))
 	if len(variant) == 0 {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
 		buf := make([]u8, 256, context.temp_allocator)
-		out, truncated, completed := platform.exec_cmd_capture_bounded("git", variant_argv[:], buf, TAP_CONFIG_CAPTURE_TIMEOUT)
+		out, truncated, completed := platform.exec_cmd_capture_bounded("git", variant_argv[:], buf, timeout)
 		if truncated || !completed {
 			return "", false
 		}
@@ -205,9 +215,10 @@ tap_ssh_variant_for :: proc(dest: string) -> (string, bool) {
 // so Git keeps its original transport selection instead of a plain-ssh
 // substitute. A failed capture must never read as "key absent".
 @(private)
-tap_ssh_command :: proc(dest: string) -> (override: string, env_overrides: []string, ok: bool) {
+tap_ssh_command :: proc(dest: string, budget: time.Duration) -> (override: string, env_overrides: []string, ok: bool) {
+	prep_start := time.tick_now()
 	if env_command, present := os.lookup_env_alloc("GIT_SSH_COMMAND", context.temp_allocator); present && len(env_command) > 0 {
-		variant, vok := tap_ssh_variant_for(dest)
+		variant, vok := tap_ssh_variant_for(dest, tap_config_remaining(prep_start, budget))
 		if !vok {
 			return "", nil, false
 		}
@@ -230,7 +241,7 @@ tap_ssh_command :: proc(dest: string) -> (override: string, env_overrides: []str
 		// Raw capture: whitespace in the value is significant (e.g. an
 		// escaped trailing space in a -F path). Strip only the single
 		// newline record delimiter `git config --get` appends.
-		out, truncated, completed := platform.exec_cmd_capture_bounded("git", argv[:], buf, TAP_CONFIG_CAPTURE_TIMEOUT, true, false)
+		out, truncated, completed := platform.exec_cmd_capture_bounded("git", argv[:], buf, tap_config_remaining(prep_start, budget), true, false)
 		if !completed {
 			return "", nil, false
 		}
@@ -243,7 +254,7 @@ tap_ssh_command :: proc(dest: string) -> (override: string, env_overrides: []str
 	if !captured {
 		return "", nil, false
 	}
-	variant, vok := tap_ssh_variant_for(dest)
+	variant, vok := tap_ssh_variant_for(dest, tap_config_remaining(prep_start, budget))
 	if !vok {
 		return "", nil, false
 	}
@@ -930,14 +941,14 @@ tap_shell_quote :: proc(s: string) -> string {
 
 // tap_pull_argv builds the git pull argv plus any per-child environment
 // overrides (transformed GIT_SSH_COMMAND; see tap_ssh_command).
-tap_pull_argv :: proc(dest: string) -> (argv: []string, env_overrides: []string) {
+tap_pull_argv :: proc(dest: string, config_budget: time.Duration = TAP_CONFIG_CAPTURE_TIMEOUT) -> (argv: []string, env_overrides: []string) {
 	args := make([dynamic]string, context.temp_allocator)
 	append(&args, "git")
 	append(&args, "-c", "http.connectTimeout=10")
 	append(&args, "-c", "http.lowSpeedLimit=1000")
 	append(&args, "-c", "http.lowSpeedTime=30")
 	append(&args, "-c", "core.askPass=true")
-	if ssh_override, env, ok := tap_ssh_command(dest); ok {
+	if ssh_override, env, ok := tap_ssh_command(dest, config_budget); ok {
 		if len(ssh_override) > 0 {
 			append(&args, "-c", ssh_override)
 		}
@@ -954,7 +965,20 @@ tap_pull_argv :: proc(dest: string) -> (argv: []string, env_overrides: []string)
 // cancellation arrived or the batch deadline expired during that
 // preparation, no pull is started.
 tap_pull_spawn :: proc(dest: string, batch_start: time.Tick = {}, has_deadline := false) -> (posix.pid_t, bool) {
-	argv, env_overrides := tap_pull_argv(dest)
+	// Cap preparation by the batch deadline itself, not just the
+	// per-spawn config timeout: a config capture starting just
+	// before the deadline must end at it, after which the checks
+	// below refuse the spawn and the supervisor stops scheduling
+	// and cleans up the active children.
+	config_budget := TAP_CONFIG_CAPTURE_TIMEOUT
+	if has_deadline {
+		remaining := PULL_DEADLINE - time.tick_since(batch_start)
+		if remaining <= 0 {
+			return -1, false
+		}
+		config_budget = min(config_budget, remaining)
+	}
+	argv, env_overrides := tap_pull_argv(dest, config_budget)
 	if _, cancelled := platform.cancellation_requested(); cancelled {
 		return -1, false
 	}

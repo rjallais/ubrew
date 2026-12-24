@@ -1989,6 +1989,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		installed_on_request = on_request,
 		poured_from_bottle   = true,
 		tap                  = strings.clone(f.tap, context.allocator),
+		keg_only             = f.keg_only,
 		runtime_dependencies = nil,
 	}
 	defer destroy_install_receipt(receipt)
@@ -2283,6 +2284,7 @@ install_source :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		installed_on_request = on_request,
 		poured_from_bottle   = false,
 		tap                  = strings.clone(f.tap, context.allocator),
+		keg_only             = f.keg_only,
 		runtime_dependencies = nil,
 	}
 	defer destroy_install_receipt(receipt)
@@ -4037,6 +4039,7 @@ Install_Receipt :: struct {
 	installed_on_request: bool,
 	poured_from_bottle:   bool,
 	tap:                 string,
+	keg_only:            bool,
 	runtime_dependencies: []string,
 }
 
@@ -4280,6 +4283,7 @@ write_install_receipt :: proc(keg_dir: string, r: Install_Receipt) -> bool {
 		installed_on_request: bool,
 		poured_from_bottle:   bool,
 		tap:                  string,
+		keg_only:             bool,
 		runtime_dependencies: []string,
 		// Homebrew Tab fields
 		homebrew_version:       string,
@@ -4305,6 +4309,7 @@ write_install_receipt :: proc(keg_dir: string, r: Install_Receipt) -> bool {
 		installed_on_request = r.installed_on_request,
 		poured_from_bottle   = r.poured_from_bottle,
 		tap                  = r.tap,
+		keg_only             = r.keg_only,
 		runtime_dependencies = r.runtime_dependencies,
 		homebrew_version     = UBREW_HOMEBREW_VERSION,
 		built_as_bottle      = r.poured_from_bottle,
@@ -4376,6 +4381,11 @@ read_install_receipt :: proc(keg_dir: string, allocator := context.allocator) ->
 	if pfb_val, present := root["poured_from_bottle"]; present {
 		if b, is_bool := pfb_val.(json.Boolean); is_bool {
 			r.poured_from_bottle = bool(b)
+		}
+	}
+	if keg_only_val, present := root["keg_only"]; present {
+		if b, is_bool := keg_only_val.(json.Boolean); is_bool {
+			r.keg_only = bool(b)
 		}
 	}
 	if tap_val, present := root["tap"]; present {

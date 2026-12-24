@@ -203,40 +203,83 @@ snapshot_keg_repair_parent :: proc(
 	return snap
 }
 
-// keg_receipt_keg_only reports whether keg's INSTALL_RECEIPT.json
-// proves this exact name/version was installed keg-only. Keg-only
-// installs deliberately have no linked-keg record, so the receipt is
-// the only evidence distinguishing a completed keg-only selection
-// from an unlinked or incomplete keg; an existing directory alone
-// must never establish completion. Any doubt (missing/unreadable/
-// mismatched receipt) returns false.
+// keg_receipt_keg_only reports whether keg's receipts prove this
+// name/version was installed keg-only. Keg-only installs deliberately
+// have no linked-keg record, so receipt evidence is what
+// distinguishes a completed keg-only selection from an unlinked or
+// incomplete keg; an existing directory alone must never establish
+// completion. Both receipt files are consulted: Homebrew's
+// INSTALL_RECEIPT.json carries keg_only (with the version under
+// source.versions.stable and no top-level name/version), while
+// ubrew historically recorded keg_only only in TAB_FORMULA.json
+// (name/version/keg_only) and now writes it to INSTALL_RECEIPT.json
+// too. A file without a keg_only field says nothing about keg-only;
+// explicit keg_only=false anywhere, or identity fields in either
+// file that contradict name/version, are doubt and return false.
 @(private)
 keg_receipt_keg_only :: proc(keg, name, version: string) -> bool {
-	data, rerr := os.read_entire_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), context.temp_allocator)
-	if rerr != nil {
-		return false
+	found_true := false
+	receipt_files := []string{"INSTALL_RECEIPT.json", "TAB_FORMULA.json"}
+	for file in receipt_files {
+		data, rerr := os.read_entire_file(fmt.tprintf("%s/%s", keg, file), context.temp_allocator)
+		if rerr != nil {
+			continue
+		}
+		val, jerr := json.parse(data)
+		delete(data, context.temp_allocator)
+		if jerr != nil {
+			continue
+		}
+		obj, is_obj := val.(json.Object)
+		if !is_obj {
+			json.destroy_value(val)
+			continue
+		}
+		// Identity fields, when present, must not contradict this
+		// keg: a receipt copied from another formula or version is
+		// not evidence for this one.
+		contradiction := false
+		if name_val, has_name := obj["name"]; has_name {
+			receipt_name, is_str := name_val.(json.String)
+			if !is_str || (string(receipt_name) != name &&
+			   !strings.has_suffix(string(receipt_name), fmt.tprintf("/%s", name))) {
+				contradiction = true
+			}
+		}
+		if version_val, has_version := obj["version"]; has_version {
+			receipt_version, is_str := version_val.(json.String)
+			if !is_str || string(receipt_version) != version {
+				contradiction = true
+			}
+		}
+		if source_val, has_source := obj["source"]; has_source {
+			if source, is_source := source_val.(json.Object); is_source {
+				if versions_val, has_versions := source["versions"]; has_versions {
+					if versions, is_versions := versions_val.(json.Object); is_versions {
+						if stable_val, has_stable := versions["stable"]; has_stable {
+							stable, is_str := stable_val.(json.String)
+							if !is_str || string(stable) != version {
+								contradiction = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if keg_only_val, has_keg_only := obj["keg_only"]; has_keg_only {
+			keg_only, is_bool := keg_only_val.(json.Boolean)
+			if !is_bool || !bool(keg_only) {
+				contradiction = true
+			} else {
+				found_true = true
+			}
+		}
+		json.destroy_value(val)
+		if contradiction {
+			return false
+		}
 	}
-	defer delete(data, context.temp_allocator)
-	val, jerr := json.parse(data)
-	if jerr != nil {
-		return false
-	}
-	defer json.destroy_value(val)
-	obj, is_obj := val.(json.Object)
-	if !is_obj {
-		return false
-	}
-	name_val, has_name := obj["name"]
-	version_val, has_version := obj["version"]
-	keg_only_val, has_keg_only := obj["keg_only"]
-	if !has_name || !has_version || !has_keg_only {
-		return false
-	}
-	receipt_name, name_is_str := name_val.(json.String)
-	receipt_version, version_is_str := version_val.(json.String)
-	keg_only, keg_only_is_bool := keg_only_val.(json.Boolean)
-	return name_is_str && version_is_str && keg_only_is_bool &&
-		string(receipt_name) == name && string(receipt_version) == version && bool(keg_only)
+	return found_true
 }
 
 // keg_record_or_keg_only reports whether the selection evidence for
@@ -489,6 +532,23 @@ linked_record_repair_check :: proc(name, failed_version, old_linked_version: str
 	return false, true
 }
 
+// staging_restore_selected reports whether the snapshot proves a
+// keg was selected before the failed attempt, so its staging-bin
+// links existed and repair may recreate them: a linked-keg record,
+// or an opt link (keg-only installs create staging and opt links
+// despite having no record). A previously unlinked formula has
+// neither — unlink removes record, opt links, and staging links —
+// yet still has an old keg (snap.old_version, the latest keg
+// regardless of selection); recreating staging links from that
+// fallback alone would reverse the unlink, including for a
+// keg-only formula. Pure, so tests can pin the unlinked case.
+@(private)
+staging_restore_selected :: proc(snap: Keg_Repair_Snapshots) -> bool {
+	return len(snap.old_linked_version) > 0 ||
+		len(snap.old_prefix_opt_target) > 0 ||
+		len(snap.old_hb_opt_target) > 0
+}
+
 // repair_prefix_links_after_failure restores the previous link selection
 // after a failed install. Opt links are restored independently from the
 // linked-keg record. Shared-prefix and staging-bin links are only rewritten
@@ -647,15 +707,7 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 			restore_ver = snap.old_version
 		}
 	}
-	// Staging-bin links exist only for a keg that was actually
-	// selected: linked (old_linked_version set) or keg-only (staging
-	// links are created despite no linked record). A previously
-	// unlinked formula still has opt links and an old keg, but its
-	// staging links were deliberately removed; recreating them from
-	// the opt/old-version fallback would reverse the unlink.
-	staging_selected := len(snap.old_linked_version) > 0 ||
-		(len(restore_ver) > 0 && keg_receipt_keg_only(fmt.tprintf("%s/%s", cellar_dir, restore_ver), snap.name, restore_ver))
-	if len(restore_ver) > 0 && staging_selected {
+	if len(restore_ver) > 0 && staging_restore_selected(snap) {
 		old_keg_path := fmt.tprintf("%s/%s", cellar_dir, restore_ver)
 		// Error-bearing inspection, as above: os.is_dir folds stat
 		// errors into absence, which would skip staging restoration

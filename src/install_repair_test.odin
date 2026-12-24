@@ -360,4 +360,39 @@ test_keg_receipt_keg_only_requires_matching_receipt :: proc(t: ^testing.T) {
 	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "name mismatch rejected")
 	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":true}`)
 	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "matching keg-only receipt accepted")
+	// Legacy ubrew keg: INSTALL_RECEIPT.json has no keg_only field;
+	// TAB_FORMULA.json carries it.
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0"}`)
+	tab := fmt.tprintf("%s/TAB_FORMULA.json", keg)
+	_ = os.write_entire_file_from_string(tab, `{"name":"foo","version":"1.0","keg_only":true}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "TAB_FORMULA keg-only accepted")
+	// Explicit keg_only=false in either file vetoes the other.
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":false}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "explicit false vetoes")
+	// Homebrew receipt: no top-level name/version, version under
+	// source.versions.stable.
+	_ = os.remove(tab)
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":true,"source":{"tap":"homebrew/core","versions":{"stable":"1.0"}}}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew keg-only receipt accepted")
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":true,"source":{"tap":"homebrew/core","versions":{"stable":"2.0"}}}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew version mismatch rejected")
+}
+
+@(test)
+test_staging_restore_selected_requires_selection_evidence :: proc(t: ^testing.T) {
+	// Previously unlinked: old keg exists (old_version set) but no
+	// record and no opt links — staging links must not be recreated.
+	unlinked := Keg_Repair_Snapshots{name = "foo", failed_version = "2.0", old_version = "1.0"}
+	testing.expect(t, !staging_restore_selected(unlinked), "unlinked formula has no staging selection")
+	// Linked selection.
+	linked := unlinked
+	linked.old_linked_version = "1.0"
+	testing.expect(t, staging_restore_selected(linked), "linked formula selected")
+	// Keg-only selection: no record, but opt links point at the keg.
+	keg_only := unlinked
+	keg_only.old_prefix_opt_target = "../Cellar/foo/1.0"
+	testing.expect(t, staging_restore_selected(keg_only), "keg-only opt selection")
+	keg_only_hb := unlinked
+	keg_only_hb.old_hb_opt_target = "../Cellar/foo/1.0"
+	testing.expect(t, staging_restore_selected(keg_only_hb), "keg-only hb opt selection")
 }
