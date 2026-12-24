@@ -926,6 +926,13 @@ Marker_Recovery :: struct {
 	restored_backup:     bool,
 	restored_old_version: bool,
 	old_keg_preserved:   bool,
+	// preserved_version names the version restored_old_version /
+	// old_keg_preserved actually describe: the old_version recovery
+	// was asked about (the parent's snapshot), which may differ from
+	// the child's reported prior version when a competitor installed
+	// a newer keg between snapshot and lock. Borrowed from the
+	// caller's old_version string.
+	preserved_version:   string,
 	old_keg_corrupted:   bool,
 	target_marker_owned: bool,
 	parked_marker_owned: bool,
@@ -1236,6 +1243,7 @@ recover_marker_owned_kegs :: proc(
 				case .Not_Owned:
 					if os.is_dir(orig_path) && ver == old_version {
 						rec.old_keg_preserved = true
+					rec.preserved_version = old_version
 					}
 				case .Occupied:
 					// A keg of this version exists again; do not record
@@ -1247,6 +1255,7 @@ recover_marker_owned_kegs :: proc(
 					rec.incomplete = true
 					if ver == old_version {
 						rec.old_keg_preserved = true
+					rec.preserved_version = old_version
 					}
 				case .Failed:
 					// Backup and marker are retained by
@@ -1261,6 +1270,7 @@ recover_marker_owned_kegs :: proc(
 				case .Restored, .Restored_Marker_Pending:
 					if ver == old_version {
 						rec.restored_old_version = true
+					rec.preserved_version = old_version
 					}
 					rec.restored_backup = true
 					if outcome == .Restored_Marker_Pending {
@@ -1276,6 +1286,7 @@ recover_marker_owned_kegs :: proc(
 					// nothing incomplete.
 					if ver == old_version && os.is_dir(orig_path) {
 						rec.old_keg_preserved = true
+					rec.preserved_version = old_version
 					}
 				}
 			}
@@ -1650,6 +1661,22 @@ validated_early_removed_version :: proc(report: Install_Kernel_Report, present, 
 		return ""
 	}
 	return report.removed_version
+}
+
+// preservation_suppresses_uninstall reports whether restored/preserved
+// evidence covers the removed version, so its Uninstall record must
+// be suppressed (the keg is back, or never left). The evidence names
+// preserved_version — the version recovery was asked about, from the
+// parent's snapshot — not the child's reported prior version: when a
+// competitor installed a newer keg between snapshot and lock, the
+// child removes that newer prior while recovery restores the older
+// snapshot version, and restoring the old keg must not suppress the
+// confirmed removal of the newer one.
+@(private)
+preservation_suppresses_uninstall :: proc(restored, preserved: bool, preserved_version, removed_version: string) -> bool {
+	return (restored || preserved) &&
+		len(removed_version) > 0 &&
+		removed_version == preserved_version
 }
 
 install_note_completion :: proc(
@@ -2086,6 +2113,7 @@ run_parallel_install_tina :: proc(
 		restored_backup := false
 		restored_old_version := false
 		old_keg_preserved := false
+		preserved_version := ""
 		old_keg_corrupted := false
 		committed_replacement := false
 		child_report, report_present := parse_install_result_file(jobs[i].result_file)
@@ -2215,6 +2243,7 @@ run_parallel_install_tina :: proc(
 				restored_backup = rec.restored_backup
 				restored_old_version = rec.restored_old_version
 				old_keg_preserved = rec.old_keg_preserved
+				preserved_version = rec.preserved_version
 				old_keg_corrupted = rec.old_keg_corrupted
 
 				// Repair prefix links only with attempt-owned mutation
@@ -2288,6 +2317,7 @@ run_parallel_install_tina :: proc(
 			if jobs[i].child_pid <= 0 {
 				// Child never started, so it could not have removed any keg.
 				old_keg_preserved = true
+				preserved_version = jobs[i].old_version
 			} else if removed_completed && report_present && !protocol_failed &&
 			   len(child_report.removed_version) > 0 &&
 			   child_report.removed_version == jobs[i].old_version {
@@ -2304,6 +2334,7 @@ run_parallel_install_tina :: proc(
 				old_keg_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].old_version)
 				if os.is_dir(old_keg_path) {
 					old_keg_preserved = true
+					preserved_version = jobs[i].old_version
 				}
 			}
 		}
@@ -2383,9 +2414,14 @@ run_parallel_install_tina :: proc(
 			ops.upgrade = is_upgrade && !removed_prior
 		}
 		// Restored/preserved evidence suppresses the Uninstall only
-		// when it concerns the very version that was removed.
-		removed_version_preserved := (restored_old_version || old_keg_preserved) &&
-			len(removed_version) > 0 && removed_version == prior_version
+		// when it concerns the very version that was removed. The
+		// evidence describes preserved_version (the parent snapshot
+		// recovery was asked about), which can differ from the
+		// child's prior_version; matching against prior_version
+		// would let restoring the snapshot keg suppress the
+		// confirmed removal of a newer prior keg.
+		removed_version_preserved := preservation_suppresses_uninstall(
+			restored_old_version, old_keg_preserved, preserved_version, removed_version)
 		if ops.uninstall && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
 			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version})
 		}

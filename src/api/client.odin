@@ -901,10 +901,14 @@ registry_pick_resolved_asset :: proc(resolved_obj: json.Object) -> (url: string,
 fetch_cask :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
     c, err = fetch_cask_homebrew(token)
     if err == nil {
+        c.tap = strings.clone("homebrew/cask", context.allocator)
         return c, nil
     }
 
-    if c_tap, _, ok := fetch_cask_tap(token); ok {
+    if c_tap, tap_name, ok := fetch_cask_tap(token); ok {
+        // tap_name is cloned by fetch_cask_tap; ownership moves to
+        // the cask (destroy_cask frees it).
+        c_tap.tap = tap_name
         return c_tap, nil
     }
 
@@ -1069,7 +1073,9 @@ fetch_cask_tap :: proc(token: string) -> (c: cask.Cask, tap_name: string, ok: bo
 	if !conv_ok {
 		return c, "", false
 	}
-	return converted, matched.name, true
+	// Clone: matched is destroyed on return, so returning
+	// matched.name directly would dangle.
+	return converted, strings.clone(matched.name, context.allocator), true
 }
 
 
@@ -1333,6 +1339,11 @@ fetch_cask_registry :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
         }
 
         c.token = strings.clone(rec_token)
+        // Registry tokens are qualified ("user/name"); the owner
+        // prefix is the provenance recorded in the install receipt.
+        if idx := strings.last_index_byte(rec_token, '/'); idx > 0 {
+            c.tap = strings.clone(rec_token[:idx])
+        }
 
         name := json_string_or_empty(rec_obj, "name")
         if name == "" {
@@ -1410,6 +1421,7 @@ destroy_cask :: proc(c: cask.Cask) {
     delete(c.url)
     delete(c.sha256)
     delete(c.homepage)
+    delete(c.tap)
     for art in c.artifacts {
 	switch a in art {
 	case cask.App_Artifact:

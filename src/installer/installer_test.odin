@@ -198,6 +198,23 @@ test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: 
 	testing.expect(t, os.exists(fmt.tprintf("%s/include/appstream", prefix)), "foreign directory symlink must not be deleted")
 	testing.expect(t, os.exists(fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar)), "file in foreign directory must not be deleted")
 	testing.expect(t, os.exists(fmt.tprintf("%s/include/appstream_foreign_file", prefix)), "foreign file must not be deleted")
+
+	// 4. Foreign file symlink preservation: claimed removal must
+	// leave a competitor's file link in place (the race the claim
+	// protects against cannot be staged deterministically, but the
+	// foreign-preservation half of the contract can).
+	_ = os.remove(fmt.tprintf("%s/include/appstream", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include/appstream", prefix))
+	os.symlink(fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar), fmt.tprintf("%s/include/appstream/appstream.h", prefix))
+
+	unlinked, failed = 0, 0
+	unlink_keg_files(old_keg, prefix, formula_dir, false, &unlinked, &failed)
+
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, unlinked, 0)
+	foreign_target, foreign_err := os.read_link(fmt.tprintf("%s/include/appstream/appstream.h", prefix), context.temp_allocator)
+	testing.expect(t, foreign_err == nil, "foreign file symlink must not be deleted")
+	testing.expect_value(t, foreign_target, fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar))
 }
 
 @(test)
@@ -738,6 +755,25 @@ test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
 	testing.expect(t, !bin_complete, "uninspectable staging bin link is incomplete")
 	_, empty_complete := unlink_keg_bin_links(fmt.tprintf("%s/Cellar/app/9.9", base), fmt.tprintf("%s/bin", base))
 	testing.expect(t, empty_complete, "keg without bin dir has nothing to clean")
+}
+
+@(test)
+test_cask_metadata_caskfile_exists :: proc(t: ^testing.T) {
+	// Font-install rollback keys on this: no caskfile means the
+	// partial install is invisible to installed checks and must be
+	// removed; a landed caskfile (receipt-only failure) keeps it.
+	base := test_cellar(t, "cask-metadata-caskfile")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/font-rolling", base)
+	mkdir_p(t, fmt.tprintf("%s/rolling", cask_dir))
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "no metadata, no caskfile")
+	meta_casks := fmt.tprintf("%s/.metadata/rolling/20260101000000.000/Casks", cask_dir)
+	mkdir_p(t, meta_casks)
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "empty metadata shell is not a caskfile")
+	write_test_file(t, fmt.tprintf("%s/other.json", meta_casks), "{}")
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "another cask's caskfile does not count")
+	write_test_file(t, fmt.tprintf("%s/font-rolling.json", meta_casks), "{}")
+	testing.expect(t, cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "json caskfile counts")
 }
 
 @(test)

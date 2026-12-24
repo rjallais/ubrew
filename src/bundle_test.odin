@@ -57,6 +57,59 @@ test_cask_entry_installed_dir :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cask_entry_tap_matches :: proc(t: ^testing.T) {
+	// Unknown provenance (legacy receipt) still matches, so
+	// pre-provenance basename installs stay satisfied.
+	testing.expect(t, cask_entry_tap_matches("projectbluefin/tap/chairlift", ""), "legacy unknown tap")
+	// Three-part entry: only its own tap satisfies it.
+	testing.expect(t, cask_entry_tap_matches("projectbluefin/tap/chairlift", "projectbluefin/tap"), "own tap")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/tap/chairlift", "ublue-os/tap"), "other tap rejected")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/tap/chairlift", "homebrew/cask"), "homebrew cask rejected")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/tap/chairlift", "projectbluefin"), "registry owner alone rejected for three-part")
+	// Two-part entry: registry owner or a tap under that owner.
+	testing.expect(t, cask_entry_tap_matches("projectbluefin/chairlift", "projectbluefin"), "registry owner")
+	testing.expect(t, cask_entry_tap_matches("projectbluefin/chairlift", "projectbluefin/tap"), "owner tap")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/chairlift", "ublue-os/tap"), "other owner tap rejected")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/chairlift", "homebrew/cask"), "homebrew rejected for two-part")
+	testing.expect(t, !cask_entry_tap_matches("projectbluefin/chairlift", "projectbluefin-other/tap"), "owner prefix must be a whole component")
+	// Bare entry needs no provenance.
+	testing.expect(t, cask_entry_tap_matches("chairlift", "ublue-os/tap"), "bare entry any tap")
+}
+
+@(test)
+test_cask_entry_installed_dir_provenance :: proc(t: ^testing.T) {
+	// A basename install recorded from another tap must not satisfy
+	// a qualified entry (bundle check/install would otherwise skip
+	// the requested cask); the same basename from the requested tap
+	// — or with legacy unknown provenance — does.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-caskroom-prov-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/chairlift/.metadata"}, context.temp_allocator), os.perm(0o755))
+	receipt := strings.concatenate({base, "/chairlift/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator)
+
+	// Legacy install: no receipt tap recorded.
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/tap/chairlift"), "/chairlift"), "legacy basename accepted")
+	// Other tap's chairlift: rejected.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"ublue-os/tap","version":"1.0"}}`)
+	testing.expect_value(t, cask_entry_installed_dir(base, "projectbluefin/tap/chairlift"), "")
+	testing.expect_value(t, cask_entry_installed_dir(base, "projectbluefin/chairlift"), "")
+	// Requested tap's chairlift: accepted.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"projectbluefin/tap","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/tap/chairlift"), "/chairlift"), "own-tap basename accepted")
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "projectbluefin/chairlift"), "/chairlift"), "owner-tap basename accepted for two-part")
+	// Bare entry still resolves the basename regardless of tap.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"ublue-os/tap","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "chairlift"), "/chairlift"), "bare entry resolves basename")
+}
+
+@(test)
 test_cask_entry_installed_versions :: proc(t: ^testing.T) {
 	tmp, tmp_err := os.create_temp_file("", "ubrew-caskvers-*")
 	testing.expect(t, tmp_err == nil, "create temp file")

@@ -553,9 +553,12 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 			}
 		}
 		candidates = found[:]
-		// ENOEXEC fallback argv: [candidate, candidate, args[1:]...]
+		// ENOEXEC fallback argv: [/bin/sh, candidate, args[1:]...]
 		// so the shell runs the candidate as its script with $0 set
 		// to the candidate path, exactly as execvp's fallback does.
+		// argv[0] must be the shell's own path: when /bin/sh is Bash,
+		// a wrapper-path argv[0] disables POSIX mode and lets it
+		// read BASH_ENV before running the wrapper.
 		shell_argv = make([]cstring, len(args) + 2, context.temp_allocator)
 		for i in 1 ..< len(args) {
 			shell_argv[i + 1] = argv[i]
@@ -588,7 +591,7 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 					// execvp retries it through /bin/sh; retain
 					// that fallback with the rebuilt child
 					// environment instead of failing the spawn.
-					shell_argv[0] = candidate
+					shell_argv[0] = "/bin/sh"
 					shell_argv[1] = candidate
 					posix.execve("/bin/sh", &shell_argv[0], envp)
 				}

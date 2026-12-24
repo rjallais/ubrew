@@ -1034,6 +1034,26 @@ remove_owned_link_claim_counter: i64
 // beside it and cleanup reports incomplete rather than deleting or
 // clobbering either link.
 remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
+	return remove_owned_link_matching(link_path, keg_dir, "", true)
+}
+
+// remove_owned_formula_link is remove_owned_link with formula-wide
+// ownership (any keg under formula_dir, trailing-"/" convention, plus
+// its canonical spelling), for the unlink_keg_files walk.
+remove_owned_formula_link :: proc(link_path, formula_dir, canon_dir: string) -> bool {
+	return remove_owned_link_matching(link_path, formula_dir, canon_dir, false)
+}
+
+// owned_link_target judges a resolved symlink target against the
+// ownership scope: one exact keg, or a whole formula directory.
+owned_link_target :: proc(abs_target, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
+	if exact_keg {
+		return link_targets_keg(abs_target, owner_dir)
+	}
+	return link_targets_formula(abs_target, owner_dir, canon_dir)
+}
+
+remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr != nil {
 		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
@@ -1056,7 +1076,7 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 	// would be indistinguishable from foreign ownership, returning true
 	// with this keg's link still in place. A foreign link needs no
 	// claim: nothing is removed, so a racing replacement is safe.
-	if !link_targets_keg(resolve_link_absolute(link_path, target), keg_dir) {
+	if !owned_link_target(resolve_link_absolute(link_path, target), owner_dir, canon_dir, exact_keg) {
 		return true
 	}
 	claim_path := ""
@@ -1075,7 +1095,7 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 			// absence or foreign ownership is complete, anything
 			// else retains the keg for retry.
 			if current, cerr := os.read_link(link_path, context.temp_allocator); cerr == nil {
-				if !link_targets_keg(resolve_link_absolute(link_path, current), keg_dir) {
+				if !owned_link_target(resolve_link_absolute(link_path, current), owner_dir, canon_dir, exact_keg) {
 					return true
 				}
 			} else if _, ferr := os.lstat(link_path, context.temp_allocator); ferr == .Not_Exist {
@@ -1092,7 +1112,7 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 	}
 	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
 	if claimed_err == nil &&
-	   link_targets_keg(resolve_link_absolute(link_path, claimed_target), keg_dir) {
+	   owned_link_target(resolve_link_absolute(link_path, claimed_target), owner_dir, canon_dir, exact_keg) {
 		if rerr := os.remove(claim_path); rerr != nil {
 			fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", link_path, claim_path, rerr)
 			// Restore the owned link to link_path: left at the claim
@@ -1486,7 +1506,11 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 
 // unlink_keg_files removes prefix symlinks that point at one of name's
 // kegs, using the keg's own file list as the source of truth (the same
-// relative paths `brew unlink` would remove).
+// relative paths `brew unlink` would remove). File and directory
+// symlinks alike go through ownership-claimed removal
+// (remove_owned_formula_link), so a destination replaced by a
+// competitor between the ownership check and removal is preserved;
+// claim/removal failure counts as failed (incomplete cleanup).
 unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, unlinked, failed: ^int) {
 	canon := ""
 	canon_owned := false
@@ -1522,8 +1546,12 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 						if dry_run {
 							fmt.printf("Would unlink: %s\n", dst_path)
 							unlinked^ += 1
-						} else if err := os.remove(dst_path); err != nil {
-							fmt.printf("ubrew: failed to remove link %s: %v\n", dst_path, err)
+						} else if !remove_owned_formula_link(dst_path, formula_dir, canon) {
+							// Ownership-claimed removal: a plain remove
+							// after the target check above could delete
+							// a competitor's replacement link (different
+							// formula lock). Claim failure is incomplete
+							// cleanup, reported via failed.
 							failed^ += 1
 						} else {
 							unlinked^ += 1
@@ -1588,8 +1616,10 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 				if dry_run {
 					fmt.printf("Would unlink: %s\n", dst_path)
 					unlinked^ += 1
-				} else if err := os.remove(dst_path); err != nil {
-					fmt.printf("ubrew: failed to remove link %s: %v\n", dst_path, err)
+				} else if !remove_owned_formula_link(dst_path, formula_dir, canon) {
+					// Ownership-claimed removal, as in the directory
+					// symlink branch: never plain-remove a destination
+					// a competitor may have replaced since the check.
 					failed^ += 1
 				} else {
 					unlinked^ += 1
@@ -2583,6 +2613,40 @@ cask_host_supported :: proc(c: cask.Cask) -> bool {
 	return true
 }
 
+// dir_has_entries reports whether dir contains at least one entry.
+// An unreadable directory is not evidence of a previous install.
+dir_has_entries :: proc(dir: string) -> bool {
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	return len(infos) > 0
+}
+
+// cask_metadata_caskfile_exists reports whether Homebrew metadata for
+// a cask contains a caskfile (.metadata/<version>/<timestamp>/Casks/
+// <flat>.json or the Ruby form Casks/<flat>.rb), mirroring main's
+// cask_metadata_has_caskfile installed check.
+cask_metadata_caskfile_exists :: proc(cask_dir, flat: string) -> bool {
+	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
+	if !os.is_dir(meta_dir) {
+		return false
+	}
+	w := os.walker_create(meta_dir)
+	defer os.walker_destroy(&w)
+	target_json := fmt.tprintf("Casks/%s.json", flat)
+	target_rb := fmt.tprintf("Casks/%s.rb", flat)
+	for info in os.walker_walk(&w) {
+		if info.type == .Regular &&
+		   (strings.has_suffix(info.fullpath, target_json) ||
+			   strings.has_suffix(info.fullpath, target_rb)) {
+			return true
+		}
+	}
+	return false
+}
+
 install_cask :: proc(c: cask.Cask) -> bool {
 	if !cask_host_supported(c) {
 		return false
@@ -2590,10 +2654,52 @@ install_cask :: proc(c: cask.Cask) -> bool {
 
 	for art in c.artifacts {
 		if _, ok := art.(cask.Font_Artifact); ok {
+			// Snapshot whether this cask's fonts directory already
+			// held fonts (a previous install) before installing, so
+			// a metadata failure below can roll back a fresh partial
+			// install without deleting a previous install's fonts.
+			flat := flatten_token(c.token)
+			fonts_dir := ""
+			fonts_preexisted := false
+			if home_dir := os.get_env("HOME", context.temp_allocator); home_dir != "" {
+				fonts_dir = fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
+				fonts_preexisted = dir_has_entries(fonts_dir)
+			}
 			if !install_font_cask(c) {
 				return false
 			}
-			return write_cask_metadata(c, "unknown")
+			if write_cask_metadata(c, "unknown") {
+				return true
+			}
+			// Metadata write failed. When no metadata caskfile
+			// landed, a version name outside the installed-dir
+			// whitelist (e.g. "rolling") leaves the staged extract
+			// directory invisible to cask_dir_is_installed:
+			// uninstall reports "not installed" (and --force
+			// succeeds) while staged files and fonts stay behind.
+			// Remove the partial install instead. When a caskfile
+			// did land (only the receipt failed), the install is
+			// detectable and uninstallable, so keep it intact.
+			cask_dir := fmt.tprintf("%s/%s", CASKROOM_DIR, flat)
+			if !cask_metadata_caskfile_exists(cask_dir, flat) {
+				ver := c.version
+				if ver == "" {
+					ver = "unknown"
+				}
+				ver_flat, _ := strings.replace_all(ver, "/", "-", context.temp_allocator)
+				extract_dir := fmt.tprintf("%s/%s", cask_dir, ver_flat)
+				if err := os.remove_all(extract_dir); err != nil {
+					fmt.printf("Warning: failed to remove partial font cask staging %s: %v\n", extract_dir, err)
+				}
+				if !fonts_preexisted && fonts_dir != "" {
+					if err := os.remove_all(fonts_dir); err != nil {
+						fmt.printf("Warning: failed to remove partial font install %s: %v\n", fonts_dir, err)
+					} else {
+						platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
+					}
+				}
+			}
+			return false
 		}
 	}
 	for art in c.artifacts {
@@ -2704,7 +2810,11 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
 		installed_on_request     = true,
 		time                     = time.time_to_unix(time.now()),
 		runtime_dependencies     = Cask_Receipt_Empty{},
-		source                   = Cask_Receipt_Source{tap = "", version = ver},
+		// Record fetch provenance: tap casks install under their
+		// bare token, so the receipt tap is the only evidence
+		// distinguishing same-named casks from different taps when
+		// bundle check/install match a qualified entry.
+		source                   = Cask_Receipt_Source{tap = c.tap, version = ver},
 		arch                     = arch,
 		uninstall_artifacts      = []string{},
 	}

@@ -52,6 +52,12 @@ Cask :: struct {
     url:             string,
     sha256:          string,
     homepage:        string,
+    // tap names the source the cask was fetched from ("homebrew/cask",
+    // a third-party tap "user/repo", or a registry owner). Tap casks
+    // install under their bare token, so this provenance is recorded
+    // in the install receipt to distinguish same-named casks from
+    // different taps. Empty when unknown.
+    tap:             string,
     artifacts:       []Artifact,
     preflight_files: []Preflight_File,
     auto_updates:    bool,

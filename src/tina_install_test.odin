@@ -100,6 +100,21 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_preservation_suppresses_uninstall_matches_evidence_version :: proc(t: ^testing.T) {
+	// Restoring the parent-snapshot version suppresses only that
+	// version's Uninstall. When a competitor installed a newer prior
+	// (child removed "2") and recovery restored snapshot "1", the
+	// confirmed removal of "2" must still be recorded.
+	testing.expect(t, preservation_suppresses_uninstall(true, false, "1", "1"), "restored removed version suppresses")
+	testing.expect(t, preservation_suppresses_uninstall(false, true, "1", "1"), "preserved removed version suppresses")
+	testing.expect(t, !preservation_suppresses_uninstall(true, false, "1", "2"), "restored snapshot does not suppress newer prior removal")
+	testing.expect(t, !preservation_suppresses_uninstall(false, true, "1", "2"), "preserved snapshot does not suppress newer prior removal")
+	testing.expect(t, !preservation_suppresses_uninstall(false, false, "1", "1"), "no evidence, no suppression")
+	testing.expect(t, !preservation_suppresses_uninstall(true, true, "", ""), "empty versions never suppress")
+	testing.expect(t, !preservation_suppresses_uninstall(true, false, "1", ""), "unknown removed version not suppressed")
+}
+
+@(test)
 test_install_outcome_of_status :: proc(t: ^testing.T) {
 	// Raw wait-status encoding: exit code N is N<<8 when exited normally.
 	testing.expect_value(t, install_outcome_of_status(0), Install_Outcome.Installed)

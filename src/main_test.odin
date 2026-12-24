@@ -190,11 +190,15 @@ test_preserve_patchelf_tool :: proc(t: ^testing.T) {
 	}
 	_ = os.set_env("PATH", "/usr/bin:/bin")
 
-	tool, ok := preserve_patchelf_tool(rack, "2.0")
+	tmp_parent := fmt.tprintf("%s/ubrew-patchelf-rack-%d/cache-tmp", tmp_dir, os.get_pid())
+	tool, ok := preserve_patchelf_tool(rack, "2.0", tmp_parent)
 	testing.expect(t, ok && tool.active, "old keg patchelf must be preserved")
 	if !tool.active {
 		return
 	}
+	// The copy executes, so it lives under the caller's UBREW_ROOT
+	// cache/tmp parent, not the system temp directory (noexec).
+	testing.expect(t, strings.has_prefix(tool.dir, fmt.tprintf("%s/ubrew-patchelf-", tmp_parent)), "preserved copy under cache/tmp parent")
 	preserved := fmt.tprintf("%s/patchelf", tool.dir)
 	testing.expect(t, os.is_file(preserved), "preserved copy exists outside the parked keg")
 	path_now := os.get_env("PATH", context.temp_allocator)
@@ -207,6 +211,6 @@ test_preserve_patchelf_tool :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(dir), "temp copy removed on restore")
 
 	// No parkable old keg (target only): nothing to preserve, still ok.
-	tool2, ok2 := preserve_patchelf_tool(rack, "1.0")
+	tool2, ok2 := preserve_patchelf_tool(rack, "1.0", tmp_parent)
 	testing.expect(t, ok2 && !tool2.active, "target-only rack preserves nothing")
 }

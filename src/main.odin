@@ -850,7 +850,10 @@ print_bundle_usage :: proc() {
 // lookup), but installed directories are basenames whose form depends on
 // the fetch path: tap installs land in "chairlift", registry installs in
 // flattened "projectbluefin-chairlift". Accept both; a bare entry only
-// matches its exact name (suffix matching would cross taps).
+// matches its exact name (suffix matching would cross taps). This is
+// name-form matching only: a basename match for a qualified entry must
+// additionally pass cask_basename_provenance_matches, or a same-named
+// cask from another tap would satisfy the entry.
 cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool {
 	if entry_name == installed_name {
 		return true
@@ -869,6 +872,84 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 		}
 	}
 	return false
+}
+
+// cask_receipt_tap returns the source tap recorded in a cask's
+// install receipt (.metadata/INSTALL_RECEIPT.json source.tap), or ""
+// when absent/unreadable. write_cask_metadata records fetch
+// provenance there; Homebrew receipts carry it too. Legacy ubrew
+// receipts recorded no tap.
+cask_receipt_tap :: proc(cask_dir: string) -> string {
+	path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
+	if rerr != nil {
+		return ""
+	}
+	defer delete(data, context.temp_allocator)
+	val, jerr := json.parse(data)
+	if jerr != nil {
+		return ""
+	}
+	defer json.destroy_value(val)
+	obj, ok := val.(json.Object)
+	if !ok {
+		return ""
+	}
+	source_val, has_source := obj["source"]
+	if !has_source {
+		return ""
+	}
+	source, is_obj := source_val.(json.Object)
+	if !is_obj {
+		return ""
+	}
+	tap_val, has_tap := source["tap"]
+	if !has_tap {
+		return ""
+	}
+	tap_str, is_str := tap_val.(json.String)
+	if !is_str {
+		return ""
+	}
+	return strings.clone(string(tap_str), context.temp_allocator)
+}
+
+// cask_entry_tap_matches reports whether a recorded receipt tap
+// satisfies a qualified Brewfile cask entry. An empty recorded tap
+// (legacy install, provenance unknown) matches: rejecting it would
+// strand every pre-provenance basename install as permanently
+// unsatisfied. A known tap must be the entry's own source: for
+// user/repo/name exactly user/repo; for user/name the registry owner
+// user or any tap under that owner (user/tap installs the basename,
+// user/name is itself a tap whose cask is named name). Anything else
+// — another tap, homebrew/cask — is a different cask that happens to
+// share the basename.
+cask_entry_tap_matches :: proc(entry_name, recorded_tap: string) -> bool {
+	if recorded_tap == "" {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	if first < 0 {
+		return true // bare entry: exact-name match needs no provenance
+	}
+	last := strings.last_index_byte(entry_name, '/')
+	if last > first {
+		return strings.equal_fold(recorded_tap, entry_name[:last])
+	}
+	owner := entry_name[:first]
+	if strings.equal_fold(recorded_tap, owner) {
+		return true
+	}
+	owner_prefix := fmt.tprintf("%s/", owner)
+	return len(recorded_tap) > len(owner_prefix) &&
+		strings.equal_fold(recorded_tap[:len(owner_prefix)], owner_prefix)
+}
+
+// cask_basename_provenance_matches reports whether the basename
+// Caskroom directory at dir may satisfy qualified entry_name, based
+// on its receipt tap (see cask_entry_tap_matches).
+cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
+	return cask_entry_tap_matches(entry_name, cask_receipt_tap(dir))
 }
 
 // add_cask_keep_forms records every installed-directory name form of a
@@ -903,7 +984,7 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		}
 		candidates[3] = entry_name[idx + 1:]
 	}
-	for cand in candidates {
+	for cand, cand_idx in candidates {
 		// Never select the Caskroom root (or a path escaping it): a
 		// path-only entry such as "/" would otherwise resolve to the
 		// root, whose digit-prefixed cask dirs look like version dirs.
@@ -912,9 +993,17 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		// An empty leftover directory from an interrupted install is not
 		// an installed cask; require real contents (version dir or
 		// metadata caskfile), matching bundle check's listing.
-		if cask_dir_is_installed(dir, cand) {
-			return dir
+		if !cask_dir_is_installed(dir, cand) {
+			continue
 		}
+		// The basename form (last candidate, qualified entries only)
+		// carries no provenance in its name: a same-named cask from
+		// another tap must not satisfy this entry. Flattened forms
+		// encode their source and need no receipt check.
+		if cand_idx == 3 && !cask_basename_provenance_matches(entry_name, dir) {
+			continue
+		}
+		return dir
 	}
 	return ""
 }
@@ -1010,10 +1099,21 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 		} else if e.kind == "cask" {
 			found := false
 			for c in installed_casks {
-				if cask_entry_matches_installed(e.name, c.name) {
-					found = true
-					break
+				if !cask_entry_matches_installed(e.name, c.name) {
+					continue
 				}
+				// A basename match for a qualified entry must come
+				// from the entry's own tap; a same-named cask from
+				// another tap does not satisfy it (bundle install
+				// applies the same rule via cask_entry_installed_dir).
+				if idx := strings.last_index_byte(e.name, '/'); idx >= 0 && c.name == e.name[idx + 1:] {
+					dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, c.name)
+					if !cask_basename_provenance_matches(e.name, dir) {
+						continue
+					}
+				}
+				found = true
+				break
 			}
 			if !found {
 				fmt.printf("cask \"%s\" needs to be installed.\n", e.name)
@@ -3300,7 +3400,7 @@ Preserved_Tool :: struct {
 // be preserved: the caller must abort before parking rather than
 // strand relocation without a tool. No parkable tool is ok (nothing
 // to preserve; a system patchelf, if any, stays in charge).
-preserve_patchelf_tool :: proc(cellar_dir, target_version: string) -> (tool: Preserved_Tool, ok: bool) {
+preserve_patchelf_tool :: proc(cellar_dir, target_version, tmp_parent: string) -> (tool: Preserved_Tool, ok: bool) {
     infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
     if rerr != nil {
         return tool, true
@@ -3327,7 +3427,15 @@ preserve_patchelf_tool :: proc(cellar_dir, target_version: string) -> (tool: Pre
         return tool, false
     }
     defer delete(data, context.allocator)
-    dir, merr := os.make_directory_temp("", "ubrew-patchelf-*", context.allocator)
+    // The copy must execute, so the caller places it under
+    // UBREW_ROOT/cache/tmp (where the installed prefix binaries
+    // already run from), not the system temp directory, which may
+    // be mounted noexec. cache/tmp is outside the Cellar, so the
+    // parking loop never moves it.
+    if os.make_directory_all(tmp_parent, os.perm(0o755)) != nil && !os.is_dir(tmp_parent) {
+        return tool, false
+    }
+    dir, merr := os.make_directory_temp(tmp_parent, "ubrew-patchelf-*", context.allocator)
     if merr != nil {
         return tool, false
     }
@@ -3560,7 +3668,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         when ODIN_OS == .Linux {
             if f.name == "patchelf" {
-                tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version)
+                tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT))
                 if !tool_ok {
                     fmt.eprintf("Error: could not preserve patchelf from the installed keg before parking it; aborting version switch\n")
                     return .Failed
@@ -3914,7 +4022,21 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
 
     flat := installer.flatten_token(c.token)
     if cask_is_installed(flat) {
-        if force {
+        // A qualified request whose basename directory holds a
+        // same-named cask from a different tap (known receipt
+        // provenance) is not "already installed": bundle check
+        // rejects that basename, so claiming success here would
+        // leave the requested cask permanently unsatisfied.
+        // Replace the conflicting install with the requested one.
+        recorded_tap := cask_receipt_tap(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat))
+        if strings.contains(cask_token, "/") && recorded_tap != "" &&
+           !cask_entry_tap_matches(cask_token, recorded_tap) {
+            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
+            if !remove_cask_by_token(flat, true) {
+                fmt.printf("Error: could not remove conflicting cask %s from %s\n", flat, recorded_tap)
+                return false
+            }
+        } else if force {
             remove_cask_by_token(cask_token, true)
         } else {
             fmt.printf("==> %s is already installed\n", cask_token)

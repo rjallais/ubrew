@@ -151,10 +151,15 @@ test_exec_cmd_async_env_enoexec_shell_fallback :: proc(t: ^testing.T) {
 		delete(dir)
 	}
 	wrapper := fmt.tprintf("%s/wrapper", dir)
-	script := `[ "$UBREW_TEST_ENV" = "child-only" ] && [ "$1" = "hello" ]`
+	// BASH_ENV must not run: the fallback invokes /bin/sh as argv[0],
+	// so a Bash-as-sh stays in POSIX mode (a wrapper-path argv[0]
+	// would source BASH_ENV and exit 23 before the wrapper).
+	bash_env := fmt.tprintf("%s/bash-env", dir)
+	testing.expect(t, os.write_entire_file_from_string(bash_env, "exit 23\n") == nil, "write BASH_ENV trap")
+	script := fmt.tprintf(`[ "$UBREW_TEST_ENV" = "child-only" ] && [ "$1" = "hello" ] && [ "$0" = "%s" ]`, wrapper)
 	testing.expect(t, os.write_entire_file_from_string(wrapper, script) == nil, "write wrapper")
 	_ = posix.chmod(strings.clone_to_cstring(wrapper, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
-	pid, fork_ok := exec_cmd_async_env(wrapper, []string{wrapper, "hello"}, []string{"UBREW_TEST_ENV=child-only"})
+	pid, fork_ok := exec_cmd_async_env(wrapper, []string{wrapper, "hello"}, []string{"UBREW_TEST_ENV=child-only", fmt.tprintf("BASH_ENV=%s", bash_env)})
 	testing.expect(t, fork_ok, "fork of wrapper must succeed")
 	if fork_ok {
 		testing.expect(t, wait_pid_ok(pid), "no-shebang wrapper must run via shell fallback with child env")
