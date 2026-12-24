@@ -139,6 +139,11 @@ test_cancellation_handler_captures_and_forwards :: proc(t: ^testing.T) {
 		return
 	}
 	if pid == 0 {
+		// Fresh child-local registry: the inherited mutex may have
+		// been held by a concurrent test at fork (deadlock on
+		// register), and inherited registrations name sibling
+		// tests' children, which forwarding must not signal.
+		reset_active_child_registry_after_fork()
 		// Simulate an interactive terminal: the test runner (or the
 		// shell that launched it) may ignore SIGINT, and the guard
 		// correctly preserves an inherited SIG_IGN instead of arming.

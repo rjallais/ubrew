@@ -209,6 +209,24 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 	}
 }
 
+// reset_active_child_registry_after_fork reinitializes the registry
+// in a forked child that will itself spawn supervised children (the
+// cancellation test). The inherited mutex may have been locked by a
+// concurrent thread at fork time — that thread does not exist in the
+// child, so registering would deadlock — and the inherited
+// registrations name the parent's children (a sibling test's shell
+// process group), which forwarding must never signal from here.
+// Call only in the child, before any other thread exists there: the
+// mutex is replaced without locking and registrations are dropped,
+// keeping the pre-warmed capacity so registering does not allocate.
+@(private)
+reset_active_child_registry_after_fork :: proc() {
+	active_child_pids_mu = {}
+	if active_child_pids.allocator.procedure != nil {
+		clear(&active_child_pids)
+	}
+}
+
 // Forward a cancellation signal to all active child process groups.
 // Called from normal (non-handler) context by a supervisor that noticed
 // cancellation_requested: the registry mutex is not async-signal-safe,
@@ -418,6 +436,44 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 	return exec_cmd_async_env(bin, args, nil)
 }
 
+// path_search_dirs splits a PATH value the way execvp does. An
+// absent PATH (present=false) uses the platform default search path
+// execvp itself would use; an explicitly empty PATH is one empty
+// element, meaning the current directory — the two must not be
+// folded together, or a caller that unset PATH loses /bin:/usr/bin
+// while a caller that emptied it gains them.
+@(private)
+path_search_dirs :: proc(path_value: string, present: bool) -> []string {
+	value := path_value
+	if !present {
+		when ODIN_OS == .Darwin {
+			value = "/usr/bin:/bin:/usr/sbin:/sbin"
+		} else {
+			value = "/bin:/usr/bin"
+		}
+	}
+	return strings.split(value, ":", context.temp_allocator)
+}
+
+// exec_candidate_usable reports whether a PATH candidate can be
+// exec'd: access(X_OK) alone also succeeds on a searchable
+// directory named like the program, which would shadow a real
+// executable later in PATH, so directories (including through a
+// symlink) are rejected and the search continues.
+@(private)
+exec_candidate_usable :: proc(candidate: string) -> bool {
+	if posix.access(strings.clone_to_cstring(candidate, context.temp_allocator), {.X_OK}) != .OK {
+		return false
+	}
+	fi, ferr := os.stat(candidate, context.temp_allocator)
+	if ferr != nil {
+		return false
+	}
+	is_dir := fi.type == .Directory
+	os.file_info_delete(fi, context.temp_allocator)
+	return !is_dir
+}
+
 // exec_cmd_async_env is exec_cmd_async with per-child environment
 // overrides: each entry is "NAME=value" (set/replace) or "NAME"
 // (unset). The parent's environment is never mutated, so concurrent
@@ -434,7 +490,14 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 	// envp stays nil (execvp, inherit) unless overrides force execve
 	// with a rebuilt environment; execve does not search PATH, so a
 	// bare bin name is resolved against the effective PATH first.
+	// candidates holds every usable PATH match in order: the child
+	// tries each in turn, as execvp does, so an exec error on one
+	// (missing interpreter, format error) falls through to the next.
+	// shell_argv is the prebuilt ENOEXEC fallback (see child below);
+	// its first two slots are filled with the candidate in the child.
 	envp: [^]cstring
+	candidates: []cstring
+	shell_argv: []cstring
 	if len(env_overrides) > 0 {
 		entries := make([dynamic]string, context.temp_allocator)
 		for i := 0; posix.environ[i] != nil; i += 1 {
@@ -469,24 +532,35 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 		}
 		c_entries[len(entries)] = nil
 		envp = &c_entries[0]
-		if !strings.contains(bin, "/") {
+		found := make([dynamic]cstring, context.temp_allocator)
+		if strings.contains(bin, "/") {
+			append(&found, bin_cstr)
+		} else {
 			// Resolve like execvp: against the caller's PATH, not the
 			// child's (an override may unset PATH for the child while
-			// the bare name must still be found).
-			path_value := os.get_env("PATH", context.temp_allocator)
-			resolved := ""
-			for dir in strings.split(path_value, ":", context.temp_allocator) {
+			// the bare name must still be found). Absent PATH keeps
+			// execvp's default search path; explicitly empty PATH
+			// searches only the current directory.
+			path_value, path_present := os.lookup_env_alloc("PATH", context.temp_allocator)
+			for dir in path_search_dirs(path_value, path_present) {
 				candidate := fmt.tprintf("%s/%s", dir if len(dir) > 0 else ".", bin)
-				if posix.access(strings.clone_to_cstring(candidate, context.temp_allocator), {.X_OK}) == .OK {
-					resolved = candidate
-					break
+				if exec_candidate_usable(candidate) {
+					append(&found, strings.clone_to_cstring(candidate, context.temp_allocator))
 				}
 			}
-			if len(resolved) == 0 {
+			if len(found) == 0 {
 				return -1, false
 			}
-			bin_cstr = strings.clone_to_cstring(resolved, context.temp_allocator)
 		}
+		candidates = found[:]
+		// ENOEXEC fallback argv: [candidate, candidate, args[1:]...]
+		// so the shell runs the candidate as its script with $0 set
+		// to the candidate path, exactly as execvp's fallback does.
+		shell_argv = make([]cstring, len(args) + 2, context.temp_allocator)
+		for i in 1 ..< len(args) {
+			shell_argv[i + 1] = argv[i]
+		}
+		shell_argv[len(args) + 1] = nil
 	}
 
 	// Block cancellation signals around fork: the child inherits the
@@ -507,7 +581,21 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 		_ = posix.setpgid(0, 0)
 		reset_child_signals()
 		if envp != nil {
-			posix.execve(bin_cstr, &argv[0], envp)
+			for candidate in candidates {
+				posix.execve(candidate, &argv[0], envp)
+				if posix.errno() == .ENOEXEC {
+					// Executable text wrapper without a shebang:
+					// execvp retries it through /bin/sh; retain
+					// that fallback with the rebuilt child
+					// environment instead of failing the spawn.
+					shell_argv[0] = candidate
+					shell_argv[1] = candidate
+					posix.execve("/bin/sh", &shell_argv[0], envp)
+				}
+				// Any other exec error (missing interpreter,
+				// permission, format): fall through to the next
+				// PATH candidate, as execvp does.
+			}
 		} else {
 			posix.execvp(bin_cstr, &argv[0])
 		}

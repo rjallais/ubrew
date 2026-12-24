@@ -140,6 +140,32 @@ test_install_report_failure_removal_statuses :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_validated_early_removed_version :: proc(t: ^testing.T) {
+	// Early report preserved by the atomic replace, corroborated by
+	// the exit status: the removed prior version is retained.
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "1.0",
+		prior_version = "1.0",
+	}
+	testing.expect_value(t, validated_early_removed_version(report, true, true, true), "1.0")
+	// Ownership mismatch with the status encoding: not corroborated.
+	testing.expect_value(t, validated_early_removed_version(report, true, true, false), "")
+	// No completed removal in the status, or no report at all.
+	testing.expect_value(t, validated_early_removed_version(report, true, false, true), "")
+	testing.expect_value(t, validated_early_removed_version(report, false, true, true), "")
+	// A non-prior removal could have been superseded by a later
+	// prior removal the failed final write never recorded.
+	report.removed_version = "0.9"
+	testing.expect_value(t, validated_early_removed_version(report, true, true, true), "")
+	// Early report without removal evidence names nothing.
+	report.removed_version = "1.0"
+	report.removed_existing = false
+	testing.expect_value(t, validated_early_removed_version(report, true, true, true), "")
+}
+
+@(test)
 test_install_report_failure_preserves_install_for_history :: proc(t: ^testing.T) {
 	codes := []int{
 		INSTALL_ONE_REPORT_FAILED_INSTALLED,
@@ -484,12 +510,28 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	escaping.pid = 4245
 	escaping.version = "../escape"
 	testing.expect(t, !persist_deferred_recovery(base, escaping), "escaping version rejected")
+	// No-replace persist (lock-blocked parent): publishes when no
+	// attempt payload exists, and keeps the existing payload
+	// untouched when one does, so the child's richer evidence is
+	// never overwritten outside the formula lock.
+	blocked := payload
+	blocked.pid = 4246
+	testing.expect(t, persist_deferred_recovery_no_replace(base, blocked), "no-replace persist publishes absent payload")
+	blocked.version = "3.0"
+	blocked.snapshot_failed_version = "3.0"
+	testing.expect(t, persist_deferred_recovery_no_replace(base, blocked), "no-replace persist with existing payload is durable")
+	kept, kept_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4246), "foo")
+	testing.expect(t, kept_ok, "kept payload loads")
+	if kept_ok {
+		defer destroy_deferred_recovery_payload(&kept)
+		testing.expect_value(t, kept.version, "2.0")
+	}
 	missing_candidates, missing_scan_ok := deferred_recovery_candidate_paths(fmt.tprintf("%s/does-not-exist", base), "foo")
 	testing.expect(t, missing_scan_ok, "missing recovery dir scans as empty")
 	testing.expect_value(t, len(missing_candidates), 0)
 	tail_candidates, tail_scan_ok := deferred_recovery_candidate_paths(base, "foo")
 	testing.expect(t, tail_scan_ok, "candidate scan still succeeds")
-	testing.expect_value(t, len(tail_candidates), 2)
+	testing.expect_value(t, len(tail_candidates), 3)
 }
 
 @(test)

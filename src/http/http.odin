@@ -624,6 +624,26 @@ Fetch_Parallel_Outcome :: enum {
 	Not_Found,
 }
 
+// fetch_parallel_outcome folds one completed transfer into its
+// per-transfer classification. A local staging failure (promotion,
+// close, or staging-file cleanup) is Failed even when the transfer
+// itself succeeded (304) or completed as a 404: the destination or
+// its staging file was left in an unproven state, so neither Ok nor
+// the speculative-probe Not_Found may be reported for it.
+@(private)
+fetch_parallel_outcome :: proc(transfer_ok, is_not_found, staging_failed: bool) -> Fetch_Parallel_Outcome {
+	if staging_failed {
+		return .Failed
+	}
+	if transfer_ok {
+		return .Ok
+	}
+	if is_not_found {
+		return .Not_Found
+	}
+	return .Failed
+}
+
 fetch_parallel :: proc(
 	urls, out_files: []string,
 	headers: []string = nil,
@@ -881,7 +901,7 @@ fetch_parallel_outcomes :: proc(
 						api.easy_cleanup(slot.handle)
 						slot.handle = nil
 						close_err: os.Error = nil
-						promotion_failed := false
+						staging_failed := false
 						if slot.file != nil {
 							close_err = os.close(slot.file)
 							slot.file = nil
@@ -892,21 +912,22 @@ fetch_parallel_outcomes :: proc(
 								// leave any existing destination untouched.
 								if status == 304 || cond_unmet != 0 {
 									if os.remove(slot.part_path) != nil {
+										staging_failed = true
 										all_ok = false
 									}
 								} else if os.rename(slot.part_path, slot.out_path) != nil {
 									_ = os.remove(slot.part_path)
-									promotion_failed = true
+									staging_failed = true
 									all_ok = false
 								}
 							} else {
-								_ = os.remove(slot.part_path)
 								// A close failure means the promoted bytes cannot
 								// be trusted; report .Failed for this transfer. A
 								// pure transfer failure (e.g. 404) keeps its own
-								// outcome below.
-								if close_err != nil {
-									promotion_failed = true
+								// outcome below, unless the staging file could
+								// not be cleaned up either.
+								if os.remove(slot.part_path) != nil || close_err != nil {
+									staging_failed = true
 								}
 								all_ok = false
 							}
@@ -915,15 +936,7 @@ fetch_parallel_outcomes :: proc(
 							slot.out_path = ""
 						}
 						if outcomes != nil {
-							if promotion_failed {
-								outcomes[slot.idx] = .Failed
-							} else if transfer_ok {
-								outcomes[slot.idx] = .Ok
-							} else if is_not_found {
-								outcomes[slot.idx] = .Not_Found
-							} else {
-								outcomes[slot.idx] = .Failed
-							}
+							outcomes[slot.idx] = fetch_parallel_outcome(transfer_ok, is_not_found, staging_failed)
 						}
 						slot.active = false
 						active_count -= 1

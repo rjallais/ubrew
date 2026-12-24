@@ -197,9 +197,36 @@ test_kill_orphaned_process_group_never_signals_numeric_pid :: proc(t: ^testing.T
 
 @(test)
 test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
-	argv, _ := tap_pull_argv("/tmp/tap")
+	// Isolate GIT_SSH_COMMAND: when it is set in the ambient
+	// environment the ssh override rides the child environment
+	// instead of argv, so the argv is two entries shorter and any
+	// fixed-index assertion reads out of bounds. Both shapes are
+	// pinned here explicitly, checking the pull suffix by position
+	// from the end rather than a fixed index.
+	saved, had_saved := os.lookup_env_alloc("GIT_SSH_COMMAND", context.allocator)
+	defer {
+		if had_saved {
+			_ = os.set_env("GIT_SSH_COMMAND", saved)
+			delete(saved, context.allocator)
+		} else {
+			_ = os.unset_env("GIT_SSH_COMMAND")
+		}
+	}
+	check_suffix :: proc(t: ^testing.T, argv: []string) {
+		testing.expect(t, len(argv) >= 5, "pull argv must carry the pull suffix")
+		if len(argv) < 5 do return
+		suffix := argv[len(argv) - 5:]
+		testing.expect_value(t, suffix[0], "-C")
+		testing.expect_value(t, suffix[1], "/tmp/tap")
+		testing.expect_value(t, suffix[2], "pull")
+		testing.expect_value(t, suffix[3], "--ff-only")
+		testing.expect_value(t, suffix[4], "--quiet")
+	}
+
+	_ = os.unset_env("GIT_SSH_COMMAND")
+	argv, env_overrides := tap_pull_argv("/tmp/tap")
 	testing.expect_value(t, argv[0], "git")
-	testing.expect_value(t, argv[14], "--ff-only")
+	check_suffix(t, argv)
 	// ssh must fail fast instead of prompting on /dev/tty: supervised
 	// children are in a background process group and would SIGTTIN-stop.
 	// The argv carries a core.sshCommand override; its exact value
@@ -212,6 +239,22 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, found, "pull argv must set core.sshCommand")
+	testing.expect_value(t, len(env_overrides), 0)
+
+	// With GIT_SSH_COMMAND set, the transformed command rides the
+	// child environment (it outranks core.sshCommand in Git) and no
+	// core override is added to argv.
+	_ = os.set_env("GIT_SSH_COMMAND", "ssh -o BatchMode=no")
+	argv, env_overrides = tap_pull_argv("/tmp/tap")
+	testing.expect_value(t, argv[0], "git")
+	check_suffix(t, argv)
+	for i in 0 ..< len(argv) - 1 {
+		testing.expect(t, !strings.has_prefix(argv[i], "core.sshCommand="), "env-command pull must not add a core override")
+	}
+	testing.expect_value(t, len(env_overrides), 1)
+	if len(env_overrides) == 1 {
+		testing.expect_value(t, env_overrides[0], "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	}
 }
 
 @(test)
@@ -590,4 +633,19 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform("ssh -o BatchMode=no", ""), "ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("plink -i key.ppk", ""), "plink -i key.ppk -batch")
 	testing.expect_value(t, tap_ssh_command_transform("/opt/wrappers/tap-ssh", "simple"), "/opt/wrappers/tap-ssh")
+	// Transparent wrappers around OpenSSH auto-detect as ssh: the
+	// interactive BatchMode=no must not survive just because env
+	// (or an assignment, command, or exec) fronts the program.
+	testing.expect_value(t, tap_ssh_command_transform("env ssh -o BatchMode=no", ""), "env ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("env FOO=bar ssh", ""), "env FOO=bar ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("env -i -u HOME ssh -oBatchMode=no", ""), "env -i -u HOME ssh -oBatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("/usr/bin/env -- ssh --", ""), "/usr/bin/env -- ssh -o BatchMode=yes --")
+	testing.expect_value(t, tap_ssh_command_transform("FOO=bar ssh -o BatchMode=no", ""), "FOO=bar ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("command ssh", ""), "command ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("exec ssh -o BatchMode=no", ""), "exec ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("env plink -i key.ppk", ""), "env plink -i key.ppk -batch")
+	// An unknown program behind env stays unknown: Git probes it
+	// and may classify it simple, so its contract is preserved.
+	testing.expect_value(t, tap_ssh_command_transform("env /opt/wrappers/tap-ssh", ""), "env /opt/wrappers/tap-ssh")
+	testing.expect_value(t, tap_ssh_command_transform("env -S ssh -o BatchMode=no", ""), "env -S ssh -o BatchMode=no")
 }

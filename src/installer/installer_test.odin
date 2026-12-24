@@ -645,6 +645,35 @@ test_relocate_single_file_elf_without_dynamic_skips_patchelf :: proc(t: ^testing
 	dynamic_path := fmt.tprintf("%s/bin/dynamic-tool", base)
 	make_elf(dynamic_path, []u32{1, PT_DYNAMIC})
 	testing.expect(t, !relocate_single_file(dynamic_path), "ELF with PT_DYNAMIC still requires a successful patchelf probe")
+
+	// ELF32 gets the same classification: a non-dynamic ELF32 file
+	// must skip the patchelf probe (which fails on it and would
+	// remove the keg), while an ELF32 PT_DYNAMIC still probes.
+	make_elf32 :: proc(path: string, phdr_types: []u32) {
+		data := make([dynamic]u8, 0, 52 + 32 * len(phdr_types), context.temp_allocator)
+		append(&data, 0x7f, 'E', 'L', 'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		for _ in 0 ..< 36 { append(&data, 0) }
+		// e_phoff=52 (offset 28), e_phentsize=32 (42), e_phnum (44).
+		data[28] = 52
+		data[42] = 32
+		data[44] = u8(len(phdr_types))
+		for p_type in phdr_types {
+			append(&data, u8(p_type), 0, 0, 0)
+			for _ in 0 ..< 28 { append(&data, 0) }
+		}
+		_ = os.write_entire_file(path, data[:])
+	}
+	static32_path := fmt.tprintf("%s/bin/static32-tool", base)
+	make_elf32(static32_path, []u32{1}) // PT_LOAD only
+	testing.expect(t, relocate_single_file(static32_path), "static ELF32 without PT_DYNAMIC relocates cleanly")
+	reloc32_path := fmt.tprintf("%s/bin/part32.o", base)
+	make_elf32(reloc32_path, []u32{})
+	testing.expect(t, relocate_single_file(reloc32_path), "ELF32 relocatable object relocates cleanly")
+	dynamic32_path := fmt.tprintf("%s/bin/dynamic32-tool", base)
+	make_elf32(dynamic32_path, []u32{1, PT_DYNAMIC})
+	testing.expect(t, !relocate_single_file(dynamic32_path), "ELF32 with PT_DYNAMIC still requires a successful patchelf probe")
+	found, parsed := elf_program_header_state(static32_path, PT_DYNAMIC)
+	testing.expect(t, parsed && !found, "ELF32 header parses with no PT_DYNAMIC")
 }
 
 @(test)
@@ -669,6 +698,12 @@ test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
 		testing.expect(t, false, "foreign link still present")
 	}
 	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-missing", base), keg), "absent link complete")
+	// A non-symlink entry at the destination is external state and
+	// is never claimed or removed.
+	regular := fmt.tprintf("%s/opt-regular", base)
+	write_test_file(t, regular, "not a link")
+	testing.expect(t, remove_owned_link(regular, keg), "non-symlink entry preserved complete")
+	testing.expect(t, os.exists(regular), "non-symlink entry still present")
 
 	blocker := fmt.tprintf("%s/blocker", base)
 	write_test_file(t, blocker, "file, not a directory")

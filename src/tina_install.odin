@@ -19,6 +19,7 @@
 
 package main
 
+import "base:intrinsics"
 import "core:c"
 import "core:encoding/json"
 import "core:fmt"
@@ -288,6 +289,53 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 	return true
 }
 
+// persist_deferred_recovery_no_replace is persist_deferred_recovery
+// for a caller that does NOT hold the formula lock: the payload is
+// published only if no payload for this attempt exists yet, so the
+// child's own (richer) payload is never overwritten and a payload a
+// competitor already consumed is not recreated by a blind rename
+// over its path. An existing payload counts as persisted (recovery
+// is durable either way); the drain merges it under the lock later.
+// The one remaining recreation window — competitor consumes and
+// installs between the lock try and this rename, leaving the path
+// absent — is closed at consume time by the superseded check there.
+@(private)
+deferred_recovery_tmp_counter: i64
+
+@(private)
+persist_deferred_recovery_no_replace :: proc(root: string, payload: Deferred_Recovery_Payload) -> bool {
+	if !deferred_recovery_payload_valid(payload, payload.name) {
+		return false
+	}
+	dir := deferred_recovery_dir(root)
+	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
+		return false
+	}
+	data, merr := json.marshal(payload)
+	if merr != nil {
+		return false
+	}
+	defer delete(data)
+	final_path := deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid))
+	seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
+	tmp_path := fmt.tprintf("%s.tmp-%d-%d", final_path, os.get_pid(), seq)
+	if werr := os.write_entire_file(tmp_path, data); werr != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	switch platform.rename_no_replace(tmp_path, final_path) {
+	case .Ok:
+		return true
+	case .Exists:
+		_ = os.remove(tmp_path)
+		return true // attempt payload already durable; keep it
+	case .Unsupported, .Failed:
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return false
+}
+
 @(private)
 // load_deferred_recovery distinguishes a read failure (payload may
 // still be valid but temporarily unreadable: retain it and block
@@ -438,6 +486,20 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			}
 			continue
 		}
+		if deferred_recovery_superseded(name, payload.version, payload.old_version, posix.pid_t(payload.pid)) ||
+		   deferred_recovery_third_selection(payload) {
+			// A competitor already applied this attempt's recovery
+			// and committed a healthy selection (the target version,
+			// or a third version this attempt never touched), and
+			// this payload was published after that consumption by
+			// a parent that could not take the formula lock.
+			// Applying it now would recreate consumed recovery
+			// state (e.g. target_retained) over the healthy keg
+			// and block later installs; discard it instead.
+			_ = os.remove(path)
+			destroy_deferred_recovery_payload(&payload)
+			continue
+		}
 		rec := recover_marker_owned_kegs(
 			name, payload.version, payload.old_version,
 			fmt.tprintf("%d", payload.pid), payload.force,
@@ -503,6 +565,66 @@ prefer_existing_snapshot :: proc(parent_inspection_failed: bool, parent_generati
 	return parent_inspection_failed || existing_generation >= parent_generation
 }
 
+// deferred_recovery_markers_owned reports whether any marker for
+// this attempt still carries its PID, and whether marker state
+// could not be proven (unreadable marker). Caller must hold the
+// formula lock.
+@(private)
+deferred_recovery_markers_owned :: proc(name, version, old_version: string, pid: posix.pid_t) -> (owned: bool, unknown: bool) {
+	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+	markers := make([dynamic]string, context.temp_allocator)
+	if len(version) > 0 {
+		append(&markers, fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version))
+	}
+	if len(old_version) > 0 {
+		append(&markers, fmt.tprintf("%s/.ubrew_bak_%s.active", cellar_dir, old_version))
+	}
+	pid_text := fmt.tprintf("%d", pid)
+	for marker in markers {
+		data, rerr := os.read_entire_file(marker, context.allocator)
+		if rerr != nil {
+			if rerr != .Not_Exist {
+				unknown = true
+			}
+			continue
+		}
+		matches := strings.trim_space(string(data)) == pid_text
+		delete(data, context.allocator)
+		if matches {
+			owned = true
+		}
+	}
+	return owned, unknown
+}
+
+// deferred_recovery_third_selection reports whether a healthy third
+// version — neither this attempt's target, its old version, nor its
+// snapshot's linked version — is now selected and no marker of this
+// attempt survives. That selection was committed after this
+// attempt's recovery was already consumed (the payload reached disk
+// only via a lock-blocked parent publishing after the fact), so
+// applying the payload could only disturb it. Any doubt returns
+// false so recovery is retained. Caller must hold the formula lock.
+@(private)
+deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) -> bool {
+	name := payload.name
+	if len(name) == 0 || strings.contains(name, "/") {
+		return false
+	}
+	linked := installer.linked_keg_record_version(name)
+	if len(linked) == 0 || strings.contains(linked, "/") || linked == payload.version ||
+	   linked == payload.old_version || linked == payload.snapshot_old_linked_version {
+		return false
+	}
+	if owned, unknown := deferred_recovery_markers_owned(name, payload.version, payload.old_version, posix.pid_t(payload.pid)); owned || unknown {
+		return false
+	}
+	linked_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, linked)
+	return os.is_dir(linked_keg) &&
+		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", linked_keg)) &&
+		opt_links_point_to_keg(name, linked_keg)
+}
+
 // deferred_recovery_superseded reports whether recovery for this
 // attempt has already been applied by a competitor that held the
 // formula lock: the target version is committed and healthy (linked
@@ -517,27 +639,10 @@ deferred_recovery_superseded :: proc(name, version, old_version: string, pid: po
 	if len(version) == 0 || strings.contains(name, "/") {
 		return false
 	}
+	if owned, unknown := deferred_recovery_markers_owned(name, version, old_version, pid); owned || unknown {
+		return false
+	}
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
-	markers := make([dynamic]string, context.temp_allocator)
-	append(&markers, fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version))
-	if len(old_version) > 0 {
-		append(&markers, fmt.tprintf("%s/.ubrew_bak_%s.active", cellar_dir, old_version))
-	}
-	pid_text := fmt.tprintf("%d", pid)
-	for marker in markers {
-		data, rerr := os.read_entire_file(marker, context.allocator)
-		if rerr != nil {
-			if rerr != .Not_Exist {
-				return false
-			}
-			continue
-		}
-		owned := strings.trim_space(string(data)) == pid_text
-		delete(data, context.allocator)
-		if owned {
-			return false
-		}
-	}
 	target_keg := fmt.tprintf("%s/%s", cellar_dir, version)
 	return installer.linked_keg_record_version(name) == version &&
 		os.is_dir(target_keg) &&
@@ -561,8 +666,10 @@ deferred_recovery_superseded :: proc(name, version, old_version: string, pid: po
 // Callers already holding the lock pass lock_held=true (fcntl locks
 // are per-process: re-acquiring and closing a second descriptor would
 // drop the caller's lock). Otherwise queue try-acquires; when a
-// competitor still holds it, only the in-memory entry is queued and
-// the drain merges/persists under the lock on a later batch.
+// competitor still holds it, the payload is published no-replace so
+// recovery survives this process exiting, the in-memory entry is
+// queued, and the drain merges/persists under the lock on a later
+// batch.
 @(private)
 queue_deferred_recovery :: proc(
 	pid: posix.pid_t,
@@ -629,9 +736,36 @@ queue_deferred_recovery :: proc(
 	}
 	persisted := false
 	if !held {
-		// A competitor holds the formula lock: do not publish outside
-		// it. The in-memory entry below is retried by the drain,
-		// which merges and persists under the lock.
+		// A competitor holds the formula lock. Recovery must still
+		// be durable across this command exiting — the in-memory
+		// entry alone dies with the process, and a child that died
+		// under a lock held through every parent try-lock would
+		// leave no payload on disk at all. Publish no-replace: the
+		// child's own payload (if any) is kept, never overwritten,
+		// and the consume-time superseded check discards this
+		// payload if a competitor already consumed recovery and
+		// committed a healthy selection before it landed. The
+		// drain still merges/persists under the lock later.
+		persisted = persist_deferred_recovery_no_replace(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+			pid = i64(pid),
+			name = name,
+			version = version,
+			old_version = old_version,
+			force = force,
+			attempt_mutated = effective_mutated,
+			snapshot_name = effective_snapshot.name,
+			snapshot_failed_version = effective_snapshot.failed_version,
+			snapshot_old_linked_version = effective_snapshot.old_linked_version,
+			snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
+			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
+			snapshot_old_version = effective_snapshot.old_version,
+			target_retained = effective_retained,
+			snapshot_inspection_failed = effective_snapshot.inspection_failed,
+			snapshot_selection_generation = effective_snapshot.selection_generation,
+		})
+		if !persisted {
+			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
+		}
 	} else if existing_read_failed {
 		fmt.eprintf("Warning: existing deferred recovery payload for %s unreadable; retaining it untouched\n", name)
 	} else {
@@ -706,7 +840,22 @@ queue_deferred_recovery :: proc(
 // new mutation evidence after the entry was queued.
 @(private)
 persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
-	return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+	return persist_deferred_entry_recovery_mode(entry, false)
+}
+
+// persist_deferred_entry_recovery_no_replace is the lock-blocked
+// form: publish only if no attempt payload exists yet, so recovery
+// is durable across command exit without overwriting the child's
+// payload or recreating a consumed one (see
+// persist_deferred_recovery_no_replace).
+@(private)
+persist_deferred_entry_recovery_no_replace :: proc(entry: Deferred_Install_Reap) -> bool {
+	return persist_deferred_entry_recovery_mode(entry, true)
+}
+
+@(private)
+persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_replace: bool) -> bool {
+	payload := Deferred_Recovery_Payload{
 		pid = i64(entry.pid),
 		name = entry.name,
 		version = entry.version,
@@ -722,7 +871,11 @@ persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
 		target_retained = entry.target_retained,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 		snapshot_selection_generation = entry.snapshot.selection_generation,
-	})
+	}
+	if no_replace {
+		return persist_deferred_recovery_no_replace(installer.UBREW_ROOT, payload)
+	}
+	return persist_deferred_recovery(installer.UBREW_ROOT, payload)
 }
 
 // install_committed reports whether the kernel committed the replacement
@@ -1185,6 +1338,17 @@ drain_deferred_install_reaps :: proc() {
 		if needs_recovery {
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
 			if !lock_acquired {
+				// Lock still busy: make recovery durable before
+				// requeueing or giving up, or command exit loses
+				// it entirely (the entry may never have been
+				// queued with recovery while the child was alive).
+				if !entry.has_recovery {
+					entry.has_recovery = true
+					entry.force = true
+				}
+				if !entry.recovery_persisted {
+					entry.recovery_persisted = persist_deferred_entry_recovery_no_replace(entry)
+				}
 				entry.attempts += 1
 				if entry.attempts >= 32 {
 					// In-process retries stop here, but a persisted
@@ -1443,10 +1607,12 @@ install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 	return .Failed
 }
 
-// A protocol failure makes any report bytes untrustworthy (the write may
-// have been partial). The exit status carries the kernel removal fact
-// and whether the removed keg was ubrew-owned, so Uninstall history
-// survives a report write failure without claiming foreign removals.
+// A protocol failure makes uncorroborated report bytes untrustworthy
+// for the removal fact itself: the exit status carries the kernel
+// removal fact and whether the removed keg was ubrew-owned, so
+// Uninstall history survives a report write failure without claiming
+// foreign removals. The one exception is the validated early-report
+// pair below, which the status corroborates exactly.
 install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, present: bool) -> (removed, removed_owned, protocol_failed: bool) {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
@@ -1459,6 +1625,31 @@ install_result_removal :: proc(status: c.int, report: Install_Kernel_Report, pre
 		}
 	}
 	return present && report.removed_existing, present && report.removed_ubrew_owned, false
+}
+
+// validated_early_removed_version returns the removed version named
+// by a report that survived a final report-write failure, or "".
+// The report file is replaced atomically, so a failed final write
+// leaves the early report (persisted the moment the removal
+// completed) intact rather than torn. That early pair is retained
+// only when the exit status corroborates it exactly: removal
+// completed, ownership matches the status encoding, and the removed
+// version is the prior version — a non-prior removal could have
+// been superseded by a later prior removal the failed final write
+// never recorded, so naming it would misrecord history. Anything
+// else keeps the protocol-failure rule: report bytes name nothing.
+@(private)
+validated_early_removed_version :: proc(report: Install_Kernel_Report, present, removed, removed_owned: bool) -> string {
+	if !present || !removed || !report.removed_existing {
+		return ""
+	}
+	if report.removed_ubrew_owned != removed_owned {
+		return ""
+	}
+	if len(report.removed_version) == 0 || report.removed_version != report.prior_version {
+		return ""
+	}
+	return report.removed_version
 }
 
 install_note_completion :: proc(
@@ -2175,6 +2366,13 @@ run_parallel_install_tina :: proc(
 		removed_version := ""
 		if report_present && !protocol_failed {
 			removed_version = child_report.removed_version
+		} else if protocol_failed {
+			// Final report write failed, but the early report the
+			// atomic replace preserved may still name the removed
+			// prior version; retain it when the exit status
+			// corroborates the pair, or the Uninstall record is
+			// skipped for a removal that provably completed.
+			removed_version = validated_early_removed_version(child_report, report_present, removed_completed, removed_owned)
 		}
 		removed_prior := removed_completed && len(prior_version) > 0 && removed_version == prior_version
 		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known, removed_prior)

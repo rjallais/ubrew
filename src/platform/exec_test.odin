@@ -1,5 +1,9 @@
 package platform
 
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -83,4 +87,74 @@ test_peek_child_exit_does_not_reap :: proc(t: ^testing.T) {
 	// process-group ID) reserved.
 	done, reap_ok := try_reap_pid(pid)
 	testing.expect(t, done && reap_ok, "child must still reap after peek")
+}
+
+@(test)
+test_path_search_dirs_absent_vs_empty :: proc(t: ^testing.T) {
+	// Absent PATH keeps execvp's default search path; explicitly
+	// empty PATH is a single empty element (current directory).
+	absent := path_search_dirs("", false)
+	testing.expect(t, len(absent) >= 2, "absent PATH must use the default search path")
+	found_bin := false
+	for dir in absent {
+		if dir == "/bin" || dir == "/usr/bin" {
+			found_bin = true
+		}
+	}
+	testing.expect(t, found_bin, "default search path must include /bin or /usr/bin")
+	empty := path_search_dirs("", true)
+	testing.expect_value(t, len(empty), 1)
+	testing.expect_value(t, empty[0], "")
+	set := path_search_dirs("/opt/bin::/usr/bin", true)
+	testing.expect_value(t, len(set), 3)
+	testing.expect_value(t, set[1], "")
+}
+
+@(test)
+test_exec_candidate_usable_rejects_directory :: proc(t: ^testing.T) {
+	// access(X_OK) succeeds on a searchable directory; a directory
+	// named like the program must not shadow a real executable
+	// later in PATH.
+	dir, derr := os.make_directory_temp("", "ubrew-exec-candidate-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	fake := fmt.tprintf("%s/git", dir)
+	testing.expect(t, os.make_directory(fake) == nil, "make directory candidate")
+	testing.expect(t, !exec_candidate_usable(fake), "directory candidate must be rejected")
+	link := fmt.tprintf("%s/git-link", dir)
+	_ = os.symlink(fake, link)
+	testing.expect(t, !exec_candidate_usable(link), "symlink-to-directory candidate must be rejected")
+	real := fmt.tprintf("%s/tool", dir)
+	testing.expect(t, os.write_entire_file_from_string(real, "exit 0\n") == nil, "write tool")
+	testing.expect(t, !exec_candidate_usable(real), "non-executable file must be rejected")
+	_ = posix.chmod(strings.clone_to_cstring(real, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	testing.expect(t, exec_candidate_usable(real), "executable file must be usable")
+}
+
+@(test)
+test_exec_cmd_async_env_enoexec_shell_fallback :: proc(t: ^testing.T) {
+	// An executable text wrapper without a shebang execve-fails with
+	// ENOEXEC; execvp retries it through /bin/sh. The env-override
+	// path must retain that fallback, with the rebuilt child
+	// environment and the original arguments ($1, $0 = wrapper).
+	dir, derr := os.make_directory_temp("", "ubrew-exec-enoexec-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	wrapper := fmt.tprintf("%s/wrapper", dir)
+	script := `[ "$UBREW_TEST_ENV" = "child-only" ] && [ "$1" = "hello" ]`
+	testing.expect(t, os.write_entire_file_from_string(wrapper, script) == nil, "write wrapper")
+	_ = posix.chmod(strings.clone_to_cstring(wrapper, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	pid, fork_ok := exec_cmd_async_env(wrapper, []string{wrapper, "hello"}, []string{"UBREW_TEST_ENV=child-only"})
+	testing.expect(t, fork_ok, "fork of wrapper must succeed")
+	if fork_ok {
+		testing.expect(t, wait_pid_ok(pid), "no-shebang wrapper must run via shell fallback with child env")
+	}
 }

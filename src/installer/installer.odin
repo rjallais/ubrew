@@ -1,5 +1,6 @@
 package installer
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "core:io"
@@ -256,13 +257,16 @@ elf_has_interp :: proc(path: string) -> bool {
 	return found
 }
 
-// elf_program_header_state reports whether the ELF64 little-endian
-// header at path carries a program header of the given type.
-// parsed=false means the header could not be classified (not
-// ELF64-LE, truncated, absurd table): callers that must not guess
-// (RPATH relocation) fall back to probing with patchelf and treat a
-// failed probe as fatal, while a parsed header with no PT_DYNAMIC
-// proves there is no RPATH to relocate.
+// elf_program_header_state reports whether the ELF header at path
+// carries a program header of the given type. Both ELF classes
+// (32- and 64-bit) and both byte orders are parsed: a non-dynamic
+// ELF32 file (static executable, relocatable object) has no RPATH
+// for patchelf to print, and probing it would fail relocation and
+// remove the keg. parsed=false means the header could not be
+// classified (not ELF, truncated, absurd table): callers that must
+// not guess (RPATH relocation) fall back to probing with patchelf
+// and treat a failed probe as fatal, while a parsed header with no
+// PT_DYNAMIC proves there is no RPATH to relocate.
 elf_program_header_state :: proc(path: string, wanted: u32) -> (found: bool, parsed: bool) {
 	f, err := os.open(path, os.O_RDONLY)
 	if err != nil {
@@ -270,89 +274,106 @@ elf_program_header_state :: proc(path: string, wanted: u32) -> (found: bool, par
 	}
 	defer os.close(f)
 
-	// 64-byte ELF identification + a few fields we need from the header.
-	// For 64-bit ELF: e_phoff is at offset 32, e_phentsize at 54,
-	// e_phnum at 56. Each 64-bit Phdr is 56 bytes; p_type is at 0.
-	ident: [16]u8
-	n, read_err := os.read(f, ident[:])
-	if read_err != nil || n != 16 {
+	// Read the full ELF header (64 bytes covers both classes; a
+	// 52-byte ELF32 header at EOF reads short but complete).
+	header: [64]u8
+	n, read_err := os.read(f, header[:])
+	if read_err != nil || n < 16 {
 		return false, false
 	}
-	if ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F' {
+	if header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F' {
 		return false, false
 	}
-	is_64 := ident[4] == 2
-	is_le  := ident[5] == 1
-	if !is_64 {
-		// We only build for 64-bit Linux; 32-bit ELFs are out of scope.
+	is_64: bool
+	switch header[4] {
+	case 1:
+		is_64 = false
+	case 2:
+		is_64 = true
+	case:
 		return false, false
 	}
-	if !is_le {
+	is_le: bool
+	switch header[5] {
+	case 1:
+		is_le = true
+	case 2:
+		is_le = false
+	case:
+		return false, false
+	}
+	header_size := 64 if is_64 else 52
+	if n < header_size {
 		return false, false
 	}
 
-	// Read the rest of the ELF header (up through e_phnum). For 64-bit,
-	// the header is 64 bytes total; we already consumed 16.
-	rest: [48]u8
-	n2, read_err2 := os.read(f, rest[:])
-	if read_err2 != nil || n2 != 48 {
-		return false, false
+	read_u16 :: proc(b: []u8, off: int, is_le: bool) -> u16 {
+		if is_le {
+			return u16(b[off]) | (u16(b[off + 1]) << 8)
+		}
+		return (u16(b[off]) << 8) | u16(b[off + 1])
 	}
-
-	read_u16 :: proc(b: []u8, off: int) -> u16 {
-		return u16(b[off]) | (u16(b[off+1]) << 8)
+	read_u32 :: proc(b: []u8, off: int, is_le: bool) -> u32 {
+		v: u32 = 0
+		for i in 0 ..< 4 {
+			shift := u8(i * 8) if is_le else u8((3 - i) * 8)
+			v |= u32(b[off + i]) << shift
+		}
+		return v
 	}
-	read_u64 :: proc(b: []u8, off: int) -> u64 {
+	read_u64 :: proc(b: []u8, off: int, is_le: bool) -> u64 {
 		v: u64 = 0
-		for i in 0..<8 {
-			v |= u64(b[off+i]) << (u8(i) * 8)
+		for i in 0 ..< 8 {
+			shift := u8(i * 8) if is_le else u8((7 - i) * 8)
+			v |= u64(b[off + i]) << shift
 		}
 		return v
 	}
 
-	// Layout of the 64-byte ELF64 header (offsets in the spec):
-	//   0  e_ident[16]
-	//  16  e_type (2), e_machine (2), e_version (4), e_entry (8)
-	//  32  e_phoff (8)
-	//  40  e_shoff (8)
-	//  48  e_flags (4), e_ehsize (2)
-	//  54  e_phentsize (2)
-	//  56  e_phnum (2), e_shentsize (2), e_shnum (2), e_shstrndx (2)
-	// `rest` is what comes after the 16-byte ident, so its index 0 is
-	// header offset 16. The fields we need start at rest[16], rest[38],
-	// rest[40].
-	e_phoff     := read_u64(rest[:], 16)  // header offset 32
-	e_phentsize := read_u16(rest[:], 38)  // header offset 54
-	e_phnum     := read_u16(rest[:], 40)  // header offset 56
+	// Header layout after e_ident[16]:
+	//   ELF32: e_type(2) e_machine(2) e_version(4) e_entry(4)
+	//          e_phoff(4)@28 ... e_ehsize(2)@40 e_phentsize(2)@42
+	//          e_phnum(2)@44; each Phdr is 32 bytes, p_type at 0.
+	//   ELF64: e_type(2) e_machine(2) e_version(4) e_entry(8)
+	//          e_phoff(8)@32 ... e_ehsize(2)@52 e_phentsize(2)@54
+	//          e_phnum(2)@56; each Phdr is 56 bytes, p_type at 0.
+	e_phoff: u64
+	e_phentsize, e_phnum: u16
+	phdr_size: int
+	if is_64 {
+		e_phoff = read_u64(header[:], 32, is_le)
+		e_phentsize = read_u16(header[:], 54, is_le)
+		e_phnum = read_u16(header[:], 56, is_le)
+		phdr_size = 56
+	} else {
+		e_phoff = u64(read_u32(header[:], 28, is_le))
+		e_phentsize = read_u16(header[:], 42, is_le)
+		e_phnum = read_u16(header[:], 44, is_le)
+		phdr_size = 32
+	}
 
 	if e_phnum == 0 {
 		// No program headers (relocatable object): parsed, and no
 		// segment of any type is present.
 		return false, true
 	}
-	if e_phentsize != 56 || e_phoff == 0 {
-		return false, false
-	}
-	// Guard against absurd header tables (corrupt or maliciously small
-	// files claiming a huge table). 1024 program headers is more than
-	// any real Linux binary has.
-	if e_phnum > 1024 {
+	// e_phnum == 0xffff (PN_XNUM) keeps the real count in the first
+	// section header; that is beyond the absurd-table guard below
+	// and stays unparsed rather than guessed.
+	if int(e_phentsize) != phdr_size || e_phoff == 0 || e_phnum > 1024 {
 		return false, false
 	}
 
-	// Seek to e_phoff and walk program headers.
 	if _, seek_err := os.seek(f, i64(e_phoff), io.Seek_From.Start); seek_err != nil {
 		return false, false
 	}
-
 	phdr: [56]u8
-	for _ in 0..<int(e_phnum) {
-		n3, perr := os.read(f, phdr[:])
-		if perr != nil || n3 != 56 {
+	for _ in 0 ..< int(e_phnum) {
+		n3, perr := os.read(f, phdr[:phdr_size])
+		if perr != nil || n3 != phdr_size {
 			return false, false
 		}
-		p_type := u32(phdr[0]) | (u32(phdr[1]) << 8) | (u32(phdr[2]) << 16) | (u32(phdr[3]) << 24)
-		if p_type == wanted {
+		if read_u32(phdr[:], 0, is_le) == wanted {
 			return true, true
 		}
 	}
@@ -949,6 +970,11 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 	return link_targets_keg(abs, keg_dir)
 }
 
+// remove_owned_link_claim_counter makes claim names unique within
+// this process; the PID makes them unique across processes.
+@(private)
+remove_owned_link_claim_counter: i64
+
 // remove_owned_link removes link_path only when inspection proves it
 // points into keg_dir. Returns false when cleanup is incomplete and
 // the keg must be retained: a removal error, or an inspection failure
@@ -956,6 +982,19 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 // (deleting the keg then would leave a dangling link with no recovery
 // evidence). Confirmed absence, a confirmed non-symlink entry, and a
 // link proven to belong elsewhere are preserved and return true.
+//
+// The destination is not coordinated by the per-formula lock: two
+// formulas shipping the same binary name install concurrently, so a
+// competitor can replace link_path between the ownership inspection
+// and a plain remove, and the remove would delete the competitor's
+// fresh link. The owned link is therefore claimed atomically first
+// (no-replace rename to a unique sibling name, which moves whatever
+// entry is actually there at that instant), ownership is re-judged
+// on the claimed entry, and only a still-owned entry is deleted. A
+// claimed foreign entry is renamed back no-replace; if the
+// destination was recreated meanwhile, the claimed entry is retained
+// beside it and cleanup reports incomplete rather than deleting or
+// clobbering either link.
 remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr != nil {
@@ -977,14 +1016,62 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 	// Judge ownership from the target just read: re-reading it through
 	// link_points_to_keg could fail transiently, and that helper's false
 	// would be indistinguishable from foreign ownership, returning true
-	// with this keg's link still in place.
-	if link_targets_keg(resolve_link_absolute(link_path, target), keg_dir) {
-		if rerr := os.remove(link_path); rerr != nil {
-			fmt.eprintf("Warning: could not remove link %s: %v\n", link_path, rerr)
+	// with this keg's link still in place. A foreign link needs no
+	// claim: nothing is removed, so a racing replacement is safe.
+	if !link_targets_keg(resolve_link_absolute(link_path, target), keg_dir) {
+		return true
+	}
+	claim_path := ""
+	claimed := false
+	for _ in 0 ..< 16 {
+		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
+		claim_path = fmt.tprintf("%s.ubrew-remove-%d-%d", link_path, os.get_pid(), seq)
+		switch platform.rename_no_replace(link_path, claim_path) {
+		case .Ok:
+			claimed = true
+		case .Exists:
+			continue // claim name taken; try the next sequence
+		case .Unsupported, .Failed:
+			// No atomic claim: a plain remove could delete a
+			// competitor's replacement. Re-inspect: confirmed
+			// absence or foreign ownership is complete, anything
+			// else retains the keg for retry.
+			if current, cerr := os.read_link(link_path, context.temp_allocator); cerr == nil {
+				if !link_targets_keg(resolve_link_absolute(link_path, current), keg_dir) {
+					return true
+				}
+			} else if _, ferr := os.lstat(link_path, context.temp_allocator); ferr == .Not_Exist {
+				return true
+			}
+			fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
 			return false
 		}
+		break
 	}
-	return true
+	if !claimed {
+		fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
+		return false
+	}
+	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
+	if claimed_err == nil &&
+	   link_targets_keg(resolve_link_absolute(link_path, claimed_target), keg_dir) {
+		if rerr := os.remove(claim_path); rerr != nil {
+			fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", link_path, claim_path, rerr)
+			return false
+		}
+		return true
+	}
+	// The entry actually claimed is foreign, a non-symlink, or
+	// uninspectable: it was never this keg's to delete. Put it back
+	// without replacing anything recreated at the destination.
+	switch platform.rename_no_replace(claim_path, link_path) {
+	case .Ok:
+		return true
+	case .Exists, .Unsupported, .Failed:
+		fmt.eprintf("Warning: link %s changed during owned removal; displaced entry retained at %s\n", link_path, claim_path)
+		return false
+	}
+	return false
 }
 
 // unlink_keg_bin_links removes staging bin symlinks that point at

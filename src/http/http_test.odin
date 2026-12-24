@@ -54,6 +54,17 @@ test_ca_bundle_from_env :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_fetch_parallel_outcome_staging_failure_wins :: proc(t: ^testing.T) {
+	// A staging cleanup failure after a 304 must not report Ok, and
+	// after a 404 must not report the speculative-probe Not_Found.
+	testing.expect_value(t, fetch_parallel_outcome(true, false, true), Fetch_Parallel_Outcome.Failed)
+	testing.expect_value(t, fetch_parallel_outcome(false, true, true), Fetch_Parallel_Outcome.Failed)
+	testing.expect_value(t, fetch_parallel_outcome(true, false, false), Fetch_Parallel_Outcome.Ok)
+	testing.expect_value(t, fetch_parallel_outcome(false, true, false), Fetch_Parallel_Outcome.Not_Found)
+	testing.expect_value(t, fetch_parallel_outcome(false, false, false), Fetch_Parallel_Outcome.Failed)
+}
+
+@(test)
 test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
 	testing.expect(t, !fetch_parallel(nil, nil), "empty slice must return false")
 	testing.expect(t, !fetch_parallel([]string{"https://example.com"}, nil), "mismatched lengths must return false")

@@ -290,6 +290,146 @@ tap_ssh_command_transform :: proc(command, variant: string) -> string {
 	}
 }
 
+// tap_ssh_program_index returns the word index of the actual ssh
+// program in a shell command, unwrapping transparent prefixes that
+// exec the program with its arguments unchanged: leading shell
+// assignments (FOO=bar ssh ...), env (with its options and
+// assignments), command, and exec. Without this, `env ssh -o
+// BatchMode=no` auto-detects as an unknown program and the pull
+// stays interactive. Returns -1 when no program can be proven
+// (expandable or unrecognized wrapper options): auto detection then
+// leaves the command to Git's own probing.
+@(private)
+tap_ssh_program_index :: proc(words: [dynamic]string) -> int {
+	is_assignment :: proc(word: string) -> bool {
+		eq := strings.index_byte(word, '=')
+		if eq <= 0 {
+			return false
+		}
+		for c, i in word[:eq] {
+			if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			     i > 0 && c >= '0' && c <= '9') {
+				return false
+			}
+		}
+		return true
+	}
+	basename :: proc(word: string) -> string {
+		program := strings.to_lower(word, context.temp_allocator)
+		if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+			program = program[idx + 1:]
+		}
+		if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
+			program = program[idx + 1:]
+		}
+		return program
+	}
+	i := 0
+	for i < len(words) {
+		word := tap_shell_decode(words[i])
+		if is_assignment(word) {
+			// An assignment value may expand; it cannot change
+			// which program follows.
+			i += 1
+			continue
+		}
+		if tap_shell_word_expandable(words[i]) {
+			return -1
+		}
+		switch basename(word) {
+		case "env", "env.exe":
+			i += 1
+			env_loop: for i < len(words) {
+				w := tap_shell_decode(words[i])
+				if !is_assignment(w) && tap_shell_word_expandable(words[i]) {
+					return -1
+				}
+				switch {
+				case w == "--":
+					i += 1
+					break env_loop
+				case is_assignment(w):
+					i += 1
+				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-":
+					i += 1
+				case w == "-u" || w == "--unset" || w == "-C" || w == "--chdir":
+					i += 2
+				case strings.has_prefix(w, "--unset=") || strings.has_prefix(w, "--chdir="):
+					i += 1
+				case len(w) > 2 && w[0] == '-' && w[1] != '-':
+					// Short-option cluster: -i/-0 are flags; -u/-C
+					// take the rest of the word or the next word.
+					consumed_next := false
+					valid := true
+					for j := 1; j < len(w); j += 1 {
+						switch w[j] {
+						case 'i', '0':
+						case 'u', 'C':
+							consumed_next = j == len(w) - 1
+							j = len(w)
+						case:
+							valid = false
+							j = len(w)
+						}
+					}
+					if !valid {
+						return -1
+					}
+					i += 2 if consumed_next else 1
+				case strings.has_prefix(w, "-"):
+					return -1 // unrecognized env option (e.g. -S)
+				case:
+					break env_loop
+				}
+			}
+		case "command":
+			i += 1
+			for i < len(words) {
+				w := tap_shell_decode(words[i])
+				if w == "-p" || w == "--" {
+					i += 1
+					if w == "--" {
+						break
+					}
+					continue
+				}
+				if strings.has_prefix(w, "-") {
+					return -1 // -v/-V print instead of exec'ing
+				}
+				break
+			}
+		case "exec":
+			i += 1
+			for i < len(words) {
+				w := tap_shell_decode(words[i])
+				switch {
+				case w == "-c" || w == "-l" || w == "-cl" || w == "-lc":
+					i += 1
+				case w == "--":
+					i += 1
+					// program follows
+					if i < len(words) && !tap_shell_word_expandable(words[i]) {
+						return i
+					}
+					return -1
+				case w == "-a":
+					i += 2
+				case strings.has_prefix(w, "-a") && len(w) > 2:
+					i += 1
+				case strings.has_prefix(w, "-"):
+					return -1
+				case:
+					return i
+				}
+			}
+			return -1
+		case:
+			return i
+		}
+	}
+	return -1
+}
+
 // tap_ssh_variant resolves the effective variant: an explicit variant
 // wins; ""/"auto" detects from the command's program basename the way
 // Git does: exact tortoiseplink/plink/putty/ssh names (each optionally
@@ -309,10 +449,11 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 		return v
 	}
 	words := tap_shell_words(command)
-	if len(words) == 0 {
+	program_idx := tap_ssh_program_index(words)
+	if program_idx < 0 {
 		return "auto"
 	}
-	program := strings.to_lower(tap_shell_decode(words[0]), context.temp_allocator)
+	program := strings.to_lower(tap_shell_decode(words[program_idx]), context.temp_allocator)
 	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
 		program = program[idx + 1:]
 	}
@@ -344,7 +485,8 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // setting (or there is none) the enforced option is inserted before
 // that word instead of appended after it. An expandable operand keeps
 // its option: insertion goes before the option word consuming it.
-// tap_ssh_scan walks option words (skipping the program at index 0)
+// tap_ssh_scan walks option words (skipping the program word and
+// any transparent wrapper prefix before it)
 // tracking options that consume an operand, so operands are never
 // mistaken for options or for the "--" terminator: in
 // `ssh -F -oBatchMode=no` the -oBatchMode=no is a config filename, and
@@ -355,14 +497,14 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // plus a per-word operand mask for existing-setting scans. Words after
 // a real terminator are not options.
 @(private)
-tap_ssh_scan :: proc(words: [dynamic]string, plink: bool) -> (insert_at: int, is_operand: []bool) {
+tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (insert_at: int, is_operand: []bool) {
 	is_operand = make([]bool, len(words), context.temp_allocator)
 	insert_at = len(words)
 	// OpenSSH single-letter options taking an operand (attached or
 	// next word). plink's are mostly long; the short ones listed take
 	// the next word.
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
-	i := 1
+	i := program_idx + 1
 	for i < len(words) {
 		word := tap_shell_decode(words[i])
 		if word == "--" {
@@ -455,7 +597,11 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	insert_at, is_operand := tap_ssh_scan(words, false)
+	program_idx := tap_ssh_program_index(words)
+	if program_idx < 0 {
+		program_idx = 0 // explicit ssh variant: first word is the program
+	}
+	insert_at, is_operand := tap_ssh_scan(words, false, program_idx)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
 	found_at := -1
@@ -464,14 +610,14 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	// splitting an option from its operand.
 	expandable_at := -1
 	expandable_insert_at := -1
-	for i := 1; i < insert_at; i += 1 {
+	for i := program_idx + 1; i < insert_at; i += 1 {
 		if tap_shell_word_expandable(words[i]) {
 			expandable_at = i
 			expandable_insert_at = i - 1 if is_operand[i] else i
 			break
 		}
 	}
-	for i := 0; i < insert_at; i += 1 {
+	for i := program_idx + 1; i < insert_at; i += 1 {
 		if is_operand[i] {
 			continue
 		}
@@ -549,8 +695,13 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	insert_at, is_operand := tap_ssh_scan(words, true)
-	for word, i in words[:insert_at] {
+	program_idx := tap_ssh_program_index(words)
+	if program_idx < 0 {
+		program_idx = 0 // explicit plink variant: first word is the program
+	}
+	insert_at, is_operand := tap_ssh_scan(words, true, program_idx)
+	for i in program_idx + 1 ..< insert_at {
+		word := words[i]
 		if is_operand[i] {
 			continue
 		}
