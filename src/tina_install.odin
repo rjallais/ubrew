@@ -597,6 +597,23 @@ deferred_recovery_markers_owned :: proc(name, version, old_version: string, pid:
 	return owned, unknown
 }
 
+// keg_selection_committed reports whether name/version is a
+// completed selection: keg and receipt present, opt links at the
+// keg (the last link step), and either the linked-keg record at
+// that version or — keg-only installs have no record by design — a
+// confirmed absent record with a keg-only receipt for the keg.
+@(private)
+keg_selection_committed :: proc(name, version: string) -> bool {
+	if len(version) == 0 || strings.contains(version, "/") {
+		return false
+	}
+	keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version)
+	return os.is_dir(keg) &&
+		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg)) &&
+		keg_record_or_keg_only(name, version, keg) &&
+		opt_links_point_to_keg(name, keg)
+}
+
 // deferred_recovery_third_selection reports whether a healthy third
 // version — neither this attempt's target, its old version, nor its
 // snapshot's linked version — is now selected and no marker of this
@@ -612,6 +629,18 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 		return false
 	}
 	linked := installer.linked_keg_record_version(name)
+	if len(linked) == 0 {
+		// No readable record: a keg-only third selection is
+		// identified by the opt link instead, with the keg-only
+		// receipt and confirmed-absent record as evidence
+		// (keg_selection_committed). An unlinked formula's opt
+		// link alone does not qualify.
+		opt_target, conclusive := read_raw_link_target(fmt.tprintf("%s/opt/%s", installer.PREFIX, name), context.temp_allocator)
+		if !conclusive || len(opt_target) == 0 {
+			return false
+		}
+		linked = raw_target_version(opt_target)
+	}
 	if len(linked) == 0 || strings.contains(linked, "/") || linked == payload.version ||
 	   linked == payload.old_version || linked == payload.snapshot_old_linked_version {
 		return false
@@ -619,17 +648,15 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 	if owned, unknown := deferred_recovery_markers_owned(name, payload.version, payload.old_version, posix.pid_t(payload.pid)); owned || unknown {
 		return false
 	}
-	linked_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, linked)
-	return os.is_dir(linked_keg) &&
-		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", linked_keg)) &&
-		opt_links_point_to_keg(name, linked_keg)
+	return keg_selection_committed(name, linked)
 }
 
 // deferred_recovery_superseded reports whether recovery for this
 // attempt has already been applied by a competitor that held the
-// formula lock: the target version is committed and healthy (linked
-// record, keg, receipt, opt links) and no marker owned by this
-// attempt survives. Publishing the parent's stale payload then would
+// formula lock: the target version is committed and healthy (keg,
+// receipt, opt links, and linked record — or keg-only receipt with
+// confirmed absent record) and no marker owned by this attempt
+// survives. Publishing the parent's stale payload then would
 // recreate consumed recovery state (e.g. target_retained) over the
 // healthy replacement and break later installs. Caller must hold the
 // formula lock. Any doubt (unreadable marker, missing evidence)
@@ -642,12 +669,7 @@ deferred_recovery_superseded :: proc(name, version, old_version: string, pid: po
 	if owned, unknown := deferred_recovery_markers_owned(name, version, old_version, pid); owned || unknown {
 		return false
 	}
-	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
-	target_keg := fmt.tprintf("%s/%s", cellar_dir, version)
-	return installer.linked_keg_record_version(name) == version &&
-		os.is_dir(target_keg) &&
-		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg)) &&
-		opt_links_point_to_keg(name, target_keg)
+	return keg_selection_committed(name, version)
 }
 
 // queue_deferred_recovery retains recovery for a failed child whose
@@ -914,7 +936,7 @@ install_committed :: proc(name, version, version_file: string, rec: Marker_Recov
 		return false
 	}
 	target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version)
-	return installer.linked_keg_record_version(name) == version && os.is_dir(target_keg) &&
+	return keg_record_or_keg_only(name, version, target_keg) && os.is_dir(target_keg) &&
 		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
 }
 
@@ -1119,7 +1141,7 @@ recover_marker_owned_kegs :: proc(
 				// cleanup in the else branch succeeds.
 				if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
 				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
-				   installer.linked_keg_record_version(name) == version &&
+				   keg_record_or_keg_only(name, version, target_path) &&
 				   opt_links_point_to_keg(name, target_path) {
 					rec.committed_target = true
 					_ = os.remove(target_marker)

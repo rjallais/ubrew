@@ -28,6 +28,11 @@ PULL_TICK_DURATION :: 20 * time.Millisecond
 // SIGKILLed (no lock-holding orphans) and marked failed — partial results,
 // never a hang.
 PULL_DEADLINE :: 10 * time.Minute
+// Bound for each synchronous git-config capture before spawning a
+// pull. Config reads are normally instant; a blocking include.path
+// (FIFO, hung filesystem) must not stall the supervisor past its
+// cancellation/deadline checks.
+TAP_CONFIG_CAPTURE_TIMEOUT :: 5 * time.Second
 
 // Global list of git child PIDs that remained unreaped past the 2-second
 // cleanup grace window (e.g. stuck in uninterruptible I/O). Drained
@@ -182,8 +187,8 @@ tap_ssh_variant_for :: proc(dest: string) -> (string, bool) {
 	if len(variant) == 0 {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
 		buf := make([]u8, 256, context.temp_allocator)
-		out, truncated := platform.exec_cmd_capture("git", variant_argv[:], buf)
-		if truncated {
+		out, truncated, completed := platform.exec_cmd_capture_bounded("git", variant_argv[:], buf, TAP_CONFIG_CAPTURE_TIMEOUT)
+		if truncated || !completed {
 			return "", false
 		}
 		variant = strings.trim_space(out)
@@ -225,7 +230,10 @@ tap_ssh_command :: proc(dest: string) -> (override: string, env_overrides: []str
 		// Raw capture: whitespace in the value is significant (e.g. an
 		// escaped trailing space in a -F path). Strip only the single
 		// newline record delimiter `git config --get` appends.
-		out, truncated := platform.exec_cmd_capture("git", argv[:], buf, true, false)
+		out, truncated, completed := platform.exec_cmd_capture_bounded("git", argv[:], buf, TAP_CONFIG_CAPTURE_TIMEOUT, true, false)
+		if !completed {
+			return "", nil, false
+		}
 		if !truncated {
 			configured = strings.trim_suffix(out, "\n")
 			captured = true
@@ -941,9 +949,18 @@ tap_pull_argv :: proc(dest: string) -> (argv: []string, env_overrides: []string)
 
 // tap_pull_spawn forks one non-interactive git pull child in its own
 // process group. Shared by both pull backends and git_pull_ff_only so
-// the ssh transport handling cannot diverge between them.
-tap_pull_spawn :: proc(dest: string) -> (posix.pid_t, bool) {
+// the ssh transport handling cannot diverge between them. Building
+// the argv captures git config (bounded, cancellable); if
+// cancellation arrived or the batch deadline expired during that
+// preparation, no pull is started.
+tap_pull_spawn :: proc(dest: string, batch_start: time.Tick = {}, has_deadline := false) -> (posix.pid_t, bool) {
 	argv, env_overrides := tap_pull_argv(dest)
+	if _, cancelled := platform.cancellation_requested(); cancelled {
+		return -1, false
+	}
+	if has_deadline && time.tick_since(batch_start) >= PULL_DEADLINE {
+		return -1, false
+	}
 	return platform.exec_cmd_async_env("git", argv, env_overrides)
 }
 
@@ -958,11 +975,14 @@ pull_spawn_wave :: proc(self: ^PullSupervisor) {
 		if _, cancelled := platform.cancellation_requested(); cancelled {
 			return
 		}
+		if time.tick_since(self.start_tick) >= PULL_DEADLINE {
+			return
+		}
 		slot_idx := pull_free_slot(self)
 		if slot_idx < 0 do return
 		job := &self.jobs[self.next_job]
 
-		pid, fork_ok := tap_pull_spawn(job.dest)
+		pid, fork_ok := tap_pull_spawn(job.dest, self.start_tick, true)
 		if !fork_ok {
 			self.results[self.next_job] = false
 			self.done_count += 1

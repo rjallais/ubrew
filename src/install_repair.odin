@@ -5,6 +5,7 @@
 
 package main
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -200,6 +201,61 @@ snapshot_keg_repair_parent :: proc(
 	defer posix.close(lock_fd)
 	snap, _ := snapshot_keg_repair(name, failed_version, old_version, allocator)
 	return snap
+}
+
+// keg_receipt_keg_only reports whether keg's INSTALL_RECEIPT.json
+// proves this exact name/version was installed keg-only. Keg-only
+// installs deliberately have no linked-keg record, so the receipt is
+// the only evidence distinguishing a completed keg-only selection
+// from an unlinked or incomplete keg; an existing directory alone
+// must never establish completion. Any doubt (missing/unreadable/
+// mismatched receipt) returns false.
+@(private)
+keg_receipt_keg_only :: proc(keg, name, version: string) -> bool {
+	data, rerr := os.read_entire_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), context.temp_allocator)
+	if rerr != nil {
+		return false
+	}
+	defer delete(data, context.temp_allocator)
+	val, jerr := json.parse(data)
+	if jerr != nil {
+		return false
+	}
+	defer json.destroy_value(val)
+	obj, is_obj := val.(json.Object)
+	if !is_obj {
+		return false
+	}
+	name_val, has_name := obj["name"]
+	version_val, has_version := obj["version"]
+	keg_only_val, has_keg_only := obj["keg_only"]
+	if !has_name || !has_version || !has_keg_only {
+		return false
+	}
+	receipt_name, name_is_str := name_val.(json.String)
+	receipt_version, version_is_str := version_val.(json.String)
+	keg_only, keg_only_is_bool := keg_only_val.(json.Boolean)
+	return name_is_str && version_is_str && keg_only_is_bool &&
+		string(receipt_name) == name && string(receipt_version) == version && bool(keg_only)
+}
+
+// keg_record_or_keg_only reports whether the selection evidence for
+// name/version is a linked-keg record at that version, or — for a
+// keg-only install, which has no record by design — a confirmed
+// absent record plus a keg-only receipt for the keg. External or
+// uninspectable records are never folded into absence.
+@(private)
+keg_record_or_keg_only :: proc(name, version, keg: string) -> bool {
+	record_version, state := installer.linked_keg_record_state(name)
+	switch state {
+	case .Symlink:
+		return record_version == version
+	case .Absent:
+		return keg_receipt_keg_only(keg, name, version)
+	case .External, .Unknown:
+		return false
+	}
+	return false
 }
 
 destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := context.allocator) {
@@ -591,7 +647,15 @@ repair_prefix_links_after_failure :: proc(snap: Keg_Repair_Snapshots) -> bool {
 			restore_ver = snap.old_version
 		}
 	}
-	if len(restore_ver) > 0 {
+	// Staging-bin links exist only for a keg that was actually
+	// selected: linked (old_linked_version set) or keg-only (staging
+	// links are created despite no linked record). A previously
+	// unlinked formula still has opt links and an old keg, but its
+	// staging links were deliberately removed; recreating them from
+	// the opt/old-version fallback would reverse the unlink.
+	staging_selected := len(snap.old_linked_version) > 0 ||
+		(len(restore_ver) > 0 && keg_receipt_keg_only(fmt.tprintf("%s/%s", cellar_dir, restore_ver), snap.name, restore_ver))
+	if len(restore_ver) > 0 && staging_selected {
 		old_keg_path := fmt.tprintf("%s/%s", cellar_dir, restore_ver)
 		// Error-bearing inspection, as above: os.is_dir folds stat
 		// errors into absence, which would skip staging restoration

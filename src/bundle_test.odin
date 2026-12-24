@@ -147,16 +147,43 @@ test_cask_entry_installed_versions :: proc(t: ^testing.T) {
 test_add_cask_keep_forms :: proc(t: ^testing.T) {
 	// Cleanup must keep every installed form the matcher accepts,
 	// including the user-name form of a three-part entry.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-keepforms-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	// No receipt (legacy unknown provenance): basename still kept.
 	kept := make(map[string]bool, context.temp_allocator)
-	add_cask_keep_forms(&kept, "projectbluefin/tap/chairlift")
+	add_cask_keep_forms(&kept, "projectbluefin/tap/chairlift", base)
 	forms := []string{"projectbluefin/tap/chairlift", "chairlift", "projectbluefin-tap-chairlift", "projectbluefin-chairlift"}
 	for form in forms {
 		testing.expect(t, kept[form], form)
 	}
 	testing.expect(t, !kept["other-chairlift"], "unrelated form not kept")
+	// Known provenance from another tap: the basename cask does not
+	// satisfy the entry, so cleanup must not keep it; the flattened
+	// forms still encode the entry's own source.
+	meta := strings.concatenate({base, "/chairlift/.metadata"}, context.temp_allocator)
+	_ = os.make_directory_all(meta, os.perm(0o755))
+	receipt := strings.concatenate({meta, "/INSTALL_RECEIPT.json"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","version":"1.0"}}`)
+	mismatch := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&mismatch, "alice/tools/chairlift", base)
+	testing.expect(t, !mismatch["chairlift"], "other-tap basename not kept")
+	testing.expect(t, mismatch["alice-tools-chairlift"] && mismatch["alice-chairlift"], "flattened forms kept")
+	// Matching provenance keeps the basename.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","version":"1.0"}}`)
+	match := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&match, "alice/tools/chairlift", base)
+	testing.expect(t, match["chairlift"], "matching-tap basename kept")
 	// Bare entries keep only themselves.
 	bare := make(map[string]bool, context.temp_allocator)
-	add_cask_keep_forms(&bare, "chairlift")
+	add_cask_keep_forms(&bare, "chairlift", base)
 	testing.expect(t, bare["chairlift"] && len(bare) == 1, "bare entry keeps only itself")
 }
 

@@ -956,11 +956,18 @@ cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
 // Brewfile cask entry in kept, mirroring cask_entry_matches_installed:
 // qualified token, basename, flattened token, and user-name form
 // (user/tap/name -> user-name). Bundle cleanup must keep all of them or
-// it uninstalls a listed cask installed under the user-name form.
-add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name: string) {
+// it uninstalls a listed cask installed under the user-name form. The
+// basename form is kept only when the installed basename's receipt
+// provenance matches the entry (legacy unknown provenance still
+// matches): a same-named cask from another tap does not satisfy the
+// entry, so cleanup must not preserve it on the entry's behalf.
+add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name, caskroom_dir: string) {
 	kept[entry_name] = true
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
-		kept[entry_name[idx + 1:]] = true
+		basename := entry_name[idx + 1:]
+		if cask_basename_provenance_matches(entry_name, fmt.tprintf("%s/%s", caskroom_dir, basename)) {
+			kept[basename] = true
+		}
 		kept[installer.flatten_token(entry_name)] = true
 		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
 			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
@@ -1599,7 +1606,7 @@ run_bundle :: proc(args: []string) {
 				// Installed dirs are basenames/flattened/user-name forms
 				// of the qualified entry; keep every form so cleanup
 				// never uninstalls a listed cask.
-				add_cask_keep_forms(&kept_casks, e.name)
+				add_cask_keep_forms(&kept_casks, e.name, installer.CASKROOM_DIR)
 			}
 		}
 

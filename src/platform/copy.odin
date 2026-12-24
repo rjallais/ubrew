@@ -8,6 +8,7 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:sync"
+import "core:time"
 
 when ODIN_OS == .Darwin {
 	foreign import libsystem "system:System"
@@ -474,6 +475,26 @@ exec_candidate_usable :: proc(candidate: string) -> bool {
 	return !is_dir
 }
 
+// exec_error_continues_search reports whether execvp would try the
+// next PATH candidate after this execve error. Only candidate-local
+// lookup failures continue: the file vanished or is unreachable
+// through this directory (ENOENT/ENOTDIR/ELOOP/ENAMETOOLONG), is not
+// executable (EACCES), or has a missing/bad interpreter or format
+// (ENOEXEC is handled by the shell fallback before this check;
+// EINVAL covers malformed binaries). Anything else — ETXTBSY
+// (candidate open for writing), ENOMEM, EFAULT, EIO — is fatal:
+// execvp reports it instead of silently running a lower-priority
+// program the caller did not select.
+@(private)
+exec_error_continues_search :: proc(err: posix.Errno) -> bool {
+	#partial switch err {
+	case .ENOENT, .ENOTDIR, .ELOOP, .ENAMETOOLONG, .EACCES, .EINVAL:
+		return true
+	case:
+		return false
+	}
+}
+
 // exec_cmd_async_env is exec_cmd_async with per-child environment
 // overrides: each entry is "NAME=value" (set/replace) or "NAME"
 // (unset). The parent's environment is never mutated, so concurrent
@@ -586,7 +607,8 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 		if envp != nil {
 			for candidate in candidates {
 				posix.execve(candidate, &argv[0], envp)
-				if posix.errno() == .ENOEXEC {
+				exec_err := posix.errno()
+				if exec_err == .ENOEXEC {
 					// Executable text wrapper without a shebang:
 					// execvp retries it through /bin/sh; retain
 					// that fallback with the rebuilt child
@@ -594,10 +616,18 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 					shell_argv[0] = "/bin/sh"
 					shell_argv[1] = candidate
 					posix.execve("/bin/sh", &shell_argv[0], envp)
+					exec_err = posix.errno()
 				}
-				// Any other exec error (missing interpreter,
-				// permission, format): fall through to the next
-				// PATH candidate, as execvp does.
+				// Candidate-local errors (missing interpreter,
+				// permission, format) fall through to the next
+				// PATH candidate, as execvp does. Fatal errors
+				// (ETXTBSY: the selected candidate is open for
+				// writing) stop the search: running a
+				// lower-priority program instead would silently
+				// substitute a different transport/tool.
+				if !exec_error_continues_search(exec_err) {
+					break
+				}
 			}
 		} else {
 			posix.execvp(bin_cstr, &argv[0])
@@ -841,6 +871,145 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool) {
 	output, truncated, _ = exec_cmd_capture_status(bin, args, buf, suppress_stderr, trim_output)
 	return output, truncated
+}
+
+// exec_cmd_capture_bounded is exec_cmd_capture with a hard bound:
+// the read polls instead of blocking, so a command that hangs (e.g.
+// `git config` following an include.path to a FIFO) cannot prevent
+// the caller from honouring its deadline or a captured cancellation
+// signal. On timeout or cancellation the child's process group is
+// killed and reaped, and completed=false. A command that runs to
+// completion reports completed=true whatever its exit status, with
+// its output (possibly empty) — matching exec_cmd_capture, whose
+// callers read a missing git config key as empty output.
+exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool) {
+	argv := make([]cstring, len(args) + 1, context.temp_allocator)
+	for i in 0 ..< len(args) {
+		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
+	}
+	argv[len(args)] = nil
+	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
+
+	pipe_fds: [2]posix.FD
+	if posix.pipe(&pipe_fds) != .OK {
+		return "", false, false
+	}
+	pid := posix.fork()
+	if pid == 0 {
+		_ = posix.setpgid(0, 0)
+		posix.close(pipe_fds[0])
+		posix.dup2(pipe_fds[1], posix.FD(1))
+		posix.close(pipe_fds[1])
+		if suppress_stderr {
+			null_handle, open_err := os.open("/dev/null", os.O_WRONLY)
+			if open_err == nil {
+				null_fd := posix.FD(os.fd(null_handle))
+				posix.dup2(null_fd, posix.FD(2))
+				posix.close(null_fd)
+			}
+		}
+		reset_child_signals()
+		posix.execvp(bin_cstr, &argv[0])
+		posix._exit(1)
+	}
+	if pid < 0 {
+		posix.close(pipe_fds[0])
+		posix.close(pipe_fds[1])
+		return "", false, false
+	}
+	posix.close(pipe_fds[1])
+	_ = posix.setpgid(pid, pid)
+	register_active_child_pid(pid)
+	defer unregister_active_child_pid(pid)
+	flags := posix.fcntl(pipe_fds[0], .GETFL)
+	if flags >= 0 {
+		_ = posix.fcntl(pipe_fds[0], .SETFL, flags | posix.O_NONBLOCK)
+	}
+
+	start := time.tick_now()
+	total := 0
+	eof := false
+	reaped := false
+	for {
+		if _, cancelled := cancellation_requested(); cancelled || time.tick_since(start) >= timeout {
+			// Kill the whole group (git may have spawned helpers
+			// holding the pipe), then reap within a short grace so
+			// no zombie or lock-holding orphan survives.
+			if !reaped {
+				kill_live_process_group(pid, .SIGKILL)
+			}
+			reap_start := time.tick_now()
+			for !reaped && time.tick_since(reap_start) < 2 * time.Second {
+				done, _ := try_reap_pid(pid)
+				if done {
+					reaped = true
+					break
+				}
+				time.sleep(5 * time.Millisecond)
+			}
+			posix.close(pipe_fds[0])
+			return "", truncated, false
+		}
+		if !eof {
+			if total < len(buf) - 1 {
+				n := posix.read(pipe_fds[0], &buf[total], uint(int(len(buf)) - total))
+				if n > 0 {
+					total += int(n)
+					continue
+				} else if n == 0 {
+					eof = true
+				} else if posix.errno() != .EAGAIN && posix.errno() != .EINTR {
+					eof = true
+				}
+			} else {
+				extra: [4096]u8
+				n := posix.read(pipe_fds[0], &extra[0], uint(len(extra)))
+				if n > 0 {
+					truncated = true
+					continue
+				} else if n == 0 {
+					eof = true
+				} else if posix.errno() != .EAGAIN && posix.errno() != .EINTR {
+					eof = true
+				}
+			}
+		}
+		if !reaped {
+			done, _ := try_reap_pid(pid)
+			if done {
+				reaped = true
+				// Drain whatever the child wrote before exiting;
+				// the pipe is nonblocking, so this terminates.
+				for !eof {
+					if total < len(buf) - 1 {
+						n := posix.read(pipe_fds[0], &buf[total], uint(int(len(buf)) - total))
+						if n > 0 {
+							total += int(n)
+							continue
+						}
+						eof = true
+					} else {
+						extra: [4096]u8
+						n := posix.read(pipe_fds[0], &extra[0], uint(len(extra)))
+						if n > 0 {
+							truncated = true
+							continue
+						}
+						eof = true
+					}
+				}
+			}
+		}
+		if eof && reaped {
+			break
+		}
+		time.sleep(2 * time.Millisecond)
+	}
+	posix.close(pipe_fds[0])
+	if trim_output {
+		return strings.trim_space(string(buf[:total])), truncated, true
+	}
+	return string(buf[:total]), truncated, true
 }
 
 exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {

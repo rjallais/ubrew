@@ -165,3 +165,45 @@ test_exec_cmd_async_env_enoexec_shell_fallback :: proc(t: ^testing.T) {
 		testing.expect(t, wait_pid_ok(pid), "no-shebang wrapper must run via shell fallback with child env")
 	}
 }
+
+@(test)
+test_exec_error_continues_search :: proc(t: ^testing.T) {
+	// Candidate-local lookup failures: execvp tries the next PATH entry.
+	continuing := []posix.Errno{.ENOENT, .ENOTDIR, .ELOOP, .ENAMETOOLONG, .EACCES, .EINVAL}
+	for err in continuing {
+		testing.expect(t, exec_error_continues_search(err), "candidate-local error continues search")
+	}
+	// Fatal errors stop the search instead of running a lower-priority
+	// program: ETXTBSY (selected candidate open for writing) above all.
+	fatal := []posix.Errno{.ETXTBSY, .ENOMEM, .EFAULT, .EIO, .ENOEXEC}
+	for err in fatal {
+		testing.expect(t, !exec_error_continues_search(err), "fatal error stops search")
+	}
+}
+
+@(test)
+test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
+	buf: [256]u8
+	out, _, completed := exec_cmd_capture_bounded(
+		"printf",
+		[]string{"printf", "hello"},
+		buf[:],
+		5 * time.Second,
+	)
+	testing.expect(t, completed, "fast command completes")
+	testing.expect_value(t, out, "hello")
+	// Missing key style: nonzero exit still completes with empty output.
+	out, _, completed = exec_cmd_capture_bounded("false", []string{"false"}, buf[:], 5 * time.Second)
+	testing.expect(t, completed, "nonzero exit completes")
+	testing.expect_value(t, out, "")
+	// A hanging command is killed at the bound instead of blocking.
+	start := time.tick_now()
+	_, _, completed = exec_cmd_capture_bounded(
+		"sleep",
+		[]string{"sleep", "30"},
+		buf[:],
+		200 * time.Millisecond,
+	)
+	testing.expect(t, !completed, "hanging command does not complete")
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "timeout returns promptly")
+}

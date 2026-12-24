@@ -334,3 +334,30 @@ test_snapshot_keg_repair_parent_requires_formula_lock :: proc(t: ^testing.T) {
 	testing.expect(t, !snap.inspection_failed, "snapshot with a free lock must capture normally")
 	destroy_keg_repair_snapshots(&snap, context.allocator)
 }
+
+@(test)
+test_keg_receipt_keg_only_requires_matching_receipt :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-kegonly-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	// Directory alone is not completion evidence.
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "no receipt rejected")
+	receipt := fmt.tprintf("%s/INSTALL_RECEIPT.json", keg)
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":false}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "non-keg-only receipt rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"2.0","keg_only":true}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "version mismatch rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"bar","version":"1.0","keg_only":true}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "name mismatch rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":true}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "matching keg-only receipt accepted")
+}
