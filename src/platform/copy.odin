@@ -1079,6 +1079,15 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 				// draining and let the outer loop keep polling
 				// (within the deadline) until a 0-byte read.
 				for !eof {
+					// A background helper writing continuously
+					// never yields EAGAIN/EOF, so this drain
+					// must honour the deadline/cancellation
+					// itself: break to the outer loop, which
+					// kills the orphaned group and reports
+					// not-completed.
+					if _, cancelled := cancellation_requested(); cancelled || time.tick_since(start) >= timeout {
+						break
+					}
 					if total < len(buf) - 1 {
 						n := posix.read(pipe_fds[0], &buf[total], uint(int(len(buf)) - total))
 						if n > 0 {

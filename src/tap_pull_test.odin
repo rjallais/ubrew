@@ -661,4 +661,19 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	// and may classify it simple, so its contract is preserved.
 	testing.expect_value(t, tap_ssh_command_transform("env /opt/wrappers/tap-ssh", ""), "env /opt/wrappers/tap-ssh")
 	testing.expect_value(t, tap_ssh_command_transform("env -S ssh -o BatchMode=no", ""), "env -S ssh -o BatchMode=no")
+	// Explicit ssh variant with an expandable executable behind a
+	// wrapper: options go after the executable, not after env
+	// (env would reject -o). Auto-detection is unchanged: the
+	// expandable program proves no variant, so Git probes it.
+	testing.expect_value(t, tap_ssh_command_transform(`env "$MY_SSH"`, "ssh"), `env "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env FOO=bar "$MY_SSH" -o BatchMode=no`, "ssh"), `env FOO=bar "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env "$MY_SSH"`, ""), `env "$MY_SSH"`)
+	// Shell redirections keep their filename: the enforced option
+	// is inserted before the operator, never between operator and
+	// target, and a redirection target is never rewritten as an
+	// option operand.
+	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> "$SSH_LOG"`, ""), `ssh -o BatchMode=yes 2> "$SSH_LOG"`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
 }

@@ -952,26 +952,65 @@ cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
 	return cask_entry_tap_matches(entry_name, cask_receipt_tap(dir))
 }
 
+// cask_installed_form_provenance_matches reports whether the
+// Caskroom directory installed_name at dir may satisfy entry_name.
+// Flattened names do not uniquely identify their source either:
+// alice-app can be the bare token of a cask from bob/tools, not the
+// registry form of alice/tools/app, so every form — basename,
+// flattened, and user-name — is checked against its receipt.
+// Unknown provenance (legacy receipt) still matches. The user-name
+// form of a three-part entry additionally accepts the registry
+// owner alone (alice for alice/tools/app, the alice/app install)
+// alongside the entry's own tap.
+cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: string) -> bool {
+	recorded_tap := cask_receipt_tap(dir)
+	if recorded_tap == "" {
+		return true
+	}
+	if cask_entry_tap_matches(entry_name, recorded_tap) {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	last := strings.last_index_byte(entry_name, '/')
+	if first >= 0 && first < last {
+		user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[last + 1:])
+		if installed_name == installer.flatten_token(user_name) {
+			return strings.equal_fold(recorded_tap, entry_name[:first])
+		}
+	}
+	return false
+}
+
 // add_cask_keep_forms records every installed-directory name form of a
 // Brewfile cask entry in kept, mirroring cask_entry_matches_installed:
 // qualified token, basename, flattened token, and user-name form
 // (user/tap/name -> user-name). Bundle cleanup must keep all of them or
-// it uninstalls a listed cask installed under the user-name form. The
-// basename form is kept only when the installed basename's receipt
-// provenance matches the entry (legacy unknown provenance still
-// matches): a same-named cask from another tap does not satisfy the
-// entry, so cleanup must not preserve it on the entry's behalf.
+// it uninstalls a listed cask installed under the user-name form. Each
+// form is kept only when the installed directory's receipt provenance
+// does not identify a different cask (legacy unknown provenance still
+// matches): a same-named or same-flattened cask from another tap does
+// not satisfy the entry, so cleanup must not preserve it on the
+// entry's behalf.
 add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name, caskroom_dir: string) {
 	kept[entry_name] = true
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
-		basename := entry_name[idx + 1:]
-		if cask_basename_provenance_matches(entry_name, fmt.tprintf("%s/%s", caskroom_dir, basename)) {
-			kept[basename] = true
-		}
-		kept[installer.flatten_token(entry_name)] = true
+		// Every form is kept only when the installed directory's
+		// known provenance does not identify a different cask: a
+		// flattened alice-app from bob/tools is not alice/tools/app
+		// and cleanup must not preserve it on the entry's behalf.
+		// A form with no installed directory has unknown provenance
+		// and is kept, so a later install under it is preserved.
+		forms := make([dynamic]string, context.temp_allocator)
+		append(&forms, entry_name[idx + 1:])
+		append(&forms, installer.flatten_token(entry_name))
 		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
 			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
-			kept[installer.flatten_token(user_name)] = true
+			append(&forms, installer.flatten_token(user_name))
+		}
+		for form in forms {
+			if cask_installed_form_provenance_matches(entry_name, form, fmt.tprintf("%s/%s", caskroom_dir, form)) {
+				kept[form] = true
+			}
 		}
 	}
 }
@@ -991,7 +1030,7 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		}
 		candidates[3] = entry_name[idx + 1:]
 	}
-	for cand, cand_idx in candidates {
+	for cand in candidates {
 		// Never select the Caskroom root (or a path escaping it): a
 		// path-only entry such as "/" would otherwise resolve to the
 		// root, whose digit-prefixed cask dirs look like version dirs.
@@ -1003,11 +1042,12 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		if !cask_dir_is_installed(dir, cand) {
 			continue
 		}
-		// The basename form (last candidate, qualified entries only)
-		// carries no provenance in its name: a same-named cask from
-		// another tap must not satisfy this entry. Flattened forms
-		// encode their source and need no receipt check.
-		if cand_idx == 3 && !cask_basename_provenance_matches(entry_name, dir) {
+		// No candidate form carries trustworthy provenance in its
+		// name alone: alice-app can be bob/tools' bare-token cask,
+		// not alice/tools/app's registry form. A candidate whose
+		// receipt identifies a different cask must not satisfy
+		// this entry (upgrade would otherwise remove it).
+		if !cask_installed_form_provenance_matches(entry_name, cand, dir) {
 			continue
 		}
 		return dir
@@ -1109,13 +1149,14 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 				if !cask_entry_matches_installed(e.name, c.name) {
 					continue
 				}
-				// A basename match for a qualified entry must come
-				// from the entry's own tap; a same-named cask from
-				// another tap does not satisfy it (bundle install
-				// applies the same rule via cask_entry_installed_dir).
-				if idx := strings.last_index_byte(e.name, '/'); idx >= 0 && c.name == e.name[idx + 1:] {
+				// Any installed form (basename, flattened, or
+				// user-name) whose receipt identifies a different
+				// cask does not satisfy a qualified entry (bundle
+				// install applies the same rule via
+				// cask_entry_installed_dir).
+				if strings.contains(e.name, "/") {
 					dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, c.name)
-					if !cask_basename_provenance_matches(e.name, dir) {
+					if !cask_installed_form_provenance_matches(e.name, c.name, dir) {
 						continue
 					}
 				}
@@ -3635,9 +3676,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     owner_pid := fmt.aprintf("%d", os.get_pid(), allocator = context.allocator)
     defer delete(owner_pid, context.allocator)
 
-    // Set when recovery evidence was persisted before the forced
-    // removal/parking below; removed again after a successful
-    // replacement.
+    // Set when recovery evidence was persisted before mutation
+    // (forced removal/parking, or the target-marker write below);
+    // removed again after a successful replacement or clean
+    // rollback.
     recovery_persisted_before_mutation := false
 
     if f.version != "" && !strings.contains(f.name, "/") {
@@ -3911,6 +3953,29 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 created_cellar_dir = true
                 target_rack_dir = strings.clone(cellar_dir, context.allocator)
             }
+            if !recovery_persisted_before_mutation {
+                // Persist the complete lock-time snapshot before the
+                // target marker and any mutation, for non-forced
+                // attempts too (forced removal/parking persisted
+                // above): a killed non-forced child otherwise leaves
+                // no payload, and parent recovery falls back to its
+                // pre-batch snapshot, which can restore a selection
+                // this child already observed superseded under the
+                // lock. Abort before mutating if it cannot persist.
+                // Removed again on success / clean rollback below.
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
+                    restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                    if restored {
+                        rep.rollback = true
+                    }
+                    if incomplete {
+                        fmt.eprintf("Warning: parked kegs of %s retained for manual recovery\n", f.name)
+                    }
+                    return .Failed
+                }
+                recovery_persisted_before_mutation = true
+            }
             marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
             marker_text := fmt.tprintf("%s\n", owner_pid)
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
@@ -3922,6 +3987,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 }
                 if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
+                } else if !incomplete && recovery_persisted_before_mutation {
+                    // Nothing mutated and backups are restored: the
+                    // pre-mutation payload must not replay later.
+                    remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
                 }
                 return .Failed
             }

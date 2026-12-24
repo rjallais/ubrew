@@ -318,8 +318,14 @@ tap_ssh_command_transform :: proc(command, variant: string) -> string {
 // stays interactive. Returns -1 when no program can be proven
 // (expandable or unrecognized wrapper options): auto detection then
 // leaves the command to Git's own probing.
+// With syntactic=true (explicit variant, where the transport is
+// already known to be SSH/plink), an expandable word in executable
+// position is still the executable: `env "$MY_SSH"` must receive its
+// options after "$MY_SSH", not after env. Variant auto-detection
+// keeps syntactic=false: an expandable program proves nothing about
+// the variant, so Git's own probing decides.
 @(private)
-tap_ssh_program_index :: proc(words: [dynamic]string) -> int {
+tap_ssh_program_index :: proc(words: [dynamic]string, syntactic := false) -> int {
 	is_assignment :: proc(word: string) -> bool {
 		eq := strings.index_byte(word, '=')
 		if eq <= 0 {
@@ -353,7 +359,7 @@ tap_ssh_program_index :: proc(words: [dynamic]string) -> int {
 			continue
 		}
 		if tap_shell_word_expandable(words[i]) {
-			return -1
+			return i if syntactic else -1
 		}
 		switch basename(word) {
 		case "env", "env.exe":
@@ -361,7 +367,9 @@ tap_ssh_program_index :: proc(words: [dynamic]string) -> int {
 			env_loop: for i < len(words) {
 				w := tap_shell_decode(words[i])
 				if !is_assignment(w) && tap_shell_word_expandable(words[i]) {
-					return -1
+					// env "$MY_SSH": the expandable word is in
+					// executable position behind the wrapper.
+					return i if syntactic else -1
 				}
 				switch {
 				case w == "--":
@@ -427,7 +435,7 @@ tap_ssh_program_index :: proc(words: [dynamic]string) -> int {
 				case w == "--":
 					i += 1
 					// program follows
-					if i < len(words) && !tap_shell_word_expandable(words[i]) {
+					if i < len(words) && (syntactic || !tap_shell_word_expandable(words[i])) {
 						return i
 					}
 					return -1
@@ -515,6 +523,42 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // OpenSSH/plink would treat an option after "--" as the destination),
 // plus a per-word operand mask for existing-setting scans. Words after
 // a real terminator are not options.
+// tap_shell_redirection reports whether word is a shell redirection
+// operator (`2>`, `>`, `>>`, `<`, `&>`, `2>&1`, `>file`, ...), and
+// whether its target is attached to the same word. A quoted or
+// escaped operator is a literal argument, not a redirection. The
+// target of a bare operator is the next word: it is a filename, so
+// option scans must never rewrite it (`ssh 2> -oBatchMode=no` logs
+// to a file of that name) and inserted options must never land
+// between operator and target (`ssh 2> "$LOG"`).
+@(private)
+tap_shell_redirection :: proc(word: string) -> (is_redirection, attached_target: bool) {
+	if len(word) == 0 || word[0] == '\'' || word[0] == '"' || word[0] == '\\' {
+		return false, false
+	}
+	i := 0
+	for i < len(word) && word[i] >= '0' && word[i] <= '9' {
+		i += 1
+	}
+	if i < len(word) && word[i] == '&' && i + 1 < len(word) && word[i + 1] == '>' {
+		i += 1 // &> / &>> form; fall through to the '>' handling
+	}
+	if i >= len(word) || (word[i] != '>' && word[i] != '<') {
+		return false, false
+	}
+	// A bare fd number before the operator is part of it; digits
+	// alone (i == len) were handled above. `2>`, `>`, `<` qualify.
+	op := word[i]
+	i += 1
+	if i < len(word) && word[i] == op {
+		i += 1 // >> or <<
+	}
+	if i < len(word) && (word[i] == '&' || word[i] == '|') {
+		i += 1 // >&2, >|file
+	}
+	return true, i < len(word)
+}
+
 @(private)
 tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (insert_at: int, is_operand: []bool) {
 	is_operand = make([]bool, len(words), context.temp_allocator)
@@ -525,6 +569,15 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
 	i := program_idx + 1
 	for i < len(words) {
+		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
+			if !attached && i + 1 < len(words) {
+				is_operand[i + 1] = true
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
 		word := tap_shell_decode(words[i])
 		if word == "--" {
 			insert_at = i
@@ -616,7 +669,7 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	program_idx := tap_ssh_program_index(words)
+	program_idx := tap_ssh_program_index(words, true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit ssh variant: first word is the program
 	}
@@ -632,6 +685,10 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	for i := program_idx + 1; i < insert_at; i += 1 {
 		if tap_shell_word_expandable(words[i]) {
 			expandable_at = i
+			// An option operand keeps its option and a redirection
+			// operand keeps its operator (`ssh 2> "$LOG"`): in both
+			// cases insertion goes before the preceding word, never
+			// between operator/option and operand.
 			expandable_insert_at = i - 1 if is_operand[i] else i
 			break
 		}
@@ -714,7 +771,7 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	words := tap_shell_words(command)
-	program_idx := tap_ssh_program_index(words)
+	program_idx := tap_ssh_program_index(words, true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit plink variant: first word is the program
 	}

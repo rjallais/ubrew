@@ -3878,6 +3878,24 @@ clear_desktop_mime_defaults :: proc(desktop_filename: string) {
 // selected by the caller (basename vs flattened form depends on fetch
 // path); artifact/metadata removal must target that directory, not a
 // re-derived flattening of the metadata token.
+// remove_cask_artifact removes one artifact path (a tree when all is
+// set), reporting success. Confirmed absence is success — an artifact
+// already gone must not block uninstall — but any other failure is
+// reported so remove_cask can refuse to proceed: deleting the
+// Caskroom entry anyway would leave e.g. a dangling BIN_DIR symlink
+// and let a conflicting replacement start over it.
+remove_cask_artifact :: proc(path: string, all := false) -> bool {
+	if len(path) == 0 {
+		return true // no artifact path recorded: nothing to remove
+	}
+	err := os.remove_all(path) if all else os.remove(path)
+	if err == nil || err == .Not_Exist {
+		return true
+	}
+	fmt.printf("ubrew: failed to remove cask artifact %s: %v\n", path, err)
+	return false
+}
+
 remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 	home_dir := os.get_env("HOME", context.temp_allocator)
 	if home_dir == "" {
@@ -3897,6 +3915,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 	ver_flat, _ := strings.replace_all(ver, "/", "-", context.temp_allocator)
 
 	fmt.printf("==> Uninstalling cask: %s\n", c.token)
+	artifacts_ok := true
 
 	// Determine cask type and perform specific cleanup
 	is_font := false
@@ -3919,9 +3938,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 
 	if is_font {
 		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
-		if os.is_dir(fonts_dir) {
-			_ = os.remove_all(fonts_dir)
-		}
+		artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
 		// Refresh font cache
 		platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 	}
@@ -3930,9 +3947,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 		de := detect_desktop()
 		product := wallpaper_product_name(c.token)
 		wallpaper_dir := wallpaper_install_dir(home_dir, product, de)
-		if os.is_dir(wallpaper_dir) {
-			_ = os.remove_all(wallpaper_dir)
-		}
+		artifacts_ok = remove_cask_artifact(wallpaper_dir, true) && artifacts_ok
 
 		// If GNOME, also remove matching XML files from ~/.local/share/gnome-background-properties/
 		if de == .GNOME {
@@ -3943,7 +3958,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 			for info in os.walker_walk(&w) {
 				if info.type == .Regular && strings.has_suffix(strings.to_lower(info.name, context.temp_allocator), ".xml") {
 					dst_xml := fmt.tprintf("%s/%s", gnome_properties_dir, info.name)
-					_ = os.remove(dst_xml)
+					artifacts_ok = remove_cask_artifact(dst_xml) && artifacts_ok
 				}
 			}
 		}
@@ -3960,7 +3975,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 					target_name = os.base(src_rel)
 				}
 				dst := fmt.tprintf("%s/%s", appimage_dir, target_name)
-				_ = os.remove(dst)
+				artifacts_ok = remove_cask_artifact(dst) && artifacts_ok
 			case cask.Binary_Artifact:
 				target_name := resolve_arch_placeholders(a.target)
 				src_rel := resolve_arch_placeholders(a.source)
@@ -3968,12 +3983,12 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 					target_name = os.base(src_rel)
 				}
 				dst := fmt.tprintf("%s/%s", appimage_dir, target_name)
-				_ = os.remove(dst)
+				artifacts_ok = remove_cask_artifact(dst) && artifacts_ok
 			case cask.App_Artifact:
 				name_resolved := resolve_arch_placeholders(a.name)
 				if name_resolved != "" {
 					dst := fmt.tprintf("%s/.local/share/applications/%s", home_dir, os.base(name_resolved))
-					_ = os.remove(dst)
+					artifacts_ok = remove_cask_artifact(dst) && artifacts_ok
 				}
 			}
 		}
@@ -3992,7 +4007,7 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 					target_name = os.base(src_rel)
 				}
 				dst := fmt.tprintf("%s/%s", bin_dir, target_name)
-				_ = os.remove(dst)
+				artifacts_ok = remove_cask_artifact(dst) && artifacts_ok
 			}
 		}
 	}
@@ -4009,10 +4024,17 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 			}
 			if os.is_dir(resolved_target) {
 				if is_safe_to_remove_dir(resolved_target) {
-					_ = os.remove_all(resolved_target)
+					artifacts_ok = remove_cask_artifact(resolved_target, true) && artifacts_ok
+				} else {
+					// Refusing to delete a protected directory
+					// leaves the artifact in place: report the
+					// removal as incomplete rather than claim
+					// the cask is gone.
+					fmt.printf("ubrew: refusing to remove protected artifact directory %s\n", resolved_target)
+					artifacts_ok = false
 				}
 			} else {
-				_ = os.remove(resolved_target)
+				artifacts_ok = remove_cask_artifact(resolved_target) && artifacts_ok
 			}
 		}
 	}
@@ -4020,8 +4042,8 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 	// Clean up VS Code dynamically generated desktop files
 	if strings.contains(c.token, "visual-studio-code") {
 		apps_dir := fmt.tprintf("%s/.local/share/applications", home_dir)
-		_ = os.remove(fmt.tprintf("%s/code.desktop", apps_dir))
-		_ = os.remove(fmt.tprintf("%s/code-url-handler.desktop", apps_dir))
+		artifacts_ok = remove_cask_artifact(fmt.tprintf("%s/code.desktop", apps_dir)) && artifacts_ok
+		artifacts_ok = remove_cask_artifact(fmt.tprintf("%s/code-url-handler.desktop", apps_dir)) && artifacts_ok
 		removed_desktop = true
 		clear_desktop_mime_defaults("code.desktop")
 		clear_desktop_mime_defaults("code-url-handler.desktop")
@@ -4032,11 +4054,20 @@ remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
 		_ = platform.exec_cmd("update-desktop-database", []string{"update-desktop-database", apps_dir})
 	}
 
+	if !artifacts_ok {
+		// Leave the Caskroom entry in place: the caller (e.g. a
+		// conflicting-cask replacement) must not proceed over
+		// artifacts that could not be removed, and a retry needs
+		// the entry to resolve the same artifact list again.
+		fmt.printf("ubrew: cask %s not fully uninstalled; artifact removal failed\n", c.token)
+		return false
+	}
+
 	// Remove the whole Caskroom entry (version dirs, .metadata, and any
 	// leftover empty dirs) so uninstall leaves no trace behind.
 	caskroom_cask_dir := fmt.tprintf("%s/%s", CASKROOM_DIR, flat)
-	if os.is_dir(caskroom_cask_dir) {
-		_ = os.remove_all(caskroom_cask_dir)
+	if !remove_cask_artifact(caskroom_cask_dir, true) {
+		return false
 	}
 
 	fmt.printf("==> Uninstalled cask: %s\n", c.token)

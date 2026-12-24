@@ -1041,6 +1041,31 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 	return true
 }
 
+// ruby_bare_shift_context reports whether a bare `<<IDENT` at pos is
+// the shift/shovel operator rather than a heredoc opener, from the
+// token before it: a left operand that already ends an expression
+// (`1<<BITS`, `1 <<BITS`, `(mask)<<BITS`, `"a"<<'EOS'`) or an operand
+// glued to the operator (`value<<BITS`, `arr<<item`) makes it an
+// operator. A spaced method name (`caveats <<EOS`, `print <<EOF`)
+// and argument positions (`x = <<EOS`, `foo(<<EOS)`) stay heredocs.
+// The <<~/<<- forms are always heredocs and never reach this check.
+ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
+	j := pos - 1
+	for j >= 0 && (code[j] == ' ' || code[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return false
+	}
+	c := code[j]
+	if (c >= '0' && c <= '9') || c == ')' || c == ']' || c == '}' ||
+	   c == '\'' || c == '"' || c == '`' {
+		return true
+	}
+	// Glued to a preceding identifier/operand: value<<BITS.
+	return j == pos - 1 && (is_ident_start(c) || c == '?' || c == '!')
+}
+
 // queue_heredoc_terminators scans a code line for heredoc openers
 // (`<<EOS`, `<<-EOS`, `<<~'EOS'`, ...) and queues their terminators in
 // order. A bare `<<` followed by whitespace is the shovel/shift
@@ -1060,6 +1085,13 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 			indented = true
 			i += 1
 		} else if i < len(code) && (code[i] == ' ' || code[i] == '\t') {
+			search_from = pos + 2
+			continue
+		}
+		if !indented && ruby_bare_shift_context(code, pos) {
+			// Shift/shovel with an identifier operand (1<<BITS):
+			// queuing BITS as a terminator would skip every
+			// following line, including the cask's url.
 			search_from = pos + 2
 			continue
 		}
@@ -1095,41 +1127,59 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 
 find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
 	masked := strip_quoted_literals(code_part)
-	idx := strings.index(masked, "<<")
-	if idx < 0 || idx + 2 >= len(code_part) {
-		return "", false
-	}
-	after := code_part[idx + 2:]
-	if len(after) == 0 {
-		return "", false
-	}
-	if after[0] == '~' || after[0] == '-' {
-		after = after[1:]
-	} else if after[0] == ' ' || after[0] == '\t' {
-		// Bare << with trailing space is a bitshift or shovel operator, not a heredoc
-		return "", false
-	}
-	after = strings.trim_space(after)
-	if len(after) == 0 {
-		return "", false
-	}
-	first_ch := after[0]
-	if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"') {
-		return "", false
-	}
-	term_end := 0
-	for term_end < len(after) {
-		ch := after[term_end]
-		if ch == ')' || ch == ',' || ch == ']' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == ';' {
-			break
+	search_from := 0
+	for search_from < len(masked) {
+		idx := strings.index(masked[search_from:], "<<")
+		if idx < 0 {
+			return "", false
 		}
-		term_end += 1
+		pos := search_from + idx
+		if pos + 2 >= len(code_part) {
+			return "", false
+		}
+		after := code_part[pos + 2:]
+		indented := false
+		if after[0] == '~' || after[0] == '-' {
+			indented = true
+			after = after[1:]
+		} else if after[0] == ' ' || after[0] == '\t' {
+			// Bare << with trailing space is a bitshift or shovel
+			// operator, not a heredoc; a later << may still open one.
+			search_from = pos + 2
+			continue
+		}
+		if !indented && ruby_bare_shift_context(code_part, pos) {
+			// Shift/shovel operand (1<<BITS), not a terminator.
+			search_from = pos + 2
+			continue
+		}
+		after = strings.trim_space(after)
+		if len(after) == 0 {
+			return "", false
+		}
+		first_ch := after[0]
+		if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"') {
+			search_from = pos + 2
+			continue
+		}
+		term_end := 0
+		for term_end < len(after) {
+			ch := after[term_end]
+			if ch == ')' || ch == ',' || ch == ']' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == ';' {
+				break
+			}
+			term_end += 1
+		}
+		term := after[:term_end]
+		if len(term) >= 2 && ((term[0] == '\'' && term[len(term)-1] == '\'') || (term[0] == '"' && term[len(term)-1] == '"')) {
+			term = term[1:len(term)-1]
+		}
+		if len(term) > 0 {
+			return term, true
+		}
+		search_from = pos + 2
 	}
-	term := after[:term_end]
-	if len(term) >= 2 && ((term[0] == '\'' && term[len(term)-1] == '\'') || (term[0] == '"' && term[len(term)-1] == '"')) {
-		term = term[1:len(term)-1]
-	}
-	return term, len(term) > 0
+	return "", false
 }
 
 Scope_Frame :: struct {

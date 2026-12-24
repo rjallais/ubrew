@@ -824,3 +824,25 @@ test_linked_keg_record_state_at :: proc(t: ^testing.T) {
 	ver, state = linked_keg_record_state_at(fmt.tprintf("%s/app", blocker))
 	testing.expect(t, ver == "" && state == .Unknown, "uninspectable record is unknown, not absent")
 }
+
+@(test)
+test_remove_cask_artifact_propagates_failures :: proc(t: ^testing.T) {
+	base := test_cellar(t, "artifact-removal")
+	defer os.remove_all(base)
+	// Confirmed absence is success: already-gone artifacts must not
+	// block uninstall.
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/missing", base)), "missing artifact counts as removed")
+	// A regular file (e.g. a BIN_DIR symlink target entry) removes.
+	file_path := fmt.tprintf("%s/tool", base)
+	_ = os.write_entire_file_from_string(file_path, "x")
+	testing.expect(t, remove_cask_artifact(file_path), "file artifact removed")
+	testing.expect(t, !os.exists(file_path), "file artifact gone")
+	// A non-empty directory removed as a file fails and is reported,
+	// so remove_cask can stop before deleting the Caskroom entry.
+	dir_path := fmt.tprintf("%s/tree", base)
+	mkdir_p(t, dir_path)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/inner", dir_path), "x")
+	testing.expect(t, !remove_cask_artifact(dir_path), "non-empty dir as file removal fails")
+	testing.expect(t, os.is_dir(dir_path), "failed artifact remains for retry")
+	testing.expect(t, remove_cask_artifact(dir_path, true), "tree artifact removed with all=true")
+}

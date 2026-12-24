@@ -866,3 +866,32 @@ end
 }
 
 
+
+@(test)
+test_shift_expression_before_url_not_heredoc :: proc(t: ^testing.T) {
+    // 1<<BITS is a shift, not a heredoc opener: queuing BITS as a
+    // terminator would skip the url line and reject the cask.
+    fixture := `cask "shift-app" do
+  version "1.0.0"
+  bits = 2
+  flags = 1<<bits
+  mask = value<<BITS
+  url "https://example.com/app.tar.gz"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+end
+`
+    c, ok := parse_ruby_cask(fixture, "shift-app")
+    defer destroy_ruby_cask(c)
+    testing.expect(t, ok, "shift before url must not break parsing")
+    testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+    // The terminator finder makes the same distinction, while real
+    // heredocs (squiggly, spaced bare after a method name) still count.
+    _, shift_ok := find_heredoc_terminator("flags = 1<<BITS")
+    testing.expect(t, !shift_ok, "1<<BITS is not a heredoc")
+    term, heredoc_ok := find_heredoc_terminator("caveats <<EOS")
+    testing.expect(t, heredoc_ok && term == "EOS", "bare heredoc after method name still detected")
+    term, heredoc_ok = find_heredoc_terminator("caveats <<~EOS")
+    testing.expect(t, heredoc_ok && term == "EOS", "squiggly heredoc still detected")
+}

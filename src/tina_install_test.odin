@@ -799,6 +799,19 @@ test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T)
 	testing.expect(t, rec.removed_target && !rec.committed_target, "missing receipt defeats committed evidence")
 	testing.expect(t, !os.exists(bar_keg), "unreceipted target removed")
 
+	// A receipt that cannot be inspected (symlink loop: stat fails
+	// with ELOOP, not Not_Exist) is unknown, not absent: committed
+	// recovery stays pending and the keg is retained for retry
+	// instead of being deleted as incomplete.
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.symlink("INSTALL_RECEIPT.json", fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg))
+	_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+	rec = recover_marker_owned_kegs("bar", "1.0", "", "4242", false, true)
+	testing.expect(t, rec.incomplete && !rec.removed_target && !rec.committed_target, "uninspectable receipt retains committed recovery")
+	testing.expect(t, os.is_dir(bar_keg), "keg retained while receipt uninspectable")
+	testing.expect(t, os.exists(bar_marker), "marker retained while receipt uninspectable")
+	_ = os.remove_all(bar_keg)
+
 	// Control: same keg and receipt without committed evidence is
 	// an incomplete target and is removed.
 	_ = os.make_directory_all(bar_keg, os.perm(0o755))

@@ -107,6 +107,30 @@ test_cask_entry_installed_dir_provenance :: proc(t: ^testing.T) {
 	// Bare entry still resolves the basename regardless of tap.
 	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"ublue-os/tap","version":"1.0"}}`)
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "chairlift"), "/chairlift"), "bare entry resolves basename")
+
+	// Flattened forms carry no trustworthy provenance either:
+	// alice-app can be bob/tools' bare-token cask, not the registry
+	// form of alice/tools/app, and must not satisfy (or be removed
+	// for) that entry. The registry owner and the entry's own tap
+	// are its legitimate provenance; unknown provenance still counts.
+	_ = os.remove_all(strings.concatenate({base, "/chairlift"}, context.temp_allocator))
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-app/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-app/.metadata"}, context.temp_allocator), os.perm(0o755))
+	flat_receipt := strings.concatenate({base, "/alice-app/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "legacy flattened accepted")
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"bob/tools","version":"1.0"}}`)
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/app"), "")
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "registry-owner user-name form accepted")
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice/tools","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "own-tap user-name form accepted")
+	// The fully flattened form is checked the same way.
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-tools-app/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-tools-app/.metadata"}, context.temp_allocator), os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({base, "/alice-tools-app/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator), `{"source":{"tap":"bob/tools","version":"1.0"}}`)
+	_ = os.remove_all(strings.concatenate({base, "/alice-app"}, context.temp_allocator))
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
 }
 
 @(test)
@@ -176,6 +200,15 @@ test_add_cask_keep_forms :: proc(t: ^testing.T) {
 	add_cask_keep_forms(&mismatch, "alice/tools/chairlift", base)
 	testing.expect(t, !mismatch["chairlift"], "other-tap basename not kept")
 	testing.expect(t, mismatch["alice-tools-chairlift"] && mismatch["alice-chairlift"], "flattened forms kept")
+	// A flattened directory whose receipt identifies another tap's
+	// cask is not kept on this entry's behalf either.
+	flat_meta := strings.concatenate({base, "/alice-chairlift/.metadata"}, context.temp_allocator)
+	_ = os.make_directory_all(flat_meta, os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({flat_meta, "/INSTALL_RECEIPT.json"}, context.temp_allocator), `{"source":{"tap":"bob/tools","version":"1.0"}}`)
+	flat_mismatch := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&flat_mismatch, "alice/tools/chairlift", base)
+	testing.expect(t, !flat_mismatch["alice-chairlift"], "other-tap flattened form not kept")
+	testing.expect(t, flat_mismatch["alice-tools-chairlift"], "uninstalled flattened form still kept")
 	// Matching provenance keeps the basename.
 	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","version":"1.0"}}`)
 	match := make(map[string]bool, context.temp_allocator)

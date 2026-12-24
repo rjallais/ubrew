@@ -1187,10 +1187,27 @@ recover_marker_owned_kegs :: proc(
 		// branch below, this evidence cannot be manufactured by
 		// link repair onto a retained failed keg, so it also
 		// overrides target_retained when both were persisted.
-		committed_evidence := target_committed && target_state == .Directory &&
-			os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path))
+		// Error-bearing receipt inspection: os.is_file folds every
+		// stat error into "absent", so a transient failure would
+		// defeat validated committed evidence and the cleanup below
+		// would delete the completed keg (a fresh install's empty
+		// old_version also blocks the signal-based fallback). Only
+		// Not_Exist is a confirmed missing receipt; any other error
+		// retains recovery and the target for retry.
+		receipt_present := false
+		receipt_unknown := false
+		if fi, rerr := os.stat(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path), context.temp_allocator); rerr == nil {
+			receipt_present = fi.type == .Regular
+			os.file_info_delete(fi, context.temp_allocator)
+		} else if rerr != .Not_Exist {
+			receipt_unknown = true
+		}
+		committed_evidence := target_committed && target_state == .Directory && receipt_present
 		if committed_evidence {
 			rec.committed_target = true
+		} else if receipt_unknown && target_state == .Directory {
+			fmt.eprintf("Warning: could not inspect receipt of target keg %s; retaining recovery for retry\n", target_path)
+			rec.incomplete = true
 		} else if target_committed && target_state == .Unknown {
 			// Committed evidence cannot be revalidated while the
 			// keg cannot be inspected: retain recovery instead of
@@ -1250,11 +1267,17 @@ recover_marker_owned_kegs :: proc(
 					// Parked backups are still restored below.
 					_ = os.remove(target_marker)
 				} else if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
-				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
+				   receipt_present &&
 				   keg_record_or_keg_only(name, version, target_path) &&
 				   opt_links_point_to_keg(name, target_path) {
 					rec.committed_target = true
 					_ = os.remove(target_marker)
+				} else if target_state == .Directory && receipt_unknown {
+					// Receipt state unknown (see above): deleting the
+					// target could destroy a committed keg whose
+					// receipt merely could not be inspected. Keep
+					// keg and marker; rec.incomplete retains the
+					// recovery payload for retry.
 				} else if target_state == .Directory {
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs

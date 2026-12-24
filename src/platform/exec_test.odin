@@ -365,6 +365,23 @@ test_exec_cmd_capture_bounded_deadline_kills_orphaned_helper :: proc(t: ^testing
 }
 
 @(test)
+test_exec_cmd_capture_bounded_deadline_bounds_continuous_helper :: proc(t: ^testing.T) {
+	// Leader exits at once; a background helper writes continuously,
+	// so the post-exit drain never sees EAGAIN/EOF. The deadline must
+	// still bound the capture (and kill the helper's group).
+	buf: [256]u8
+	start := time.tick_now()
+	_, _, completed := exec_cmd_capture_bounded(
+		"sh",
+		[]string{"sh", "-c", `(while :; do printf x; done) & printf early`},
+		buf[:],
+		300 * time.Millisecond,
+	)
+	testing.expect(t, !completed, "continuous helper past deadline does not complete")
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "deadline bounds the post-exit drain")
+}
+
+@(test)
 test_reset_after_fork_clears_deferred_capture_reaps :: proc(t: ^testing.T) {
 	// Simulate a concurrent thread holding the deferred-reap mutex
 	// at fork time: the child inherits it locked (the holder does
