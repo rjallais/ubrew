@@ -123,3 +123,61 @@ test_restore_sigpipe_default_kills_on_closed_pipe :: proc(t: ^testing.T) {
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expect(t, posix.WIFSIGNALED(status) && posix.WTERMSIG(status) == .SIGPIPE, "child died by SIGPIPE after restore")
 }
+
+@(test)
+test_cancellation_handler_captures_and_forwards :: proc(t: ^testing.T) {
+	// Fork: the child arms the cancellation guard, spawns a sleeper in
+	// its own process group (as exec_cmd_async does), raises SIGINT at
+	// itself, and verifies the handler captured it instead of killing
+	// the child, forwarding terminates the sleeper's group, and restore
+	// reports the captured signal. Running this in the test process
+	// would install a process-wide handler and forward to other tests'
+	// registered children.
+	// Pre-warm the registry so the child's register appends within
+	// existing capacity instead of allocating after fork.
+	register_active_child_pid(posix.getpid())
+	unregister_active_child_pid(posix.getpid())
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		// Simulate an interactive terminal: the test runner (or the
+		// shell that launched it) may ignore SIGINT, and the guard
+		// correctly preserves an inherited SIG_IGN instead of arming.
+		posix.signal(.SIGINT, auto_cast posix.SIG_DFL)
+		posix.signal(.SIGTERM, auto_cast posix.SIG_DFL)
+		guard := install_cancellation_handler()
+		// Spawn through the real supervised path: its fork-time signal
+		// blocking is what keeps a forwarded SIGINT from being
+		// consumed by the sleeper's pre-exec inherited handler.
+		child, fork_ok := exec_cmd_async("sleep", []string{"sleep", "30"})
+		if !fork_ok {
+			posix._exit(2)
+		}
+		posix.raise(.SIGINT)
+		sig, cancelled := cancellation_requested()
+		if !cancelled || sig != .SIGINT {
+			_ = posix.killpg(child, .SIGKILL)
+			posix._exit(4)
+		}
+		forward_cancellation_to_children(sig)
+		status: c.int
+		if posix.waitpid(child, &status, nil) != child {
+			posix._exit(5)
+		}
+		unregister_active_child_pid(child)
+		if !posix.WIFSIGNALED(status) || posix.WTERMSIG(status) != .SIGINT {
+			posix._exit(6)
+		}
+		restored_sig, restored := restore_cancellation_handler(guard)
+		if !restored || restored_sig != .SIGINT {
+			posix._exit(7)
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "cancellation captured, forwarded, restored (status %d)", status)
+}

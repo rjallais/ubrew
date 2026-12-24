@@ -200,7 +200,17 @@ get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 		defer os.file_info_slice_delete(infos, context.allocator)
 		for info in infos {
 			// Skip the .metadata dir Homebrew keeps alongside version dirs.
-			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") {
+			// Keep only candidates that count as installed versions on
+			// their own (the cask_dir_is_installed per-directory rule):
+			// a numeric version dir, or a populated named-version dir
+			// (nightly/stable/unknown). An empty named dir or a stray
+			// directory beside a real install must not be selectable
+			// as the latest version — compare_versions ranks names like
+			// "unknown" last, so an empty unknown/ beside a populated
+			// stable/ would otherwise read as the installed version.
+			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
+			   (is_version_dir(info.name) ||
+				   (is_named_cask_version_dir(info.name) && dir_has_entries(info.fullpath))) {
 				append(&list, strings.clone(info.name, context.allocator))
 			}
 		}
@@ -6334,9 +6344,10 @@ list_installed_casks_in :: proc(caskroom: string) -> [dynamic]Installed_Pkg {
 
 		if latest_ver == "" {
 			meta_vers := get_all_versions_cask(pkg_name_base, caskroom)
-			// get_all_versions_cask returns any non-hidden child dir;
-			// a stray non-version dir (stale/whatever) must not list
-			// as installed when cask_dir_is_installed rejects it.
+			// get_all_versions_cask returns only per-directory-valid
+			// candidates (numeric, populated named, or metadata
+			// versions); the cask_dir_is_installed gate keeps a stray
+			// directory from listing as installed regardless.
 			if len(meta_vers) > 0 && cask_dir_is_installed(v_dir, pkg_name_base) {
 				latest_ver = strings.clone(meta_vers[len(meta_vers) - 1], context.temp_allocator)
 			}

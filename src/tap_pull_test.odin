@@ -182,7 +182,7 @@ test_kill_orphaned_process_group_never_signals_numeric_pid :: proc(t: ^testing.T
 	if pid == 0 {
 		argv := []cstring{"sleep", "30", nil}
 		posix.execvp("sleep", &argv[0])
-		posix.exit(1)
+		posix._exit(1)
 	}
 	defer {
 		_ = posix.kill(pid, .SIGKILL)

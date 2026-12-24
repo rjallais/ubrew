@@ -1,5 +1,6 @@
 package platform
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:c"
 import "core:fmt"
@@ -208,18 +209,98 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 	}
 }
 
-// Forward SIGINT to all active child process groups.
-@(private)
-forward_sigint_to_children :: proc() {
+// Forward a cancellation signal to all active child process groups.
+// Called from normal (non-handler) context by a supervisor that noticed
+// cancellation_requested: the registry mutex is not async-signal-safe,
+// so the handler itself only records the signal (below).
+forward_cancellation_to_children :: proc(sig: posix.Signal) {
 	sync.mutex_lock(&active_child_pids_mu)
 	defer sync.mutex_unlock(&active_child_pids_mu)
 	for pid in active_child_pids {
 		if pid > 0 {
 			// Group only: a registered PID may already have been reaped and
 			// reused, so never signal the numeric PID here.
-			_ = posix.killpg(pid, posix.Signal(2))
+			_ = posix.killpg(pid, sig)
 		}
 	}
+}
+
+// Cancellation capture for supervised batches. Children spawned by
+// exec_cmd_async run in their own process groups, so a terminal Ctrl-C
+// reaches only the parent; without a handler the parent dies and the
+// children keep mutating the Cellar unsupervised. While a guard is
+// installed, SIGINT/SIGTERM instead record the signal in an atomic the
+// supervisor polls each tick: it stops scheduling, forwards the signal
+// to the child groups, reaps within a bounded grace, and runs its
+// normal recovery/history processing before restore + re-raise.
+//
+// The handler does nothing but one lock-free atomic exchange (plus, on a
+// second signal while cancellation is already pending, restore the
+// default disposition and re-raise so an impatient second Ctrl-C still
+// force-quits; signal/raise are async-signal-safe). It never takes the
+// registry mutex or allocates.
+@(private)
+cancellation_signal: i32
+
+@(private)
+cancellation_handler :: proc "c" (sig: posix.Signal) {
+	if intrinsics.atomic_exchange(&cancellation_signal, i32(sig)) != 0 {
+		posix.signal(sig, auto_cast posix.SIG_DFL)
+		posix.raise(sig)
+	}
+}
+
+// Cancellation_Guard holds the dispositions install_cancellation_handler
+// replaced, so restore_cancellation_handler can put them back exactly
+// (a custom handler or SIG_IGN inherited from the launcher survives).
+Cancellation_Guard :: struct {
+	prev_int:  proc "c" (posix.Signal),
+	prev_term: proc "c" (posix.Signal),
+	int_armed:  bool,
+	term_armed: bool,
+}
+
+// install_cancellation_handler arms SIGINT/SIGTERM capture. A signal the
+// process was ignoring stays ignored: overriding SIG_IGN would turn a
+// deliberately detached batch into a cancellable one.
+install_cancellation_handler :: proc() -> Cancellation_Guard {
+	intrinsics.atomic_store(&cancellation_signal, i32(0))
+	guard: Cancellation_Guard
+	guard.prev_int = posix.signal(.SIGINT, cancellation_handler)
+	if transmute(rawptr)guard.prev_int == transmute(rawptr)(auto_cast posix.SIG_IGN) {
+		posix.signal(.SIGINT, guard.prev_int)
+	} else {
+		guard.int_armed = true
+	}
+	guard.prev_term = posix.signal(.SIGTERM, cancellation_handler)
+	if transmute(rawptr)guard.prev_term == transmute(rawptr)(auto_cast posix.SIG_IGN) {
+		posix.signal(.SIGTERM, guard.prev_term)
+	} else {
+		guard.term_armed = true
+	}
+	return guard
+}
+
+// cancellation_requested reports the captured signal, if any. Poll it
+// from the supervision loop; it never blocks.
+cancellation_requested :: proc() -> (posix.Signal, bool) {
+	v := intrinsics.atomic_load(&cancellation_signal)
+	return posix.Signal(v), v != 0
+}
+
+// restore_cancellation_handler puts back the replaced dispositions and
+// returns any cancellation captured up to that point. Reading the flag
+// after restoring closes the race where a signal lands during cleanup:
+// one arriving after restore goes to the previous disposition directly,
+// one captured before is returned for the caller to re-raise.
+restore_cancellation_handler :: proc(guard: Cancellation_Guard) -> (posix.Signal, bool) {
+	if guard.int_armed {
+		posix.signal(.SIGINT, guard.prev_int)
+	}
+	if guard.term_armed {
+		posix.signal(.SIGTERM, guard.prev_term)
+	}
+	return cancellation_requested()
 }
 
 // reset_child_signals restores default signal state in a forked child before
@@ -269,11 +350,31 @@ restore_sigpipe_default :: proc() {
 
 @(private)
 reset_child_signals :: proc() {
+	// Dispositions before unblocking: exec_cmd_async blocks
+	// SIGINT/SIGTERM around fork, so a cancellation forwarded into
+	// the fork/exec window is pending in the child; it must be
+	// delivered to SIG_DFL (killing the pre-exec child), not to the
+	// inherited cancellation handler, which would consume it and
+	// let the child start anyway.
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+	posix.signal(.SIGXFSZ, auto_cast posix.SIG_DFL)
+	// A supervised batch's cancellation handler must not survive into
+	// the child even before exec: a forwarded SIGINT/SIGTERM landing
+	// in the fork/exec window would only set the child's copy of the
+	// flag and the child would start anyway. An inherited SIG_IGN is
+	// preserved (exec would preserve it too; a detached parent's
+	// children stay detached), and any other handler would be reset
+	// to SIG_DFL by exec regardless.
+	cancel_sigs := []posix.Signal{.SIGINT, .SIGTERM}
+	for sig in cancel_sigs {
+		prev := posix.signal(sig, auto_cast posix.SIG_DFL)
+		if transmute(rawptr)prev == transmute(rawptr)(auto_cast posix.SIG_IGN) {
+			posix.signal(sig, prev)
+		}
+	}
 	empty: posix.sigset_t
 	posix.sigemptyset(&empty)
 	posix.pthread_sigmask(.SETMASK, &empty, nil)
-	posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
-	posix.signal(.SIGXFSZ, auto_cast posix.SIG_DFL)
 }
 
 exec_cmd :: proc(bin: string, args: []string) -> bool {
@@ -300,7 +401,7 @@ exec_cmd :: proc(bin: string, args: []string) -> bool {
 	if pid == 0 {
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
-		posix.exit(1)
+		posix._exit(1)
 	} else if pid > 0 {
 		status: c.int
 		posix.waitpid(pid, &status, nil)
@@ -322,6 +423,17 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 
+	// Block cancellation signals around fork: the child inherits the
+	// mask, so a signal forwarded before it execs stays pending until
+	// reset_child_signals has restored SIG_DFL and unblocks, instead
+	// of being consumed by the inherited cancellation handler. The
+	// parent restores its mask immediately; a signal that arrived
+	// meanwhile is then delivered to the handler as usual.
+	block_mask, old_mask: posix.sigset_t
+	posix.sigemptyset(&block_mask)
+	posix.sigaddset(&block_mask, .SIGINT)
+	posix.sigaddset(&block_mask, .SIGTERM)
+	posix.pthread_sigmask(.BLOCK, &block_mask, &old_mask)
 	pid := posix.fork()
 	if pid == 0 {
 		// Give every supervised child its own process group so cleanup can
@@ -329,8 +441,10 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 		_ = posix.setpgid(0, 0)
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
-		posix.exit(1)
-	} else if pid > 0 {
+		posix._exit(1)
+	}
+	posix.pthread_sigmask(.SETMASK, &old_mask, nil)
+	if pid > 0 {
 		// Also set it from the parent to close the race where cleanup fires
 		// before the child reaches setpgid. If both calls fail, the live-child
 		// cleanup path falls back to signaling the direct child PID.
@@ -456,7 +570,7 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
-		posix.exit(1)
+		posix._exit(1)
 	} else if pid > 0 {
 		posix.close(pipe_fds[1])
 
@@ -536,11 +650,11 @@ exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {
 	pid := posix.fork()
 	if pid == 0 {
 		if posix.chdir(dir_cstr) != .OK {
-			posix.exit(127)
+			posix._exit(127)
 		}
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
-		posix.exit(1)
+		posix._exit(1)
 	} else if pid > 0 {
 		status: c.int
 		posix.waitpid(pid, &status, nil)

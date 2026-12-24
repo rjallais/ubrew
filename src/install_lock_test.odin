@@ -35,11 +35,11 @@ test_formula_lock_excludes_other_processes :: proc(t: ^testing.T) {
 	if pid == 0 {
 		child_fd := posix.open(path_cstr, {.RDWR}, {})
 		if child_fd == -1 {
-			posix.exit(2)
+			posix._exit(2)
 		}
 		fl := lock_flock()
 		// Exit 0 only when the lock is correctly refused.
-		posix.exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
+		posix._exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
 	}
 	status: c.int
 	if posix.waitpid(pid, &status, nil) != pid {

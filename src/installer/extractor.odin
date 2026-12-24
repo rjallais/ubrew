@@ -85,7 +85,7 @@ rpm_extract_via_cpio :: proc(file_path, dest_dir: string) -> bool {
 		posix.dup2(fds[1], posix.FD(1))
 		posix.close(fds[1])
 		posix.execvp(strings.clone_to_cstring("rpm2cpio", context.temp_allocator), make_argv([]string{"rpm2cpio", file_path}))
-		posix.exit(1)
+		posix._exit(1)
 	}
 
 	// Child 2: cpio <- stdin <- pipe read end, chdir to dest_dir
@@ -105,10 +105,10 @@ rpm_extract_via_cpio :: proc(file_path, dest_dir: string) -> bool {
 		// directory instead of dest_dir — fail the child so the parent sees
 		// a non-zero status instead of extracting to the wrong place.
 		if posix.chdir(strings.clone_to_cstring(dest_dir, context.temp_allocator)) != .OK {
-			posix.exit(1)
+			posix._exit(1)
 		}
 		posix.execvp(strings.clone_to_cstring("cpio", context.temp_allocator), make_argv([]string{"cpio", "--no-absolute-filenames", "-idmv"}))
-		posix.exit(1)
+		posix._exit(1)
 	}
 
 	// Parent: close both ends so the children observe EOF at the right time.
@@ -163,7 +163,7 @@ extract_ar_members :: proc(file_path, out_dir: string, members: []string) -> boo
 			fargs[len(fargs) - 1] = nil
 			posix.execvp(fargs[0], &fargs[0])
 		}
-		posix.exit(1)
+		posix._exit(1)
 	}
 	status: c.int
 	posix.waitpid(pid, &status, nil)

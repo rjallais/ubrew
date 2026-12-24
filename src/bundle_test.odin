@@ -162,6 +162,13 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(mixed_meta, os.perm(0o755))
 	_ = os.write_entire_file_from_string(strings.concatenate({mixed_meta, "/mixed.json"}, context.temp_allocator), "{}")
 	_ = os.make_directory_all(strings.concatenate({base, "/mixed/whatever"}, context.temp_allocator), os.perm(0o755))
+	// Populated named-version dir beside an empty "unknown" dir: the
+	// empty candidate must not be selected as the installed version
+	// (compare_versions ranks "unknown" last).
+	_ = os.make_directory_all(strings.concatenate({base, "/named/stable"}, context.temp_allocator), os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({base, "/named/stable/app.bin"}, context.temp_allocator), "x")
+	_ = os.make_directory_all(strings.concatenate({base, "/named/unknown"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/named/whatever"}, context.temp_allocator), os.perm(0o755))
 
 	pkgs := list_installed_casks_in(base)
 	defer {
@@ -171,16 +178,18 @@ test_list_installed_casks_in_metadata_only :: proc(t: ^testing.T) {
 		}
 		delete(pkgs)
 	}
-	testing.expect_value(t, len(pkgs), 3)
-	found_app, found_visible, found_mixed := false, false, false
+	testing.expect_value(t, len(pkgs), 4)
+	found_app, found_visible, found_mixed, found_named := false, false, false, false
 	for pkg in pkgs {
 		if pkg.name == "app" && pkg.version == "1.0" do found_app = true
 		if pkg.name == "visible" && pkg.version == "2.0" do found_visible = true
 		if pkg.name == "mixed" && pkg.version == "1.5" do found_mixed = true
+		if pkg.name == "named" && pkg.version == "stable" do found_named = true
 	}
 	testing.expect(t, found_app, "metadata-only cask listed")
 	testing.expect(t, found_visible, "visible cask listed")
 	testing.expect(t, found_mixed, "metadata version wins over stray dir")
+	testing.expect(t, found_named, "populated stable wins over empty unknown")
 }
 
 @(test)
@@ -205,4 +214,10 @@ test_cask_entry_latest_installed_version_metadata_only :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/app/1.9"}, context.temp_allocator), os.perm(0o755))
 	_ = os.make_directory_all(strings.concatenate({base, "/app/1.10"}, context.temp_allocator), os.perm(0o755))
 	testing.expect_value(t, cask_entry_latest_installed_version(base, "user/repo/app"), "1.10")
+	// The Brewfile lock must not record "unknown" for a populated
+	// stable install with an empty unknown/ beside it.
+	_ = os.make_directory_all(strings.concatenate({base, "/named/stable"}, context.temp_allocator), os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({base, "/named/stable/app.bin"}, context.temp_allocator), "x")
+	_ = os.make_directory_all(strings.concatenate({base, "/named/unknown"}, context.temp_allocator), os.perm(0o755))
+	testing.expect_value(t, cask_entry_latest_installed_version(base, "named"), "stable")
 }

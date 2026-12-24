@@ -1399,6 +1399,18 @@ install_nbio_tick_cb :: proc(op: ^nbio.Operation) {
 		self.done = true
 		return
 	}
+	// Cancellation before spawning, same reasoning as the deadline
+	// below: children run in their own process groups, so the
+	// terminal's Ctrl-C reached only this parent. Forward the captured
+	// signal to the child groups and stop scheduling; the post-loop
+	// cleanup reaps within a bounded grace (then SIGKILLs stragglers)
+	// and the normal recovery/history processing still runs before
+	// the signal is re-raised.
+	if sig, cancelled := platform.cancellation_requested(); cancelled {
+		platform.forward_cancellation_to_children(sig)
+		self.done = true
+		return
+	}
 	// Deadline before spawning: a dependent freed by this tick's reap must
 	// not start (and begin forced removal) only to be killed by post-loop
 	// cleanup. Reap outcomes above are already recorded.
@@ -1493,12 +1505,21 @@ install_free_slot :: proc(self: ^InstallSupervisor) -> int {
 
 @(private)
 install_spawn_wave :: proc(self: ^InstallSupervisor) {
+	// Never start a job after cancellation: the initial wave runs
+	// before the first tick, so the tick's check alone would let a
+	// Ctrl-C during spawning launch the whole wave.
+	if _, cancelled := platform.cancellation_requested(); cancelled {
+		return
+	}
 	for i in 0 ..< len(self.batch.jobs) {
 		if self.batch.outcomes[i] != .Pending do continue
 		if self.batch.nodes[i].skipped != 0 do continue
 		if self.batch.nodes[i].dep_remaining != 0 do continue
 		slot_idx := install_free_slot(self)
 		if slot_idx < 0 do return
+		if _, cancelled := platform.cancellation_requested(); cancelled {
+			return
+		}
 		job := &self.batch.jobs[i]
 		argv := install_child_argv(self.batch.exe, job, self.batch.build_from_source, context.temp_allocator)
 		pid, fork_ok := platform.exec_cmd_async(self.batch.exe, argv)
@@ -1510,6 +1531,36 @@ install_spawn_wave :: proc(self: ^InstallSupervisor) {
 			self.slots[slot_idx] = Install_Slot{pid = pid, job = i, active = true}
 			self.batch.outcomes[i] = .Running
 		}
+	}
+}
+
+// install_reap_grace reaps active slots for up to grace, decoding each
+// child's real status. Slots still active on return are the caller's to
+// SIGKILL/defer. A child stuck in uninterruptible I/O cannot hang it.
+@(private)
+install_reap_grace :: proc(self: ^InstallSupervisor, batch: ^Install_Batch, grace: time.Duration) {
+	reap_start := time.tick_now()
+	for {
+		remaining := false
+		for &slot in self.slots {
+			if !slot.active do continue
+			reaped, status := platform.try_reap_pid_status(slot.pid)
+			if reaped {
+				// Decode, don't force .Failed: the child may have
+				// exited successfully after the last poll (zombie
+				// status is unaffected by any signal sent above).
+				install_note_reaped(batch, slot.job, slot.pid, status)
+				self.done_count += 1
+				slot.active = false
+				slot.job = -1
+			} else {
+				remaining = true
+			}
+		}
+		if !remaining || time.tick_since(reap_start) >= grace {
+			break
+		}
+		time.sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1685,6 +1736,12 @@ run_parallel_install_tina :: proc(
 		slot.job = -1
 	}
 
+	// Capture SIGINT/SIGTERM for the whole supervised section: children
+	// run in their own process groups, so without this a Ctrl-C kills
+	// only the parent and the children keep mutating unsupervised. The
+	// guard is restored (and any captured signal re-raised) after the
+	// recovery/history processing below.
+	cancel_guard := platform.install_cancellation_handler()
 	install_spawn_wave(&sup)
 	if install_stuck(&sup) {
 		install_mark_stuck(&sup)
@@ -1693,10 +1750,20 @@ run_parallel_install_tina :: proc(
 		install_schedule_tick(&sup)
 		_ = nbio.run_until(&sup.done)
 	}
-	// Shared cleanup for both deadline expiry and early backend tick error:
-	// signal all active children first, then reap within a bounded grace
-	// window so a child stuck in uninterruptible I/O cannot hang return.
-	// Normally completed batches have zero active slots, so this is a no-op.
+	// Shared cleanup for cancellation, deadline expiry and early backend
+	// tick error. On cancellation the signal was already forwarded by
+	// the tick; forward again here to cover paths where no tick ran
+	// (cancelled during the initial spawn wave), then give children a
+	// bounded grace to exit on it before SIGKILLing stragglers. Reaping
+	// is bounded either way so a child stuck in uninterruptible I/O
+	// cannot hang return. Normally completed batches have zero active
+	// slots, so this is a no-op.
+	if sig, cancelled := platform.cancellation_requested(); cancelled {
+		platform.forward_cancellation_to_children(sig)
+		if install_active_count(&sup) > 0 {
+			install_reap_grace(&sup, &batch, 2 * time.Second)
+		}
+	}
 	any_active := false
 	for &slot in sup.slots {
 		if !slot.active do continue
@@ -1704,29 +1771,7 @@ run_parallel_install_tina :: proc(
 		any_active = true
 	}
 	if any_active {
-		reap_start := time.tick_now()
-		for {
-			remaining := false
-			for &slot in sup.slots {
-				if !slot.active do continue
-				reaped, status := platform.try_reap_pid_status(slot.pid)
-				if reaped {
-					// Decode, don't force .Failed: the child may have
-					// exited successfully after the last poll (zombie
-					// status is unaffected by the SIGKILL above).
-					install_note_reaped(&batch, slot.job, slot.pid, status)
-					sup.done_count += 1
-					slot.active = false
-					slot.job = -1
-				} else {
-					remaining = true
-				}
-			}
-			if !remaining || time.tick_since(reap_start) >= 2 * time.Second {
-				break
-			}
-			time.sleep(5 * time.Millisecond)
-		}
+		install_reap_grace(&sup, &batch, 2 * time.Second)
 		for &slot in sup.slots {
 			if !slot.active do continue
 			defer_install_reap_pid(slot.pid, batch.jobs[slot.job].name, batch.jobs[slot.job].version)
@@ -2043,6 +2088,13 @@ run_parallel_install_tina :: proc(
 		if install_outcome_failed(outcomes[i], protocol_failed) {
 			failed = true
 		}
+	}
+	// Recovery and history are applied; now restore the previous
+	// dispositions and re-raise any captured cancellation so the
+	// process still terminates as interrupted (or the launcher's own
+	// handler runs) instead of continuing with later commands.
+	if sig, cancelled := platform.restore_cancellation_handler(cancel_guard); cancelled {
+		posix.raise(sig)
 	}
 	return !failed, true
 }
