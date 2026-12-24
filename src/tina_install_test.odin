@@ -930,6 +930,65 @@ test_install_reap_child_kills_descendants_before_reaping :: proc(t: ^testing.T) 
 }
 
 @(test)
+test_install_reap_child_lost_never_signals_group :: proc(t: ^testing.T) {
+	// A .Lost leader (already reaped elsewhere / auto-reaped under
+	// an inherited SIGCHLD=SIG_IGN) must not be group-signalled:
+	// ownership of the numeric PID/group ID is gone and it may have
+	// been reused by an unrelated process. Descendant cleanup only
+	// happens on the confirmed-exit path, where the zombie leader
+	// still reserves the group ID.
+	tmp_file, ferr := os.create_temp_file("", "ubrew_reap_lost_*.pid")
+	testing.expect(t, ferr == nil, "create_temp_file")
+	if ferr != nil do return
+	pid_file := strings.clone(os.name(tmp_file), context.allocator)
+	defer delete(pid_file, context.allocator)
+	_ = os.close(tmp_file)
+	_ = os.remove(pid_file)
+	defer os.remove(pid_file)
+
+	script := `sleep 30 & echo $! > "$1"; exit 3`
+	pid, fork_ok := platform.exec_cmd_async("sh", []string{"sh", "-c", script, "sh", pid_file})
+	testing.expect(t, fork_ok, "fork of sh must succeed")
+	if !fork_ok do return
+
+	desc_pid := 0
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil && len(data) > 0 {
+			if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok && parsed > 0 {
+				desc_pid = parsed
+			}
+			delete(data, context.allocator)
+			if desc_pid > 0 do break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, desc_pid > 0, "descendant pid recorded")
+	if desc_pid <= 0 {
+		platform.kill_orphaned_process_group(pid, .SIGKILL)
+		return
+	}
+	defer platform.kill_orphaned_process_group(pid, .SIGKILL)
+
+	// Reap the leader ourselves first: the next peek is .Lost, as
+	// after an auto-reap. The descendant is still in the group.
+	leader_reaped := false
+	for _ in 0 ..< 2000 {
+		if done, _ := platform.try_reap_pid_status(pid); done {
+			leader_reaped = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, leader_reaped, "leader reaped before Lost peek")
+	testing.expect(t, platform.peek_child_exit(pid) == .Lost, "reaped leader peeks as Lost")
+
+	done, _ := install_reap_child(pid)
+	testing.expect(t, done, "Lost child retired as reaped")
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, test_pid_running(desc_pid), "Lost group must not be signalled")
+}
+
+@(test)
 test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
 	// A keg with bin -> libexec/bin stages PREFIX/bin/tool via
 	// link_keg_bin, but unlink_keg_files skips the top-level bin

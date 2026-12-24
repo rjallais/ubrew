@@ -3187,6 +3187,43 @@ cask_removal_metadata_matches :: proc(recorded_tap, fetched_tap, fetched_token, 
 		strings.equal_fold(installer.flatten_token(fetched_token), installed_name)
 }
 
+// cask_installed_removal_metadata plans metadata resolution for
+// removing an installed cask directory from its recorded receipt
+// provenance, rather than the requested token: a forced upgrade of
+// alice/tools/app can select Caskroom/alice-app whose receipt says
+// tap alice, token alice/app, and fetching alice/tools/app would
+// remove that different cask's artifacts while deleting the
+// registry install's directory. The recorded token names the
+// installed cask (qualified registry/tap tokens fetch as-is; a bare
+// token is qualified by the recorded tap); with no recorded token
+// the requested basename is qualified by the recorded tap instead.
+// known reports a recorded tap: artifact cleanup must then be
+// established by cask_removal_metadata_matches, and the offline
+// fallback (delete the directory with no artifact cleanup) is
+// reserved for installs whose provenance is unknown.
+cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_token: string) -> (metadata_token, basename: string, known: bool) {
+	basename = recorded_token
+	if basename == "" {
+		basename = requested_token
+	}
+	if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
+		basename = basename[idx + 1:]
+	}
+	if recorded_tap == "" && recorded_token == "" {
+		return requested_token, basename, false
+	}
+	if strings.contains(recorded_token, "/") {
+		return recorded_token, basename, recorded_tap != ""
+	}
+	if recorded_tap != "" {
+		return cask_removal_metadata_token(recorded_tap, basename), basename, true
+	}
+	// Recorded bare token, unknown tap: fetch the recorded token,
+	// but provenance cannot be established, so cleanup is not
+	// gated and the offline fallback stays available.
+	return recorded_token, basename, false
+}
+
 remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 	return remove_cask_installed(cask_token, "", "", force, false)
 }
@@ -3226,9 +3263,15 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		}
 	}
 	// Installed dir may be basename or flattened form of a qualified
-	// token; metadata fetch below keeps the qualified token. A
-	// caller-selected directory is retained as-is, never re-derived
-	// from the metadata token.
+	// token. A caller-selected directory is retained as-is, never
+	// re-derived from the metadata token.
+	removal_basename := cask_token
+	// Provenance discovered from the selected directory below can
+	// upgrade a by-token removal to require established artifact
+	// cleanup; parameters are immutable, so shadow them.
+	installed_name := installed_name
+	recorded_tap := recorded_tap
+	require_artifact_cleanup := require_artifact_cleanup
 	caskroom_cask_dir: string
 	if installed_name != "" {
 		caskroom_cask_dir = fmt.tprintf("%s/%s", installer.CASKROOM_DIR, installed_name)
@@ -3244,6 +3287,35 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 				return false
 			}
 			return true
+		}
+	}
+
+	if !require_artifact_cleanup {
+		// Resolve metadata from the selected directory's recorded
+		// provenance, not the requested token (see
+		// cask_installed_removal_metadata): the requested qualified
+		// token can name a different cask than the one installed in
+		// the selected directory. Known provenance requires
+		// established artifact cleanup, exactly like a conflicting-
+		// cask replacement; unknown provenance keeps the requested
+		// token and the offline fallback.
+		receipt_tap, receipt_token := cask_receipt_source(caskroom_cask_dir)
+		planned_token, planned_basename, known := cask_installed_removal_metadata(cask_token, receipt_tap, receipt_token)
+		if !installer.cask_token_safe(planned_token) {
+			fmt.printf("ubrew: refusing to uninstall cask with unsafe recorded provenance: %s\n", planned_token)
+			return false
+		}
+		metadata_token = planned_token
+		removal_basename = planned_basename
+		if known {
+			recorded_tap = receipt_tap
+			require_artifact_cleanup = true
+			if installed_name == "" {
+				installed_name = caskroom_cask_dir
+				if idx := strings.last_index_byte(installed_name, '/'); idx >= 0 {
+					installed_name = installed_name[idx + 1:]
+				}
+			}
 		}
 	}
 
@@ -3276,7 +3348,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	}
 	defer api.destroy_cask(c)
 	if require_artifact_cleanup &&
-	   !cask_removal_metadata_matches(recorded_tap, c.tap, c.token, cask_token, installed_name) {
+	   !cask_removal_metadata_matches(recorded_tap, c.tap, c.token, removal_basename, installed_name) {
 		fmt.printf("ubrew: metadata for %s resolved to %s from %s, not the installed cask from %s; leaving it in place\n", metadata_token, c.token, c.tap, recorded_tap)
 		return false
 	}
@@ -3585,36 +3657,56 @@ Preserved_Tool :: struct {
     active:     bool,
 }
 
-// preserve_patchelf_tool copies bin/patchelf from a parkable old keg
-// in cellar_dir (a version other than target_version, not an internal
-// backup/staging dir) into a fresh temp directory and prepends that
-// directory to PATH. A forced patchelf version switch parks the old
-// keg before install_bottle relocates the new one; when PATH resolves
-// patchelf only through that keg (PREFIX/bin/patchelf dangling while
-// parked, no relocated store entry), relocation's required patchelf
-// probe would fail and the switch could never complete. The copy
-// keeps a usable tool available until relocation finishes; rollback
-// semantics are unchanged (the parked keg is still restored on
-// failure). ok=false only when a parkable tool exists but could not
-// be preserved: the caller must abort before parking rather than
-// strand relocation without a tool. No parkable tool is ok (nothing
-// to preserve; a system patchelf, if any, stays in charge).
-preserve_patchelf_tool :: proc(cellar_dir, target_version, tmp_parent: string) -> (tool: Preserved_Tool, ok: bool) {
+// preserve_patchelf_tool copies bin/patchelf from a keg in
+// cellar_dir (not an internal backup/staging dir) into a fresh temp
+// directory and prepends that directory to PATH. A forced patchelf
+// version switch parks the old keg before install_bottle relocates
+// the new one; when PATH resolves patchelf only through that keg
+// (PREFIX/bin/patchelf dangling while parked, no relocated store
+// entry), relocation's required patchelf probe would fail and the
+// switch could never complete. Same-version replacement removes the
+// keg outright before reinstalling (run_reinstall, the forced
+// exact-target path), so those callers pass include_target=true to
+// preserve the target version being replaced — it is the only keg
+// that may hold a usable tool, and the replacement is not linked
+// until after relocation. The copy keeps a usable tool available
+// until relocation finishes; rollback semantics are unchanged (the
+// parked keg is still restored on failure). ok=false only when a
+// preservable tool exists but could not be preserved: the caller
+// must abort before parking/removal rather than strand relocation
+// without a tool. No preservable tool is ok (nothing to preserve; a
+// system patchelf, if any, stays in charge).
+preserve_patchelf_tool :: proc(cellar_dir, target_version, tmp_parent: string, include_target := false) -> (tool: Preserved_Tool, ok: bool) {
     infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
     if rerr != nil {
         return tool, true
     }
     defer os.file_info_slice_delete(infos, context.allocator)
     src := ""
-    for info in infos {
-        if info.type != .Directory || info.name == target_version ||
-            strings.has_prefix(info.name, ".ubrew_bak_") ||
-            strings.has_prefix(info.name, ".ubrew_stage_") {
-            continue
+    // Prefer the keg the caller is about to park/remove: the target
+    // itself when replacing it, otherwise a non-target old keg. Any
+    // other preservable keg is a fallback.
+    for pass in 0..<2 {
+        for info in infos {
+            if info.type != .Directory ||
+                strings.has_prefix(info.name, ".ubrew_bak_") ||
+                strings.has_prefix(info.name, ".ubrew_stage_") {
+                continue
+            }
+            preferred := (info.name == target_version) == include_target
+            if pass == 0 && !preferred {
+                continue
+            }
+            if pass == 1 && info.name == target_version && !include_target {
+                continue
+            }
+            candidate := fmt.tprintf("%s/%s/bin/patchelf", cellar_dir, info.name)
+            if os.is_file(candidate) {
+                src = candidate
+                break
+            }
         }
-        candidate := fmt.tprintf("%s/%s/bin/patchelf", cellar_dir, info.name)
-        if os.is_file(candidate) {
-            src = candidate
+        if len(src) > 0 {
             break
         }
     }
@@ -3745,6 +3837,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // rollback.
     recovery_persisted_before_mutation := false
 
+    // A forced patchelf replacement removes or parks the keg PATH may
+    // resolve the relocation tool through; preserve a copy first (see
+    // preserve_patchelf_tool). Restored when the kernel returns, so
+    // every early-return path below keeps PATH/temp state clean.
+    preserved_tool: Preserved_Tool
+    defer restore_preserved_tool(&preserved_tool)
+
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
@@ -3764,6 +3863,23 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     return .Failed
                 }
                 recovery_persisted_before_mutation = true
+                // Same-version replacement removes the whole rack
+                // before reinstalling; if that rack holds the only
+                // patchelf PATH resolves, relocation of the
+                // replacement (not linked until afterwards) would
+                // fail its required probe and lose the tool.
+                // Preserve the target keg's copy before removal.
+                when ODIN_OS == .Linux {
+                    if f.name == "patchelf" {
+                        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+                        tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT), true)
+                        if !tool_ok {
+                            fmt.eprintf("Error: could not preserve patchelf from the installed keg before removing it; aborting reinstall\n")
+                            return .Failed
+                        }
+                        preserved_tool = tool
+                    }
+                }
                 if !remove_formula(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
@@ -3858,16 +3974,14 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         return restored, incomplete
     }
-    // A forced patchelf switch parks the keg PATH may resolve the
-    // relocation tool through; preserve a copy first (see
-    // preserve_patchelf_tool). Restored when the kernel returns, so
-    // every early-return path below keeps PATH/temp state clean.
-    preserved_tool: Preserved_Tool
-    defer restore_preserved_tool(&preserved_tool)
+    // A forced patchelf version switch parks the keg PATH may
+    // resolve the relocation tool through; preserve a copy first
+    // (see preserve_patchelf_tool), unless the same-version removal
+    // above already preserved one.
     if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         when ODIN_OS == .Linux {
-            if f.name == "patchelf" {
+            if f.name == "patchelf" && !preserved_tool.active {
                 tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT))
                 if !tool_ok {
                     fmt.eprintf("Error: could not preserve patchelf from the installed keg before parking it; aborting version switch\n")
@@ -5065,15 +5179,38 @@ run_reinstall :: proc(args: []string) {
                 resolved_name = strings.clone(f.name)
                 cloned = true
             }
+            target_version := strings.clone(f.version, context.temp_allocator)
             api.destroy_formula(f)
+            // Reinstall removes the keg before installing its
+            // replacement, which is not linked until after
+            // relocation: preserve patchelf's own tool first (the
+            // target version included), or a PATH that resolves it
+            // only through the removed keg strands relocation and
+            // loses the previously usable tool.
+            preserved_tool: Preserved_Tool
+            when ODIN_OS == .Linux {
+                if resolved_name == "patchelf" {
+                    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, resolved_name)
+                    tool, tool_ok := preserve_patchelf_tool(cellar_dir, target_version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT), true)
+                    if !tool_ok {
+                        fmt.eprintf("Error: could not preserve patchelf from the installed keg before removing it; aborting reinstall\n")
+                        failed = true
+                        if cloned { delete(resolved_name) }
+                        continue
+                    }
+                    preserved_tool = tool
+                }
+            }
             if !remove_formula(resolved_name, true) {
                 failed = true
+                restore_preserved_tool(&preserved_tool)
                 if cloned { delete(resolved_name) }
                 continue
             }
             if !install_formula_by_name(name, false) {
                 failed = true
             }
+            restore_preserved_tool(&preserved_tool)
             if cloned { delete(resolved_name) }
         } else if c, cerr := api.fetch_cask(name); cerr == nil {
             _ = installer.remove_cask(c)
@@ -8328,7 +8465,11 @@ run_upgrade :: proc(args: []string) {
 					}
 				}
 			}
-			if !formula_only && !found_formula {
+			// A same-named installed cask is a target too, even when a
+			// formula also exists (qualified Brewfile cask alice/tools/app
+			// with Cellar/app present): skipping the cask lookup here
+			// would silently leave the cask unupgraded.
+			if !formula_only {
 				if c_vers := cask_entry_installed_versions(installer.CASKROOM_DIR, name); len(c_vers) > 0 {
 					found_cask = true
 					cask_ver = c_vers[len(c_vers)-1]

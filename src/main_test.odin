@@ -213,6 +213,16 @@ test_preserve_patchelf_tool :: proc(t: ^testing.T) {
 	// No parkable old keg (target only): nothing to preserve, still ok.
 	tool2, ok2 := preserve_patchelf_tool(rack, "1.0", tmp_parent)
 	testing.expect(t, ok2 && !tool2.active, "target-only rack preserves nothing")
+
+	// Same-version replacement removes the target keg itself, so
+	// include_target preserves it — the only usable copy.
+	tool3, ok3 := preserve_patchelf_tool(rack, "1.0", tmp_parent, true)
+	testing.expect(t, ok3 && tool3.active, "include_target preserves the target keg")
+	if tool3.active {
+		testing.expect(t, os.is_file(fmt.tprintf("%s/patchelf", tool3.dir)), "target copy preserved outside the rack")
+		restore_preserved_tool(&tool3)
+	}
+	testing.expect(t, os.get_env("PATH", context.temp_allocator) == "/usr/bin:/bin", "PATH restored after include_target")
 }
 
 // Conflicting-cask replacement must resolve the old cask's metadata
@@ -228,6 +238,44 @@ test_cask_removal_metadata_token :: proc(t: ^testing.T) {
 	// Homebrew casks fetch by bare token.
 	testing.expect_value(t, cask_removal_metadata_token("homebrew/cask", "app"), "app")
 	testing.expect_value(t, cask_removal_metadata_token("", "app"), "app")
+}
+
+@(test)
+test_cask_installed_removal_metadata :: proc(t: ^testing.T) {
+	// Forced upgrade alice/tools/app selecting the registry install
+	// in Caskroom/alice-app: metadata must resolve from the receipt
+	// (tap alice, token alice/app), not the requested token, and
+	// known provenance gates artifact cleanup.
+	meta, base, known := cask_installed_removal_metadata("alice/tools/app", "alice", "alice/app")
+	testing.expect_value(t, meta, "alice/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "recorded tap is known provenance")
+	// Bare recorded token qualified by the recorded tap.
+	meta, base, known = cask_installed_removal_metadata("app", "alice/tools", "app")
+	testing.expect_value(t, meta, "alice/tools/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "tap provenance known")
+	// Recorded tap only: requested basename qualified by the tap.
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "alice", "")
+	testing.expect_value(t, meta, "alice/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "tap-only provenance known")
+	// Homebrew provenance fetches by bare token, still gated.
+	meta, _, known = cask_installed_removal_metadata("app", "homebrew/cask", "app")
+	testing.expect_value(t, meta, "app")
+	testing.expect(t, known, "homebrew provenance known")
+	// Unknown provenance keeps the requested token and the offline
+	// fallback (known=false).
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "", "")
+	testing.expect_value(t, meta, "alice/tools/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, !known, "unknown provenance not gated")
+	// Recorded bare token without a tap: fetch the recorded token,
+	// but provenance is not established.
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "", "alice-app")
+	testing.expect_value(t, meta, "alice-app")
+	testing.expect_value(t, base, "alice-app")
+	testing.expect(t, !known, "token-only provenance not gated")
 }
 
 @(test)

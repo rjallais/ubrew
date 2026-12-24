@@ -1041,3 +1041,94 @@ test_preflight_heredoc_exact_termination :: proc(t: ^testing.T) {
 	testing.expect(t, heredoc_line_terminates("  EOS\r", "EOS", true), "indented squiggly terminator with CRLF")
 	testing.expect(t, !heredoc_line_terminates("  EOS ", "EOS", true), "trailing space is body")
 }
+
+@(test)
+test_multiline_percent_literal_begin_not_block_comment :: proc(t: ^testing.T) {
+	// =begin inside a multiline %q{...} literal is string content,
+	// not a block comment: the url after the literal (shared
+	// tracker) and the later preflight write (preflight consumer)
+	// must both survive.
+	fixture := `cask "percent-begin" do
+  version "1.0.0"
+  caveats %q{
+=begin
+example text
+}
+  url "https://example.com/app.tar.gz"
+  preflight do
+    File.write("#{staged_path}/note.txt", "hello")
+  end
+end
+`
+	c, ok := parse_ruby_cask(fixture, "percent-begin")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "multiline %q literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+
+	// A genuine block comment outside a literal is still filtered.
+	fixture2 := `cask "percent-begin2" do
+  version "1.0.0"
+=begin
+  url "https://evil.example.com/comment.tar.gz"
+=end
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "percent-begin2")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "genuine block comment still filtered")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+}
+
+@(test)
+test_quoted_heredoc_delimiter_with_hyphen :: proc(t: ^testing.T) {
+	// <<~'END-TEXT' is a valid quoted delimiter: the body (with its
+	// =begin line) is heredoc text and the real url follows.
+	fixture := `cask "hyphen-heredoc" do
+  version "1.0.0"
+  caveats <<~'END-TEXT'
+=begin
+  END-TEXT
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "hyphen-heredoc")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "quoted hyphen delimiter must be recognized")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	term, indented, found := find_heredoc_terminator("caveats <<~'END-TEXT'")
+	testing.expect(t, found && indented, "find_heredoc_terminator recognizes quoted hyphen delimiter")
+	testing.expect_value(t, term, "END-TEXT")
+}
+
+@(test)
+test_preflight_consumes_every_queued_heredoc :: proc(t: ^testing.T) {
+	// Two heredocs queued on one line: the preflight consumer must
+	// consume both bodies before directive scanning, or the second
+	// body's =begin opens a block comment swallowing the write.
+	fixture := `cask "two-heredocs" do
+  version "1.0.0"
+  url "https://example.com/app.tar.gz"
+  notes = [<<~ONE, <<~TWO]
+first
+ONE
+=begin
+TWO
+  preflight do
+    File.write("#{staged_path}/note.txt", "hello")
+  end
+end
+`
+	c, ok := parse_ruby_cask(fixture, "two-heredocs")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse_ruby_cask should succeed")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+}

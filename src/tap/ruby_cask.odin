@@ -1170,19 +1170,138 @@ is_active_os_for_target :: proc(os_scope: string, target_os: string) -> bool {
 	return norm_scope == norm_target
 }
 
-// Ruby_Noncode_Tracker tracks heredoc bodies and =begin/=end block
-// comments while scanning Ruby source line by line, so directive
-// scanners never treat heredoc/comment text as code (e.g. an embedded
-// example `cask "x" do` or `url "..."` must not supply real fields).
-// The zero value is ready to use; feed every line, in order, to
-// ruby_line_is_code. Queued heredoc terminators are slices of the
-// scanned source, so the source must outlive the scan.
+// Ruby_Literal_State is an unterminated multiline percent literal
+// carried across lines: its content is literal text, so an embedded
+// =begin line inside e.g. caveats %q{...} must not open a block
+// comment that swallows the rest of the cask. Paired delimiters
+// nest (depth); open == close for non-paired delimiters. Plain
+// quoted strings stay line-scoped, as in the masking helpers: an
+// unterminated quote on one line must not swallow later directives.
+Ruby_Literal_State :: struct {
+	active: bool,
+	open:   byte,
+	close:  byte,
+	depth:  int,
+}
+
+// ruby_literal_continuation scans s as the continuation of the
+// literal in state, updating state. It returns (rest, true) with
+// rest just past the closing delimiter when the literal closes in
+// s, or (len(s), false) when it is still open at end of line.
+ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c == '\\' {
+			i += 1 // escaped byte cannot delimit (loop adds one more)
+			continue
+		}
+		if state.close != state.open && c == state.open {
+			state.depth += 1
+		} else if c == state.close {
+			state.depth -= 1
+			if state.depth <= 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return len(s), false
+}
+
+// ruby_scan_line_literals scans a code line for a percent literal
+// that does not close on the line, recording it in state so
+// following lines are treated as literal content until it closes.
+// Closed literals and comment text are skipped; percent opener
+// validity is the same test the masking helpers use, so modulo and
+// format percent never open a literal.
+ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
+	for i := 0; i < len(code); i += 1 {
+		c := code[i]
+		if c == '#' {
+			return // comment text cannot open a literal
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			// Skip a closed quoted string so a % inside it is not
+			// taken as a percent opener. An unterminated quote ends
+			// the scan: plain quotes stay line-scoped (see
+			// Ruby_Literal_State).
+			closed := false
+			for j := i + 1; j < len(code); j += 1 {
+				if code[j] == '\\' {
+					j += 1
+					continue
+				}
+				if code[j] == c {
+					i = j
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return
+			}
+			continue
+		}
+		if c == '/' {
+			// Skip a regexp literal so a % inside it is not taken
+			// as a percent opener; division is not a regexp.
+			if end := regexp_literal_end(code, i); end > i {
+				if end >= len(code) {
+					return
+				}
+				i = end - 1
+			}
+			continue
+		}
+		if c != '%' || percent_literal_end(code, i) <= i {
+			continue
+		}
+		j := i + 1
+		if j < len(code) {
+			switch code[j] {
+			case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+				j += 1
+			}
+		}
+		if j >= len(code) {
+			return
+		}
+		open := code[j]
+		close := open
+		switch open {
+		case '(':
+			close = ')'
+		case '[':
+			close = ']'
+		case '{':
+			close = '}'
+		case '<':
+			close = '>'
+		}
+		candidate := Ruby_Literal_State{active = true, open = open, close = close, depth = 1}
+		rest, closed := ruby_literal_continuation(&candidate, code[j + 1:])
+		if !closed {
+			state^ = candidate
+			return
+		}
+		i = j + 1 + rest - 1 // loop adds one more
+	}
+}
+
+// Ruby_Noncode_Tracker tracks heredoc bodies, =begin/=end block
+// comments, and multiline percent literals while scanning Ruby source
+// by line, so directive scanners never treat heredoc/comment/
+// literal text as code (e.g. an embedded example `cask "x" do` or
+// `url "..."` must not supply real fields). The zero value is ready
+// to use; feed every line, in order, to ruby_line_is_code. Queued
+// heredoc terminators are slices of the scanned source, so the
+// source must outlive the scan.
 Ruby_Noncode_Tracker :: struct {
 	heredoc_terms:    [8]string, // queued terminators, in body order
 	heredoc_indented: [8]bool,   // <<~/<<- terminators may be indented
 	heredoc_head:     int,
 	heredoc_count:    int,
 	in_block_comment: bool,
+	literal:          Ruby_Literal_State,
 }
 
 // is_ruby_block_comment_begin/end report =begin/=end markers, which
@@ -1215,9 +1334,12 @@ heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
 }
 
 // ruby_line_is_code reports whether line is Ruby code rather than
-// heredoc body/terminator or block-comment text, updating the tracker
-// for heredocs the line opens. The line that opens a heredoc is code;
-// its body starts on the next line.
+// heredoc body/terminator, block-comment text, or multiline percent-literal
+// content, updating the tracker for heredocs and literals the line
+// opens. The line that opens a heredoc or literal is code; its body
+// starts on the next line. A literal's closing line is not a
+// directive line, but code after the closing delimiter can still
+// open a heredoc or another literal, so it is scanned for those.
 ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool {
 	if tracker.in_block_comment {
 		if is_ruby_block_comment_end(line) {
@@ -1236,12 +1358,28 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 		}
 		return false
 	}
+	if tracker.literal.active {
+		rest, closed := ruby_literal_continuation(&tracker.literal, line)
+		if !closed {
+			return false
+		}
+		tracker.literal = {}
+		remainder := line[rest:]
+		if comment_idx := find_unquoted_comment_index(remainder); comment_idx >= 0 {
+			remainder = remainder[:comment_idx]
+		}
+		if strings.contains(remainder, "<<") {
+			queue_heredoc_terminators(tracker, remainder)
+		}
+		ruby_scan_line_literals(remainder, &tracker.literal)
+		return false
+	}
 	if is_ruby_block_comment_begin(line) {
 		tracker.in_block_comment = true
 		return false
 	}
 	// Code line: queue any heredocs it opens (comment text and quoted
-	// literals cannot open one).
+	// literals cannot open one) and record any literal it leaves open.
 	code := line
 	if comment_idx := find_unquoted_comment_index(line); comment_idx >= 0 {
 		code = line[:comment_idx]
@@ -1249,6 +1387,7 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 	if strings.contains(code, "<<") {
 		queue_heredoc_terminators(tracker, code)
 	}
+	ruby_scan_line_literals(code, &tracker.literal)
 	return true
 }
 
@@ -1312,23 +1451,32 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 			i += 1
 		}
 		start := i
-		if i >= len(code) || !is_ident_start(code[i]) {
-			search_from = pos + 2
-			continue
-		}
-		for i < len(code) && (is_ident_start(code[i]) || (code[i] >= '0' && code[i] <= '9')) {
-			i += 1
-		}
+		term_end := i
 		if quote != 0 {
-			if i >= len(code) || code[i] != quote {
+			// A quoted delimiter runs through its closing quote and
+			// may contain hyphens (<<~'END-TEXT'); identifier
+			// scanning would stop at the hyphen and reject the
+			// opener, leaving the body to be scanned as code.
+			end := strings.index_byte(code[start:], quote)
+			if end <= 0 {
 				search_from = pos + 2
 				continue
 			}
-			i += 1
+			term_end = start + end
+			i = term_end + 1
+		} else {
+			if i >= len(code) || !is_ident_start(code[i]) {
+				search_from = pos + 2
+				continue
+			}
+			for i < len(code) && (is_ident_start(code[i]) || (code[i] >= '0' && code[i] <= '9')) {
+				i += 1
+			}
+			term_end = i
 		}
 		if tracker.heredoc_head + tracker.heredoc_count < len(tracker.heredoc_terms) {
 			slot := tracker.heredoc_head + tracker.heredoc_count
-			tracker.heredoc_terms[slot] = code[start:i - (quote != 0 ? 1 : 0)]
+			tracker.heredoc_terms[slot] = code[start:term_end]
 			tracker.heredoc_indented[slot] = indented
 			tracker.heredoc_count += 1
 		}
@@ -1369,9 +1517,19 @@ find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: b
 			return "", false, false
 		}
 		first_ch := after[0]
-		if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"') {
+		if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"' || first_ch == '`') {
 			search_from = pos + 2
 			continue
+		}
+		if first_ch == '\'' || first_ch == '"' || first_ch == '`' {
+			// Quoted delimiter through its closing quote (hyphens
+			// and spaces included), as in queue_heredoc_terminators.
+			end := strings.index_byte(after[1:], first_ch)
+			if end <= 0 {
+				search_from = pos + 2
+				continue
+			}
+			return after[1:1 + end], indented, true
 		}
 		term_end := 0
 		for term_end < len(after) {
@@ -1382,9 +1540,6 @@ find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: b
 			term_end += 1
 		}
 		term = after[:term_end]
-		if len(term) >= 2 && ((term[0] == '\'' && term[len(term)-1] == '\'') || (term[0] == '"' && term[len(term)-1] == '"')) {
-			term = term[1:len(term)-1]
-		}
 		if len(term) > 0 {
 			return term, indented, true
 		}
@@ -1409,22 +1564,20 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 	scope_stack := make([dynamic]Scope_Frame, 0, 16, context.temp_allocator)
 	defer delete(scope_stack)
 
-	// Heredoc bodies are consumed explicitly below; =begin/=end block
-	// comments still need tracking so commented-out writes don't leak.
-	in_block_comment := false
+	// Shared noncode tracker: =begin/=end block comments and
+	// multiline percent literals (a %q{...} body containing =begin is
+	// literal text, not a comment) never reach directive scanning.
+	// Heredoc bodies queued by an opener line are consumed explicitly below
+	// (all of them, in order) so File.write content can be captured;
+	// any queue left by an early continue is consumed by the tracker
+	// itself on the following lines.
+	noncode: Ruby_Noncode_Tracker
 	i := 0
 	for i < len(lines) {
 		line := lines[i]
 		trimmed := strings.trim_space(line)
 		i += 1
-		if in_block_comment {
-			if is_ruby_block_comment_end(line) {
-				in_block_comment = false
-			}
-			continue
-		}
-		if is_ruby_block_comment_begin(line) {
-			in_block_comment = true
+		if !ruby_line_is_code(&noncode, line) {
 			continue
 		}
 		if len(trimmed) == 0 || trimmed[0] == '#' {
@@ -1561,21 +1714,41 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 			is_write_file = true
 		}
 
-		term, term_indented, has_heredoc := find_heredoc_terminator(code_part)
-		if has_heredoc {
+		if noncode.heredoc_count > 0 {
+			// Consume every heredoc queued by this line, in body
+			// order, before resuming directive scanning: with
+			// [<<~ONE, <<~TWO] the second body follows the first
+			// terminator, and leaving it queued would let its
+			// "=begin" open a block comment swallowing later
+			// preflight writes. Only the first body is File.write
+			// content; later bodies are discarded.
 			raw_lines := make([dynamic]string, 0, 16, context.temp_allocator)
-			for i < len(lines) {
-				cur_line := lines[i]
-				i += 1
-				// Exact termination, as in the tracker: a body line
-				// like "    EOS " (trailing space) or an indented
-				// terminator for a bare <<EOS is still body, and
-				// ending early would let a body "=begin" swallow
-				// every later preflight write as a block comment.
-				if heredoc_line_terminates(cur_line, term, term_indented) {
-					break
+			first_body := true
+			for noncode.heredoc_count > 0 {
+				term := noncode.heredoc_terms[noncode.heredoc_head]
+				term_indented := noncode.heredoc_indented[noncode.heredoc_head]
+				noncode.heredoc_head += 1
+				noncode.heredoc_count -= 1
+				if noncode.heredoc_count == 0 {
+					noncode.heredoc_head = 0
 				}
-				append(&raw_lines, cur_line)
+				for i < len(lines) {
+					cur_line := lines[i]
+					i += 1
+					// Exact termination, as in the tracker: a body
+					// line like "    EOS " (trailing space) or an
+					// indented terminator for a bare <<EOS is still
+					// body, and ending early would let a body
+					// "=begin" swallow every later preflight write
+					// as a block comment.
+					if heredoc_line_terminates(cur_line, term, term_indented) {
+						break
+					}
+					if first_body {
+						append(&raw_lines, cur_line)
+					}
+				}
+				first_body = false
 			}
 
 			if !is_file_write {

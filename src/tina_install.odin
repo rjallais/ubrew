@@ -1967,11 +1967,16 @@ install_note_reaped :: proc(batch: ^Install_Batch, job_idx: int, pid: posix.pid_
 // zombie leader keeps the group ID reserved, so the signal cannot
 // reach an unrelated group that reused the ID after the reap.
 // Descendants of a failed leader must not keep mutating the rack
-// unsupervised. A .Lost child (ECHILD: auto-reaped elsewhere) may
-// still have group members, so its group is signalled too —
-// skipping cleanup for .Lost alone would leave installer
-// descendants running. reaped=false means still running (or the
-// peek/reap was interrupted); poll again.
+// unsupervised. A .Lost child (ECHILD: auto-reaped elsewhere, e.g.
+// an inherited SIGCHLD=SIG_IGN) is never signalled: ownership of
+// the PID is gone, so its numeric group ID may already belong to
+// an unrelated process (see peek_child_exit's contract, and
+// tap_pull's identical rule). Group existence alone cannot prove
+// the members are ours — a reused ID also has members — so
+// descendant cleanup is limited to the confirmed-exit path above,
+// where the zombie leader still reserves the ID. reaped=false
+// means still running (or the peek/reap was interrupted); poll
+// again.
 @(private)
 install_reap_child :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 	switch platform.peek_child_exit(pid) {
@@ -1979,9 +1984,7 @@ install_reap_child :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 		return false, 0
 	case .Exited_Failed:
 		platform.kill_live_process_group(pid, .SIGKILL)
-	case .Lost:
-		platform.kill_orphaned_process_group(pid, .SIGKILL)
-	case .Exited_Ok:
+	case .Lost, .Exited_Ok:
 	}
 	return platform.try_reap_pid_status(pid)
 }

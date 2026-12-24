@@ -1,6 +1,6 @@
 // Tap-pull supervisor tests (core:nbio backend).
 //
-// Run with: odin test src -define:SQLITE3_CUSTOM_FTS5=true
+// Run with: odin test src -define:SQLITE3_CUSTOM_FTS5=true -define:ODIN_TEST_THREADS=1
 
 package main
 
