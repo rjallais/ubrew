@@ -88,6 +88,12 @@ Install_Kernel_Report :: struct {
 	// moment it becomes true (see mark_removed_existing), so a child killed
 	// mid-install still leaves the parent proof of the completed removal.
 	result_file: string,
+	// version_file, when set, is the post-success version report the
+	// parent reads. The kernel writes it early when the committed
+	// evidence cannot reach result_file (see
+	// persist_committed_evidence), so that report alone still proves
+	// the commit if the child is then killed.
+	version_file: string,
 	// report_write_failed: the early removal evidence could not be
 	// persisted to result_file. Before further long-running work the
 	// kernel aborts through the removal-aware result path instead of
@@ -211,6 +217,27 @@ report_removed_prior :: proc(rep: Install_Kernel_Report, prior_version: string) 
 // removal. Without it, a kill after marker removal but before the
 // child's version report leaves no attempt-owned evidence and the
 // parent records neither the Install nor the replaced Uninstall.
+// persist_committed_evidence records the committed version in the
+// result file, and when that write fails, persists the version
+// report early and retries the result write once before the kernel
+// returns .Success. Without it, a fresh install whose result write
+// failed and whose child is killed before the normal version report
+// looks like a failed install to the parent: no Install history is
+// recorded and the batch reports failure for a keg that is in fact
+// installed and linked. Returns whether the result file carries the
+// evidence; the version report may carry it instead.
+persist_committed_evidence :: proc(rep: ^Install_Kernel_Report, version: string) -> bool {
+	if mark_committed_replacement(rep, version) {
+		return true
+	}
+	if len(rep.version_file) > 0 && len(version) > 0 {
+		if werr := os.write_entire_file(rep.version_file, transmute([]u8)version); werr != nil {
+			fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", rep.version_file, werr)
+		}
+	}
+	return mark_committed_replacement(rep, version)
+}
+
 mark_committed_replacement :: proc(rep: ^Install_Kernel_Report, version: string) -> bool {
 	// Clone into report-owned (temp) storage like mark_removed_version:
 	// version aliases f.version, which destroy_formula frees when
@@ -318,7 +345,7 @@ install_formula_one :: proc(
 	if rep == nil {
 		rep = &local_report
 	}
-	rep^ = Install_Kernel_Report{result_file = result_file}
+	rep^ = Install_Kernel_Report{result_file = result_file, version_file = version_file}
 
 	if !package_name_safe(formula_name) {
 		fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)

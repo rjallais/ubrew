@@ -874,44 +874,92 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 	return false
 }
 
-// cask_receipt_tap returns the source tap recorded in a cask's
-// install receipt (.metadata/INSTALL_RECEIPT.json source.tap), or ""
+// cask_receipt_source returns the source tap and original token
+// recorded in a cask's install receipt
+// (.metadata/INSTALL_RECEIPT.json source.tap / source.token), each ""
 // when absent/unreadable. write_cask_metadata records fetch
-// provenance there; Homebrew receipts carry it too. Legacy ubrew
-// receipts recorded no tap.
-cask_receipt_tap :: proc(cask_dir: string) -> string {
+// provenance there; Homebrew receipts carry the tap too. Legacy ubrew
+// receipts recorded neither.
+cask_receipt_source :: proc(cask_dir: string) -> (tap, token: string) {
 	path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
 	data, rerr := os.read_entire_file(path, context.temp_allocator)
 	if rerr != nil {
-		return ""
+		return "", ""
 	}
 	defer delete(data, context.temp_allocator)
 	val, jerr := json.parse(data)
 	if jerr != nil {
-		return ""
+		return "", ""
 	}
 	defer json.destroy_value(val)
 	obj, ok := val.(json.Object)
 	if !ok {
-		return ""
+		return "", ""
 	}
 	source_val, has_source := obj["source"]
 	if !has_source {
-		return ""
+		return "", ""
 	}
 	source, is_obj := source_val.(json.Object)
 	if !is_obj {
-		return ""
+		return "", ""
 	}
-	tap_val, has_tap := source["tap"]
-	if !has_tap {
-		return ""
+	if tap_val, has_tap := source["tap"]; has_tap {
+		if tap_str, is_str := tap_val.(json.String); is_str {
+			tap = strings.clone(string(tap_str), context.temp_allocator)
+		}
 	}
-	tap_str, is_str := tap_val.(json.String)
-	if !is_str {
-		return ""
+	if token_val, has_token := source["token"]; has_token {
+		if token_str, is_str := token_val.(json.String); is_str {
+			token = strings.clone(string(token_str), context.temp_allocator)
+		}
 	}
-	return strings.clone(string(tap_str), context.temp_allocator)
+	return tap, token
+}
+
+cask_receipt_tap :: proc(cask_dir: string) -> string {
+	tap, _ := cask_receipt_source(cask_dir)
+	return tap
+}
+
+// cask_entry_token_matches reports whether the original token
+// recorded in a receipt can be the cask a Brewfile entry names. The
+// flattened directory forms are ambiguous: Caskroom/alice-app with
+// receipt tap alice/tools can be that tap's bare-token cask
+// alice-app, not alice/tools/app, and the tap matches either way —
+// only the recorded token separates them. An empty recorded token
+// (legacy receipt) matches, preserving pre-token compatibility. A
+// bare recorded token must be the entry's basename; a qualified one
+// (registry user/name, or a fully qualified token) must be the entry
+// itself or its user/name registry form.
+cask_entry_token_matches :: proc(entry_name, recorded_token: string) -> bool {
+	if recorded_token == "" {
+		return true
+	}
+	entry_base := entry_name
+	if idx := strings.last_index_byte(entry_base, '/'); idx >= 0 {
+		entry_base = entry_base[idx + 1:]
+	}
+	token_base := recorded_token
+	if idx := strings.last_index_byte(token_base, '/'); idx >= 0 {
+		token_base = token_base[idx + 1:]
+	}
+	if !strings.equal_fold(token_base, entry_base) {
+		return false
+	}
+	if !strings.contains(recorded_token, "/") {
+		return true
+	}
+	if strings.equal_fold(recorded_token, entry_name) {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	last := strings.last_index_byte(entry_name, '/')
+	if first >= 0 && first < last {
+		user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[last + 1:])
+		return strings.equal_fold(recorded_token, user_name)
+	}
+	return false
 }
 
 // cask_entry_tap_matches reports whether a recorded receipt tap
@@ -949,7 +997,9 @@ cask_entry_tap_matches :: proc(entry_name, recorded_tap: string) -> bool {
 // Caskroom directory at dir may satisfy qualified entry_name, based
 // on its receipt tap (see cask_entry_tap_matches).
 cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
-	return cask_entry_tap_matches(entry_name, cask_receipt_tap(dir))
+	recorded_tap, recorded_token := cask_receipt_source(dir)
+	return cask_entry_token_matches(entry_name, recorded_token) &&
+		cask_entry_tap_matches(entry_name, recorded_tap)
 }
 
 // cask_installed_form_provenance_matches reports whether the
@@ -963,7 +1013,13 @@ cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
 // owner alone (alice for alice/tools/app, the alice/app install)
 // alongside the entry's own tap.
 cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: string) -> bool {
-	recorded_tap := cask_receipt_tap(dir)
+	recorded_tap, recorded_token := cask_receipt_source(dir)
+	// The recorded token is checked even when the tap is unknown:
+	// a known token naming a different cask (alice-app for
+	// alice/tools/app) rejects the candidate outright.
+	if !cask_entry_token_matches(entry_name, recorded_token) {
+		return false
+	}
 	if recorded_tap == "" {
 		return true
 	}
@@ -4155,9 +4211,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Persist committed evidence before returning: the deferred target
     // marker removal runs on return, and a kill after it but before the
     // child's version report must not erase proof of the replacement.
-    // Outcome is preserved on write failure (final report/exit code
-    // carries it), matching mark_removed_existing after completion.
-    _ = mark_committed_replacement(rep, f.version)
+    // On a result-write failure the version report is persisted early
+    // and the write retried (persist_committed_evidence), so a fresh
+    // install still leaves commit evidence. Outcome is preserved on
+    // write failure (final report/exit code carries it), matching
+    // mark_removed_existing after completion.
+    _ = persist_committed_evidence(rep, f.version)
     if recovery_persisted_before_mutation {
         // Replacement committed; the pre-mutation payload has served
         // its purpose. (A kill before this line is still safe: the
@@ -4192,15 +4251,24 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
         // rejects that basename, so claiming success here would
         // leave the requested cask permanently unsatisfied.
         // Replace the conflicting install with the requested one.
-        recorded_tap := cask_receipt_tap(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat))
+        flat_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
+        recorded_tap, recorded_token := cask_receipt_source(flat_dir)
+        // Provenance includes the recorded token: alice-app from
+        // alice/tools (token alice-app) is not alice/app or
+        // alice/tools/app even though its tap matches both.
         if strings.contains(cask_token, "/") && recorded_tap != "" &&
-           !cask_entry_tap_matches(cask_token, recorded_tap) {
+           !cask_installed_form_provenance_matches(cask_token, flat, flat_dir) {
             fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
             // Remove the old cask by its recorded provenance, not
-            // the bare token: bare-token metadata (or the offline
-            // fallback) would miss the old tap's artifacts and
-            // orphan them while the replacement proceeds.
-            basename := c.token
+            // the requested token: bare-token metadata (or the
+            // offline fallback) would miss the old tap's artifacts
+            // and orphan them while the replacement proceeds. The
+            // recorded token names the installed cask (alice-app),
+            // which can differ from the requested basename (app).
+            basename := recorded_token
+            if basename == "" {
+                basename = c.token
+            }
             if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
                 basename = basename[idx + 1:]
             }

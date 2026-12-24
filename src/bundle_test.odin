@@ -125,12 +125,36 @@ test_cask_entry_installed_dir_provenance :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "registry-owner user-name form accepted")
 	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice/tools","version":"1.0"}}`)
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "own-tap user-name form accepted")
+	// The tap alone cannot separate alice/tools' bare-token cask
+	// alice-app from alice/tools/app: the recorded token does.
+	// alice-app (token alice-app, tap alice/tools) satisfies
+	// neither alice/tools/app nor alice/app.
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice/tools","token":"alice-app","version":"1.0"}}`)
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/app"), "")
+	// The same directory with token app from that tap is the
+	// requested cask; a registry token alice/app is too.
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice/tools","token":"app","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "recorded token app accepted")
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice","token":"alice/app","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "registry token accepted for three-part entry")
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/app"), "/alice-app"), "registry token accepted for two-part entry")
+	// A known token rejects even with no recorded tap.
+	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"token":"alice-app","version":"1.0"}}`)
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
 	// The fully flattened form is checked the same way.
 	_ = os.make_directory_all(strings.concatenate({base, "/alice-tools-app/1.0"}, context.temp_allocator), os.perm(0o755))
 	_ = os.make_directory_all(strings.concatenate({base, "/alice-tools-app/.metadata"}, context.temp_allocator), os.perm(0o755))
 	_ = os.write_entire_file_from_string(strings.concatenate({base, "/alice-tools-app/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator), `{"source":{"tap":"bob/tools","version":"1.0"}}`)
 	_ = os.remove_all(strings.concatenate({base, "/alice-app"}, context.temp_allocator))
 	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
+	// Full flattened form, same collision: alice/tools' bare-token
+	// alice-tools-app matches the tap but not the token.
+	full_receipt := strings.concatenate({base, "/alice-tools-app/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(full_receipt, `{"source":{"tap":"alice/tools","token":"alice-tools-app","version":"1.0"}}`)
+	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")
+	_ = os.write_entire_file_from_string(full_receipt, `{"source":{"tap":"alice/tools","token":"alice/tools/app","version":"1.0"}}`)
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-tools-app"), "fully qualified recorded token accepted")
 }
 
 @(test)

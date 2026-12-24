@@ -178,3 +178,33 @@ test_mark_removed_version_specific_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, present, "report present")
 	testing.expect_value(t, parsed.removed_version, "2.0")
 }
+
+@(test)
+test_persist_committed_evidence_falls_back_to_version_report :: proc(t: ^testing.T) {
+	// Result write fails (parent dir missing): the version report
+	// is persisted early so a kill before the normal report still
+	// leaves the parent commit evidence for a fresh install.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-version-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	version_path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(version_path, context.allocator)
+	defer os.remove(version_path)
+	_ = os.close(tmp)
+
+	rep := Install_Kernel_Report{
+		result_file  = strings.concatenate({version_path, ".no-such-dir/report"}, context.temp_allocator),
+		version_file = version_path,
+	}
+	testing.expect(t, !persist_committed_evidence(&rep, "2.0"), "result write still failing after retry")
+	testing.expect(t, rep.report_write_failed, "write failure recorded")
+	testing.expect(t, version_report_matches(version_path, "2.0"), "early version report carries commit evidence")
+
+	// Writable result file: evidence lands there, no fallback needed.
+	result_path := strings.concatenate({version_path, ".result"}, context.temp_allocator)
+	defer os.remove(result_path)
+	rep2 := Install_Kernel_Report{result_file = result_path, version_file = version_path}
+	testing.expect(t, persist_committed_evidence(&rep2, "3.0"), "result write succeeds")
+	parsed, present := parse_install_result_file(result_path)
+	testing.expect(t, present && parsed.committed_version == "3.0", "committed version in result file")
+}

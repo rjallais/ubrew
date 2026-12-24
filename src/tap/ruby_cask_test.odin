@@ -895,3 +895,71 @@ end
     term, heredoc_ok = find_heredoc_terminator("caveats <<~EOS")
     testing.expect(t, heredoc_ok && term == "EOS", "squiggly heredoc still detected")
 }
+
+@(test)
+test_heredoc_terminator_trailing_whitespace_is_body :: proc(t: ^testing.T) {
+	// "    EOS " (trailing space) is heredoc body, not the <<~EOS
+	// terminator. Ending the heredoc there would let the =begin
+	// body line open a block comment that swallows the real
+	// terminator and the url after it.
+	fixture := "cask \"trailing-ws\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats <<~EOS\n" +
+		"    EOS \n" +
+		"=begin\n" +
+		"  EOS\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "trailing-ws")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "trailing-whitespace body line must not end heredoc")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// Indentation and a CRLF line ending still terminate.
+	tracker: Ruby_Noncode_Tracker
+	testing.expect(t, ruby_line_is_code(&tracker, "  caveats <<~EOS"), "opener is code")
+	testing.expect(t, !ruby_line_is_code(&tracker, "    EOS "), "trailing space is body")
+	testing.expect(t, !ruby_line_is_code(&tracker, "\tEOS\r"), "indented CRLF terminator")
+	testing.expect(t, ruby_line_is_code(&tracker, "  url \"https://example.com/app.tar.gz\""), "code resumes after terminator")
+}
+
+@(test)
+test_percent_literal_not_heredoc :: proc(t: ^testing.T) {
+	// Percent-literal content is string text: <<EOS inside %q{...}
+	// must not queue a heredoc that swallows the url line.
+	fixture := `cask "percent-app" do
+  version "1.0.0"
+  caveats %q{Use <<EOS in your shell script}
+  caveats %Q[also <<~EOS here]
+  caveats %(bare <<EOS form)
+  caveats %q{nested {braces} and <<EOS}
+  caveats %q{escaped \} then <<EOS}
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "percent-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "percent literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a percent literal on the same line is
+	// still queued, and its body cannot supply the url.
+	fixture2 := `cask "percent-heredoc" do
+  version "1.0.0"
+  caveats %q{note}, <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "percent-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after percent literal still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// Modulo/format percent is not a literal opener.
+	testing.expect_value(t, percent_literal_end("x = a % b", 6), -1)
+	testing.expect_value(t, percent_literal_end("x %= 2", 2), -1)
+	testing.expect_value(t, percent_literal_end("x = 10 %(3)", 7), -1)
+	testing.expect(t, percent_literal_end("caveats %q{<<EOS}", 8) > 8, "%q literal recognized")
+}

@@ -11,12 +11,16 @@
 
 package main
 
+import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "formula"
 import "installer"
+import "platform"
 
 @(test)
 test_install_child_argv_basic :: proc(t: ^testing.T) {
@@ -862,4 +866,65 @@ test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T)
 	rec = recover_marker_owned_kegs("qux", "2.0", "", "4242")
 	testing.expect(t, rec.restored_backup && !rec.incomplete, "owned parked backup restored without force flag")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", qux_cellar)), "parked qux 1.0 restored")
+}
+
+@(test)
+test_install_reap_child_kills_descendants_before_reaping :: proc(t: ^testing.T) {
+	// A failed leader's descendants are signalled while the zombie
+	// leader still reserves the group ID (peek, kill, then reap),
+	// so cleanup cannot hit a reused group ID and does not leave
+	// the descendant running.
+	tmp_file, ferr := os.create_temp_file("", "ubrew_reap_*.pid")
+	testing.expect(t, ferr == nil, "create_temp_file")
+	if ferr != nil do return
+	pid_file := strings.clone(os.name(tmp_file), context.allocator)
+	defer delete(pid_file, context.allocator)
+	_ = os.close(tmp_file)
+	_ = os.remove(pid_file)
+	defer os.remove(pid_file)
+
+	script := `sleep 30 & echo $! > "$1"; exit 3`
+	pid, fork_ok := platform.exec_cmd_async("sh", []string{"sh", "-c", script, "sh", pid_file})
+	testing.expect(t, fork_ok, "fork of sh must succeed")
+	if !fork_ok do return
+
+	desc_pid := 0
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil && len(data) > 0 {
+			if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok && parsed > 0 {
+				desc_pid = parsed
+			}
+			delete(data, context.allocator)
+			if desc_pid > 0 do break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, desc_pid > 0, "descendant pid recorded")
+
+	reaped := false
+	status: c.int
+	for _ in 0 ..< 2000 {
+		done, st := install_reap_child(pid)
+		if done {
+			reaped = true
+			status = st
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, reaped, "failed leader reaped")
+	testing.expect(t, install_outcome_of_status(status) == .Failed, "exit 3 decodes as Failed")
+
+	terminated := false
+	for _ in 0 ..< 2000 {
+		if desc_pid <= 0 || !test_pid_running(desc_pid) {
+			terminated = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	if !terminated && desc_pid > 0 {
+		platform.kill_orphaned_process_group(pid, .SIGKILL)
+	}
+	testing.expect(t, terminated, "descendant terminated by pre-reap group signal")
 }

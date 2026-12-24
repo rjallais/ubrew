@@ -867,8 +867,88 @@ extract_binary_and_artifact_directives :: proc(
 	}
 }
 
+// percent_literal_end returns the index just past a Ruby percent
+// literal starting at s[i] == '%' (%q{...}, %w[...], %(...) etc.), or
+// -1 when the '%' is not a literal opener (modulo, %=, format). Paired
+// delimiters nest; a backslash escapes the next byte. An unterminated
+// literal runs to the end of the line. Letter forms (%q, %Q, %w, %W,
+// %i, %I, %r, %s, %x) are unambiguous once a non-alphanumeric
+// delimiter follows. The bare %(...) form is only taken with a paired
+// delimiter and not after an operand end (digit, quote, closing
+// bracket), where '%' is the modulo/format operator instead.
+percent_literal_end :: proc(s: string, i: int) -> int {
+	j := i + 1
+	if j >= len(s) {
+		return -1
+	}
+	letter := false
+	switch s[j] {
+	case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+		letter = true
+		j += 1
+		if j >= len(s) {
+			return -1
+		}
+	}
+	open := s[j]
+	if (open >= 'a' && open <= 'z') || (open >= 'A' && open <= 'Z') ||
+	   (open >= '0' && open <= '9') || open == ' ' || open == '\t' || open == '_' {
+		return -1
+	}
+	close: byte
+	switch open {
+	case '(':
+		close = ')'
+	case '[':
+		close = ']'
+	case '{':
+		close = '}'
+	case '<':
+		close = '>'
+	case:
+		if !letter {
+			return -1 // bare % needs a paired delimiter (%=, %/ are operators)
+		}
+		close = open
+	}
+	if !letter {
+		// Bare form after an operand end is modulo/format:
+		// `10 %(3)`, `"fmt" % (x)`, `a) % (b)`. After a method
+		// name or operator it is a string: `caveats %(text)`.
+		k := i - 1
+		for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+			k -= 1
+		}
+		if k >= 0 {
+			p := s[k]
+			if (p >= '0' && p <= '9') || p == '"' || p == '\'' || p == '`' ||
+			   p == ')' || p == ']' || p == '}' {
+				return -1
+			}
+		}
+	}
+	depth := 1
+	for k := j + 1; k < len(s); k += 1 {
+		c := s[k]
+		if c == '\\' {
+			k += 1 // escaped byte cannot delimit (loop adds one more)
+			continue
+		}
+		if close != open && c == open {
+			depth += 1
+		} else if c == close {
+			depth -= 1
+			if depth == 0 {
+				return k + 1
+			}
+		}
+	}
+	return len(s)
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
-// that is not enclosed within single or double quotes, or -1 if none exists.
+// that is not enclosed within single or double quotes or a percent
+// literal, or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
 	escaped := false
@@ -884,6 +964,10 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 			}
 		} else if c == '"' || c == '\'' {
 			in_quote = c
+		} else if c == '%' {
+			if end := percent_literal_end(s, i); end > i {
+				i = end - 1
+			}
 		} else if c == '#' {
 			return i
 		}
@@ -891,8 +975,12 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 	return -1
 }
 
-// strip_quoted_literals replaces characters inside single or double quotes with spaces,
-// preserving string length and token boundaries for outer parsing.
+// strip_quoted_literals replaces characters inside single or double
+// quotes and percent literals (%q{...} etc.) with spaces, preserving
+// string length and token boundaries for outer parsing. Percent
+// literals must be masked too: `caveats %q{Use <<EOS}` is string
+// content, and an unmasked <<EOS would queue a phantom heredoc that
+// swallows the cask's real url line.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
 	bytes := make([]byte, len(s), allocator)
 	in_quote: byte = 0
@@ -913,13 +1001,20 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			} else {
 				bytes[i] = ' '
 			}
-		} else {
-			if c == '"' || c == '\'' {
-				in_quote = c
-				bytes[i] = ' '
+		} else if c == '"' || c == '\'' {
+			in_quote = c
+			bytes[i] = ' '
+		} else if c == '%' {
+			if end := percent_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				i = end - 1
 			} else {
 				bytes[i] = c
 			}
+		} else {
+			bytes[i] = c
 		}
 	}
 	return string(bytes)
@@ -1012,9 +1107,14 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 	}
 	if tracker.heredoc_count > 0 {
 		term := tracker.heredoc_terms[tracker.heredoc_head]
-		candidate := strings.trim_right(line, "\r")
+		// Only the line-ending CR and (for <<~/<<-) leading
+		// indentation may surround the terminator: trailing
+		// whitespace makes the line heredoc body, not the
+		// terminator ("    EOS " inside <<~EOS), and trimming it
+		// would end the heredoc early.
+		candidate := strings.trim_suffix(line, "\r")
 		if tracker.heredoc_indented[tracker.heredoc_head] {
-			candidate = strings.trim_space(line)
+			candidate = strings.trim_left(candidate, " \t")
 		}
 		if candidate == term {
 			tracker.heredoc_head += 1

@@ -2802,6 +2802,14 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
 	Cask_Receipt_Empty :: struct {}
 	Cask_Receipt_Source :: struct {
 		tap:     string `json:"tap,omitempty"`,
+		// token: the cask's original token as fetched (bare for tap
+		// and Homebrew casks, user/name for registry casks). The
+		// flattened directory name alone is ambiguous — alice-app
+		// can be alice/tools' bare-token cask alice-app or the
+		// registry form of alice/tools/app — and the tap alone
+		// cannot separate those, so bundle matching compares the
+		// recorded token as well. Absent in older receipts.
+		token:   string `json:"token,omitempty"`,
 		version: string `json:"version"`,
 	}
 	Cask_Receipt :: struct {
@@ -2827,10 +2835,12 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
 		time                     = time.time_to_unix(time.now()),
 		runtime_dependencies     = Cask_Receipt_Empty{},
 		// Record fetch provenance: tap casks install under their
-		// bare token, so the receipt tap is the only evidence
-		// distinguishing same-named casks from different taps when
-		// bundle check/install match a qualified entry.
-		source                   = Cask_Receipt_Source{tap = c.tap, version = ver},
+		// bare token, so the receipt tap distinguishes same-named
+		// casks from different taps when bundle check/install match
+		// a qualified entry, and the recorded token separates a
+		// bare token that merely flattens like a qualified entry
+		// (alice/tools' alice-app vs alice/tools/app).
+		source                   = Cask_Receipt_Source{tap = c.tap, token = c.token, version = ver},
 		arch                     = arch,
 		uninstall_artifacts      = []string{},
 	}

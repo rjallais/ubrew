@@ -1476,7 +1476,7 @@ drain_deferred_install_reaps :: proc() {
 			unordered_remove(&deferred_install_reaps, i)
 			continue
 		}
-		reaped, status := platform.try_reap_pid_status(entry.pid)
+		reaped, status := install_reap_child(entry.pid)
 		if reaped {
 			append(&reaped_entries, Reaped{entry = entry, status = status})
 			unordered_remove(&deferred_install_reaps, i)
@@ -1489,7 +1489,9 @@ drain_deferred_install_reaps :: proc() {
 	for reaped in reaped_entries {
 		entry := reaped.entry
 		if !entry.child_reaped {
-			platform.kill_orphaned_process_group(entry.pid, .SIGKILL)
+			// Group cleanup already happened pre-reap in
+			// install_reap_child; signalling here, after the
+			// leader was reaped, could hit a reused group ID.
 			if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
 				installer.cleanup_bottle_stages(
 					fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
@@ -1940,17 +1942,41 @@ install_mark_stuck :: proc(self: ^InstallSupervisor) {
 install_note_reaped :: proc(batch: ^Install_Batch, job_idx: int, pid: posix.pid_t, status: c.int) {
 	batch.jobs[job_idx].child_status = status
 	outcome := install_outcome_of_status(status)
-	if outcome == .Failed {
-		platform.kill_orphaned_process_group(pid, .SIGKILL)
-	}
+	// No group signal here: the leader is already reaped, so its
+	// group ID may have been reused. install_reap_child signals
+	// the group before reaping.
 	install_note_completion(batch, job_idx, outcome, outcome == .Failed)
+}
+
+// install_reap_child reaps pid if it has exited, signalling its
+// process group first when the exit was a failure: the unreaped
+// zombie leader keeps the group ID reserved, so the signal cannot
+// reach an unrelated group that reused the ID after the reap.
+// Descendants of a failed leader must not keep mutating the rack
+// unsupervised. A .Lost child (ECHILD: auto-reaped elsewhere) may
+// still have group members, so its group is signalled too —
+// skipping cleanup for .Lost alone would leave installer
+// descendants running. reaped=false means still running (or the
+// peek/reap was interrupted); poll again.
+@(private)
+install_reap_child :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
+	switch platform.peek_child_exit(pid) {
+	case .Running:
+		return false, 0
+	case .Exited_Failed:
+		platform.kill_live_process_group(pid, .SIGKILL)
+	case .Lost:
+		platform.kill_orphaned_process_group(pid, .SIGKILL)
+	case .Exited_Ok:
+	}
+	return platform.try_reap_pid_status(pid)
 }
 
 @(private)
 install_reap_ready :: proc(self: ^InstallSupervisor) {
 	for &slot in self.slots {
 		if !slot.active do continue
-		reaped, status := platform.try_reap_pid_status(slot.pid)
+		reaped, status := install_reap_child(slot.pid)
 		if !reaped do continue
 		install_note_reaped(self.batch, slot.job, slot.pid, status)
 		self.done_count += 1
@@ -2021,7 +2047,7 @@ install_reap_grace :: proc(self: ^InstallSupervisor, batch: ^Install_Batch, grac
 		remaining := false
 		for &slot in self.slots {
 			if !slot.active do continue
-			reaped, status := platform.try_reap_pid_status(slot.pid)
+			reaped, status := install_reap_child(slot.pid)
 			if reaped {
 				// Decode, don't force .Failed: the child may have
 				// exited successfully after the last poll (zombie
@@ -2279,37 +2305,35 @@ run_parallel_install_tina :: proc(
 		committed_replacement := false
 		child_report, report_present := parse_install_result_file(jobs[i].result_file)
 		removed_completed, removed_owned, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
-		// A matching version report (written only after kernel
-		// success) plus the target keg and its receipt prove this
-		// child committed the replacement even if it then died before
-		// its result report. Validate before recovery so recovery
-		// cannot delete the confirmed target, and carry the evidence
-		// into history below; the batch outcome stays failed. The
-		// linked-record fallback is not used here: it can match a keg
-		// this child did not commit.
-		version_report_committed := false
-		if outcomes[i] == .Failed && !strings.contains(jobs[i].name, "/") &&
-		   version_report_matches(jobs[i].version_file, jobs[i].version) {
-			target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].version)
-			version_report_committed = os.is_dir(target_keg) &&
-				os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
-		}
-		if version_report_committed {
-			committed_replacement = true
-		}
-		// Committed evidence persisted by the kernel before its target
-		// marker was removed: covers a kill after marker removal but
-		// before the version report. The result file is unique to this
-		// job, so only attempt-owned evidence counts; the target keg
-		// and receipt must still be present. Either source is passed
-		// into recovery (and persisted with any queued payload) as
-		// target_committed: recording the Install in history while
-		// recovery removes the keg as incomplete — the fresh-install
-		// case, where no old_version lets the signal-based committed
-		// branch fire — would lose the completed install.
+		// Attempt-owned commit reports: a matching version report
+		// (written only after kernel success) or the committed
+		// version the kernel persisted before its target marker was
+		// removed (covers a kill after marker removal but before
+		// the version report). Both files are unique to this job,
+		// so only this attempt's evidence counts; the linked-record
+		// fallback is not used here, as it can match a keg this
+		// child did not commit.
+		//
+		// The report fact is kept separate from history validation:
+		// committed_replacement (history) additionally requires the
+		// target keg and receipt present right now, but
+		// commit_reported is passed into recovery (and persisted
+		// with any queued payload) as target_committed even when
+		// that inspection fails. os.is_dir/os.is_file fold a
+		// transient stat failure into "absent", and discarding the
+		// report on that basis would let recovery — whose own
+		// error-bearing inspections may then succeed — remove the
+		// completed keg as incomplete, the fresh-install case
+		// where no old_version lets the signal-based committed
+		// branch fire. Recovery rechecks keg and receipt with
+		// error-bearing inspections and decides preserve vs retain
+		// vs confirmed-absence removal.
+		commit_reported := false
 		if outcomes[i] == .Failed && len(jobs[i].version) > 0 &&
-		   child_report.committed_version == jobs[i].version &&
-		   !strings.contains(jobs[i].name, "/") {
+		   !strings.contains(jobs[i].name, "/") &&
+		   (version_report_matches(jobs[i].version_file, jobs[i].version) ||
+		    child_report.committed_version == jobs[i].version) {
+			commit_reported = true
 			target_keg := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].version)
 			if os.is_dir(target_keg) &&
 			   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg)) {
@@ -2349,7 +2373,7 @@ run_parallel_install_tina :: proc(
 					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
 					repair_snapshots[i],
-					target_committed = committed_replacement,
+					target_committed = commit_reported,
 				)
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
@@ -2360,7 +2384,7 @@ run_parallel_install_tina :: proc(
 				// recovery could accept the retained failed keg
 				// as committed before queueing ever merges it.
 				child_target_retained := false
-				child_target_committed := committed_replacement
+				child_target_committed := commit_reported
 				effective_snapshot := repair_snapshots[i]
 				// effective_snapshot may borrow existing's strings;
 				// freed manually after repair/queue below.
