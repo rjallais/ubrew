@@ -415,6 +415,15 @@ exec_cmd :: proc(bin: string, args: []string) -> bool {
 // wait_pid_ok. Identical to exec_cmd except for the non-blocking wait.
 // Returns (-1, false) when fork failed.
 exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
+	return exec_cmd_async_env(bin, args, nil)
+}
+
+// exec_cmd_async_env is exec_cmd_async with per-child environment
+// overrides: each entry is "NAME=value" (set/replace) or "NAME"
+// (unset). The parent's environment is never mutated, so concurrent
+// children can carry different values. With no overrides the child
+// simply inherits the parent environment via execvp.
+exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string) -> (posix.pid_t, bool) {
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0..<len(args) {
 		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
@@ -422,6 +431,63 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 	argv[len(args)] = nil
 
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
+	// envp stays nil (execvp, inherit) unless overrides force execve
+	// with a rebuilt environment; execve does not search PATH, so a
+	// bare bin name is resolved against the effective PATH first.
+	envp: [^]cstring
+	if len(env_overrides) > 0 {
+		entries := make([dynamic]string, context.temp_allocator)
+		for i := 0; posix.environ[i] != nil; i += 1 {
+			entry := string(posix.environ[i])
+			name := entry
+			if eq := strings.index_byte(entry, '='); eq >= 0 {
+				name = entry[:eq]
+			}
+			overridden := false
+			for override in env_overrides {
+				oname := override
+				if eq := strings.index_byte(override, '='); eq >= 0 {
+					oname = override[:eq]
+				}
+				if oname == name {
+					overridden = true
+					break
+				}
+			}
+			if !overridden {
+				append(&entries, entry)
+			}
+		}
+		for override in env_overrides {
+			if strings.index_byte(override, '=') >= 0 {
+				append(&entries, override)
+			}
+		}
+		c_entries := make([]cstring, len(entries) + 1, context.temp_allocator)
+		for entry, i in entries {
+			c_entries[i] = strings.clone_to_cstring(entry, context.temp_allocator)
+		}
+		c_entries[len(entries)] = nil
+		envp = &c_entries[0]
+		if !strings.contains(bin, "/") {
+			// Resolve like execvp: against the caller's PATH, not the
+			// child's (an override may unset PATH for the child while
+			// the bare name must still be found).
+			path_value := os.get_env("PATH", context.temp_allocator)
+			resolved := ""
+			for dir in strings.split(path_value, ":", context.temp_allocator) {
+				candidate := fmt.tprintf("%s/%s", dir if len(dir) > 0 else ".", bin)
+				if posix.access(strings.clone_to_cstring(candidate, context.temp_allocator), {.X_OK}) == .OK {
+					resolved = candidate
+					break
+				}
+			}
+			if len(resolved) == 0 {
+				return -1, false
+			}
+			bin_cstr = strings.clone_to_cstring(resolved, context.temp_allocator)
+		}
+	}
 
 	// Block cancellation signals around fork: the child inherits the
 	// mask, so a signal forwarded before it execs stays pending until
@@ -440,7 +506,11 @@ exec_cmd_async :: proc(bin: string, args: []string) -> (posix.pid_t, bool) {
 		// terminate the whole job tree (git helpers, tar/make descendants).
 		_ = posix.setpgid(0, 0)
 		reset_child_signals()
-		posix.execvp(bin_cstr, &argv[0])
+		if envp != nil {
+			posix.execve(bin_cstr, &argv[0], envp)
+		} else {
+			posix.execvp(bin_cstr, &argv[0])
+		}
 		posix._exit(1)
 	}
 	posix.pthread_sigmask(.SETMASK, &old_mask, nil)
@@ -531,13 +601,45 @@ try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 	return true, status
 }
 
+// peek_child_exit reports whether pid has exited WITHOUT reaping it
+// (waitid with WNOWAIT), and whether it exited cleanly. The zombie
+// leader keeps its PID — and therefore its process-group ID — reserved,
+// so group cleanup signalled after a peek can never hit a reused ID;
+// reap with try_reap_pid only after that cleanup. exited=false means
+// still running (or the peek was interrupted; poll again). A waitid
+// error other than EINTR (e.g. ECHILD, already reaped elsewhere)
+// reports exited=true, ok=false so cleanup proceeds to the reap,
+// which surfaces the failure.
+peek_child_exit :: proc(pid: posix.pid_t) -> (exited: bool, ok: bool) {
+	if pid <= 0 {
+		return true, false
+	}
+	info: posix.siginfo_t
+	// si_pid is zeroed when WNOHANG finds no state change.
+	info.si_pid = 0
+	if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOHANG, .NOWAIT}) != 0 {
+		if posix.errno() == .EINTR {
+			return false, false
+		}
+		return true, false
+	}
+	if info.si_pid != pid {
+		return false, false
+	}
+	return true, info.si_code.chld == .EXITED && info.si_status == 0
+}
+
 // exec_cmd_capture_status is exec_cmd_capture plus ok: false when the
 // command could not run (fork/pipe failure, exec failure such as a
 // dangling PATH symlink) or exited nonzero. Callers for whom empty
 // output is a meaningful success (e.g. patchelf --print-rpath on a
 // file with no RPATH) must use this form, or a missing tool reads as
 // "nothing to do".
-exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool, ok: bool) {
+// trim_output=false returns the captured bytes exactly as written:
+// callers reading values where leading/trailing whitespace is
+// significant (e.g. a git config value) strip only their own record
+// delimiter instead of inheriting a blanket trim.
+exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, ok: bool) {
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0..<len(args) {
 		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
@@ -619,15 +721,18 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 			return "", truncated, false
 		}
 
-		return strings.trim_space(string(buf[:total])), truncated, true
+		if trim_output {
+			return strings.trim_space(string(buf[:total])), truncated, true
+		}
+		return string(buf[:total]), truncated, true
 	}
 	posix.close(pipe_fds[0])
 	posix.close(pipe_fds[1])
 	return "", false, false
 }
 
-exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true) -> (output: string, truncated: bool) {
-	output, truncated, _ = exec_cmd_capture_status(bin, args, buf, suppress_stderr)
+exec_cmd_capture :: proc(bin: string, args: []string, buf: []u8, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool) {
+	output, truncated, _ = exec_cmd_capture_status(bin, args, buf, suppress_stderr, trim_output)
 	return output, truncated
 }
 

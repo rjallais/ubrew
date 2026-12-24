@@ -197,7 +197,7 @@ test_kill_orphaned_process_group_never_signals_numeric_pid :: proc(t: ^testing.T
 
 @(test)
 test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
-	argv := tap_pull_argv("/tmp/tap")
+	argv, _ := tap_pull_argv("/tmp/tap")
 	testing.expect_value(t, argv[0], "git")
 	testing.expect_value(t, argv[14], "--ff-only")
 	// ssh must fail fast instead of prompting on /dev/tty: supervised
@@ -561,4 +561,33 @@ test_tap_ssh_config_argv_reads_target_tap :: proc(t: ^testing.T) {
 	testing.expect_value(t, argv[3], "config")
 	testing.expect_value(t, argv[4], "--get")
 	testing.expect_value(t, argv[5], "core.sshCommand")
+}
+
+@(test)
+test_tap_ssh_whitespace_preserved :: proc(t: ^testing.T) {
+	// A GIT_SSH program whose filename ends with a space must reach the
+	// shell quoted with that space intact, not trimmed away.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/wrappers/ssh ", "ssh"),
+		"core.sshCommand='/opt/wrappers/ssh ' -o BatchMode=yes",
+	)
+	// An escaped trailing space in core.sshCommand is part of the -F
+	// filename; appending options must not eat it.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`ssh -F /path/config\ `, "", ""),
+		`core.sshCommand=ssh -F /path/config\  -o BatchMode=yes`,
+	)
+}
+
+@(test)
+test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
+	// GIT_SSH_COMMAND values get the same variant-aware options as
+	// core.sshCommand, so the transformed env value is non-interactive
+	// even though Git would ignore a core override.
+	testing.expect_value(t, tap_ssh_command_transform("ssh -i ~/.ssh/id_tap", ""), "ssh -i ~/.ssh/id_tap -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("ssh -o BatchMode=no", ""), "ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("plink -i key.ppk", ""), "plink -i key.ppk -batch")
+	testing.expect_value(t, tap_ssh_command_transform("/opt/wrappers/tap-ssh", "simple"), "/opt/wrappers/tap-ssh")
 }

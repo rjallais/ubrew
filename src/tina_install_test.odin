@@ -85,6 +85,13 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 	ops = install_history_ops(.Installed, true, true, false)
 	testing.expect(t, !ops.uninstall && ops.record && !ops.upgrade, "installed, unknown prior: install only")
 
+	// Prior version itself removed: Uninstall + Install, no Upgrade.
+	ops = install_history_ops(.Installed, true, true, true, true)
+	testing.expect(t, ops.uninstall && ops.record && !ops.upgrade, "prior removed: install not upgrade")
+	// Only an older keg removed, prior retained: Uninstall + Upgrade.
+	ops = install_history_ops(.Installed, true, true, true, false)
+	testing.expect(t, ops.uninstall && ops.record && ops.upgrade, "older removed, prior retained: upgrade stands")
+
 	// Unsettled states: never produce writes (backstop, not a path).
 	ops = install_history_ops(.Pending, true, false)
 	testing.expect(t, !ops.uninstall && !ops.record, "pending records nothing")
@@ -572,4 +579,16 @@ test_inspect_dir_distinguishes_unknown_from_absent :: proc(t: ^testing.T) {
 	testing.expect_value(t, inspect_dir(fmt.tprintf("%s/keg", blocker)), Dir_Inspection.Unknown)
 	testing.expect(t, !path_confirmed_absent(fmt.tprintf("%s/keg", blocker)), "stat-failing path is not confirmed absent")
 	testing.expect(t, !path_confirmed_absent(blocker), "existing file is not absent")
+}
+
+@(test)
+test_prefer_existing_snapshot_equal_generation :: proc(t: ^testing.T) {
+	// Equal generation: the child's complete lock-time snapshot wins,
+	// because installs change the selection without advancing it.
+	testing.expect(t, prefer_existing_snapshot(false, 3, false, 3), "equal generation: child wins")
+	testing.expect(t, prefer_existing_snapshot(false, 3, false, 4), "newer generation: child wins")
+	testing.expect(t, !prefer_existing_snapshot(false, 4, false, 3), "older generation: parent wins")
+	testing.expect(t, prefer_existing_snapshot(true, 4, false, 3), "complete child beats incomplete parent")
+	testing.expect(t, !prefer_existing_snapshot(false, 3, true, 3), "incomplete child never replaces complete parent")
+	testing.expect(t, !prefer_existing_snapshot(true, 3, true, 3), "both incomplete: keep parent")
 }

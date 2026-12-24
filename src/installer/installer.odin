@@ -957,7 +957,8 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 // evidence). Confirmed absence, a confirmed non-symlink entry, and a
 // link proven to belong elsewhere are preserved and return true.
 remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
-	if _, lerr := os.read_link(link_path, context.temp_allocator); lerr != nil {
+	target, lerr := os.read_link(link_path, context.temp_allocator)
+	if lerr != nil {
 		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
 			is_symlink := fi.type == .Symlink
 			os.file_info_delete(fi, context.temp_allocator)
@@ -973,7 +974,11 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 			return false
 		}
 	}
-	if link_points_to_keg(link_path, keg_dir) {
+	// Judge ownership from the target just read: re-reading it through
+	// link_points_to_keg could fail transiently, and that helper's false
+	// would be indistinguishable from foreign ownership, returning true
+	// with this keg's link still in place.
+	if link_targets_keg(resolve_link_absolute(link_path, target), keg_dir) {
 		if rerr := os.remove(link_path); rerr != nil {
 			fmt.eprintf("Warning: could not remove link %s: %v\n", link_path, rerr)
 			return false

@@ -487,6 +487,64 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 	return complete
 }
 
+// prefer_existing_snapshot reports whether the child's persisted
+// snapshot should replace the parent's. The child's is the lock-time
+// view: a standalone install can change the selection without
+// advancing the generation (only link/unlink bump it), so an equal
+// generation does not mean both snapshots describe the same selection
+// — the complete child snapshot wins ties. A newer generation (a
+// link/unlink landed after the parent snapshot) also wins. An
+// incomplete child snapshot never replaces a complete parent one.
+@(private)
+prefer_existing_snapshot :: proc(parent_inspection_failed: bool, parent_generation: i64, existing_inspection_failed: bool, existing_generation: i64) -> bool {
+	if existing_inspection_failed {
+		return false
+	}
+	return parent_inspection_failed || existing_generation >= parent_generation
+}
+
+// deferred_recovery_superseded reports whether recovery for this
+// attempt has already been applied by a competitor that held the
+// formula lock: the target version is committed and healthy (linked
+// record, keg, receipt, opt links) and no marker owned by this
+// attempt survives. Publishing the parent's stale payload then would
+// recreate consumed recovery state (e.g. target_retained) over the
+// healthy replacement and break later installs. Caller must hold the
+// formula lock. Any doubt (unreadable marker, missing evidence)
+// returns false so recovery is retained.
+@(private)
+deferred_recovery_superseded :: proc(name, version, old_version: string, pid: posix.pid_t) -> bool {
+	if len(version) == 0 || strings.contains(name, "/") {
+		return false
+	}
+	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+	markers := make([dynamic]string, context.temp_allocator)
+	append(&markers, fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version))
+	if len(old_version) > 0 {
+		append(&markers, fmt.tprintf("%s/.ubrew_bak_%s.active", cellar_dir, old_version))
+	}
+	pid_text := fmt.tprintf("%d", pid)
+	for marker in markers {
+		data, rerr := os.read_entire_file(marker, context.allocator)
+		if rerr != nil {
+			if rerr != .Not_Exist {
+				return false
+			}
+			continue
+		}
+		owned := strings.trim_space(string(data)) == pid_text
+		delete(data, context.allocator)
+		if owned {
+			return false
+		}
+	}
+	target_keg := fmt.tprintf("%s/%s", cellar_dir, version)
+	return installer.linked_keg_record_version(name) == version &&
+		os.is_dir(target_keg) &&
+		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg)) &&
+		opt_links_point_to_keg(name, target_keg)
+}
+
 // queue_deferred_recovery retains recovery for a failed child whose
 // formula lock was held at parent-recovery time. Attaches to the existing
 // deferred-reap entry when the child is still unreaped; otherwise queues
@@ -494,6 +552,17 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 // also persisted so recovery survives this process exiting before the
 // next batch; the next install of the formula consumes it under the
 // formula lock.
+//
+// Reload, merge, and publication are serialized with consumption under
+// that same lock: publishing without it lets a competitor consume and
+// delete the payload, remove the failed target, and install the same
+// version between the parent's read and its rename, after which the
+// parent recreates stale recovery state over the healthy replacement.
+// Callers already holding the lock pass lock_held=true (fcntl locks
+// are per-process: re-acquiring and closing a second descriptor would
+// drop the caller's lock). Otherwise queue try-acquires; when a
+// competitor still holds it, only the in-memory entry is queued and
+// the drain merges/persists under the lock on a later batch.
 @(private)
 queue_deferred_recovery :: proc(
 	pid: posix.pid_t,
@@ -501,7 +570,15 @@ queue_deferred_recovery :: proc(
 	force, attempt_mutated: bool,
 	snapshot: Keg_Repair_Snapshots,
 	target_retained := false,
+	lock_held := false,
 ) {
+	held := lock_held
+	if !held {
+		if lock_fd, acquired, _ := try_acquire_formula_lock(name); acquired {
+			held = true
+			defer posix.close(lock_fd)
+		}
+	}
 	// The child kernel may already have persisted its own payload
 	// for this attempt (same pid file) carrying evidence the parent
 	// cannot see: a retained failed target, or a complete snapshot
@@ -512,22 +589,32 @@ queue_deferred_recovery :: proc(
 	effective_snapshot := snapshot
 	effective_mutated := attempt_mutated
 	effective_retained := target_retained
-	existing, existing_ok, existing_read_failed := load_deferred_recovery(
-		deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
-	)
+	existing: Deferred_Recovery_Payload
+	existing_ok := false
+	existing_read_failed := false
+	if held {
+		existing, existing_ok, existing_read_failed = load_deferred_recovery(
+			deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
+		)
+		if !lock_held && !existing_ok && !existing_read_failed &&
+		   deferred_recovery_superseded(name, version, old_version, pid) {
+			// A competitor already consumed this attempt's recovery
+			// and committed the same version; queueing the parent's
+			// stale evidence would recreate it over the healthy keg.
+			return
+		}
+	}
 	// effective_snapshot may borrow existing's strings; it is freed
 	// manually after the persist and entry clone below (a defer in
 	// this scope would run before those uses).
 	if existing_ok {
 		effective_retained = effective_retained || existing.target_retained
 		effective_mutated = effective_mutated || existing.attempt_mutated
-		if (snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
-		   existing.snapshot_selection_generation > snapshot.selection_generation {
-			// The child's snapshot is the lock-time view; when
-			// its generation is newer, a standalone link/unlink
-			// landed between the parent snapshot and the child
-			// taking the lock, and the parent's snapshot must
-			// not overwrite the child's in the payload.
+		if prefer_existing_snapshot(snapshot.inspection_failed, snapshot.selection_generation,
+		   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
+			// The child's snapshot is the lock-time view (see
+			// prefer_existing_snapshot): the parent's must not
+			// overwrite it in the payload.
 			effective_snapshot = Keg_Repair_Snapshots{
 				name = existing.snapshot_name,
 				failed_version = existing.snapshot_failed_version,
@@ -541,7 +628,11 @@ queue_deferred_recovery :: proc(
 		}
 	}
 	persisted := false
-	if existing_read_failed {
+	if !held {
+		// A competitor holds the formula lock: do not publish outside
+		// it. The in-memory entry below is retried by the drain,
+		// which merges and persists under the lock.
+	} else if existing_read_failed {
 		fmt.eprintf("Warning: existing deferred recovery payload for %s unreadable; retaining it untouched\n", name)
 	} else {
 		persisted = persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
@@ -1144,8 +1235,8 @@ drain_deferred_install_reaps :: proc() {
 				if existing_ok {
 					entry.target_retained = entry.target_retained || existing.target_retained
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
-					if (entry.snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
-					   existing.snapshot_selection_generation > entry.snapshot.selection_generation {
+					if prefer_existing_snapshot(entry.snapshot.inspection_failed, entry.snapshot.selection_generation,
+					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 						merged := clone_keg_repair_snapshots(Keg_Repair_Snapshots{
 							name = existing.snapshot_name,
 							failed_version = existing.snapshot_failed_version,
@@ -1190,7 +1281,9 @@ drain_deferred_install_reaps :: proc() {
 				// it under the lock instead of mistaking the target for
 				// a completed keg.
 				entry.attempts += 1
-				posix.close(lock_fd)
+				// Publish the retained payload below while still holding
+				// the formula lock, serialized with consumption; the
+				// lock is closed after the persist/queue.
 				// Keg markers this attempt owned may already be consumed;
 				// carry the mutation evidence on the retained entry or
 				// the retry would skip the still-pending link repair.
@@ -1220,6 +1313,7 @@ drain_deferred_install_reaps :: proc() {
 					append(&deferred_install_reaps, entry)
 					sync.mutex_unlock(&deferred_install_reap_mu)
 				}
+				posix.close(lock_fd)
 				continue
 			}
 			if entry.has_recovery {
@@ -1306,13 +1400,17 @@ Install_History_Ops :: struct {
 // competitor replaced before the child took the lock. Version-dependent
 // records (Uninstall, Upgrade) are then skipped rather than naming a
 // version that was not removed; a plain Install record still stands.
-install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, is_upgrade: bool, prior_known: bool = true) -> Install_History_Ops {
+// removed_prior is the version-specific evidence that the prior
+// version itself was removed: only then is the replacement an Install
+// rather than an Upgrade. A removal of some other old keg (prior
+// retained) still records its Uninstall, and the Upgrade stands.
+install_history_ops :: proc(outcome: Install_Outcome, removed_completed: bool, is_upgrade: bool, prior_known: bool = true, removed_prior: bool = false) -> Install_History_Ops {
 	ops: Install_History_Ops
 	switch outcome {
 	case .Installed:
 		ops.uninstall = removed_completed
 		ops.record = true
-		ops.upgrade = is_upgrade
+		ops.upgrade = is_upgrade && !removed_prior
 	case .Failed:
 		ops.uninstall = removed_completed
 	case .NoOp, .Skipped, .Pending, .Running:
@@ -1885,8 +1983,8 @@ run_parallel_install_tina :: proc(
 				)
 				if existing_ok {
 					child_target_retained = existing.target_retained
-					if (effective_snapshot.inspection_failed && !existing.snapshot_inspection_failed) ||
-					   existing.snapshot_selection_generation > effective_snapshot.selection_generation {
+					if prefer_existing_snapshot(effective_snapshot.inspection_failed, effective_snapshot.selection_generation,
+					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 						effective_snapshot = Keg_Repair_Snapshots{
 							name = existing.snapshot_name,
 							failed_version = existing.snapshot_failed_version,
@@ -1978,7 +2076,7 @@ run_parallel_install_tina :: proc(
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
-						rec.retained_target || child_target_retained,
+						rec.retained_target || child_target_retained, true,
 					)
 					if repair_pending && !rec.incomplete {
 						fmt.eprintf("Warning: link/record repair for %s incomplete; recovery left in %s for deferred retry by a later install\n", jobs[i].name, cellar_dir)
@@ -1999,13 +2097,18 @@ run_parallel_install_tina :: proc(
 			if jobs[i].child_pid <= 0 {
 				// Child never started, so it could not have removed any keg.
 				old_keg_preserved = true
-			} else if removed_completed {
-				// The child confirmed removal of the old keg, so a
-				// directory now at its path (same-version reinstall)
-				// is the incomplete replacement, not the preserved
-				// original; inferring preservation would suppress the
-				// confirmed Uninstall history record. Restored-backup
-				// and occupied-destination evidence above still count.
+			} else if removed_completed && report_present && !protocol_failed &&
+			   len(child_report.removed_version) > 0 &&
+			   child_report.removed_version == jobs[i].old_version {
+				// The child confirmed removal of the prior keg itself,
+				// so a directory now at its path (same-version
+				// reinstall) is the incomplete replacement, not the
+				// preserved original; inferring preservation would
+				// suppress the confirmed Uninstall history record.
+				// Removal of a different old keg proves nothing about
+				// the prior keg, so fall through to the directory
+				// check for it. Restored-backup and
+				// occupied-destination evidence above still count.
 			} else if len(jobs[i].old_version) > 0 && !strings.contains(jobs[i].name, "/") {
 				old_keg_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].old_version)
 				if os.is_dir(old_keg_path) {
@@ -2065,18 +2168,28 @@ run_parallel_install_tina :: proc(
 			}
 		}
 		is_upgrade := len(prior_version) > 0 && prior_version != rec_version
-		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known)
+		// Version-specific removal evidence: name the keg actually
+		// removed for Uninstall, and let only a proven prior removal
+		// turn the Upgrade into an Install. Unknown removed version
+		// (report lost / legacy report) names nothing.
+		removed_version := ""
+		if report_present && !protocol_failed {
+			removed_version = child_report.removed_version
+		}
+		removed_prior := removed_completed && len(prior_version) > 0 && removed_version == prior_version
+		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known, removed_prior)
 		// A committed replacement preserved by recovery is recorded even
 		// though the killed child counts as a batch failure.
 		if committed_replacement && outcomes[i] == .Failed {
 			ops.record = true
-			ops.upgrade = is_upgrade
+			ops.upgrade = is_upgrade && !removed_prior
 		}
-		if ops.uninstall && removed_owned && !restored_old_version && !old_keg_preserved {
-			uninstall_ver := prior_version if len(prior_version) > 0 else rec_version
-			if have_version || len(prior_version) > 0 {
-				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = uninstall_ver})
-			}
+		// Restored/preserved evidence suppresses the Uninstall only
+		// when it concerns the very version that was removed.
+		removed_version_preserved := (restored_old_version || old_keg_preserved) &&
+			len(removed_version) > 0 && removed_version == prior_version
+		if ops.uninstall && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
+			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version})
 		}
 		if ops.record && have_version {
 			if ops.upgrade {

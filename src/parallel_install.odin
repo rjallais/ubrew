@@ -186,14 +186,16 @@ dag_formula_task :: proc(t: thread.Task) {
 	// is recorded even when the replacement then fails (the kernel
 	// suppresses its own history write because a report was passed);
 	// Install/Upgrade records stay conditional on success.
-	if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned {
-		uninstall_ver := kernel_report.prior_version if len(kernel_report.prior_version) > 0 else f.version
+	if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned && len(kernel_report.removed_version) > 0 {
+		// Name the version actually removed: removed_existing may be
+		// an older keg while the prior version was retained.
+		uninstall_ver := kernel_report.removed_version
 		if len(uninstall_ver) > 0 {
 			history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 		}
 	}
 	if did_install {
-		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && kernel_report.removed_existing) {
+		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && report_removed_prior(kernel_report, kernel_report.prior_version)) {
 			history_writer_submit(ctx.history_writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
 		} else {
 			history_writer_submit(ctx.history_writer, History_Op{kind = .Install, name = f.name, version = f.version})

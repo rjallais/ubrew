@@ -507,8 +507,20 @@ fetch_to_file :: proc(
 	}
 	if is_not_modified(api, h) {
 		// Caller-supplied conditional headers can yield a 304 with an empty
-		// body; the deferred cleanup drops the staging file and the existing
-		// destination stays untouched, as in fetch_parallel.
+		// body; the existing destination stays untouched, as in
+		// fetch_parallel. Remove the staging file explicitly so a cleanup
+		// failure (e.g. the destination directory turned read-only during
+		// the request) is reported instead of discarded by the deferred
+		// cleanup, matching fetch_parallel's aggregate result.
+		if os.close(f) != nil {
+			file_closed = true
+			return false
+		}
+		file_closed = true
+		if os.remove(part_path) != nil {
+			return false
+		}
+		promoted = true // staging file gone; nothing for the defer to drop
 		return true
 	}
 	if os.close(f) != nil {

@@ -1433,6 +1433,19 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string, branch_rep
 	return urls[:]
 }
 
+// cask_ruby_valid reports whether src parses as a cask with a download
+// URL — the same bar the API caller applies. Candidate probing must
+// apply it before caching or returning success: a root-level helper
+// Ruby file in an earlier candidate repository would otherwise shadow
+// the real Casks/<name>.rb in a later candidate and be cached, so every
+// later lookup repeats the parse failure.
+@(private)
+cask_ruby_valid :: proc(src, cask_name: string) -> bool {
+	rc, parsed := parse_ruby_cask(src, cask_name)
+	destroy_ruby_cask(rc)
+	return parsed
+}
+
 @(private)
 try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool) {
 	tmp_f, terr := os.create_temp_file("", "cask-rb-")
@@ -1456,8 +1469,10 @@ try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool
 		return "", false
 	}
 	trimmed := strings.trim_space(string(fetched_data))
-	if len(trimmed) == 0 || trimmed[0] == '<' {
-		// HTML error page, not a cask.
+	if len(trimmed) == 0 || trimmed[0] == '<' || !cask_ruby_valid(string(fetched_data), cask_name) {
+		// HTML error page or a non-cask Ruby file (e.g. a root-level
+		// helper): not a cask. Keep probing later candidates instead
+		// of caching it as one.
 		delete(fetched_data, context.allocator)
 		return "", false
 	}
@@ -1497,13 +1512,25 @@ tap_branch_for_repo :: proc(t: Tap, repo: string) -> string {
 
 fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
 	if src, found := read_tap_ruby_from_clone(t, "Casks", cask_name); found {
-		return src, true
+		if cask_ruby_valid(src, cask_name) {
+			return src, true
+		}
+		// A non-cask Ruby file in the clone (e.g. a root-level helper)
+		// must not shadow a real cask in a later candidate repository.
+		delete(src, context.allocator)
 	}
 
 	cache_path := tap_cask_cache_path(t, cask_name)
 	data, rerr := os.read_entire_file(cache_path, context.allocator)
 	if rerr == nil && len(data) > 0 {
-		return string(data), true
+		if cask_ruby_valid(string(data), cask_name) {
+			return string(data), true
+		}
+		// Stale cache entry that is not a cask (cached before candidate
+		// validation): drop it and re-probe instead of returning it
+		// forever.
+		delete(data, context.allocator)
+		_ = os.remove(cache_path)
 	}
 	// Fallback: try fetching from GitHub via the in-process HTTP
 	// client. tap_cask_ruby_urls orders candidates per repository

@@ -58,23 +58,21 @@ test_ignore_sigpipe_write_returns_epipe :: proc(t: ^testing.T) {
 	// Fork: the child ignores SIGPIPE and writes to a pipe with no
 	// reader. With the ignore it sees EPIPE and exits 0; without it,
 	// SIGPIPE kills the child mid-write (the libcurl NOSIGNAL case).
-	// Close the read end before forking so neither process holds a
-	// reader: if the parent still held it when the child wrote, the
-	// write would succeed into the pipe buffer instead of returning
-	// EPIPE, making the test scheduling-dependent.
-	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK {
-		testing.expect(t, false, "pipe failed")
-		return
-	}
-	posix.close(fds[0])
+	// The pipe is created inside the child: tests run concurrently, so
+	// a pipe created before the fork could be inherited (read end
+	// included) by another test's fork landing between pipe and close,
+	// and that inherited reader would let the write succeed.
 	pid := posix.fork()
 	if pid < 0 {
-		posix.close(fds[1])
 		testing.expect(t, false, "fork failed")
 		return
 	}
 	if pid == 0 {
+		fds: [2]posix.FD
+		if posix.pipe(&fds) != .OK {
+			posix._exit(3)
+		}
+		posix.close(fds[0])
 		ignore_sigpipe()
 		buf: [16]u8
 		n := posix.write(fds[1], &buf[0], len(buf))
@@ -83,7 +81,6 @@ test_ignore_sigpipe_write_returns_epipe :: proc(t: ^testing.T) {
 		}
 		posix._exit(0)
 	}
-	posix.close(fds[1])
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expect(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "child survived SIGPIPE")
@@ -95,20 +92,20 @@ test_restore_sigpipe_default_kills_on_closed_pipe :: proc(t: ^testing.T) {
 	// restores the default (as exec-replacement paths must), and
 	// writes to a pipe with no reader. With the default restored,
 	// SIGPIPE kills the child; if the ignore survived, the write
-	// returns EPIPE and the child exits 4 instead.
-	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK {
-		testing.expect(t, false, "pipe failed")
-		return
-	}
-	posix.close(fds[0])
+	// returns EPIPE and the child exits 4 instead. The pipe is
+	// created inside the child so a concurrent test's fork cannot
+	// inherit the read end and keep a reader open (see above).
 	pid := posix.fork()
 	if pid < 0 {
-		posix.close(fds[1])
 		testing.expect(t, false, "fork failed")
 		return
 	}
 	if pid == 0 {
+		fds: [2]posix.FD
+		if posix.pipe(&fds) != .OK {
+			posix._exit(3)
+		}
+		posix.close(fds[0])
 		ignore_sigpipe()
 		restore_sigpipe_default()
 		buf: [16]u8
@@ -118,7 +115,6 @@ test_restore_sigpipe_default_kills_on_closed_pipe :: proc(t: ^testing.T) {
 		}
 		posix._exit(4)
 	}
-	posix.close(fds[1])
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expect(t, posix.WIFSIGNALED(status) && posix.WTERMSIG(status) == .SIGPIPE, "child died by SIGPIPE after restore")

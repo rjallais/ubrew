@@ -736,3 +736,13 @@ temp_test_dir :: proc(t: ^testing.T, pattern: string) -> string {
     }
     return name
 }
+
+@(test)
+test_cask_ruby_valid_rejects_helper_file :: proc(t: ^testing.T) {
+    // A root-level helper Ruby file is not a cask: no download URL.
+    helper := "module Helpers\n  def self.greet\n    'hi'\n  end\nend\n"
+    testing.expect(t, !cask_ruby_valid(helper, "app"), "helper file must not validate as cask")
+    // A valid root-level cask still validates.
+    cask_src := "cask \"app\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    testing.expect(t, cask_ruby_valid(cask_src, "app"), "valid cask must validate")
+}

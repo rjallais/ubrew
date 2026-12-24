@@ -102,6 +102,16 @@ pull_nbio_tick_cb :: proc(op: ^nbio.Operation) {
 		self.done = true
 		return
 	}
+	// Cancellation: children run in their own process groups, so the
+	// terminal's Ctrl-C reached only this parent. Forward the captured
+	// signal to the child groups and stop scheduling; the post-loop
+	// cleanup escalates TERM/KILL within a bounded grace, reaps, and
+	// the guard restore re-raises the signal.
+	if sig, cancelled := platform.cancellation_requested(); cancelled {
+		platform.forward_cancellation_to_children(sig)
+		self.done = true
+		return
+	}
 	if time.tick_since(self.start_tick) >= PULL_DEADLINE {
 		// Deadline expired: no new pulls; cleanup will SIGKILL active ones.
 		self.done = true
@@ -135,9 +145,13 @@ pull_free_slot :: proc(self: ^PullSupervisor) -> int {
 // actually select, in Git's precedence order: a configured
 // core.sshCommand first, then the GIT_SSH program, then plain ssh.
 // Overriding with plain ssh when only GIT_SSH is set would mask identity
-// wrappers and custom transports. GIT_SSH_COMMAND still takes precedence
-// over the override entirely, so that transport is preserved exactly as
-// configured. Non-interactive options are variant-aware (ssh.variant /
+// wrappers and custom transports. GIT_SSH_COMMAND outranks every
+// core.sshCommand override in Git, so when it is set the non-interactive
+// options are applied to its value and the transformed command is passed
+// in the child's environment instead (preserving its transport and
+// highest precedence); a core override alone would be ignored and ssh
+// could SIGTTIN-stop on a terminal prompt. Non-interactive options are
+// variant-aware (ssh.variant /
 // GIT_SSH_VARIANT): OpenSSH gets an effective BatchMode=yes, plink/putty
 // get -batch, and tortoiseplink (Git adds -batch itself) and simple
 // (host + remote command only) are left untouched so wrapper argument
@@ -159,33 +173,11 @@ tap_ssh_config_argv :: proc(dest: string) -> [6]string {
 	return tap_git_config_argv(dest, "core.sshCommand")
 }
 
-// tap_ssh_command returns the -c core.sshCommand override, or
-// ok=false when the configured transport could not be read whole:
-// the caller then omits the override so Git keeps its original
-// transport selection instead of a plain-ssh substitute. A failed
-// capture must never read as "key absent".
+// tap_ssh_variant_for resolves the ssh variant for dest: GIT_SSH_VARIANT
+// wins over ssh.variant config, as in Git. ok=false when the configured
+// variant could not be read whole.
 @(private)
-tap_ssh_command :: proc(dest: string) -> (string, bool) {
-	argv := tap_ssh_config_argv(dest)
-	configured := ""
-	// A configured command longer than the capture buffer would be
-	// truncated into a broken override (e.g. an unmatched quote), so
-	// retry with larger buffers until the complete value fits.
-	sizes := [4]int{1024, 16384, 65536, 1048576}
-	captured := false
-	for size in sizes {
-		buf := make([]u8, size, context.temp_allocator)
-		out, truncated := platform.exec_cmd_capture("git", argv[:], buf)
-		if !truncated {
-			configured = strings.trim_space(out)
-			captured = true
-			break
-		}
-	}
-	if !captured {
-		return "", false
-	}
-	// Variant: GIT_SSH_VARIANT wins over ssh.variant config, as in Git.
+tap_ssh_variant_for :: proc(dest: string) -> (string, bool) {
 	variant := strings.trim_space(os.get_env("GIT_SSH_VARIANT", context.temp_allocator))
 	if len(variant) == 0 {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
@@ -196,8 +188,61 @@ tap_ssh_command :: proc(dest: string) -> (string, bool) {
 		}
 		variant = strings.trim_space(out)
 	}
-	git_ssh := strings.trim_space(os.get_env("GIT_SSH", context.temp_allocator))
-	return tap_ssh_command_resolved(configured, git_ssh, variant), true
+	return variant, true
+}
+
+// tap_ssh_command returns how to make the pull's ssh transport
+// non-interactive: either a -c core.sshCommand override value, or
+// per-child environment overrides carrying a transformed
+// GIT_SSH_COMMAND (which outranks core.sshCommand in Git, so a core
+// override would be ignored). ok=false when the configured transport
+// could not be read whole: the caller then spawns without any override
+// so Git keeps its original transport selection instead of a plain-ssh
+// substitute. A failed capture must never read as "key absent".
+@(private)
+tap_ssh_command :: proc(dest: string) -> (override: string, env_overrides: []string, ok: bool) {
+	if env_command, present := os.lookup_env_alloc("GIT_SSH_COMMAND", context.temp_allocator); present && len(env_command) > 0 {
+		variant, vok := tap_ssh_variant_for(dest)
+		if !vok {
+			return "", nil, false
+		}
+		// Preserve the value bytes exactly (significant whitespace
+		// included); only the variant-aware options are applied.
+		transformed := tap_ssh_command_transform(env_command, variant)
+		env := make([]string, 1, context.temp_allocator)
+		env[0] = strings.concatenate({"GIT_SSH_COMMAND=", transformed}, context.temp_allocator)
+		return "", env, true
+	}
+	argv := tap_ssh_config_argv(dest)
+	configured := ""
+	// A configured command longer than the capture buffer would be
+	// truncated into a broken override (e.g. an unmatched quote), so
+	// retry with larger buffers until the complete value fits.
+	sizes := [4]int{1024, 16384, 65536, 1048576}
+	captured := false
+	for size in sizes {
+		buf := make([]u8, size, context.temp_allocator)
+		// Raw capture: whitespace in the value is significant (e.g. an
+		// escaped trailing space in a -F path). Strip only the single
+		// newline record delimiter `git config --get` appends.
+		out, truncated := platform.exec_cmd_capture("git", argv[:], buf, true, false)
+		if !truncated {
+			configured = strings.trim_suffix(out, "\n")
+			captured = true
+			break
+		}
+	}
+	if !captured {
+		return "", nil, false
+	}
+	variant, vok := tap_ssh_variant_for(dest)
+	if !vok {
+		return "", nil, false
+	}
+	// GIT_SSH is a program path; preserve it exactly, trailing spaces
+	// included, and let the quoting in tap_ssh_command_resolved carry it.
+	git_ssh := os.get_env("GIT_SSH", context.temp_allocator)
+	return tap_ssh_command_resolved(configured, git_ssh, variant), nil, true
 }
 
 // tap_ssh_command_resolved builds the -c core.sshCommand value from the
@@ -222,19 +267,27 @@ tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string
 		// break it; normal OpenSSH still gets BatchMode below.
 		command = "ssh"
 	}
+	return strings.concatenate({"core.sshCommand=", tap_ssh_command_transform(command, variant)}, context.temp_allocator)
+}
+
+// tap_ssh_command_transform applies the variant-aware non-interactive
+// options to one ssh shell command (core.sshCommand or
+// GIT_SSH_COMMAND value), preserving its transport otherwise.
+@(private)
+tap_ssh_command_transform :: proc(command, variant: string) -> string {
 	switch tap_ssh_variant(command, variant) {
 	case "ssh":
-		command = tap_ssh_ensure_batch_mode(command)
+		return tap_ssh_ensure_batch_mode(command)
 	case "plink", "putty":
-		command = tap_ssh_ensure_batch_flag(command)
+		return tap_ssh_ensure_batch_flag(command)
 	case:
 		// tortoiseplink (Git appends -batch itself), simple (host +
 		// remote command only), unknown variants (Git rejects them
 		// itself), and unknown programs under auto detection (Git
 		// probes them with -G and picks ssh or simple): preserve the
 		// configured argument contract exactly.
+		return command
 	}
-	return strings.concatenate({"core.sshCommand=", command}, context.temp_allocator)
 }
 
 // tap_ssh_variant resolves the effective variant: an explicit variant
@@ -716,32 +769,49 @@ tap_shell_quote :: proc(s: string) -> string {
 	return strings.concatenate({"'", escaped, "'"}, context.temp_allocator)
 }
 
-tap_pull_argv :: proc(dest: string) -> []string {
-	argv := make([dynamic]string, context.temp_allocator)
-	append(&argv, "git")
-	append(&argv, "-c", "http.connectTimeout=10")
-	append(&argv, "-c", "http.lowSpeedLimit=1000")
-	append(&argv, "-c", "http.lowSpeedTime=30")
-	append(&argv, "-c", "core.askPass=true")
-	if ssh_override, ok := tap_ssh_command(dest); ok {
-		append(&argv, "-c", ssh_override)
+// tap_pull_argv builds the git pull argv plus any per-child environment
+// overrides (transformed GIT_SSH_COMMAND; see tap_ssh_command).
+tap_pull_argv :: proc(dest: string) -> (argv: []string, env_overrides: []string) {
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, "git")
+	append(&args, "-c", "http.connectTimeout=10")
+	append(&args, "-c", "http.lowSpeedLimit=1000")
+	append(&args, "-c", "http.lowSpeedTime=30")
+	append(&args, "-c", "core.askPass=true")
+	if ssh_override, env, ok := tap_ssh_command(dest); ok {
+		if len(ssh_override) > 0 {
+			append(&args, "-c", ssh_override)
+		}
+		env_overrides = env
 	}
-	append(&argv, "-C", dest, "pull", "--ff-only", "--quiet")
-	return argv[:]
+	append(&args, "-C", dest, "pull", "--ff-only", "--quiet")
+	return args[:], env_overrides
+}
+
+// tap_pull_spawn forks one non-interactive git pull child in its own
+// process group. Shared by both pull backends and git_pull_ff_only so
+// the ssh transport handling cannot diverge between them.
+tap_pull_spawn :: proc(dest: string) -> (posix.pid_t, bool) {
+	argv, env_overrides := tap_pull_argv(dest)
+	return platform.exec_cmd_async_env("git", argv, env_overrides)
 }
 
 // pull_spawn_wave forks pulls for queued jobs while slots are free.
-// Fork failures mark the job failed immediately.
+// Fork failures mark the job failed immediately. Never starts a job
+// after cancellation: the initial wave runs before the first tick, so
+// the tick's check alone would let a Ctrl-C during spawning launch the
+// whole wave.
 @(private)
 pull_spawn_wave :: proc(self: ^PullSupervisor) {
 	for self.next_job < len(self.jobs) {
+		if _, cancelled := platform.cancellation_requested(); cancelled {
+			return
+		}
 		slot_idx := pull_free_slot(self)
 		if slot_idx < 0 do return
 		job := &self.jobs[self.next_job]
 
-		argv := tap_pull_argv(job.dest)
-
-		pid, fork_ok := platform.exec_cmd_async("git", argv[:])
+		pid, fork_ok := tap_pull_spawn(job.dest)
 		if !fork_ok {
 			self.results[self.next_job] = false
 			self.done_count += 1
@@ -757,19 +827,25 @@ pull_spawn_wave :: proc(self: ^PullSupervisor) {
 pull_reap_ready :: proc(self: ^PullSupervisor) {
 	for &slot in self.slots {
 		if !slot.active do continue
-		done, ok := platform.try_reap_pid(slot.pid)
-		if !done do continue
+		// Peek before reaping: a failed leader may leave descendants
+		// in its group, and the zombie leader keeps the group ID
+		// reserved while it is signalled. Reaping first would free
+		// the ID for reuse before the kill.
+		exited, ok := platform.peek_child_exit(slot.pid)
+		if !exited do continue
 		if !ok {
-			platform.kill_orphaned_process_group(slot.pid, .SIGKILL)
+			platform.kill_live_process_group(slot.pid, .SIGKILL)
 		}
-		self.results[slot.job] = ok
+		done, reap_ok := platform.try_reap_pid(slot.pid)
+		if !done do continue
+		self.results[slot.job] = reap_ok
 		self.done_count += 1
 		slot.active = false
 		slot.job = -1
 	}
 }
 
-// ── Entry point ──────────────────────────────────────────────────────────
+// ── Entry points ─────────────────────────────────────────────────────────
 
 // tina_pulls_enabled reports whether the core:nbio-supervised pull path is
 // active. UBREW_TINA_PULLS=0/false/no selects the legacy windowed fork/wait
@@ -784,6 +860,69 @@ tina_pulls_enabled :: proc() -> bool {
 		}
 	}
 	return tina_backend_available()
+}
+
+// pull_cleanup_active terminates every active slot's process group and
+// reaps the leaders, bounded so a child stuck in uninterruptible I/O
+// cannot hang return; stragglers are deferred for a later drain.
+// Leaders are peeked (waitid WNOWAIT), not reaped, during the TERM
+// grace: a zombie leader keeps its PID — hence its process-group ID —
+// reserved, so the SIGKILL pass can never signal a reused ID, while
+// TERM-ignoring descendants of an exited leader are still reached.
+@(private)
+pull_cleanup_active :: proc(slots: []Pull_Slot, results: []bool, done_count: ^int) {
+	any_active := false
+	for &slot in slots {
+		if !slot.active do continue
+		platform.kill_live_process_group(slot.pid, .SIGTERM)
+		any_active = true
+	}
+	if !any_active do return
+	term_start := time.tick_now()
+	for time.tick_since(term_start) < 200 * time.Millisecond {
+		still := false
+		for &slot in slots {
+			if !slot.active do continue
+			if exited, _ := platform.peek_child_exit(slot.pid); !exited {
+				still = true
+			}
+		}
+		if !still do break
+		time.sleep(10 * time.Millisecond)
+	}
+	for &slot in slots {
+		if slot.active {
+			platform.kill_live_process_group(slot.pid, .SIGKILL)
+		}
+	}
+	reap_start := time.tick_now()
+	for {
+		remaining := false
+		for &slot in slots {
+			if !slot.active do continue
+			reaped, _ := platform.try_reap_pid(slot.pid)
+			if reaped {
+				results[slot.job] = false
+				done_count^ += 1
+				slot.active = false
+				slot.job = -1
+			} else {
+				remaining = true
+			}
+		}
+		if !remaining || time.tick_since(reap_start) >= 2 * time.Second {
+			break
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	for &slot in slots {
+		if !slot.active do continue
+		defer_pull_reap_pid(slot.pid)
+		results[slot.job] = false
+		done_count^ += 1
+		slot.active = false
+		slot.job = -1
+	}
 }
 
 // run_tap_pulls_tina pulls all jobs with at most max_concurrency git children
@@ -811,88 +950,116 @@ run_tap_pulls_tina :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := 
 		slot.job = -1
 	}
 
+	// Capture SIGINT/SIGTERM before the first spawn: children run in
+	// their own process groups, so without this a Ctrl-C kills only
+	// the parent and the git children keep modifying tap clones
+	// unsupervised. The guard is restored (and any captured signal
+	// re-raised) after cleanup below.
+	cancel_guard := platform.install_cancellation_handler()
 	pull_spawn_wave(&sup)
-	if sup.done_count >= len(sup.jobs) {
-		return results, true
+	if sup.done_count < len(sup.jobs) {
+		pull_schedule_tick(&sup)
+		_ = nbio.run_until(&sup.done)
 	}
-
-	pull_schedule_tick(&sup)
-	_ = nbio.run_until(&sup.done)
-	// Shared cleanup for both deadline expiry and early backend tick error:
-	// signal all active children first, then reap within a bounded grace
-	// window so a child stuck in uninterruptible I/O cannot hang return.
-	// Normally completed batches have zero active slots, so this is a no-op.
-	any_active := false
-	for &slot in sup.slots {
-		if !slot.active do continue
-		platform.kill_live_process_group(slot.pid, .SIGTERM)
-		any_active = true
+	// Shared cleanup for cancellation, deadline expiry and early
+	// backend tick error. On cancellation the signal was already
+	// forwarded by the tick; forward again here to cover paths where
+	// no tick ran (cancelled during the initial spawn wave).
+	if sig, cancelled := platform.cancellation_requested(); cancelled {
+		platform.forward_cancellation_to_children(sig)
 	}
-	// Leaders reaped during the TERM grace may still have descendants
-	// ignoring SIGTERM; keep their group ids so the SIGKILL escalation
-	// below can reach the orphaned group (killpg needs no live leader).
-	orphan_pgids := make([dynamic]posix.pid_t, 0, 8, context.temp_allocator)
-	defer delete(orphan_pgids)
-	if any_active {
-		term_start := time.tick_now()
-		for time.tick_since(term_start) < 200 * time.Millisecond {
-			still := false
-			for &slot in sup.slots {
-				if !slot.active do continue
-				reaped, _ := platform.try_reap_pid(slot.pid)
-				if reaped {
-					append(&orphan_pgids, slot.pid)
-					results[slot.job] = false
-					sup.done_count += 1
-					slot.active = false
-					slot.job = -1
-				} else {
-					still = true
-				}
-			}
-			if !still do break
-			time.sleep(10 * time.Millisecond)
-		}
-		for &slot in sup.slots {
-			if slot.active {
-				platform.kill_live_process_group(slot.pid, .SIGKILL)
-			}
-		}
-		for pgid in orphan_pgids {
-			_ = platform.kill_orphaned_process_group(pgid, .SIGKILL)
-		}
-		reap_start := time.tick_now()
-		for {
-			remaining := false
-			for &slot in sup.slots {
-				if !slot.active do continue
-				reaped, _ := platform.try_reap_pid(slot.pid)
-				if reaped {
-					results[slot.job] = false
-					sup.done_count += 1
-					slot.active = false
-					slot.job = -1
-				} else {
-					remaining = true
-				}
-			}
-			if !remaining || time.tick_since(reap_start) >= 2 * time.Second {
-				break
-			}
-			time.sleep(5 * time.Millisecond)
-		}
-		for &slot in sup.slots {
-			if !slot.active do continue
-			defer_pull_reap_pid(slot.pid)
-			results[slot.job] = false
-			sup.done_count += 1
-			slot.active = false
-			slot.job = -1
-		}
-	}
+	pull_cleanup_active(sup.slots[:], results, &sup.done_count)
 	for i in sup.next_job ..< len(sup.jobs) {
 		results[i] = false
+	}
+	if sig, cancelled := platform.restore_cancellation_handler(cancel_guard); cancelled {
+		posix.raise(sig)
 	}
 	return results, true
 }
 
+// run_tap_pulls_legacy is the windowed fork/wait backend
+// (UBREW_TINA_PULLS=0 and the nbio-acquisition fallback). It carries
+// the same cancellation contract as the supervised backend: the
+// handler is armed before the first spawn, scheduling stops on
+// cancellation, the captured signal is forwarded to the active child
+// groups, TERM/KILL cleanup and reaping are bounded, and the signal
+// is re-raised after the guard is restored. There is no batch
+// deadline on this path (matching its historical behaviour); only
+// cancellation bounds the wait.
+run_tap_pulls_legacy :: proc(jobs: []Pull_Job, max_concurrency: int, allocator := context.allocator) -> []bool {
+	results := make([]bool, len(jobs), allocator)
+	drain_deferred_pull_reaps()
+	if len(jobs) == 0 do return results
+	concurrency := clamp(max_concurrency, 1, PULL_MAX_CONCURRENCY)
+
+	cancel_guard := platform.install_cancellation_handler()
+	slots := make([]Pull_Slot, concurrency, context.temp_allocator)
+	for &slot in slots {
+		slot.job = -1
+	}
+	next_job := 0
+	done_count := 0
+	for done_count < len(jobs) {
+		if sig, cancelled := platform.cancellation_requested(); cancelled {
+			platform.forward_cancellation_to_children(sig)
+			break
+		}
+		// Spawn while slots are free.
+		for next_job < len(jobs) {
+			if _, cancelled := platform.cancellation_requested(); cancelled {
+				break
+			}
+			slot_idx := -1
+			for &slot, i in slots {
+				if !slot.active {
+					slot_idx = i
+					break
+				}
+			}
+			if slot_idx < 0 do break
+			pid, fork_ok := tap_pull_spawn(jobs[next_job].dest)
+			if !fork_ok {
+				results[next_job] = false
+				done_count += 1
+			} else {
+				slots[slot_idx] = Pull_Slot{pid = pid, job = next_job, active = true}
+			}
+			next_job += 1
+		}
+		// Reap settled children (peek first, as in pull_reap_ready).
+		any_active := false
+		for &slot in slots {
+			if !slot.active do continue
+			exited, ok := platform.peek_child_exit(slot.pid)
+			if !exited {
+				any_active = true
+				continue
+			}
+			if !ok {
+				platform.kill_live_process_group(slot.pid, .SIGKILL)
+			}
+			done, reap_ok := platform.try_reap_pid(slot.pid)
+			if !done {
+				any_active = true
+				continue
+			}
+			results[slot.job] = reap_ok
+			done_count += 1
+			slot.active = false
+			slot.job = -1
+		}
+		if done_count >= len(jobs) do break
+		if !any_active && next_job >= len(jobs) do break
+		time.sleep(5 * time.Millisecond)
+	}
+	if _, cancelled := platform.cancellation_requested(); cancelled {
+		// Bounded TERM/KILL cleanup of whatever is still active;
+		// unspawned jobs keep their false results.
+		pull_cleanup_active(slots, results, &done_count)
+	}
+	if sig, cancelled := platform.restore_cancellation_handler(cancel_guard); cancelled {
+		posix.raise(sig)
+	}
+	return results
+}

@@ -149,3 +149,32 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, rep3.removed_existing, "removal fact still set on write failure")
 	testing.expect(t, rep3.report_write_failed, "write failure recorded on report")
 }
+
+@(test)
+test_mark_removed_version_specific_evidence :: proc(t: ^testing.T) {
+	// Removing an older keg while the prior is retained must not read
+	// as prior removal; the Uninstall names the older keg.
+	rep := Install_Kernel_Report{prior_version = "2.0"}
+	testing.expect(t, mark_removed_version(&rep, "1.0", true), "mark older removal")
+	testing.expect_value(t, rep.removed_version, "1.0")
+	testing.expect(t, !report_removed_prior(rep, "2.0"), "prior retained: not prior removal")
+	// A later prior removal replaces the evidence (it decides
+	// Install vs Upgrade), with its own ownership.
+	testing.expect(t, mark_removed_version(&rep, "2.0", false), "mark prior removal")
+	testing.expect_value(t, rep.removed_version, "2.0")
+	testing.expect(t, !rep.removed_ubrew_owned, "ownership follows the named keg")
+	testing.expect(t, report_removed_prior(rep, "2.0"), "prior removal proven")
+	// removed_version round-trips through the result file.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-result-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(path, context.allocator)
+	defer os.remove(path)
+	_ = os.close(tmp)
+	rep.result_file = path
+	testing.expect(t, write_install_result_file(path, rep), "report writes")
+	parsed, present := parse_install_result_file(path)
+	testing.expect(t, present, "report present")
+	testing.expect_value(t, parsed.removed_version, "2.0")
+}

@@ -3230,17 +3230,22 @@ cleanup_kernel_failed_attempt :: proc(
 
 // cleanup_source_old_kegs removes every other version keg in the rack after a
 // successful forced source install, unlinking everything that still points at
-// those old kegs first. Returns true when at least one old keg was removed.
+// those old kegs first. Returns the version-specific removal evidence for
+// history: the prior version when it was among those removed (it decides
+// Install vs Upgrade), else the first old keg removed, plus that keg's
+// pre-deletion ownership. ("", false) when nothing was removed — in
+// particular when the prior keg's cleanup failed and it was retained while
+// an older keg was removed, the returned version is the older one, never
+// the retained prior.
 @(private)
-cleanup_source_old_kegs :: proc(name, keep_version: string) -> bool {
+cleanup_source_old_kegs :: proc(name, keep_version, prior_version: string) -> (removed_version: string, removed_owned: bool) {
     cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
     infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
     if rerr != nil {
-        return false
+        return "", false
     }
     defer os.file_info_slice_delete(infos, context.allocator)
 
-    removed := false
     for info in infos {
         if info.type != .Directory || !is_version_dir(info.name) || info.name == keep_version {
             continue
@@ -3259,13 +3264,16 @@ cleanup_source_old_kegs :: proc(name, keep_version: string) -> bool {
             fmt.eprintf("Warning: link cleanup incomplete for old keg %s %s; retaining it\n", name, info.name)
             continue
         }
+        owned := is_ubrew_owned(info.fullpath)
         if err := os.remove_all(info.fullpath); err != nil {
             fmt.eprintf("Warning: failed to remove old keg %s: %v\n", info.fullpath, err)
-        } else {
-            removed = true
+        } else if len(removed_version) == 0 ||
+           (info.name == prior_version && removed_version != prior_version) {
+            removed_version = strings.clone(info.name, context.temp_allocator)
+            removed_owned = owned
         }
     }
-    return removed
+    return removed_version, removed_owned
 }
 
 install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true, report: ^Install_Kernel_Report = nil) -> Install_Kernel_Result {
@@ -3351,7 +3359,10 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
-                if !mark_removed_existing(rep) {
+                // remove_formula removes the whole rack, prior version
+                // included; name it (its ownership was captured above).
+                removed_ver := old_version if len(old_version) > 0 else f.version
+                if !mark_removed_version(rep, removed_ver, rep.removed_ubrew_owned) {
                     // The removal is done but its evidence could not be
                     // persisted; abort before the long install so a
                     // supervision kill cannot leave the parent treating
@@ -3717,6 +3728,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             }
             continue
         }
+        bak_owned := is_ubrew_owned(b.bak_path)
         if rerr := os.remove_all(b.bak_path); rerr != nil {
             // Keep the marker: without it the parked keg is orphaned
             // (recovery cannot prove ownership).
@@ -3725,7 +3737,11 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // Install already completed: preserve the outcome even if the
             // early report write fails; the final write/exit code carries
             // the removal fact (rep.report_write_failed records it).
-            _ = mark_removed_existing(rep)
+            bak_version := b.orig_path
+            if idx := strings.last_index_byte(bak_version, '/'); idx >= 0 {
+                bak_version = bak_version[idx + 1:]
+            }
+            _ = mark_removed_version(rep, bak_version, bak_owned)
             _ = os.remove(b.marker_path)
         }
     }
@@ -3733,10 +3749,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Forced source installs into a version whose target directory did not
     // previously exist leave older kegs behind unless cleaned up explicitly.
     if force && !is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
-        if cleanup_source_old_kegs(f.name, f.version) {
+        if removed_ver, removed_owned := cleanup_source_old_kegs(f.name, f.version, old_version); len(removed_ver) > 0 {
             // As above: completed install, outcome preserved on report
-            // write failure.
-            _ = mark_removed_existing(rep)
+            // write failure. The evidence names the keg actually
+            // removed, which may be an older keg while the prior
+            // version was retained.
+            _ = mark_removed_version(rep, removed_ver, removed_owned)
         }
     }
 
@@ -6780,8 +6798,11 @@ git_pull_ff_only :: proc(dir: string) -> bool {
 	// cap the connect phase, and never fall back to an interactive
 	// credential prompt — the `true` ask-pass helper reports no
 	// credentials instead of hanging on the terminal.
-	args := tap_pull_argv(dir)
-	return platform.exec_cmd("git", args[:])
+	// Single-job legacy pull: same non-interactive ssh transport and
+	// cancellation forwarding as the batch backends.
+	jobs := []Pull_Job{{name = dir, dest = dir}}
+	results := run_tap_pulls_legacy(jobs, 1, context.temp_allocator)
+	return len(results) == 1 && results[0]
 }
 
 run_update :: proc(args: []string) -> bool {
@@ -7169,25 +7190,13 @@ run_update :: proc(args: []string) -> bool {
 				tina_pull_results, tina_active := run_tap_pulls_tina(pull_jobs, pull_concurrency, context.temp_allocator)
 				if !tina_active {
 					// TINA event loop acquisition fell back; use legacy fork/wait for all pulls.
-					for start := 0; start < len(pulls); start += pull_concurrency {
-						window := min(len(pulls) - start, pull_concurrency)
-						window_pids := make([]posix.pid_t, window, context.temp_allocator)
-						for i in 0 ..< window {
-							window_pids[i] = -1
-							job := pulls[start + i]
-							argv := tap_pull_argv(job.dest)
-							pid, fork_ok := platform.exec_cmd_async("git", argv[:])
-							if fork_ok {
-								window_pids[i] = pid
-							} else {
-								pull_ok[start + i] = false
-							}
-						}
-						for i in 0 ..< window {
-							if window_pids[i] >= 0 {
-								pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
-							}
-						}
+					pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+					for job, i in pulls {
+						pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
+					}
+					legacy_results := run_tap_pulls_legacy(pull_jobs, pull_concurrency, context.temp_allocator)
+					for ok, i in legacy_results {
+						pull_ok[i] = ok
 					}
 				} else {
 					// Allocator must match the make() inside run_tap_pulls_tina:
@@ -7198,25 +7207,13 @@ run_update :: proc(args: []string) -> bool {
 					}
 				}
 			} else {
-				for start := 0; start < len(pulls); start += pull_concurrency {
-					window := min(len(pulls) - start, pull_concurrency)
-					window_pids := make([]posix.pid_t, window, context.temp_allocator)
-					for i in 0 ..< window {
-						window_pids[i] = -1
-						job := pulls[start + i]
-						argv := tap_pull_argv(job.dest)
-						pid, fork_ok := platform.exec_cmd_async("git", argv[:])
-						if fork_ok {
-							window_pids[i] = pid
-						} else {
-							pull_ok[start + i] = false
-						}
-					}
-					for i in 0 ..< window {
-						if window_pids[i] >= 0 {
-							pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
-						}
-					}
+				pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+				for job, i in pulls {
+					pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
+				}
+				legacy_results := run_tap_pulls_legacy(pull_jobs, pull_concurrency, context.temp_allocator)
+				for ok, i in legacy_results {
+					pull_ok[i] = ok
 				}
 			}
 

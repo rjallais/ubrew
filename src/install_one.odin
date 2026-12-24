@@ -54,9 +54,19 @@ INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED :: 9
 Install_Kernel_Report :: struct {
 	removed_existing: bool,
 	rollback:         bool,
-	// removed_ubrew_owned: the removed keg was ubrew-owned, captured
-	// before deletion; removal history records Uninstall only then.
+	// removed_ubrew_owned: the keg named by removed_version was
+	// ubrew-owned, captured before deletion; removal history records
+	// Uninstall only then.
 	removed_ubrew_owned: bool,
+	// removed_version: the specific keg version whose removal
+	// completed (the prior version when it was among those removed,
+	// else another old keg). removed_existing alone does not prove
+	// the prior version is gone — a forced source install can remove
+	// an older keg while retaining the prior one — so history must
+	// name this version for Uninstall and use it (not the broad flag)
+	// for the Install/Upgrade decision. "" when unknown (legacy
+	// report, or removal evidence carried only by an exit status).
+	removed_version: string,
 	// prior_version: version installed when the child started (after
 	// dependency wait), authoritative for parent history decisions.
 	prior_version: string,
@@ -121,7 +131,7 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	rollback_val := "1" if report.rollback else "0"
 	owned_val := "1" if report.removed_ubrew_owned else "0"
 	repair_val := "1" if report.repair_complete else "0"
-	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nprior_version=%s\ncommitted_version=%s\nrepair_complete=%s\n", removed_val, rollback_val, owned_val, report.prior_version, report.committed_version, repair_val)
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nremoved_version=%s\nprior_version=%s\ncommitted_version=%s\nrepair_complete=%s\n", removed_val, rollback_val, owned_val, report.removed_version, report.prior_version, report.committed_version, repair_val)
 	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
 	// killed mid-write (deadline SIGKILL) would destroy the early
 	// removed_existing evidence this report exists to preserve. The result
@@ -174,6 +184,26 @@ mark_removed_existing :: proc(rep: ^Install_Kernel_Report) -> bool {
 	}
 	rep.report_write_failed = false
 	return true
+}
+
+// mark_removed_version is mark_removed_existing with version-specific
+// evidence: version is the keg actually removed and owned its
+// pre-deletion ownership. When several old kegs are removed, the
+// prior version's evidence wins (it decides Install vs Upgrade);
+// otherwise the first removed version stands for the Uninstall record.
+mark_removed_version :: proc(rep: ^Install_Kernel_Report, version: string, owned: bool) -> bool {
+	if len(version) > 0 && (len(rep.removed_version) == 0 ||
+	   (version == rep.prior_version && rep.removed_version != rep.prior_version)) {
+		rep.removed_version = strings.clone(version, context.temp_allocator)
+		rep.removed_ubrew_owned = owned
+	}
+	return mark_removed_existing(rep)
+}
+
+// report_removed_prior reports whether the report proves the specific
+// prior version was removed, as opposed to some other old keg.
+report_removed_prior :: proc(rep: Install_Kernel_Report, prior_version: string) -> bool {
+	return rep.removed_existing && len(prior_version) > 0 && rep.removed_version == prior_version
 }
 
 // mark_committed_replacement records the committed target version and
@@ -245,6 +275,8 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 			present = true
 		} else if strings.has_prefix(line, "removed_ubrew_owned=") {
 			report.removed_ubrew_owned = line[len("removed_ubrew_owned="):] == "1"
+		} else if strings.has_prefix(line, "removed_version=") {
+			report.removed_version = strings.clone(line[len("removed_version="):], context.allocator)
 		} else if strings.has_prefix(line, "prior_version=") {
 			report.prior_version = strings.clone(line[len("prior_version="):], context.allocator)
 		} else if strings.has_prefix(line, "committed_version=") {
@@ -340,8 +372,10 @@ install_formula_one :: proc(
 
 	switch outcome {
 	case .Failed:
-		if record_history && force && rep.removed_existing && rep.removed_ubrew_owned {
-			uninstall_ver := old_version if len(old_version) > 0 else f.version
+		if record_history && force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
+			// Name the version actually removed: removed_existing may
+			// be an older keg while the prior version was retained.
+			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
 				writer: History_Writer
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
@@ -364,13 +398,13 @@ install_formula_one :: proc(
 		writer: History_Writer
 		// A forced replacement records the completed removal, then records the
 		// newly installed formula as Install (not Upgrade from the removed keg).
-		if force && rep.removed_existing && rep.removed_ubrew_owned {
-			uninstall_ver := old_version if len(old_version) > 0 else f.version
+		if force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
+			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
 				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 			}
 		}
-		if is_upgrade && old_version != "" && old_version != f.version && !(force && rep.removed_existing) {
+		if is_upgrade && old_version != "" && old_version != f.version && !(force && report_removed_prior(rep^, old_version)) {
 			history_writer_submit(&writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
 		} else {
 			history_writer_submit(&writer, History_Op{kind = .Install, name = f.name, version = f.version})
