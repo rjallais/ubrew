@@ -674,6 +674,28 @@ test_relocate_single_file_elf_without_dynamic_skips_patchelf :: proc(t: ^testing
 	testing.expect(t, !relocate_single_file(dynamic32_path), "ELF32 with PT_DYNAMIC still requires a successful patchelf probe")
 	found, parsed := elf_program_header_state(static32_path, PT_DYNAMIC)
 	testing.expect(t, parsed && !found, "ELF32 header parses with no PT_DYNAMIC")
+
+	// Interpreter rewriting is host-only: an ELF32 PT_INTERP must not
+	// be reported rewritable (it would get the 64-bit host ld.so),
+	// while PT_DYNAMIC classification above still parses ELF32.
+	interp32_path := fmt.tprintf("%s/bin/interp32-tool", base)
+	make_elf32(interp32_path, []u32{1, PT_INTERP})
+	testing.expect(t, !elf_has_interp(interp32_path), "ELF32 interpreter is preserved, not rewritten")
+	// ELF64 for a foreign e_machine likewise; host e_machine rewrites.
+	interp64_path := fmt.tprintf("%s/bin/interp64-tool", base)
+	make_elf(interp64_path, []u32{1, PT_INTERP})
+	testing.expect(t, !elf_has_interp(interp64_path), "ELF64 with e_machine 0 is not host-compatible")
+	data64, rerr64 := os.read_entire_file(interp64_path, context.temp_allocator)
+	testing.expect(t, rerr64 == nil, "read synthetic ELF64")
+	if rerr64 == nil {
+		when ODIN_ARCH == .arm64 {
+			data64[18] = 183
+		} else {
+			data64[18] = 62
+		}
+		_ = os.write_entire_file(interp64_path, data64)
+		testing.expect(t, elf_has_interp(interp64_path), "host ELF64 PT_INTERP is rewritable")
+	}
 }
 
 @(test)

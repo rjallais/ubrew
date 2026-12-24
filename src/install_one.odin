@@ -212,7 +212,11 @@ report_removed_prior :: proc(rep: Install_Kernel_Report, prior_version: string) 
 // child's version report leaves no attempt-owned evidence and the
 // parent records neither the Install nor the replaced Uninstall.
 mark_committed_replacement :: proc(rep: ^Install_Kernel_Report, version: string) -> bool {
-	rep.committed_version = version
+	// Clone into report-owned (temp) storage like mark_removed_version:
+	// version aliases f.version, which destroy_formula frees when
+	// install_formula_one returns, before run_install_one serializes
+	// the final report.
+	rep.committed_version = strings.clone(version, context.temp_allocator)
 	if len(rep.result_file) == 0 {
 		return true
 	}

@@ -150,3 +150,63 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	testing.expect(t, compare_versions("1.a", "1") == .GT, "non-numeric tail segment is newer")
 	testing.expect(t, compare_versions("1", "1.a") == .LT, "non-numeric tail segment is newer (reversed)")
 }
+
+@(test)
+test_keg_selection_candidate_excludes_internal_dirs :: proc(t: ^testing.T) {
+	// link must never select internal backup/staging dirs: opt links
+	// and the linked-keg record would point at a temporary recovery
+	// path that deferred recovery later renames away.
+	testing.expect(t, !keg_selection_candidate(".ubrew_bak_1.0"), "backup dir is not selectable")
+	testing.expect(t, !keg_selection_candidate(".ubrew_stage_1.0_42_123"), "staging dir is not selectable")
+	testing.expect(t, !keg_selection_candidate(""), "empty name is not selectable")
+	testing.expect(t, keg_selection_candidate("1.0"), "real version is selectable")
+	testing.expect(t, keg_selection_candidate("HEAD-abc123"), "HEAD keg is selectable")
+}
+
+@(test)
+test_preserve_patchelf_tool :: proc(t: ^testing.T) {
+	// A forced patchelf switch parks the old keg before relocation;
+	// the preserved copy must stay resolvable via PATH meanwhile and
+	// PATH/temp state must be restored afterwards.
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	rack := fmt.tprintf("%s/ubrew-patchelf-rack-%d/patchelf", tmp_dir, os.get_pid())
+	_ = os.remove_all(fmt.tprintf("%s/ubrew-patchelf-rack-%d", tmp_dir, os.get_pid()))
+	defer os.remove_all(fmt.tprintf("%s/ubrew-patchelf-rack-%d", tmp_dir, os.get_pid()))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0/bin", rack), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/bin/patchelf", rack), "#!/bin/sh\nexit 0\n")
+	_ = os.chmod(fmt.tprintf("%s/1.0/bin/patchelf", rack), os.perm(0o755))
+
+	saved_path, had_path := os.lookup_env_alloc("PATH", context.allocator)
+	defer {
+		if had_path {
+			_ = os.set_env("PATH", saved_path)
+			delete(saved_path, context.allocator)
+		} else {
+			_ = os.unset_env("PATH")
+		}
+	}
+	_ = os.set_env("PATH", "/usr/bin:/bin")
+
+	tool, ok := preserve_patchelf_tool(rack, "2.0")
+	testing.expect(t, ok && tool.active, "old keg patchelf must be preserved")
+	if !tool.active {
+		return
+	}
+	preserved := fmt.tprintf("%s/patchelf", tool.dir)
+	testing.expect(t, os.is_file(preserved), "preserved copy exists outside the parked keg")
+	path_now := os.get_env("PATH", context.temp_allocator)
+	testing.expect(t, strings.has_prefix(path_now, fmt.tprintf("%s:", tool.dir)), "preserved dir leads PATH")
+	testing.expect(t, strings.has_suffix(path_now, ":/usr/bin:/bin"), "original PATH retained behind it")
+	dir := strings.clone(tool.dir, context.temp_allocator)
+	restore_preserved_tool(&tool)
+	testing.expect(t, !tool.active, "restore deactivates")
+	testing.expect(t, os.get_env("PATH", context.temp_allocator) == "/usr/bin:/bin", "PATH restored")
+	testing.expect(t, !os.exists(dir), "temp copy removed on restore")
+
+	// No parkable old keg (target only): nothing to preserve, still ok.
+	tool2, ok2 := preserve_patchelf_tool(rack, "1.0")
+	testing.expect(t, ok2 && !tool2.active, "target-only rack preserves nothing")
+}

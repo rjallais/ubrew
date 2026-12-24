@@ -247,14 +247,52 @@ PT_DYNAMIC :: 2
 
 // Read the file's ELF header and program headers in a single syscall pair
 // and return true iff the file is an ELF executable (or PIE) that carries
-// a PT_INTERP segment. Shared objects and statically-linked binaries
-// return false. We use this to skip `patchelf --set-interpreter` on
-// binaries that have no interpreter to rewrite — calling patchelf on
-// such files prints a noisy "cannot find section '.interp'" warning
-// and forks a child process for nothing.
+// a PT_INTERP segment AND is compatible with the host INTERPRETER this
+// package rewrites to: ELF64, little-endian, host e_machine. Shared
+// objects and statically-linked binaries return false, as do ELF32 or
+// foreign-arch executables — their interpreter must be preserved, never
+// replaced with the host's 64-bit ld.so. (PT_DYNAMIC classification in
+// elf_program_header_state still parses every class/arch.) We use this
+// to skip `patchelf --set-interpreter` on binaries that have no
+// interpreter to rewrite — calling patchelf on such files prints a
+// noisy "cannot find section '.interp'" warning and forks a child
+// process for nothing.
 elf_has_interp :: proc(path: string) -> bool {
+	if !elf_host_interp_compatible(path) {
+		return false
+	}
 	found, _ := elf_program_header_state(path, PT_INTERP)
 	return found
+}
+
+// elf_host_interp_compatible reports whether the ELF header at path is
+// ELF64 little-endian for the host architecture INTERPRETER targets
+// (e_machine 62 = x86-64, 183 = AArch64).
+elf_host_interp_compatible :: proc(path: string) -> bool {
+	f, err := os.open(path, os.O_RDONLY)
+	if err != nil {
+		return false
+	}
+	defer os.close(f)
+	header: [20]u8
+	n, read_err := os.read(f, header[:])
+	if read_err != nil || n < 20 {
+		return false
+	}
+	if header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F' {
+		return false
+	}
+	// EI_CLASS=ELF64 (2), EI_DATA=little-endian (1): both host
+	// interpreters above are 64-bit little-endian loaders.
+	if header[4] != 2 || header[5] != 1 {
+		return false
+	}
+	e_machine := u16(header[18]) | (u16(header[19]) << 8)
+	when ODIN_ARCH == .arm64 {
+		return e_machine == 183
+	} else {
+		return e_machine == 62
+	}
 }
 
 // elf_program_header_state reports whether the ELF header at path
@@ -1057,16 +1095,36 @@ remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
 	   link_targets_keg(resolve_link_absolute(link_path, claimed_target), keg_dir) {
 		if rerr := os.remove(claim_path); rerr != nil {
 			fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", link_path, claim_path, rerr)
+			// Restore the owned link to link_path: left at the claim
+			// name it is undiscoverable (.ubrew-remove-* is never
+			// scanned), and a retry would see link_path missing and
+			// report completion with the claimed symlink stranded.
+			if platform.rename_no_replace(claim_path, link_path) != .Ok {
+				fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
+			}
 			return false
 		}
 		return true
 	}
 	// The entry actually claimed is foreign, a non-symlink, or
-	// uninspectable: it was never this keg's to delete. Put it back
-	// without replacing anything recreated at the destination.
+	// uninspectable: it was never proven this keg's to delete. Put it
+	// back without replacing anything recreated at the destination.
+	// Only a proven non-symlink or proven foreign target completes
+	// cleanup; an uninspectable claimed symlink may still be this
+	// keg's link, so restoring it reports incomplete and the keg is
+	// retained for retry instead of deleted beneath it.
+	uninspectable := false
+	if claimed_err != nil {
+		if fi, ferr := os.lstat(claim_path, context.temp_allocator); ferr == nil {
+			uninspectable = fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+		} else {
+			uninspectable = true
+		}
+	}
 	switch platform.rename_no_replace(claim_path, link_path) {
 	case .Ok:
-		return true
+		return !uninspectable
 	case .Exists, .Unsupported, .Failed:
 		fmt.eprintf("Warning: link %s changed during owned removal; displaced entry retained at %s\n", link_path, claim_path)
 		return false

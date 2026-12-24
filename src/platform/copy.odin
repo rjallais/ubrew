@@ -689,32 +689,48 @@ try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 	return true, status
 }
 
+// Child_Exit_Peek classifies a peek_child_exit observation. Lost is
+// distinct from a confirmed failed exit: ownership of the PID is
+// gone (ECHILD — e.g. SIGCHLD inherited as SIG_IGN auto-reaped the
+// child), so the numeric PID/group may already belong to an unrelated
+// process and must never be signalled.
+Child_Exit_Peek :: enum {
+	Running,
+	Exited_Ok,
+	Exited_Failed,
+	Lost,
+}
+
 // peek_child_exit reports whether pid has exited WITHOUT reaping it
 // (waitid with WNOWAIT), and whether it exited cleanly. The zombie
 // leader keeps its PID — and therefore its process-group ID — reserved,
-// so group cleanup signalled after a peek can never hit a reused ID;
-// reap with try_reap_pid only after that cleanup. exited=false means
-// still running (or the peek was interrupted; poll again). A waitid
-// error other than EINTR (e.g. ECHILD, already reaped elsewhere)
-// reports exited=true, ok=false so cleanup proceeds to the reap,
-// which surfaces the failure.
-peek_child_exit :: proc(pid: posix.pid_t) -> (exited: bool, ok: bool) {
+// so group cleanup signalled after a confirmed-exit peek can never hit
+// a reused ID; reap with try_reap_pid only after that cleanup.
+// .Running means still running (or the peek was interrupted; poll
+// again). A waitid error other than EINTR (e.g. ECHILD, already
+// reaped elsewhere / auto-reaped under SIG_IGN) reports .Lost:
+// callers retire the slot/registration without signalling the PID or
+// its group, since either may have been reused.
+peek_child_exit :: proc(pid: posix.pid_t) -> Child_Exit_Peek {
 	if pid <= 0 {
-		return true, false
+		return .Lost
 	}
 	info: posix.siginfo_t
 	// si_pid is zeroed when WNOHANG finds no state change.
 	info.si_pid = 0
 	if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOHANG, .NOWAIT}) != 0 {
 		if posix.errno() == .EINTR {
-			return false, false
+			return .Running
 		}
-		return true, false
+		return .Lost
 	}
 	if info.si_pid != pid {
-		return false, false
+		return .Running
 	}
-	return true, info.si_code.chld == .EXITED && info.si_status == 0
+	if info.si_code.chld == .EXITED && info.si_status == 0 {
+		return .Exited_Ok
+	}
+	return .Exited_Failed
 }
 
 // exec_cmd_capture_status is exec_cmd_capture plus ok: false when the

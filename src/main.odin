@@ -3276,6 +3276,107 @@ cleanup_source_old_kegs :: proc(name, keep_version, prior_version: string) -> (r
     return removed_version, removed_owned
 }
 
+// Preserved_Tool is a relocation tool copied out of a keg that is
+// about to be parked, with its directory prepended to PATH so
+// execvp("patchelf") keeps resolving while the keg is parked.
+Preserved_Tool :: struct {
+    dir:        string,
+    saved_path: string,
+    had_path:   bool,
+    active:     bool,
+}
+
+// preserve_patchelf_tool copies bin/patchelf from a parkable old keg
+// in cellar_dir (a version other than target_version, not an internal
+// backup/staging dir) into a fresh temp directory and prepends that
+// directory to PATH. A forced patchelf version switch parks the old
+// keg before install_bottle relocates the new one; when PATH resolves
+// patchelf only through that keg (PREFIX/bin/patchelf dangling while
+// parked, no relocated store entry), relocation's required patchelf
+// probe would fail and the switch could never complete. The copy
+// keeps a usable tool available until relocation finishes; rollback
+// semantics are unchanged (the parked keg is still restored on
+// failure). ok=false only when a parkable tool exists but could not
+// be preserved: the caller must abort before parking rather than
+// strand relocation without a tool. No parkable tool is ok (nothing
+// to preserve; a system patchelf, if any, stays in charge).
+preserve_patchelf_tool :: proc(cellar_dir, target_version: string) -> (tool: Preserved_Tool, ok: bool) {
+    infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
+    if rerr != nil {
+        return tool, true
+    }
+    defer os.file_info_slice_delete(infos, context.allocator)
+    src := ""
+    for info in infos {
+        if info.type != .Directory || info.name == target_version ||
+            strings.has_prefix(info.name, ".ubrew_bak_") ||
+            strings.has_prefix(info.name, ".ubrew_stage_") {
+            continue
+        }
+        candidate := fmt.tprintf("%s/%s/bin/patchelf", cellar_dir, info.name)
+        if os.is_file(candidate) {
+            src = candidate
+            break
+        }
+    }
+    if len(src) == 0 {
+        return tool, true
+    }
+    data, derr := os.read_entire_file(src, context.allocator)
+    if derr != nil {
+        return tool, false
+    }
+    defer delete(data, context.allocator)
+    dir, merr := os.make_directory_temp("", "ubrew-patchelf-*", context.allocator)
+    if merr != nil {
+        return tool, false
+    }
+    dst := fmt.tprintf("%s/patchelf", dir)
+    if werr := os.write_entire_file(dst, data); werr != nil {
+        _ = os.remove_all(dir)
+        delete(dir, context.allocator)
+        return tool, false
+    }
+    _ = os.chmod(dst, os.perm(0o755))
+    saved_path, had_path := os.lookup_env_alloc("PATH", context.allocator)
+    new_path: string
+    if had_path {
+        // Preserve every element, including an explicitly empty
+        // PATH's current-directory element (trailing colon).
+        new_path = fmt.tprintf("%s:%s", dir, saved_path)
+    } else {
+        // Absent PATH means execvp's default search path; keep it
+        // behind the preserved tool instead of dropping it.
+        new_path = fmt.tprintf("%s:/bin:/usr/bin", dir)
+    }
+    if os.set_env("PATH", new_path) != nil {
+        _ = os.remove_all(dir)
+        delete(dir, context.allocator)
+        if had_path {
+            delete(saved_path, context.allocator)
+        }
+        return tool, false
+    }
+    return Preserved_Tool{dir = dir, saved_path = saved_path, had_path = had_path, active = true}, true
+}
+
+// restore_preserved_tool undoes preserve_patchelf_tool: PATH back to
+// its saved value (or unset) and the temp copy removed.
+restore_preserved_tool :: proc(tool: ^Preserved_Tool) {
+    if !tool.active {
+        return
+    }
+    if tool.had_path {
+        _ = os.set_env("PATH", tool.saved_path)
+        delete(tool.saved_path, context.allocator)
+    } else {
+        _ = os.unset_env("PATH")
+    }
+    _ = os.remove_all(tool.dir)
+    delete(tool.dir, context.allocator)
+    tool^ = {}
+}
+
 install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true, report: ^Install_Kernel_Report = nil) -> Install_Kernel_Result {
     caller_report := report
     local_report: Install_Kernel_Report
@@ -3449,8 +3550,24 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         return restored, incomplete
     }
+    // A forced patchelf switch parks the keg PATH may resolve the
+    // relocation tool through; preserve a copy first (see
+    // preserve_patchelf_tool). Restored when the kernel returns, so
+    // every early-return path below keeps PATH/temp state clean.
+    preserved_tool: Preserved_Tool
+    defer restore_preserved_tool(&preserved_tool)
     if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        when ODIN_OS == .Linux {
+            if f.name == "patchelf" {
+                tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version)
+                if !tool_ok {
+                    fmt.eprintf("Error: could not preserve patchelf from the installed keg before parking it; aborting version switch\n")
+                    return .Failed
+                }
+                preserved_tool = tool
+            }
+        }
         if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
             defer os.file_info_slice_delete(infos, context.allocator)
             // Persist recovery evidence before the first parking
@@ -8888,6 +9005,16 @@ run_leaves :: proc() {
 }
 // ── link / unlink / home / desc / formulae / casks / commands ──
 
+// keg_selection_candidate reports whether a rack entry may be
+// selected as a keg by `link`: internal backup/staging directories
+// (.ubrew_bak_*, .ubrew_stage_*, and any other .ubrew_* state) are
+// temporary recovery paths, never user-selectable versions. Selecting
+// one would point opt links and the linked-keg record at a path
+// deferred recovery later renames away.
+keg_selection_candidate :: proc(name: string) -> bool {
+    return len(name) > 0 && !strings.has_prefix(name, ".ubrew_")
+}
+
 run_link :: proc(args: []string) {
     Link_Flags :: struct {
         overwrite: bool,
@@ -8971,6 +9098,20 @@ run_link :: proc(args: []string) {
             lock_fd = fd
         }
 
+        // Consume pending deferred recovery under the formula lock
+        // before selecting: a parked backup (.ubrew_bak_<version>)
+        // must be restored to its real version first, or selection
+        // could pick the temporary path and the generation bump below
+        // would suppress the snapshot repair that fixes the links.
+        // Dry runs take no lock and mutate nothing, so they only get
+        // the internal-directory exclusion in the selection loops.
+        if !flags.dry_run && !consume_deferred_recovery(lock_name) {
+            fmt.eprintf("Error: deferred recovery for %s is incomplete; refusing to link\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
@@ -8990,7 +9131,7 @@ run_link :: proc(args: []string) {
         version_to_link := ""
         if flags.head {
             for info in infos {
-                if info.type == .Directory {
+                if info.type == .Directory && keg_selection_candidate(info.name) {
                     if strings.contains(strings.to_lower(info.name, context.temp_allocator), "head") {
                         version_to_link = info.name
                         break
@@ -9006,7 +9147,7 @@ run_link :: proc(args: []string) {
         } else {
             // Prefer stable versions
             for info in infos {
-                if info.type == .Directory {
+                if info.type == .Directory && keg_selection_candidate(info.name) {
                     is_head := strings.contains(strings.to_lower(info.name, context.temp_allocator), "head")
                     if !is_head {
                         if version_to_link == "" || is_newer(info.name, version_to_link) {
@@ -9018,7 +9159,7 @@ run_link :: proc(args: []string) {
             // Fall back to any version if no stable version was found
             if version_to_link == "" {
                 for info in infos {
-                    if info.type == .Directory {
+                    if info.type == .Directory && keg_selection_candidate(info.name) {
                         if version_to_link == "" || is_newer(info.name, version_to_link) {
                             version_to_link = info.name
                         }

@@ -982,9 +982,12 @@ pull_reap_ready :: proc(self: ^PullSupervisor) {
 		// in its group, and the zombie leader keeps the group ID
 		// reserved while it is signalled. Reaping first would free
 		// the ID for reuse before the kill.
-		exited, ok := platform.peek_child_exit(slot.pid)
-		if !exited do continue
-		if !ok {
+		peek := platform.peek_child_exit(slot.pid)
+		if peek == .Running do continue
+		if peek == .Exited_Failed {
+			// Confirmed exit: the zombie still reserves the group
+			// ID, so pre-reap group cleanup is safe. .Lost (ECHILD,
+			// auto-reaped) must not signal a possibly reused PID.
 			platform.kill_live_process_group(slot.pid, .SIGKILL)
 		}
 		done, reap_ok := platform.try_reap_pid(slot.pid)
@@ -1022,9 +1025,21 @@ tina_pulls_enabled :: proc() -> bool {
 // TERM-ignoring descendants of an exited leader are still reached.
 @(private)
 pull_cleanup_active :: proc(slots: []Pull_Slot, results: []bool, done_count: ^int) {
+	// A .Lost slot (ECHILD: auto-reaped under SIG_IGN, ownership
+	// gone) is retired without signalling: its PID/group may have
+	// been reused. try_reap_pid unregisters it; confirmed exits and
+	// running leaders keep the TERM/KILL group cleanup below.
 	any_active := false
 	for &slot in slots {
 		if !slot.active do continue
+		if platform.peek_child_exit(slot.pid) == .Lost {
+			_, _ = platform.try_reap_pid(slot.pid)
+			results[slot.job] = false
+			done_count^ += 1
+			slot.active = false
+			slot.job = -1
+			continue
+		}
 		platform.kill_live_process_group(slot.pid, .SIGTERM)
 		any_active = true
 	}
@@ -1034,7 +1049,7 @@ pull_cleanup_active :: proc(slots: []Pull_Slot, results: []bool, done_count: ^in
 		still := false
 		for &slot in slots {
 			if !slot.active do continue
-			if exited, _ := platform.peek_child_exit(slot.pid); !exited {
+			if platform.peek_child_exit(slot.pid) == .Running {
 				still = true
 			}
 		}
@@ -1042,9 +1057,16 @@ pull_cleanup_active :: proc(slots: []Pull_Slot, results: []bool, done_count: ^in
 		time.sleep(10 * time.Millisecond)
 	}
 	for &slot in slots {
-		if slot.active {
-			platform.kill_live_process_group(slot.pid, .SIGKILL)
+		if !slot.active do continue
+		if platform.peek_child_exit(slot.pid) == .Lost {
+			_, _ = platform.try_reap_pid(slot.pid)
+			results[slot.job] = false
+			done_count^ += 1
+			slot.active = false
+			slot.job = -1
+			continue
 		}
+		platform.kill_live_process_group(slot.pid, .SIGKILL)
 	}
 	reap_start := time.tick_now()
 	for {
@@ -1182,12 +1204,14 @@ run_tap_pulls_legacy :: proc(jobs: []Pull_Job, max_concurrency: int, allocator :
 		any_active := false
 		for &slot in slots {
 			if !slot.active do continue
-			exited, ok := platform.peek_child_exit(slot.pid)
-			if !exited {
+			peek := platform.peek_child_exit(slot.pid)
+			if peek == .Running {
 				any_active = true
 				continue
 			}
-			if !ok {
+			if peek == .Exited_Failed {
+				// Confirmed exit only: .Lost must not signal a
+				// possibly reused PID/group (see pull_reap_ready).
 				platform.kill_live_process_group(slot.pid, .SIGKILL)
 			}
 			done, reap_ok := platform.try_reap_pid(slot.pid)

@@ -74,19 +74,21 @@ test_peek_child_exit_does_not_reap :: proc(t: ^testing.T) {
 	pid, fork_ok := exec_cmd_async("true", []string{"true"})
 	testing.expect(t, fork_ok, "fork of `true` must succeed")
 	if !fork_ok do return
-	exited := false
-	ok := false
+	peek := Child_Exit_Peek.Running
 	for _ in 0 ..< 2000 {
-		exited, ok = peek_child_exit(pid)
-		if exited do break
+		peek = peek_child_exit(pid)
+		if peek != .Running do break
 		time.sleep(1 * time.Millisecond)
 	}
-	testing.expect(t, exited, "peek must report exit")
-	testing.expect(t, ok, "peek must report clean exit")
+	testing.expect(t, peek == .Exited_Ok, "peek must report clean exit")
 	// Still reapable afterwards: the peek left the zombie (and its
 	// process-group ID) reserved.
 	done, reap_ok := try_reap_pid(pid)
 	testing.expect(t, done && reap_ok, "child must still reap after peek")
+	// A PID we do not own (ECHILD, as under SIGCHLD=SIG_IGN
+	// auto-reap) is Lost, not a confirmed failed exit: callers must
+	// retire it without signalling a possibly reused PID/group.
+	testing.expect(t, peek_child_exit(posix.getpid()) == .Lost, "non-child pid must peek as Lost")
 }
 
 @(test)

@@ -212,6 +212,19 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 			_ = os.unset_env("GIT_SSH_COMMAND")
 		}
 	}
+	// Isolate GIT_SSH_VARIANT too: an inherited simple/plink variant
+	// changes the transformation (no -o options / -batch), so the
+	// OpenSSH BatchMode assertions below must pin the ssh variant.
+	saved_variant, had_saved_variant := os.lookup_env_alloc("GIT_SSH_VARIANT", context.allocator)
+	defer {
+		if had_saved_variant {
+			_ = os.set_env("GIT_SSH_VARIANT", saved_variant)
+			delete(saved_variant, context.allocator)
+		} else {
+			_ = os.unset_env("GIT_SSH_VARIANT")
+		}
+	}
+	_ = os.set_env("GIT_SSH_VARIANT", "ssh")
 	check_suffix :: proc(t: ^testing.T, argv: []string) {
 		testing.expect(t, len(argv) >= 5, "pull argv must carry the pull suffix")
 		if len(argv) < 5 do return

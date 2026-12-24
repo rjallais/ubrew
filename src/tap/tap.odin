@@ -1433,14 +1433,51 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string, branch_rep
 	return urls[:]
 }
 
+// has_cask_header reports whether src carries a real top-level
+// `cask "<token>" do` header (line-anchored, non-empty token). A
+// Formula file (`class Foo < Formula` with a class-level url) has no
+// such header, and a stray "cask" word in a desc/comment does not
+// count.
+@(private)
+has_cask_header :: proc(src: string) -> bool {
+	rest := src
+	for line in strings.split_lines_iterator(&rest) {
+		trimmed := strings.trim_space(line)
+		if !strings.has_prefix(trimmed, "cask ") && !strings.has_prefix(trimmed, "cask\t") {
+			continue
+		}
+		after := strings.trim_space(trimmed[len("cask"):])
+		if len(after) < 2 || (after[0] != '"' && after[0] != '\'') {
+			continue
+		}
+		quote := after[0]
+		end := strings.index_byte(after[1:], quote)
+		if end <= 0 {
+			continue // empty or unterminated token
+		}
+		tail := strings.trim_space(after[1 + end + 1:])
+		if tail == "do" || strings.has_prefix(tail, "do ") || strings.has_prefix(tail, "do\t") {
+			return true
+		}
+	}
+	return false
+}
+
 // cask_ruby_valid reports whether src parses as a cask with a download
 // URL — the same bar the API caller applies. Candidate probing must
 // apply it before caching or returning success: a root-level helper
 // Ruby file in an earlier candidate repository would otherwise shadow
 // the real Casks/<name>.rb in a later candidate and be cached, so every
-// later lookup repeats the parse failure.
+// later lookup repeats the parse failure. The cask header is required
+// explicitly: parse_ruby_cask falls back to the requested token when
+// no header exists, so a root-level Formula with a url would
+// otherwise validate (and be cached) as a cask. Valid root-level
+// casks carry the header and still pass.
 @(private)
 cask_ruby_valid :: proc(src, cask_name: string) -> bool {
+	if !has_cask_header(src) {
+		return false
+	}
 	rc, parsed := parse_ruby_cask(src, cask_name)
 	destroy_ruby_cask(rc)
 	return parsed
