@@ -139,6 +139,9 @@ test_cask_entry_installed_dir_provenance :: proc(t: ^testing.T) {
 	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"tap":"alice","token":"alice/app","version":"1.0"}}`)
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/tools/app"), "/alice-app"), "registry token accepted for three-part entry")
 	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice/app"), "/alice-app"), "registry token accepted for two-part entry")
+	// Bare flattened name (what bundle dump emits) resolves the
+	// exact directory even though the receipt token is qualified.
+	testing.expect(t, strings.has_suffix(cask_entry_installed_dir(base, "alice-app"), "/alice-app"), "bare flattened name resolves exact directory")
 	// A known token rejects even with no recorded tap.
 	_ = os.write_entire_file_from_string(flat_receipt, `{"source":{"token":"alice-app","version":"1.0"}}`)
 	testing.expect_value(t, cask_entry_installed_dir(base, "alice/tools/app"), "")

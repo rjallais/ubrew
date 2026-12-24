@@ -1284,6 +1284,20 @@ recover_marker_owned_kegs :: proc(
 					// and upgrades alike).
 					unlinked, ufailed := 0, 0
 					target_dir_prefix := fmt.tprintf("%s/", target_path)
+					// Staging-bin links separately: a keg whose bin
+					// is a symlink (bin -> libexec/bin) stages
+					// PREFIX/bin/tool via link_keg_bin, but the
+					// shared-file walk skips the top-level bin
+					// symlink and its libexec walk addresses
+					// PREFIX/libexec/bin/tool instead. Without
+					// this, deleting the target leaves the staging
+					// command dangling and repair accepts the
+					// dangling destination as already restored.
+					// Failure counts into ufailed, retaining the
+					// keg and marker below for retry.
+					if _, bin_complete := installer.unlink_keg_bin_links(target_path, fmt.tprintf("%s/bin", installer.PREFIX)); !bin_complete {
+						ufailed += 1
+					}
 					installer.unlink_keg_files(target_path, installer.PREFIX, target_dir_prefix, false, &unlinked, &ufailed)
 					if installer.HOMEBREW_PREFIX != installer.PREFIX {
 						installer.unlink_keg_files(target_path, installer.HOMEBREW_PREFIX, target_dir_prefix, false, &unlinked, &ufailed)

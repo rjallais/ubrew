@@ -196,7 +196,7 @@ test_preflight_write_quoted_heredoc_terminator :: proc(t: ^testing.T) {
       Name=Single
       Comment=Version #{version}
     EOS
-    File.write("#{staged_path}/double.desktop", <<"EOS")
+    File.write("#{staged_path}/double.desktop", <<~"EOS")
       [Desktop Entry]
       Name=Double
       Comment=Version #{version}
@@ -766,17 +766,17 @@ end
 test_find_heredoc_terminator_offset_alignment :: proc(t: ^testing.T) {
 	// Leading quote string before << operator to verify byte offset alignment
 	line1 := `"prefix_with_quotes", <<~EOS`
-	term1, ok1 := find_heredoc_terminator(line1)
+	term1, _, ok1 := find_heredoc_terminator(line1)
 	testing.expect(t, ok1, "heredoc should be detected after quoted prefix")
 	testing.expect_value(t, term1, "EOS")
 
 	line2 := `File.write("#{staged_path}/test", <<~'CUSTOM_TERM', overwrite: false)`
-	term2, ok2 := find_heredoc_terminator(line2)
+	term2, _, ok2 := find_heredoc_terminator(line2)
 	testing.expect(t, ok2, "heredoc should be detected with custom terminator")
 	testing.expect_value(t, term2, "CUSTOM_TERM")
 
 	line3 := `x = "string with << inside" + " more"`
-	_, ok3 := find_heredoc_terminator(line3)
+	_, _, ok3 := find_heredoc_terminator(line3)
 	testing.expect(t, !ok3, "quoted << should not be treated as heredoc")
 }
 
@@ -888,11 +888,11 @@ end
     testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
     // The terminator finder makes the same distinction, while real
     // heredocs (squiggly, spaced bare after a method name) still count.
-    _, shift_ok := find_heredoc_terminator("flags = 1<<BITS")
+    _, _, shift_ok := find_heredoc_terminator("flags = 1<<BITS")
     testing.expect(t, !shift_ok, "1<<BITS is not a heredoc")
-    term, heredoc_ok := find_heredoc_terminator("caveats <<EOS")
+    term, _, heredoc_ok := find_heredoc_terminator("caveats <<EOS")
     testing.expect(t, heredoc_ok && term == "EOS", "bare heredoc after method name still detected")
-    term, heredoc_ok = find_heredoc_terminator("caveats <<~EOS")
+    term, _, heredoc_ok = find_heredoc_terminator("caveats <<~EOS")
     testing.expect(t, heredoc_ok && term == "EOS", "squiggly heredoc still detected")
 }
 
@@ -962,4 +962,82 @@ end
 	testing.expect_value(t, percent_literal_end("x %= 2", 2), -1)
 	testing.expect_value(t, percent_literal_end("x = 10 %(3)", 7), -1)
 	testing.expect(t, percent_literal_end("caveats %q{<<EOS}", 8) > 8, "%q literal recognized")
+}
+
+@(test)
+test_regexp_literal_not_heredoc :: proc(t: ^testing.T) {
+	// <<EOS inside a regexp is literal content, not a heredoc
+	// opener: queuing EOS would skip the url line and reject the
+	// cask. Escaped slashes, character classes, options, and a '#'
+	// inside a regexp must not end the literal or start a comment.
+	fixture := `cask "regexp-app" do
+  version "1.0.0"
+  pattern = /<<EOS/
+  other = /a\/b <<~EOS [#] <<EOS/i
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "regexp-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "regexp literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a regexp on the same line is still
+	// queued, and its body cannot supply the url.
+	fixture2 := `cask "regexp-heredoc" do
+  version "1.0.0"
+  caveats(/x/), <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "regexp-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after regexp still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// Division is not a regexp opener.
+	testing.expect_value(t, regexp_literal_end("x = a / b", 6), -1)
+	testing.expect_value(t, regexp_literal_end("x = 10 / 2", 7), -1)
+	testing.expect_value(t, regexp_literal_end("x = (a + b) / c", 12), -1)
+	testing.expect(t, regexp_literal_end("pattern = /<<EOS/", 10) > 10, "regexp after assignment recognized")
+	testing.expect(t, regexp_literal_end("if /<<EOS/ =~ s", 3) > 3, "regexp after keyword recognized")
+	_, _, regexp_heredoc := find_heredoc_terminator("pattern = /<<EOS/")
+	testing.expect(t, !regexp_heredoc, "regexp <<EOS is not a heredoc in preflight scan")
+}
+
+@(test)
+test_preflight_heredoc_exact_termination :: proc(t: ^testing.T) {
+	// The preflight extractor's explicit heredoc consumer uses the
+	// same exact termination as the tracker: "    EOS " (trailing
+	// space) is caveats body, so the body's =begin is not a block
+	// comment and the later preflight write is still extracted.
+	fixture := "cask \"preflight-exact\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  caveats <<~EOS\n" +
+		"    EOS \n" +
+		"=begin\n" +
+		"  EOS\n" +
+		"  preflight do\n" +
+		"    File.write(\"#{staged_path}/note.txt\", <<~NOTE)\n" +
+		"      hello\n" +
+		"    NOTE\n" +
+		"  end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "preflight-exact")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse_ruby_cask should succeed")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+
+	// A bare <<EOS terminator may not be indented; <<~EOS may, but
+	// neither tolerates trailing whitespace.
+	testing.expect(t, !heredoc_line_terminates("  EOS", "EOS", false), "indented bare terminator is body")
+	testing.expect(t, heredoc_line_terminates("EOS", "EOS", false), "bare terminator")
+	testing.expect(t, heredoc_line_terminates("  EOS\r", "EOS", true), "indented squiggly terminator with CRLF")
+	testing.expect(t, !heredoc_line_terminates("  EOS ", "EOS", true), "trailing space is body")
 }

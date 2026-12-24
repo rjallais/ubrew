@@ -1011,8 +1011,15 @@ cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
 // Unknown provenance (legacy receipt) still matches. The user-name
 // form of a three-part entry additionally accepts the registry
 // owner alone (alice for alice/tools/app, the alice/app install)
-// alongside the entry's own tap.
+// alongside the entry's own tap. A bare entry naming the exact
+// installed directory always matches: bundle dump emits the
+// flattened name (alice-app for the alice/app registry install,
+// whose receipt token is alice/app), and rejecting it would strand
+// that install as "not installed" for upgrade and Brewfiles alike.
 cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: string) -> bool {
+	if !strings.contains(entry_name, "/") && installed_name == entry_name {
+		return true
+	}
 	recorded_tap, recorded_token := cask_receipt_source(dir)
 	// The recorded token is checked even when the tap is unknown:
 	// a known token naming a different cask (alice-app for

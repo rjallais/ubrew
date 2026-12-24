@@ -946,9 +946,100 @@ percent_literal_end :: proc(s: string, i: int) -> int {
 	return len(s)
 }
 
+// regexp_literal_end returns the index just past a Ruby regexp
+// literal starting at s[i] == '/', or -1 when the '/' is division.
+// A slash opens a regexp only where an operand is expected: at the
+// start, after an operator/opening delimiter, or after a keyword
+// that takes an expression (return, if, ...). After an operand end
+// (identifier, number, closing bracket, quote) it is division, so
+// `a / b` is never masked. Escapes, character classes, and #{...}
+// interpolation cannot close the literal; trailing option letters
+// are consumed. An unterminated literal runs to the end of the line.
+regexp_literal_end :: proc(s: string, i: int) -> int {
+	k := i - 1
+	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+		k -= 1
+	}
+	if k >= 0 {
+		p := s[k]
+		if is_ident_start(p) || (p >= '0' && p <= '9') {
+			// Operand end unless the word is an expression keyword.
+			start := k
+			for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+				start -= 1
+			}
+			word := s[start + 1:k + 1]
+			keywords := []string{"return", "if", "elsif", "unless", "while", "until", "when", "case", "and", "or", "not"}
+			is_keyword := false
+			for kw in keywords {
+				if word == kw {
+					is_keyword = true
+					break
+				}
+			}
+			if !is_keyword {
+				return -1
+			}
+		} else if p == ')' || p == ']' || p == '}' || p == '"' || p == '\'' || p == '`' || p == '.' {
+			return -1
+		}
+	}
+	in_class := false
+	class_first := false
+	interp_depth := 0
+	for j := i + 1; j < len(s); j += 1 {
+		c := s[j]
+		if c == '\\' {
+			j += 1 // escaped byte cannot delimit (loop adds one more)
+			class_first = false
+			continue
+		}
+		if interp_depth > 0 {
+			if c == '{' {
+				interp_depth += 1
+			} else if c == '}' {
+				interp_depth -= 1
+			}
+			continue
+		}
+		if c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
+			interp_depth = 1
+			j += 1
+			class_first = false
+			continue
+		}
+		if in_class {
+			if c == ']' && !class_first {
+				in_class = false
+			} else if !(class_first && c == '^') {
+				class_first = false
+			}
+			continue
+		}
+		if c == '[' {
+			in_class = true
+			class_first = true
+			continue
+		}
+		if c == '/' {
+			end := j + 1
+			for end < len(s) {
+				o := s[end]
+				if o == 'i' || o == 'm' || o == 'x' || o == 'o' || o == 'u' || o == 'n' || o == 's' || o == 'e' {
+					end += 1
+				} else {
+					break
+				}
+			}
+			return end
+		}
+	}
+	return len(s)
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
-// that is not enclosed within single or double quotes or a percent
-// literal, or -1 if none exists.
+// that is not enclosed within single or double quotes, a percent
+// literal, or a regexp literal, or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
 	escaped := false
@@ -968,6 +1059,10 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 			if end := percent_literal_end(s, i); end > i {
 				i = end - 1
 			}
+		} else if c == '/' {
+			if end := regexp_literal_end(s, i); end > i {
+				i = end - 1
+			}
 		} else if c == '#' {
 			return i
 		}
@@ -976,9 +1071,10 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 }
 
 // strip_quoted_literals replaces characters inside single or double
-// quotes and percent literals (%q{...} etc.) with spaces, preserving
-// string length and token boundaries for outer parsing. Percent
-// literals must be masked too: `caveats %q{Use <<EOS}` is string
+// quotes, percent literals (%q{...} etc.), and regexp literals with
+// spaces, preserving string length and token boundaries for outer
+// parsing. Percent and regexp literals must be masked too:
+// `caveats %q{Use <<EOS}` and `pattern = /<<EOS/` are literal
 // content, and an unmasked <<EOS would queue a phantom heredoc that
 // swallows the cask's real url line.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
@@ -1006,6 +1102,15 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			bytes[i] = ' '
 		} else if c == '%' {
 			if end := percent_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				i = end - 1
+			} else {
+				bytes[i] = c
+			}
+		} else if c == '/' {
+			if end := regexp_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -1094,6 +1199,21 @@ is_ruby_block_comment_end :: proc(line: string) -> bool {
 			line[len("=end")] == '\t' || line[len("=end")] == '\r')
 }
 
+// heredoc_line_terminates reports whether line is the exact
+// terminator of a heredoc. Only the line-ending CR and (for
+// <<~/<<-) leading indentation may surround the terminator:
+// trailing whitespace makes the line heredoc body, not the
+// terminator ("    EOS " inside <<~EOS), and trimming it would
+// end the heredoc early. Shared by the noncode tracker and the
+// preflight extractor's explicit heredoc consumer.
+heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
+	candidate := strings.trim_suffix(line, "\r")
+	if indented {
+		candidate = strings.trim_left(candidate, " \t")
+	}
+	return candidate == term
+}
+
 // ruby_line_is_code reports whether line is Ruby code rather than
 // heredoc body/terminator or block-comment text, updating the tracker
 // for heredocs the line opens. The line that opens a heredoc is code;
@@ -1107,16 +1227,7 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 	}
 	if tracker.heredoc_count > 0 {
 		term := tracker.heredoc_terms[tracker.heredoc_head]
-		// Only the line-ending CR and (for <<~/<<-) leading
-		// indentation may surround the terminator: trailing
-		// whitespace makes the line heredoc body, not the
-		// terminator ("    EOS " inside <<~EOS), and trimming it
-		// would end the heredoc early.
-		candidate := strings.trim_suffix(line, "\r")
-		if tracker.heredoc_indented[tracker.heredoc_head] {
-			candidate = strings.trim_left(candidate, " \t")
-		}
-		if candidate == term {
+		if heredoc_line_terminates(line, term, tracker.heredoc_indented[tracker.heredoc_head]) {
 			tracker.heredoc_head += 1
 			tracker.heredoc_count -= 1
 			if tracker.heredoc_count == 0 {
@@ -1225,20 +1336,20 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 	}
 }
 
-find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
+find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: bool, ok: bool) {
 	masked := strip_quoted_literals(code_part)
 	search_from := 0
 	for search_from < len(masked) {
 		idx := strings.index(masked[search_from:], "<<")
 		if idx < 0 {
-			return "", false
+			return "", false, false
 		}
 		pos := search_from + idx
 		if pos + 2 >= len(code_part) {
-			return "", false
+			return "", false, false
 		}
 		after := code_part[pos + 2:]
-		indented := false
+		indented = false
 		if after[0] == '~' || after[0] == '-' {
 			indented = true
 			after = after[1:]
@@ -1255,7 +1366,7 @@ find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
 		}
 		after = strings.trim_space(after)
 		if len(after) == 0 {
-			return "", false
+			return "", false, false
 		}
 		first_ch := after[0]
 		if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"') {
@@ -1270,16 +1381,16 @@ find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
 			}
 			term_end += 1
 		}
-		term := after[:term_end]
+		term = after[:term_end]
 		if len(term) >= 2 && ((term[0] == '\'' && term[len(term)-1] == '\'') || (term[0] == '"' && term[len(term)-1] == '"')) {
 			term = term[1:len(term)-1]
 		}
 		if len(term) > 0 {
-			return term, true
+			return term, indented, true
 		}
 		search_from = pos + 2
 	}
-	return "", false
+	return "", false, false
 }
 
 Scope_Frame :: struct {
@@ -1450,13 +1561,18 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 			is_write_file = true
 		}
 
-		term, has_heredoc := find_heredoc_terminator(code_part)
+		term, term_indented, has_heredoc := find_heredoc_terminator(code_part)
 		if has_heredoc {
 			raw_lines := make([dynamic]string, 0, 16, context.temp_allocator)
 			for i < len(lines) {
 				cur_line := lines[i]
 				i += 1
-				if strings.trim_space(cur_line) == term {
+				// Exact termination, as in the tracker: a body line
+				// like "    EOS " (trailing space) or an indented
+				// terminator for a bare <<EOS is still body, and
+				// ending early would let a body "=begin" swallow
+				// every later preflight write as a block comment.
+				if heredoc_line_terminates(cur_line, term, term_indented) {
 					break
 				}
 				append(&raw_lines, cur_line)

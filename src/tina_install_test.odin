@@ -928,3 +928,80 @@ test_install_reap_child_kills_descendants_before_reaping :: proc(t: ^testing.T) 
 	}
 	testing.expect(t, terminated, "descendant terminated by pre-reap group signal")
 }
+
+@(test)
+test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
+	// A keg with bin -> libexec/bin stages PREFIX/bin/tool via
+	// link_keg_bin, but unlink_keg_files skips the top-level bin
+	// symlink: recovery must clean staging-bin links separately
+	// before deleting the target, or the command dangles into the
+	// deleted keg. If that cleanup fails, the keg is retained.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-staging-bin-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	keg := fmt.tprintf("%s/Cellar/toolpkg/1.0", base)
+	marker := fmt.tprintf("%s/Cellar/toolpkg/.ubrew_target_1.0.active", base)
+	staged := fmt.tprintf("%s/prefix/bin/tool", base)
+	setup_keg :: proc(base, keg, marker, staged: string) {
+		_ = os.make_directory_all(fmt.tprintf("%s/libexec/bin", keg), os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/libexec/bin/tool", keg), "#!/bin/sh\n")
+		_ = os.symlink("libexec/bin", fmt.tprintf("%s/bin", keg))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+		_ = os.remove(staged)
+		_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), staged)
+		_ = os.write_entire_file_from_string(marker, "4242\n")
+	}
+
+	setup_keg(base, keg, marker, staged)
+	rec := recover_marker_owned_kegs("toolpkg", "1.0", "", "4242")
+	testing.expect(t, rec.removed_target && !rec.incomplete, "incomplete target removed")
+	testing.expect(t, !os.exists(keg), "target keg deleted")
+	_, link_err := os.read_link(staged, context.temp_allocator)
+	testing.expect(t, link_err != nil, "staging-bin link removed, not left dangling")
+
+	// Cleanup failure (keg bin cannot be enumerated: libexec is a
+	// regular file, so bin -> libexec/bin fails with ENOTDIR)
+	// retains the keg and marker for retry instead of deleting
+	// under the staging link.
+	setup_keg(base, keg, marker, staged)
+	_ = os.remove_all(fmt.tprintf("%s/libexec", keg))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/libexec", keg), "not a directory")
+	rec = recover_marker_owned_kegs("toolpkg", "1.0", "", "4242")
+	testing.expect(t, rec.incomplete && !rec.removed_target, "staging-bin cleanup failure retains recovery")
+	testing.expect(t, os.is_dir(keg), "keg retained while staging link survives")
+	testing.expect(t, os.exists(marker), "marker retained while staging link survives")
+	_, link_err = os.read_link(staged, context.temp_allocator)
+	testing.expect(t, link_err == nil, "staging link retained with keg")
+
+	// Retry once the keg bin enumerates again completes cleanup.
+	_ = os.remove(fmt.tprintf("%s/libexec", keg))
+	_ = os.make_directory_all(fmt.tprintf("%s/libexec/bin", keg), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/libexec/bin/tool", keg), "#!/bin/sh\n")
+	rec = recover_marker_owned_kegs("toolpkg", "1.0", "", "4242")
+	testing.expect(t, rec.removed_target && !rec.incomplete, "retry removes target")
+	_, link_err = os.read_link(staged, context.temp_allocator)
+	testing.expect(t, link_err != nil, "retry removes staging-bin link")
+}

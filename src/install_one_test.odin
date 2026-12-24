@@ -11,6 +11,7 @@ package main
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 @(test)
 test_parse_install_one_defaults :: proc(t: ^testing.T) {
@@ -207,4 +208,38 @@ test_persist_committed_evidence_falls_back_to_version_report :: proc(t: ^testing
 	testing.expect(t, persist_committed_evidence(&rep2, "3.0"), "result write succeeds")
 	parsed, present := parse_install_result_file(result_path)
 	testing.expect(t, present && parsed.committed_version == "3.0", "committed version in result file")
+}
+
+@(test)
+test_write_version_report_preserves_existing_report :: proc(t: ^testing.T) {
+	// A fallback report already carrying the version must not be
+	// rewritten (truncation would destroy the only commit evidence
+	// if the child is killed mid-write). An unchanged mtime proves
+	// the skip.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-version-keep-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	version_path := strings.clone(os.name(tmp), context.allocator)
+	defer delete(version_path, context.allocator)
+	defer os.remove(version_path)
+	_ = os.close(tmp)
+
+	testing.expect(t, write_version_report(version_path, "2.0"), "initial report writes")
+	testing.expect(t, version_report_matches(version_path, "2.0"), "report carries version")
+	fi, stat_err := os.stat(version_path, context.temp_allocator)
+	testing.expect(t, stat_err == nil, "stat version report")
+	mtime := fi.modification_time
+	os.file_info_delete(fi, context.temp_allocator)
+	time.sleep(5 * time.Millisecond)
+	testing.expect(t, write_version_report(version_path, "2.0"), "matching report preserved without rewrite")
+	testing.expect(t, version_report_matches(version_path, "2.0"), "preserved report intact")
+	fi2, stat_err2 := os.stat(version_path, context.temp_allocator)
+	testing.expect(t, stat_err2 == nil, "stat preserved report")
+	testing.expect(t, fi2.modification_time == mtime, "matching report not rewritten")
+	os.file_info_delete(fi2, context.temp_allocator)
+	// A different version still goes through the normal write.
+	testing.expect(t, write_version_report(version_path, "3.0"), "changed version writes")
+	testing.expect(t, version_report_matches(version_path, "3.0"), "report updated")
+	testing.expect(t, !write_version_report("", "3.0"), "empty path rejected")
+	testing.expect(t, !write_version_report(version_path, ""), "empty version rejected")
 }

@@ -212,6 +212,26 @@ report_removed_prior :: proc(rep: Install_Kernel_Report, prior_version: string) 
 	return rep.removed_existing && len(prior_version) > 0 && rep.removed_version == prior_version
 }
 
+// write_version_report persists version to the version report file,
+// reporting whether the file carries it afterwards. A report that
+// already carries the expected version is left untouched: rewriting
+// it would truncate the only commit evidence when both result-report
+// attempts failed, and a kill between truncation and the write would
+// leave the parent no proof of the completed install.
+write_version_report :: proc(version_file, version: string) -> bool {
+	if len(version_file) == 0 || len(version) == 0 {
+		return false
+	}
+	if version_report_matches(version_file, version) {
+		return true
+	}
+	if werr := os.write_entire_file(version_file, transmute([]u8)version); werr != nil {
+		fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", version_file, werr)
+		return false
+	}
+	return true
+}
+
 // mark_committed_replacement records the committed target version and
 // persists it immediately, before the kernel's deferred target-marker
 // removal. Without it, a kill after marker removal but before the
@@ -230,11 +250,7 @@ persist_committed_evidence :: proc(rep: ^Install_Kernel_Report, version: string)
 	if mark_committed_replacement(rep, version) {
 		return true
 	}
-	if len(rep.version_file) > 0 && len(version) > 0 {
-		if werr := os.write_entire_file(rep.version_file, transmute([]u8)version); werr != nil {
-			fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", rep.version_file, werr)
-		}
-	}
+	_ = write_version_report(rep.version_file, version)
 	return mark_committed_replacement(rep, version)
 }
 
@@ -419,11 +435,9 @@ install_formula_one :: proc(
 		// fall through to history recording
 	}
 
-	if len(version_file) > 0 && len(f.version) > 0 {
-		if werr := os.write_entire_file(version_file, transmute([]u8)f.version); werr != nil {
-			fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", version_file, werr)
-		}
-	}
+	// Skip the rewrite when persist_committed_evidence already left
+	// this version as the fallback report (see write_version_report).
+	_ = write_version_report(version_file, f.version)
 
 	if record_history {
 		writer: History_Writer
