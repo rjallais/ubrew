@@ -217,14 +217,24 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 // child, so registering would deadlock — and the inherited
 // registrations name the parent's children (a sibling test's shell
 // process group), which forwarding must never signal from here.
+// The deferred capture-reap registry has the same hazard:
+// exec_cmd_capture_bounded drains it (locking its mutex) before
+// spawning, so an inherited locked mutex would deadlock the child
+// the same way, and its inherited PIDs are the parent's children,
+// not this process's to reap. Reset both.
 // Call only in the child, before any other thread exists there: the
-// mutex is replaced without locking and registrations are dropped,
-// keeping the pre-warmed capacity so registering does not allocate.
+// mutexes are replaced without locking and registrations are
+// dropped, keeping the pre-warmed capacity so registering does not
+// allocate.
 @(private)
 reset_active_child_registry_after_fork :: proc() {
 	active_child_pids_mu = {}
 	if active_child_pids.allocator.procedure != nil {
 		clear(&active_child_pids)
+	}
+	deferred_capture_reap_mu = {}
+	if deferred_capture_reap_pids.allocator.procedure != nil {
+		clear(&deferred_capture_reap_pids)
 	}
 }
 
@@ -920,9 +930,13 @@ drain_deferred_capture_reaps :: proc() {
 // registered for cancellation forwarding. On timeout or
 // cancellation the child's process group is killed and reaped
 // (deferred if it outlives the grace), and completed=false: the
-// caller must not read that as empty output. A command that runs
-// to completion reports completed=true whatever its exit status,
-// with its output (possibly empty) — matching exec_cmd_capture,
+// caller must not read that as empty output. Completion means EOF
+// on stdout, not just the leader exiting: a background helper that
+// still owns stdout is waited on (within the bound) for its output,
+// and killed with its process group if the bound expires first. A
+// command that runs to completion reports completed=true whatever
+// its exit status, with its output (possibly empty) — matching
+// exec_cmd_capture,
 // whose callers read a missing git config key as empty output.
 // timeout <= 0 or an already-captured cancellation completes
 // nothing and spawns nothing.
@@ -1005,6 +1019,12 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 			// no zombie or lock-holding orphan survives.
 			if !reaped {
 				kill_live_process_group(pid, .SIGKILL)
+			} else if !eof {
+				// Leader reaped but a background helper still owns
+				// stdout past the deadline: kill its process group
+				// (group only, never the possibly reused numeric
+				// PID) so it does not outlive the capture.
+				kill_orphaned_process_group(pid, .SIGKILL)
 			}
 			reap_start := time.tick_now()
 			for !reaped && time.tick_since(reap_start) < 2 * time.Second {
@@ -1054,22 +1074,36 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 				reaped = true
 				// Drain whatever the child wrote before exiting;
 				// the pipe is nonblocking, so this terminates.
+				// EAGAIN/EINTR is not EOF: a background helper may
+				// still own stdout and write later, so stop
+				// draining and let the outer loop keep polling
+				// (within the deadline) until a 0-byte read.
 				for !eof {
 					if total < len(buf) - 1 {
 						n := posix.read(pipe_fds[0], &buf[total], uint(int(len(buf)) - total))
 						if n > 0 {
 							total += int(n)
 							continue
+						} else if n == 0 {
+							eof = true
+						} else if posix.errno() == .EAGAIN || posix.errno() == .EINTR {
+							break
+						} else {
+							eof = true
 						}
-						eof = true
 					} else {
 						extra: [4096]u8
 						n := posix.read(pipe_fds[0], &extra[0], uint(len(extra)))
 						if n > 0 {
 							truncated = true
 							continue
+						} else if n == 0 {
+							eof = true
+						} else if posix.errno() == .EAGAIN || posix.errno() == .EINTR {
+							break
+						} else {
+							eof = true
 						}
-						eof = true
 					}
 				}
 			}

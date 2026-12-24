@@ -777,6 +777,29 @@ test_cask_metadata_caskfile_exists :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_dir_entries_state :: proc(t: ^testing.T) {
+	// Font-install rollback removes the whole fonts directory only
+	// on a conclusively empty snapshot. An enumeration failure must
+	// stay Unknown, not fold into Empty, or a metadata failure on
+	// retry could delete a previous install's fonts.
+	base := test_cellar(t, "dir-entries-state")
+	defer os.remove_all(base)
+	fonts_dir := fmt.tprintf("%s/fonts", base)
+	testing.expect(t, dir_entries_state(fonts_dir) == .Empty, "missing directory is conclusively empty")
+
+	mkdir_p(t, fonts_dir)
+	testing.expect(t, dir_entries_state(fonts_dir) == .Empty, "empty directory is empty")
+
+	write_test_file(t, fmt.tprintf("%s/previous.ttf", fonts_dir), "font")
+	testing.expect(t, dir_entries_state(fonts_dir) == .Has_Entries, "directory with a font has entries")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, dir_entries_state(fmt.tprintf("%s/fonts", blocker)) == .Unknown, "uninspectable directory is unknown, not empty")
+	testing.expect(t, dir_entries_state(blocker) == .Unknown, "regular file in place of directory is unknown, not empty")
+}
+
+@(test)
 test_linked_keg_record_state_at :: proc(t: ^testing.T) {
 	// An unreadable or non-symlink linked record is not absent:
 	// repair must preserve external state and keep unknown state

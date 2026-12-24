@@ -16,6 +16,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "formula"
+import "installer"
 
 @(test)
 test_install_child_argv_basic :: proc(t: ^testing.T) {
@@ -444,6 +445,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		snapshot_old_hb_opt = "",
 		snapshot_old_version = "1.0",
 		target_retained = true,
+		target_committed = true,
 		snapshot_inspection_failed = true,
 		snapshot_selection_generation = 7,
 	}
@@ -476,6 +478,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			testing.expect(t, loaded.force && loaded.attempt_mutated, "flags round-trip")
 			testing.expect_value(t, loaded.snapshot_old_prefix_opt, "../Cellar/foo/1.0")
 			testing.expect(t, loaded.target_retained, "retained-target evidence round-trips")
+			testing.expect(t, loaded.target_committed, "committed-target evidence round-trips")
 			testing.expect(t, loaded.snapshot_inspection_failed, "snapshot inspection flag round-trips")
 			testing.expect_value(t, loaded.snapshot_selection_generation, i64(7))
 		}
@@ -491,6 +494,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		if legacy_ok {
 			defer destroy_deferred_recovery_payload(&legacy)
 			testing.expect(t, !legacy.target_retained, "legacy payload has no retained-target evidence")
+			testing.expect(t, !legacy.target_committed, "legacy payload has no committed-target evidence")
 			testing.expect(t, !legacy.snapshot_inspection_failed, "legacy payload snapshot flag defaults false")
 			testing.expect_value(t, legacy.snapshot_selection_generation, i64(0))
 			testing.expect_value(t, legacy.version, "2.0")
@@ -648,4 +652,201 @@ test_prefer_existing_snapshot_equal_generation :: proc(t: ^testing.T) {
 	testing.expect(t, prefer_existing_snapshot(true, 4, false, 3), "complete child beats incomplete parent")
 	testing.expect(t, !prefer_existing_snapshot(false, 3, true, 3), "incomplete child never replaces complete parent")
 	testing.expect(t, !prefer_existing_snapshot(true, 3, true, 3), "both incomplete: keep parent")
+}
+
+@(test)
+test_deferred_recovery_markers_owned_scans_all_parked_backups :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-markers-owned-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	cellar := fmt.tprintf("%s/foo", base)
+	_ = os.make_directory_all(cellar, os.perm(0o755))
+
+	// Missing rack: no markers, and that is proven absence.
+	owned, unknown := deferred_recovery_markers_owned_in(fmt.tprintf("%s/missing", base), 4242)
+	testing.expect(t, !owned && !unknown, "missing rack has no markers")
+
+	// Foreign markers only (another attempt's target and backup).
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_3.0.active", cellar), "9999\n")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_2.0.active", cellar), "9999\n")
+	owned, unknown = deferred_recovery_markers_owned_in(cellar, 4242)
+	testing.expect(t, !owned && !unknown, "foreign markers are not owned")
+
+	// An owned parked-backup marker for a version other than the
+	// payload's old_version (2.0 was restored, 1.0's restore
+	// failed): recovery must not be superseded while it survives.
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_1.0.active", cellar), "4242\n")
+	owned, unknown = deferred_recovery_markers_owned_in(cellar, 4242)
+	testing.expect(t, owned && !unknown, "owned non-old-version parked marker found")
+
+	// An uninspectable marker (a directory at the marker path) is
+	// unknown, never absence, even once no owned marker remains.
+	_ = os.make_directory(fmt.tprintf("%s/.ubrew_bak_0.9.active", cellar), os.perm(0o755))
+	owned, unknown = deferred_recovery_markers_owned_in(cellar, 4242)
+	testing.expect(t, owned && unknown, "unreadable marker is unknown")
+	_ = os.remove(fmt.tprintf("%s/.ubrew_bak_1.0.active", cellar))
+	owned, unknown = deferred_recovery_markers_owned_in(cellar, 4242)
+	testing.expect(t, !owned && unknown, "inspection failure alone retains recovery")
+
+	// Enumeration failure (rack under a regular file: ENOTDIR) is
+	// unknown too.
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	owned, unknown = deferred_recovery_markers_owned_in(fmt.tprintf("%s/foo", blocker), 4242)
+	testing.expect(t, !owned && unknown, "enumeration failure is unknown")
+}
+
+@(test)
+test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-recovery-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	// Forced attempt targeting 3.0 parked 2.0 (old_version, since
+	// restored) and 1.0 (restore failed, marker survives); a
+	// competitor has since committed a healthy 4.0 selection.
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", foo_cellar), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/4.0", foo_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/4.0/INSTALL_RECEIPT.json", foo_cellar), "{}")
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar), os.perm(0o755))
+	bak_marker := fmt.tprintf("%s/.ubrew_bak_1.0.active", foo_cellar)
+	_ = os.write_entire_file_from_string(bak_marker, "4242\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(fmt.tprintf("%s/4.0", foo_cellar), fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/4.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "3.0",
+		old_version = "2.0",
+		force = true,
+		attempt_mutated = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "3.0",
+		snapshot_old_linked_version = "2.0",
+		snapshot_old_prefix_opt = "../Cellar/foo/2.0",
+		snapshot_old_hb_opt = "../Cellar/foo/2.0",
+		snapshot_old_version = "2.0",
+	}
+	// The owned 1.0 parked marker blocks the third-selection
+	// discard; a foreign marker would let the healthy 4.0
+	// selection supersede the payload.
+	testing.expect(t, !deferred_recovery_third_selection(payload), "owned parked backup blocks third-selection discard")
+	_ = os.write_entire_file_from_string(bak_marker, "9999\n")
+	testing.expect(t, deferred_recovery_third_selection(payload), "healthy third selection supersedes with no owned markers")
+	_ = os.write_entire_file_from_string(bak_marker, "4242\n")
+
+	// Consuming recovery restores the parked 1.0 keg, keeps the
+	// newer 4.0 selection, and only then consumes the payload.
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist foo payload")
+	testing.expect(t, consume_deferred_recovery("foo"), "consume completes")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", foo_cellar)), "parked 1.0 restored")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar)), "parked backup consumed")
+	testing.expect(t, !os.exists(bak_marker), "parked marker consumed")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "4.0")
+	opt_target, opt_err := os.read_link(fmt.tprintf("%s/prefix/opt/foo", base), context.temp_allocator)
+	testing.expect(t, opt_err == nil && opt_target == fmt.tprintf("%s/4.0", foo_cellar), "newer opt selection kept")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed after restore")
+
+	// Fresh install with validated committed evidence: no
+	// old_version, so only the evidence preserves the target.
+	bar_cellar := fmt.tprintf("%s/Cellar/bar", base)
+	bar_keg := fmt.tprintf("%s/1.0", bar_cellar)
+	bar_marker := fmt.tprintf("%s/.ubrew_target_1.0.active", bar_cellar)
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg), "{}")
+	_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+	rec := recover_marker_owned_kegs("bar", "1.0", "", "4242", false, true)
+	testing.expect(t, rec.committed_target && !rec.removed_target && !rec.incomplete, "committed fresh target preserved")
+	testing.expect(t, os.is_dir(bar_keg), "committed keg remains")
+	testing.expect(t, !os.exists(bar_marker), "owned target marker dropped")
+
+	// The receipt check is kept: without it the evidence does not
+	// validate and the owned target is removed as incomplete.
+	_ = os.remove(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg))
+	_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+	rec = recover_marker_owned_kegs("bar", "1.0", "", "4242", false, true)
+	testing.expect(t, rec.removed_target && !rec.committed_target, "missing receipt defeats committed evidence")
+	testing.expect(t, !os.exists(bar_keg), "unreceipted target removed")
+
+	// Control: same keg and receipt without committed evidence is
+	// an incomplete target and is removed.
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg), "{}")
+	_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+	rec = recover_marker_owned_kegs("bar", "1.0", "", "4242")
+	testing.expect(t, rec.removed_target && !os.exists(bar_keg), "no evidence: incomplete target removed")
+
+	// Committed evidence queued for deferred recovery persists in
+	// the payload and the drain preserves the keg.
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg), "{}")
+	_ = os.write_entire_file_from_string(bar_marker, "4243\n")
+	queue_deferred_recovery(
+		4243, "bar", "1.0", "", false, true,
+		Keg_Repair_Snapshots{name = "bar", failed_version = "1.0"},
+		target_committed = true,
+	)
+	queued, queued_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "bar", 4243), "bar")
+	testing.expect(t, queued_ok && queued.target_committed, "committed evidence persisted in queued payload")
+	if queued_ok {
+		destroy_deferred_recovery_payload(&queued)
+	}
+	drain_deferred_install_reaps()
+	testing.expect(t, os.is_dir(bar_keg), "drain preserves committed keg")
+	testing.expect(t, !os.exists(bar_marker), "drain drops owned target marker")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "drain consumes payload")
+
+	// Committed target plus an owned parked backup: both are
+	// preserved/restored in one pass.
+	baz_cellar := fmt.tprintf("%s/Cellar/baz", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/3.0", baz_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/3.0/INSTALL_RECEIPT.json", baz_cellar), "{}")
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", baz_cellar), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", baz_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_1.0.active", baz_cellar), "4242\n")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_3.0.active", baz_cellar), "4242\n")
+	rec = recover_marker_owned_kegs("baz", "3.0", "2.0", "4242", false, true)
+	testing.expect(t, rec.committed_target && rec.restored_backup && !rec.incomplete, "committed target and parked backup both handled")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/3.0", baz_cellar)), "committed baz keg remains")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", baz_cellar)), "parked baz 1.0 restored")
+
+	// Owned parked backups restore on marker ownership alone,
+	// with no force flag anywhere in the recovery call.
+	qux_cellar := fmt.tprintf("%s/Cellar/qux", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", qux_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_1.0.active", qux_cellar), "4242\n")
+	rec = recover_marker_owned_kegs("qux", "2.0", "", "4242")
+	testing.expect(t, rec.restored_backup && !rec.incomplete, "owned parked backup restored without force flag")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", qux_cellar)), "parked qux 1.0 restored")
 }

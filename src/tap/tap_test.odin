@@ -750,3 +750,26 @@ test_cask_ruby_valid_rejects_helper_file :: proc(t: ^testing.T) {
     cask_src := "cask \"app\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
     testing.expect(t, cask_ruby_valid(cask_src, "app"), "valid cask must validate")
 }
+
+@(test)
+test_cask_ruby_valid_header_forms_and_noncode :: proc(t: ^testing.T) {
+    body := "  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    // Parenthesized declarations are real casks, in either quote style
+    // and with spacing around the parentheses.
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask(\"app\") do\n%s", body), "app"), "parenthesized cask header must validate")
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask('app') do\n%s", body), "app"), "single-quoted parenthesized cask header must validate")
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask ( \"app\" ) do\n%s", body), "app"), "spaced parenthesized cask header must validate")
+    // A header-free Formula is still rejected.
+    formula_src := "class App < Formula\n  url \"https://example.com/app-1.0.tar.gz\"\nend\n"
+    testing.expect(t, !cask_ruby_valid(formula_src, "app"), "formula file must not validate as cask")
+    // A fake header inside a heredoc example does not make a helper
+    // file a cask, even though the embedded snippet carries a url.
+    heredoc_helper := "EXAMPLE = <<~RUBY\n  cask \"app\" do\n    url \"https://example.com/app-1.0.tar.gz\"\n  end\nRUBY\n"
+    testing.expect(t, !cask_ruby_valid(heredoc_helper, "app"), "heredoc-embedded cask header must not validate")
+    // Same for a header inside an =begin/=end block comment.
+    comment_helper := "=begin\ncask \"app\" do\n  url \"https://example.com/app-1.0.tar.gz\"\nend\n=end\n"
+    testing.expect(t, !cask_ruby_valid(comment_helper, "app"), "block-comment cask header must not validate")
+    // A real header after a heredoc example still counts.
+    after_heredoc := fmt.tprintf("%scask \"app\" do\n%s", heredoc_helper, body)
+    testing.expect(t, cask_ruby_valid(after_heredoc, "app"), "cask after heredoc example must validate")
+}

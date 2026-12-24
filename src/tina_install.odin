@@ -118,7 +118,11 @@ Deferred_Install_Reap :: struct {
 	// must never pass the committed-replacement check (its links may
 	// have been repaired back onto it in a same-version reinstall).
 	target_retained: bool,
-	snapshot:        Keg_Repair_Snapshots, // all strings owned clones
+	// target_committed: validated committed evidence for the target
+	// keg (see Deferred_Recovery_Payload.target_committed); the
+	// drain must preserve the keg, not remove it as incomplete.
+	target_committed: bool,
+	snapshot:         Keg_Repair_Snapshots, // all strings owned clones
 	attempts:        int,
 }
 @(private)
@@ -199,6 +203,16 @@ Deferred_Recovery_Payload :: struct {
 	// satisfies every committed check. Payloads persisted before
 	// this field existed unmarshal it as false.
 	target_retained:              bool   `json:"target_retained"`,
+	// target_committed: the parent validated attempt-owned
+	// committed evidence for the target keg (the kernel's
+	// committed_version report, or the post-success version
+	// report, with the target keg and its receipt present) before
+	// queueing this recovery. Recovery must preserve that keg —
+	// a fresh install has no old_version, so the on-disk
+	// committed-replacement signals alone cannot prove it — while
+	// still restoring any owned parked backups. Absent in older
+	// payloads (false).
+	target_committed:             bool   `json:"target_committed"`,
 	// snapshot_inspection_failed mirrors
 	// Keg_Repair_Snapshots.inspection_failed for the persisted
 	// snapshot; absent in older payloads (false).
@@ -486,7 +500,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			}
 			continue
 		}
-		if deferred_recovery_superseded(name, payload.version, payload.old_version, posix.pid_t(payload.pid)) ||
+		if deferred_recovery_superseded(name, payload.version, posix.pid_t(payload.pid)) ||
 		   deferred_recovery_third_selection(payload) {
 			// A competitor already applied this attempt's recovery
 			// and committed a healthy selection (the target version,
@@ -502,8 +516,8 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		}
 		rec := recover_marker_owned_kegs(
 			name, payload.version, payload.old_version,
-			fmt.tprintf("%d", payload.pid), payload.force,
-			payload.target_retained,
+			fmt.tprintf("%d", payload.pid),
+			payload.target_retained, payload.target_committed,
 		)
 		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
@@ -535,8 +549,11 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				payload.attempt_mutated = true
 				if rec.removed_target {
 					// The retained keg is gone; only the link
-					// repair is still pending.
+					// repair is still pending. Committed evidence
+					// for the removed keg must not carry over to
+					// whatever a competitor recreates at its path.
 					payload.target_retained = false
+					payload.target_committed = false
 				}
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 			}
@@ -567,25 +584,55 @@ prefer_existing_snapshot :: proc(parent_inspection_failed: bool, parent_generati
 
 // deferred_recovery_markers_owned reports whether any marker for
 // this attempt still carries its PID, and whether marker state
-// could not be proven (unreadable marker). Caller must hold the
-// formula lock.
+// could not be proven. Every target and parked-backup marker in
+// the rack is scanned: a forced attempt parks several versions,
+// and checking only the old_version backup marker would let a
+// healthy later selection supersede recovery while another
+// version's backup (whose restore failed earlier) stays parked
+// with its marker — discarding the payload would strand that keg
+// hidden forever. Enumeration or marker-inspection failure is
+// unknown, never absence, so recovery is retained. Caller must
+// hold the formula lock.
 @(private)
-deferred_recovery_markers_owned :: proc(name, version, old_version: string, pid: posix.pid_t) -> (owned: bool, unknown: bool) {
-	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
-	markers := make([dynamic]string, context.temp_allocator)
-	if len(version) > 0 {
-		append(&markers, fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version))
+deferred_recovery_markers_owned :: proc(name: string, pid: posix.pid_t) -> (owned: bool, unknown: bool) {
+	return deferred_recovery_markers_owned_in(fmt.tprintf("%s/%s", installer.CELLAR_DIR, name), pid)
+}
+
+@(private)
+deferred_recovery_markers_owned_in :: proc(cellar_dir: string, pid: posix.pid_t) -> (owned: bool, unknown: bool) {
+	infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
+	if rerr != nil {
+		// A missing rack holds no markers; any other enumeration
+		// failure may hide an owned parked backup.
+		return false, rerr != .Not_Exist
 	}
-	if len(old_version) > 0 {
-		append(&markers, fmt.tprintf("%s/.ubrew_bak_%s.active", cellar_dir, old_version))
-	}
+	defer os.file_info_slice_delete(infos, context.allocator)
 	pid_text := fmt.tprintf("%d", pid)
-	for marker in markers {
-		data, rerr := os.read_entire_file(marker, context.allocator)
-		if rerr != nil {
-			if rerr != .Not_Exist {
-				unknown = true
-			}
+	for info in infos {
+		// .ubrew_bak_<version>.active and
+		// .ubrew_target_<version>.active, with a nonempty version.
+		version := ""
+		if strings.has_prefix(info.name, ".ubrew_bak_") {
+			version = info.name[len(".ubrew_bak_"):]
+		} else if strings.has_prefix(info.name, ".ubrew_target_") {
+			version = info.name[len(".ubrew_target_"):]
+		} else {
+			continue
+		}
+		if !strings.has_suffix(version, ".active") {
+			continue
+		}
+		version = version[:len(version) - len(".active")]
+		if len(version) == 0 || version == "." || version == ".." {
+			continue
+		}
+		data, merr := os.read_entire_file(fmt.tprintf("%s/%s", cellar_dir, info.name), context.allocator)
+		if merr != nil {
+			// The marker was just enumerated under the formula
+			// lock, so even Not_Exist here is inconclusive (it
+			// vanished mid-scan), not proof no owned marker
+			// survives.
+			unknown = true
 			continue
 		}
 		matches := strings.trim_space(string(data)) == pid_text
@@ -620,7 +667,12 @@ keg_selection_committed :: proc(name, version: string) -> bool {
 // attempt survives. That selection was committed after this
 // attempt's recovery was already consumed (the payload reached disk
 // only via a lock-blocked parent publishing after the fact), so
-// applying the payload could only disturb it. Any doubt returns
+// applying the payload could only disturb it. Any surviving owned
+// marker — including a parked backup for a version other than
+// old_version, whose restore failed on an earlier pass — returns
+// false instead: recovery then restores the owned backups while
+// link repair preserves the newer selection, and the payload is
+// retained until that restoration completes. Any doubt returns
 // false so recovery is retained. Caller must hold the formula lock.
 @(private)
 deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) -> bool {
@@ -651,7 +703,7 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 	   (len(payload.snapshot_old_hb_opt) > 0 && linked == raw_target_version(payload.snapshot_old_hb_opt)) {
 		return false
 	}
-	if owned, unknown := deferred_recovery_markers_owned(name, payload.version, payload.old_version, posix.pid_t(payload.pid)); owned || unknown {
+	if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {
 		return false
 	}
 	return keg_selection_committed(name, linked)
@@ -668,11 +720,11 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 // formula lock. Any doubt (unreadable marker, missing evidence)
 // returns false so recovery is retained.
 @(private)
-deferred_recovery_superseded :: proc(name, version, old_version: string, pid: posix.pid_t) -> bool {
+deferred_recovery_superseded :: proc(name, version: string, pid: posix.pid_t) -> bool {
 	if len(version) == 0 || strings.contains(name, "/") {
 		return false
 	}
-	if owned, unknown := deferred_recovery_markers_owned(name, version, old_version, pid); owned || unknown {
+	if owned, unknown := deferred_recovery_markers_owned(name, pid); owned || unknown {
 		return false
 	}
 	return keg_selection_committed(name, version)
@@ -706,6 +758,11 @@ queue_deferred_recovery :: proc(
 	snapshot: Keg_Repair_Snapshots,
 	target_retained := false,
 	lock_held := false,
+	// target_committed: validated committed evidence for the
+	// target keg; persisted with the payload (and carried on the
+	// in-memory entry for the drain) so a later recovery pass
+	// preserves the keg instead of removing it as incomplete.
+	target_committed := false,
 ) {
 	held := lock_held
 	if !held {
@@ -724,6 +781,7 @@ queue_deferred_recovery :: proc(
 	effective_snapshot := snapshot
 	effective_mutated := attempt_mutated
 	effective_retained := target_retained
+	effective_committed := target_committed
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
 	existing_read_failed := false
@@ -732,7 +790,7 @@ queue_deferred_recovery :: proc(
 			deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
 		)
 		if !lock_held && !existing_ok && !existing_read_failed &&
-		   deferred_recovery_superseded(name, version, old_version, pid) {
+		   deferred_recovery_superseded(name, version, pid) {
 			// A competitor already consumed this attempt's recovery
 			// and committed the same version; queueing the parent's
 			// stale evidence would recreate it over the healthy keg.
@@ -744,6 +802,7 @@ queue_deferred_recovery :: proc(
 	// this scope would run before those uses).
 	if existing_ok {
 		effective_retained = effective_retained || existing.target_retained
+		effective_committed = effective_committed || existing.target_committed
 		effective_mutated = effective_mutated || existing.attempt_mutated
 		if prefer_existing_snapshot(snapshot.inspection_failed, snapshot.selection_generation,
 		   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
@@ -788,6 +847,7 @@ queue_deferred_recovery :: proc(
 			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
 			snapshot_old_version = effective_snapshot.old_version,
 			target_retained = effective_retained,
+			target_committed = effective_committed,
 			snapshot_inspection_failed = effective_snapshot.inspection_failed,
 			snapshot_selection_generation = effective_snapshot.selection_generation,
 		})
@@ -811,6 +871,7 @@ queue_deferred_recovery :: proc(
 			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
 			snapshot_old_version = effective_snapshot.old_version,
 			target_retained = effective_retained,
+			target_committed = effective_committed,
 			snapshot_inspection_failed = effective_snapshot.inspection_failed,
 			snapshot_selection_generation = effective_snapshot.selection_generation,
 		})
@@ -837,6 +898,7 @@ queue_deferred_recovery :: proc(
 			entry.force = force
 			entry.attempt_mutated = effective_mutated
 			entry.target_retained = entry.target_retained || effective_retained
+			entry.target_committed = entry.target_committed || effective_committed
 			entry.snapshot = clone_keg_repair_snapshots(effective_snapshot)
 			if existing_ok {
 				destroy_deferred_recovery_payload(&existing)
@@ -855,6 +917,7 @@ queue_deferred_recovery :: proc(
 		force = force,
 		attempt_mutated = effective_mutated,
 		target_retained = effective_retained,
+		target_committed = effective_committed,
 		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
 	if existing_ok {
@@ -897,6 +960,7 @@ persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_re
 		snapshot_old_hb_opt = entry.snapshot.old_hb_opt_target,
 		snapshot_old_version = entry.snapshot.old_version,
 		target_retained = entry.target_retained,
+		target_committed = entry.target_committed,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 		snapshot_selection_generation = entry.snapshot.selection_generation,
 	}
@@ -1086,11 +1150,21 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // install lock. Shared by parent recovery after a failed child and by the
 // deferred-reap drain, where a child that outlived the kill grace finally
 // dies: without the drain pass, its parked old keg would stay hidden.
+//
+// target_committed carries validated attempt-owned committed
+// evidence for the target keg (kernel committed_version report or
+// post-success version report, keg + receipt present when the
+// parent validated it): the target is then preserved and marked
+// committed instead of removed as incomplete — a fresh install
+// has no old_version, so the signal-based committed branch below
+// can never prove it — while owned parked backups are still
+// restored. The keg and receipt are rechecked here; marker
+// ownership still decides whether the marker may be dropped.
 @(private)
 recover_marker_owned_kegs :: proc(
 	name, version, old_version, expected_pid: string,
-	force: bool,
 	target_retained := false,
+	target_committed := false,
 ) -> (rec: Marker_Recovery) {
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
 	// First remove an incomplete target keg created by this attempt
@@ -1099,6 +1173,32 @@ recover_marker_owned_kegs :: proc(
 	// never mistakes it for a completed keg.
 
 	if len(version) > 0 {
+		target_path := fmt.tprintf("%s/%s", cellar_dir, version)
+		// Error-bearing target inspection: os.is_dir folds a stat
+		// failure into "absent", which would skip link cleanup and
+		// keg removal, drop the marker below, and consume the
+		// recovery payload — leaving an incomplete target the next
+		// install accepts as completed. Only confirmed absence is
+		// absent; unknown retains recovery (marker and payload)
+		// for retry.
+		target_state := inspect_dir(target_path)
+		// Validated committed evidence, rechecked against the keg
+		// and receipt still being present. Unlike the signal-based
+		// branch below, this evidence cannot be manufactured by
+		// link repair onto a retained failed keg, so it also
+		// overrides target_retained when both were persisted.
+		committed_evidence := target_committed && target_state == .Directory &&
+			os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path))
+		if committed_evidence {
+			rec.committed_target = true
+		} else if target_committed && target_state == .Unknown {
+			// Committed evidence cannot be revalidated while the
+			// keg cannot be inspected: retain recovery instead of
+			// consuming the payload (and its evidence) or removing
+			// the keg on a guess.
+			fmt.eprintf("Warning: could not inspect committed target keg %s; retaining recovery for retry\n", target_path)
+			rec.incomplete = true
+		}
 		target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version)
 		tdata, terr := os.read_entire_file(target_marker, context.allocator)
 		if terr != nil && terr != .Not_Exist {
@@ -1113,7 +1213,6 @@ recover_marker_owned_kegs :: proc(
 			rec.target_marker_owned = matches
 			delete(tdata, context.allocator)
 			if matches {
-				target_path := fmt.tprintf("%s/%s", cellar_dir, version)
 				// Committed replacement whose marker survived: kernel
 				// deletes the parked backup only after linking the new
 				// keg, so record at target version + target present +
@@ -1127,15 +1226,7 @@ recover_marker_owned_kegs :: proc(
 				// mid-opt-link would declare an unlinked keg committed
 				// and skip repair.
 				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
-				// Error-bearing target inspection: os.is_dir folds a
-				// stat failure into "absent", which would skip link
-				// cleanup and keg removal, drop the marker below, and
-				// consume the recovery payload — leaving an incomplete
-				// target the next install accepts as completed. Only
-				// confirmed absence is absent; unknown retains
-				// recovery (marker and payload) for retry.
-				target_state := inspect_dir(target_path)
-				if target_state == .Unknown {
+				if target_state == .Unknown && !target_committed {
 					fmt.eprintf("Warning: could not inspect target keg %s; retaining recovery for retry\n", target_path)
 					rec.incomplete = true
 				}
@@ -1153,7 +1244,12 @@ recover_marker_owned_kegs :: proc(
 				// committed signal below is satisfied by the
 				// failure itself. Keep it pending until the
 				// cleanup in the else branch succeeds.
-				if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
+				if committed_evidence {
+					// Kernel committed this keg (evidence above):
+					// keep it, drop only this attempt's marker.
+					// Parked backups are still restored below.
+					_ = os.remove(target_marker)
+				} else if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
 				   os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_path)) &&
 				   keg_record_or_keg_only(name, version, target_path) &&
 				   opt_links_point_to_keg(name, target_path) {
@@ -1238,13 +1334,16 @@ recover_marker_owned_kegs :: proc(
 		}
 	}
 
-	// Restore all parked backup directories first (forced installs only)
+	// Restore all parked backup directories owned by this attempt
 	// so link repair never depends on directory enumeration order.
+	// Ownership markers, not the attempt's force flag, decide:
+	// gating on force would consume the payload and strand an
+	// owned backup whenever the flag and the parking disagree.
 	// Skip while target cleanup is incomplete: restoring now would
 	// remove the backup, and the retry's committed-target check
 	// (backup absent) would accept the retained target without the
 	// link repair the first pass could not finish.
-	if force && !rec.incomplete {
+	if !rec.incomplete {
 		infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator)
 		if rerr == nil {
 			defer os.file_info_slice_delete(infos, context.allocator)
@@ -1445,6 +1544,7 @@ drain_deferred_install_reaps :: proc() {
 				}
 				if existing_ok {
 					entry.target_retained = entry.target_retained || existing.target_retained
+					entry.target_committed = entry.target_committed || existing.target_committed
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
 					if prefer_existing_snapshot(entry.snapshot.inspection_failed, entry.snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
@@ -1472,10 +1572,12 @@ drain_deferred_install_reaps :: proc() {
 			force := entry.force if entry.has_recovery else true
 			rec := recover_marker_owned_kegs(
 				entry.name, entry.version, entry.old_version,
-				fmt.tprintf("%d", entry.pid), force, entry.target_retained,
+				fmt.tprintf("%d", entry.pid), entry.target_retained,
+				entry.target_committed,
 			)
 			if rec.removed_target {
 				entry.target_retained = false
+				entry.target_committed = false
 			} else if rec.retained_target {
 				entry.target_retained = true
 			}
@@ -2176,7 +2278,12 @@ run_parallel_install_tina :: proc(
 		// marker was removed: covers a kill after marker removal but
 		// before the version report. The result file is unique to this
 		// job, so only attempt-owned evidence counts; the target keg
-		// and receipt must still be present.
+		// and receipt must still be present. Either source is passed
+		// into recovery (and persisted with any queued payload) as
+		// target_committed: recording the Install in history while
+		// recovery removes the keg as incomplete — the fresh-install
+		// case, where no old_version lets the signal-based committed
+		// branch fire — would lose the completed install.
 		if outcomes[i] == .Failed && len(jobs[i].version) > 0 &&
 		   child_report.committed_version == jobs[i].version &&
 		   !strings.contains(jobs[i].name, "/") {
@@ -2219,6 +2326,7 @@ run_parallel_install_tina :: proc(
 					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
 					repair_snapshots[i],
+					target_committed = committed_replacement,
 				)
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
@@ -2229,6 +2337,7 @@ run_parallel_install_tina :: proc(
 				// recovery could accept the retained failed keg
 				// as committed before queueing ever merges it.
 				child_target_retained := false
+				child_target_committed := committed_replacement
 				effective_snapshot := repair_snapshots[i]
 				// effective_snapshot may borrow existing's strings;
 				// freed manually after repair/queue below.
@@ -2238,6 +2347,7 @@ run_parallel_install_tina :: proc(
 				)
 				if existing_ok {
 					child_target_retained = existing.target_retained
+					child_target_committed = child_target_committed || existing.target_committed
 					if prefer_existing_snapshot(effective_snapshot.inspection_failed, effective_snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 						effective_snapshot = Keg_Repair_Snapshots{
@@ -2253,7 +2363,7 @@ run_parallel_install_tina :: proc(
 					}
 				}
 				rec: Marker_Recovery
-				if existing_read_failed && !version_report_committed {
+				if existing_read_failed && !child_target_committed {
 					// The payload may carry target_retained=true
 					// (and the child's complete snapshot), but it
 					// cannot be read right now. Running recovery
@@ -2266,13 +2376,21 @@ run_parallel_install_tina :: proc(
 					// recovery incomplete so it is queued below
 					// (queue_deferred_recovery retains the
 					// unreadable payload untouched) and a later
-					// install consumes it under the lock.
+					// install consumes it under the lock. With
+					// validated committed evidence recovery is
+					// safe to run despite the unreadable payload:
+					// the target is preserved regardless of any
+					// retained-target evidence it may carry, and
+					// link repair is suppressed for a committed
+					// target, so the unknown snapshot is never
+					// replayed.
 					fmt.eprintf("Warning: deferred recovery payload for %s unreadable; retaining recovery for retry\n", jobs[i].name)
 					rec.incomplete = true
-				} else if !version_report_committed {
+				} else {
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, jobs[i].old_version,
-						expected_pid, jobs[i].force, child_target_retained,
+						expected_pid, child_target_retained,
+						child_target_committed,
 					)
 				}
 				committed_replacement = committed_replacement || rec.committed_target
@@ -2333,6 +2451,7 @@ run_parallel_install_tina :: proc(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained, true,
+						child_target_committed && !rec.removed_target,
 					)
 					if repair_pending && !rec.incomplete {
 						fmt.eprintf("Warning: link/record repair for %s incomplete; recovery left in %s for deferred retry by a later install\n", jobs[i].name, cellar_dir)

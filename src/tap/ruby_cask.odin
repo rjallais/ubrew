@@ -161,7 +161,11 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
@@ -302,7 +306,11 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	picked_url := ""
 	picked_sha := ""
 
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
@@ -424,23 +432,68 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	return
 }
 
-// extract_cask_token reads the cask name from `cask "name" do`. Returns ""
-// if not found. Only the FIRST occurrence is used.
-extract_cask_token :: proc(src: string) -> string {
-	idx := strings.index(src, "cask")
-	if idx < 0 {
-		return ""
+// parse_cask_header_line reports whether a trimmed line is a cask
+// declaration header and, if so, returns its token (a slice of the
+// line). Both the bare form (`cask "name" do`, `cask 'name' do`) and
+// the parenthesized form (`cask("name") do`, with optional spacing
+// around the parentheses) are accepted; the token must be non-empty
+// and the header must end in a `do` block opener.
+parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
+	if !strings.has_prefix(trimmed, "cask") {
+		return "", false
 	}
-	// Scan until the first quote.
-	for j := idx + 4; j < len(src); j += 1 {
-		c := src[j]
-		if c == '"' || c == '\'' {
-			val, _ := read_quoted_string(src, j)
-			return val
+	rest := trimmed[len("cask"):]
+	if len(rest) == 0 {
+		return "", false
+	}
+	// `cask` must be a whole word: `casks "name" do` is not a header.
+	if rest[0] != ' ' && rest[0] != '\t' && rest[0] != '(' && rest[0] != '"' && rest[0] != '\'' {
+		return "", false
+	}
+	rest = strings.trim_space(rest)
+	parenthesized := false
+	if len(rest) > 0 && rest[0] == '(' {
+		parenthesized = true
+		rest = strings.trim_space(rest[1:])
+	}
+	if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+		return "", false
+	}
+	quote := rest[0]
+	end := strings.index_byte(rest[1:], quote)
+	if end <= 0 {
+		return "", false // empty or unterminated token
+	}
+	token := rest[1:1 + end]
+	tail := strings.trim_space(rest[1 + end + 1:])
+	if parenthesized {
+		if len(tail) == 0 || tail[0] != ')' {
+			return "", false
 		}
-		if !(c == ' ' || c == '\t' || c == '\n') {
-			// Some other token (e.g. a method call), abort.
-			return ""
+		tail = strings.trim_space(tail[1:])
+	}
+	if tail == "do" || strings.has_prefix(tail, "do ") || strings.has_prefix(tail, "do\t") ||
+	   strings.has_prefix(tail, "do|") || strings.has_prefix(tail, "do#") ||
+	   strings.has_prefix(tail, "do;") {
+		return token, true
+	}
+	return "", false
+}
+
+// extract_cask_token reads the cask name from the first real
+// `cask "name" do` (or `cask("name") do`) header line. Headers inside
+// heredocs or =begin/=end block comments do not count. Returns "" if
+// not found; the result is heap-allocated.
+extract_cask_token :: proc(src: string) -> string {
+	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
+		if token, ok := parse_cask_header_line(strings.trim_space(line)); ok {
+			return strings.clone(token, context.allocator)
 		}
 	}
 	return ""
@@ -454,7 +507,11 @@ extract_cask_token :: proc(src: string) -> string {
 extract_cask_string_field :: proc(src, key: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
@@ -520,7 +577,11 @@ parse_simple_symbol_hash :: proc(src, key: string) -> ([dynamic]string, [dynamic
 
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
@@ -702,7 +763,11 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 	in_sha256 := false
 	stmt := strings.builder_make(context.temp_allocator)
 	defer strings.builder_destroy(&stmt)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if in_sha256 {
 			// Continue appending until we hit a line that doesn't end with
@@ -749,7 +814,11 @@ extract_binary_and_artifact_directives :: proc(
 ) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line, idx in lines {
+		if !ruby_line_is_code(&noncode, line) {
+			continue
+		}
 		trimmed := strings.trim_space(line)
 		if len(trimmed) == 0 {
 			continue
@@ -901,6 +970,129 @@ is_active_os_for_target :: proc(os_scope: string, target_os: string) -> bool {
 	return norm_scope == norm_target
 }
 
+// Ruby_Noncode_Tracker tracks heredoc bodies and =begin/=end block
+// comments while scanning Ruby source line by line, so directive
+// scanners never treat heredoc/comment text as code (e.g. an embedded
+// example `cask "x" do` or `url "..."` must not supply real fields).
+// The zero value is ready to use; feed every line, in order, to
+// ruby_line_is_code. Queued heredoc terminators are slices of the
+// scanned source, so the source must outlive the scan.
+Ruby_Noncode_Tracker :: struct {
+	heredoc_terms:    [8]string, // queued terminators, in body order
+	heredoc_indented: [8]bool,   // <<~/<<- terminators may be indented
+	heredoc_head:     int,
+	heredoc_count:    int,
+	in_block_comment: bool,
+}
+
+// is_ruby_block_comment_begin/end report =begin/=end markers, which
+// Ruby only recognizes at the start of a line.
+is_ruby_block_comment_begin :: proc(line: string) -> bool {
+	return strings.has_prefix(line, "=begin") &&
+		(len(line) == len("=begin") || line[len("=begin")] == ' ' ||
+			line[len("=begin")] == '\t' || line[len("=begin")] == '\r')
+}
+
+is_ruby_block_comment_end :: proc(line: string) -> bool {
+	return strings.has_prefix(line, "=end") &&
+		(len(line) == len("=end") || line[len("=end")] == ' ' ||
+			line[len("=end")] == '\t' || line[len("=end")] == '\r')
+}
+
+// ruby_line_is_code reports whether line is Ruby code rather than
+// heredoc body/terminator or block-comment text, updating the tracker
+// for heredocs the line opens. The line that opens a heredoc is code;
+// its body starts on the next line.
+ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool {
+	if tracker.in_block_comment {
+		if is_ruby_block_comment_end(line) {
+			tracker.in_block_comment = false
+		}
+		return false
+	}
+	if tracker.heredoc_count > 0 {
+		term := tracker.heredoc_terms[tracker.heredoc_head]
+		candidate := strings.trim_right(line, "\r")
+		if tracker.heredoc_indented[tracker.heredoc_head] {
+			candidate = strings.trim_space(line)
+		}
+		if candidate == term {
+			tracker.heredoc_head += 1
+			tracker.heredoc_count -= 1
+			if tracker.heredoc_count == 0 {
+				tracker.heredoc_head = 0
+			}
+		}
+		return false
+	}
+	if is_ruby_block_comment_begin(line) {
+		tracker.in_block_comment = true
+		return false
+	}
+	// Code line: queue any heredocs it opens (comment text and quoted
+	// literals cannot open one).
+	code := line
+	if comment_idx := find_unquoted_comment_index(line); comment_idx >= 0 {
+		code = line[:comment_idx]
+	}
+	if strings.contains(code, "<<") {
+		queue_heredoc_terminators(tracker, code)
+	}
+	return true
+}
+
+// queue_heredoc_terminators scans a code line for heredoc openers
+// (`<<EOS`, `<<-EOS`, `<<~'EOS'`, ...) and queues their terminators in
+// order. A bare `<<` followed by whitespace is the shovel/shift
+// operator, not a heredoc.
+queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
+	masked := strip_quoted_literals(code)
+	search_from := 0
+	for search_from < len(masked) {
+		idx := strings.index(masked[search_from:], "<<")
+		if idx < 0 {
+			return
+		}
+		pos := search_from + idx
+		i := pos + 2
+		indented := false
+		if i < len(code) && (code[i] == '~' || code[i] == '-') {
+			indented = true
+			i += 1
+		} else if i < len(code) && (code[i] == ' ' || code[i] == '\t') {
+			search_from = pos + 2
+			continue
+		}
+		quote: byte = 0
+		if i < len(code) && (code[i] == '\'' || code[i] == '"' || code[i] == '`') {
+			quote = code[i]
+			i += 1
+		}
+		start := i
+		if i >= len(code) || !is_ident_start(code[i]) {
+			search_from = pos + 2
+			continue
+		}
+		for i < len(code) && (is_ident_start(code[i]) || (code[i] >= '0' && code[i] <= '9')) {
+			i += 1
+		}
+		if quote != 0 {
+			if i >= len(code) || code[i] != quote {
+				search_from = pos + 2
+				continue
+			}
+			i += 1
+		}
+		if tracker.heredoc_head + tracker.heredoc_count < len(tracker.heredoc_terms) {
+			slot := tracker.heredoc_head + tracker.heredoc_count
+			tracker.heredoc_terms[slot] = code[start:i - (quote != 0 ? 1 : 0)]
+			tracker.heredoc_indented[slot] = indented
+			tracker.heredoc_count += 1
+		}
+		search_from = i
+	}
+}
+
 find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
 	masked := strip_quoted_literals(code_part)
 	idx := strings.index(masked, "<<")
@@ -956,11 +1148,24 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 	scope_stack := make([dynamic]Scope_Frame, 0, 16, context.temp_allocator)
 	defer delete(scope_stack)
 
+	// Heredoc bodies are consumed explicitly below; =begin/=end block
+	// comments still need tracking so commented-out writes don't leak.
+	in_block_comment := false
 	i := 0
 	for i < len(lines) {
 		line := lines[i]
 		trimmed := strings.trim_space(line)
 		i += 1
+		if in_block_comment {
+			if is_ruby_block_comment_end(line) {
+				in_block_comment = false
+			}
+			continue
+		}
+		if is_ruby_block_comment_begin(line) {
+			in_block_comment = true
+			continue
+		}
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}

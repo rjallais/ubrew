@@ -829,4 +829,40 @@ end
 	}
 }
 
+@(test)
+test_heredoc_embedded_fields_not_extracted :: proc(t: ^testing.T) {
+	// A url that only appears inside heredoc text must not be
+	// extracted: the cask has no real download URL.
+	only_fake := `cask "fake-url" do
+  version "1.0.0"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+end
+`
+	c, ok := parse_ruby_cask(only_fake, "fake-url")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, !ok, "heredoc-only url must not parse as a cask download")
+	testing.expect_value(t, c.url, "")
+
+	// A heredoc-embedded url before the real one must not shadow it,
+	// and neither must one inside an =begin/=end block comment.
+	with_real := `cask("real-url") do
+  version "1.0.0"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+=begin
+  url "https://evil.example.com/comment.tar.gz"
+=end
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(with_real, "real-url")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "parse_ruby_cask should succeed")
+	testing.expect_value(t, c2.token, "real-url")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+}
+
 

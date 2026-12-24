@@ -2615,15 +2615,24 @@ cask_host_supported :: proc(c: cask.Cask) -> bool {
 	return true
 }
 
-// dir_has_entries reports whether dir contains at least one entry.
-// An unreadable directory is not evidence of a previous install.
-dir_has_entries :: proc(dir: string) -> bool {
+// Dir_Entries_State classifies a directory snapshot: Empty
+// (confirmed absent or holding no entries), Has_Entries, or Unknown
+// (enumeration failed). Font-install rollback must not fold Unknown
+// into Empty: doing so would delete a previous install's fonts when
+// the snapshot merely failed to see them.
+Dir_Entries_State :: enum {
+	Empty,
+	Has_Entries,
+	Unknown,
+}
+
+dir_entries_state :: proc(dir: string) -> Dir_Entries_State {
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
 	if err != nil {
-		return false
+		return err == .Not_Exist ? .Empty : .Unknown
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
-	return len(infos) > 0
+	return len(infos) > 0 ? .Has_Entries : .Empty
 }
 
 // cask_metadata_caskfile_exists reports whether Homebrew metadata for
@@ -2660,12 +2669,15 @@ install_cask :: proc(c: cask.Cask) -> bool {
 			// held fonts (a previous install) before installing, so
 			// a metadata failure below can roll back a fresh partial
 			// install without deleting a previous install's fonts.
+			// Only a conclusively empty snapshot authorizes removing
+			// the whole directory; an uninspectable one may hide
+			// pre-existing fonts, so it disables that rollback.
 			flat := flatten_token(c.token)
 			fonts_dir := ""
-			fonts_preexisted := false
+			fonts_state := Dir_Entries_State.Unknown
 			if home_dir := os.get_env("HOME", context.temp_allocator); home_dir != "" {
 				fonts_dir = fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
-				fonts_preexisted = dir_has_entries(fonts_dir)
+				fonts_state = dir_entries_state(fonts_dir)
 			}
 			if !install_font_cask(c) {
 				return false
@@ -2693,12 +2705,14 @@ install_cask :: proc(c: cask.Cask) -> bool {
 				if err := os.remove_all(extract_dir); err != nil {
 					fmt.printf("Warning: failed to remove partial font cask staging %s: %v\n", extract_dir, err)
 				}
-				if !fonts_preexisted && fonts_dir != "" {
+				if fonts_state == .Empty && fonts_dir != "" {
 					if err := os.remove_all(fonts_dir); err != nil {
 						fmt.printf("Warning: failed to remove partial font install %s: %v\n", fonts_dir, err)
 					} else {
 						platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 					}
+				} else if fonts_state == .Unknown && fonts_dir != "" {
+					fmt.printf("Warning: could not inspect %s before installing; leaving its fonts in place rather than risk deleting a previous install's fonts\n", fonts_dir)
 				}
 			}
 			return false

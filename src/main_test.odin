@@ -214,3 +214,74 @@ test_preserve_patchelf_tool :: proc(t: ^testing.T) {
 	tool2, ok2 := preserve_patchelf_tool(rack, "1.0", tmp_parent)
 	testing.expect(t, ok2 && !tool2.active, "target-only rack preserves nothing")
 }
+
+// Conflicting-cask replacement must resolve the old cask's metadata
+// from its recorded tap, not the bare token: bob/tools/app installed
+// the bob-app binary, so removing bare "app" (homebrew/registry
+// metadata, or the offline fallback) would orphan it while
+// alice/tools/app installs over the directory.
+@(test)
+test_cask_removal_metadata_token :: proc(t: ^testing.T) {
+	testing.expect_value(t, cask_removal_metadata_token("bob/tools", "app"), "bob/tools/app")
+	// Registry provenance is the bare owner; its token is user/name.
+	testing.expect_value(t, cask_removal_metadata_token("bob", "app"), "bob/app")
+	// Homebrew casks fetch by bare token.
+	testing.expect_value(t, cask_removal_metadata_token("homebrew/cask", "app"), "app")
+	testing.expect_value(t, cask_removal_metadata_token("", "app"), "app")
+}
+
+@(test)
+test_cask_removal_metadata_matches :: proc(t: ^testing.T) {
+	// The recorded tap's own metadata establishes artifact cleanup.
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "bob/tools", "app", "app", "app"), "own tap")
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "Bob/Tools", "app", "app", "app"), "tap case-insensitive")
+	testing.expect(t, cask_removal_metadata_matches("homebrew/cask", "homebrew/cask", "app", "app", "app"), "homebrew")
+	// Registry metadata for a basename directory: token is
+	// qualified, directory retained as selected.
+	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "app"), "registry owner")
+	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "bob-app"), "registry flattened dir")
+	// A same-named cask from another source does not: neither the
+	// requesting tap, nor a registry suffix match for a homebrew
+	// install, nor a tap that happens to share the registry token.
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "alice/tools", "app", "app", "app"), "other tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("homebrew/cask", "someone", "someone/app", "app", "app"), "registry suffix rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob", "bob/app", "app", "app", "app"), "tap sharing registry token rejected")
+	// Unknown provenance on either side establishes nothing.
+	testing.expect(t, !cask_removal_metadata_matches("", "bob/tools", "app", "app", "app"), "unknown recorded tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "", "app", "app", "app"), "unknown fetched tap rejected")
+	// Same tap, different cask (renamed/aliased upstream): the
+	// installed artifacts are not established.
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "bob/tools", "other", "app", "app"), "different token rejected")
+}
+
+// When artifact cleanup cannot be established, conflicting-cask
+// removal must stop before deleting the old directory, so the
+// replacement does not proceed over orphaned artifacts.
+@(test)
+test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-conflict-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(fmt.tprintf("%s/app/1.0", base), os.perm(0o755))
+
+	old := installer.CASKROOM_DIR
+	defer {
+		installer.CASKROOM_DIR = old
+	}
+	installer.CASKROOM_DIR = base
+
+	// An unsafe recorded tap cannot be resolved to metadata; the
+	// installed directory must survive the refusal.
+	testing.expect(t, !remove_conflicting_cask("app", "app", "../evil"), "unsafe recorded tap refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/app/1.0", base)), "installed dir left in place")
+	// A selected directory that is not an installed cask is not
+	// deleted either (no offline-fallback removal in this path).
+	_ = os.make_directory_all(fmt.tprintf("%s/shell", base), os.perm(0o755))
+	testing.expect(t, !remove_conflicting_cask("shell", "shell", "bob/tools"), "non-installed dir refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/shell", base)), "non-installed dir left in place")
+}

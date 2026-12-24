@@ -3051,25 +3051,105 @@ run_remove :: proc(args: []string) {
 	}
 }
 
+// cask_removal_metadata_token qualifies a cask basename with the tap
+// recorded in its install receipt, so removal fetches the installed
+// cask's own metadata (and artifact list) rather than a same-named
+// cask from another source. Homebrew casks are fetched by bare token
+// (fetch_cask records their tap as homebrew/cask); a registry owner
+// recorded without a slash yields the registry's user/name token.
+cask_removal_metadata_token :: proc(recorded_tap, basename: string) -> string {
+	if recorded_tap == "" || strings.equal_fold(recorded_tap, "homebrew/cask") {
+		return basename
+	}
+	return fmt.tprintf("%s/%s", recorded_tap, basename)
+}
+
+// cask_removal_metadata_matches reports whether fetched metadata is
+// established to describe the installed cask: its provenance must be
+// the recorded tap (unknown provenance establishes nothing), and its
+// token must name the same cask, in basename or flattened form. A
+// bare-token fetch can otherwise resolve to a different tap's or the
+// registry's same-named cask, whose artifacts are not the installed
+// ones.
+cask_removal_metadata_matches :: proc(recorded_tap, fetched_tap, fetched_token, basename, installed_name: string) -> bool {
+	if recorded_tap == "" || !strings.equal_fold(fetched_tap, recorded_tap) {
+		return false
+	}
+	fetched_basename := fetched_token
+	if idx := strings.last_index_byte(fetched_basename, '/'); idx >= 0 {
+		fetched_basename = fetched_basename[idx + 1:]
+	}
+	return strings.equal_fold(fetched_basename, basename) ||
+		strings.equal_fold(installer.flatten_token(fetched_token), installed_name)
+}
+
 remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
-	if !installer.cask_token_safe(cask_token) {
+	return remove_cask_installed(cask_token, "", "", force, false)
+}
+
+// remove_conflicting_cask removes the installed cask occupying
+// installed_name (the exact Caskroom directory the caller selected)
+// so a same-named cask from another tap can replace it. Metadata is
+// resolved from recorded_tap, the receipt provenance of that
+// directory, and cleanup targets installed_name itself: re-deriving
+// either from the bare token could fetch another cask's artifacts or
+// select a different (flattened) directory. When the installed
+// cask's artifact cleanup cannot be established — metadata
+// unresolvable or resolving to a different source — it removes
+// nothing and returns false, stopping the replacement instead of
+// deleting the Caskroom directory and orphaning the old artifacts.
+remove_conflicting_cask :: proc(installed_name, basename, recorded_tap: string) -> bool {
+	return remove_cask_installed(basename, installed_name, recorded_tap, true, true)
+}
+
+// remove_cask_installed is remove_cask_by_token's core. With
+// require_artifact_cleanup, cask_token is the installed cask's
+// basename, installed_name its exact Caskroom directory, and
+// recorded_tap its receipt provenance; the offline fallback (delete
+// the directory without artifact cleanup) is then disabled.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool) -> bool {
+	if !installer.cask_token_safe(cask_token) ||
+	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
 		return false
 	}
-	// Installed dir may be basename or flattened form of a qualified
-	// token; metadata fetch below keeps the qualified token.
-	caskroom_cask_dir := cask_entry_installed_dir(installer.CASKROOM_DIR, cask_token)
-	if len(caskroom_cask_dir) == 0 {
-		if !force {
-			fmt.printf("ubrew: '%s' is not installed\n", cask_token)
+	metadata_token := cask_token
+	if require_artifact_cleanup {
+		metadata_token = cask_removal_metadata_token(recorded_tap, cask_token)
+		if !installer.cask_token_safe(metadata_token) {
+			fmt.printf("ubrew: refusing to uninstall cask with unsafe recorded tap: %s\n", recorded_tap)
 			return false
 		}
-		return true
+	}
+	// Installed dir may be basename or flattened form of a qualified
+	// token; metadata fetch below keeps the qualified token. A
+	// caller-selected directory is retained as-is, never re-derived
+	// from the metadata token.
+	caskroom_cask_dir: string
+	if installed_name != "" {
+		caskroom_cask_dir = fmt.tprintf("%s/%s", installer.CASKROOM_DIR, installed_name)
+		if !cask_dir_is_installed(caskroom_cask_dir, installed_name) {
+			fmt.printf("ubrew: '%s' is not installed\n", installed_name)
+			return false
+		}
+	} else {
+		caskroom_cask_dir = cask_entry_installed_dir(installer.CASKROOM_DIR, cask_token)
+		if len(caskroom_cask_dir) == 0 {
+			if !force {
+				fmt.printf("ubrew: '%s' is not installed\n", cask_token)
+				return false
+			}
+			return true
+		}
 	}
 
-	fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
-	c, err := api.fetch_cask(cask_token)
+	fmt.printf("==> Resolving cask metadata for: %s\n", metadata_token)
+	c, err := api.fetch_cask(metadata_token)
 	if err != nil {
+		if require_artifact_cleanup {
+			fmt.printf("ubrew: could not resolve metadata for installed cask %s from %s; leaving it in place\n", installed_name, recorded_tap)
+			return false
+		}
 		// Offline fallback — verify the Caskroom directory has version
 		// subdirectories (i.e. it looks like a genuine cask install)
 		// before removing from the shared Caskroom.
@@ -3091,11 +3171,19 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 		return true
 	}
 	defer api.destroy_cask(c)
-	installed_name := caskroom_cask_dir
-	if idx := strings.last_index_byte(installed_name, '/'); idx >= 0 {
-		installed_name = installed_name[idx + 1:]
+	if require_artifact_cleanup &&
+	   !cask_removal_metadata_matches(recorded_tap, c.tap, c.token, cask_token, installed_name) {
+		fmt.printf("ubrew: metadata for %s resolved to %s from %s, not the installed cask from %s; leaving it in place\n", metadata_token, c.token, c.tap, recorded_tap)
+		return false
 	}
-	return installer.remove_cask(c, installed_name)
+	cleanup_name := installed_name
+	if cleanup_name == "" {
+		cleanup_name = caskroom_cask_dir
+		if idx := strings.last_index_byte(cleanup_name, '/'); idx >= 0 {
+			cleanup_name = cleanup_name[idx + 1:]
+		}
+	}
+	return installer.remove_cask(c, cleanup_name)
 }
 
 remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
@@ -4039,7 +4127,15 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
         if strings.contains(cask_token, "/") && recorded_tap != "" &&
            !cask_entry_tap_matches(cask_token, recorded_tap) {
             fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
-            if !remove_cask_by_token(flat, true) {
+            // Remove the old cask by its recorded provenance, not
+            // the bare token: bare-token metadata (or the offline
+            // fallback) would miss the old tap's artifacts and
+            // orphan them while the replacement proceeds.
+            basename := c.token
+            if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
+                basename = basename[idx + 1:]
+            }
+            if !remove_conflicting_cask(flat, basename, recorded_tap) {
                 fmt.printf("Error: could not remove conflicting cask %s from %s\n", flat, recorded_tap)
                 return false
             }

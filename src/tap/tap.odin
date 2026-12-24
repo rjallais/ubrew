@@ -1433,30 +1433,22 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string, branch_rep
 	return urls[:]
 }
 
-// has_cask_header reports whether src carries a real top-level
-// `cask "<token>" do` header (line-anchored, non-empty token). A
-// Formula file (`class Foo < Formula` with a class-level url) has no
-// such header, and a stray "cask" word in a desc/comment does not
-// count.
+// has_cask_header reports whether src carries a real top-level cask
+// header (line-anchored, non-empty token): `cask "<token>" do` or the
+// parenthesized `cask("<token>") do`. A Formula file (`class Foo <
+// Formula` with a class-level url) has no such header, and a stray
+// "cask" word in a desc/comment does not count. Headers embedded in
+// heredoc text or =begin/=end block comments (e.g. an EXAMPLE snippet
+// in a helper file) do not count either.
 @(private)
 has_cask_header :: proc(src: string) -> bool {
 	rest := src
+	noncode: Ruby_Noncode_Tracker
 	for line in strings.split_lines_iterator(&rest) {
-		trimmed := strings.trim_space(line)
-		if !strings.has_prefix(trimmed, "cask ") && !strings.has_prefix(trimmed, "cask\t") {
+		if !ruby_line_is_code(&noncode, line) {
 			continue
 		}
-		after := strings.trim_space(trimmed[len("cask"):])
-		if len(after) < 2 || (after[0] != '"' && after[0] != '\'') {
-			continue
-		}
-		quote := after[0]
-		end := strings.index_byte(after[1:], quote)
-		if end <= 0 {
-			continue // empty or unterminated token
-		}
-		tail := strings.trim_space(after[1 + end + 1:])
-		if tail == "do" || strings.has_prefix(tail, "do ") || strings.has_prefix(tail, "do\t") {
+		if _, ok := parse_cask_header_line(strings.trim_space(line)); ok {
 			return true
 		}
 	}

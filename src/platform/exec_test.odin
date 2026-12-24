@@ -3,8 +3,10 @@ package platform
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -270,4 +272,128 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation (status %d)", status)
+}
+
+@(private)
+capture_test_pid_running :: proc(pid: int) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	if posix.kill(posix.pid_t(pid), .NONE) != .OK {
+		return false
+	}
+	when ODIN_OS == .Linux {
+		stat_path := fmt.tprintf("/proc/%d/stat", pid)
+		data, err := os.read_entire_file(stat_path, context.allocator)
+		if err != nil {
+			return false
+		}
+		defer delete(data, context.allocator)
+		text := string(data)
+		if idx := strings.last_index(text, ")"); idx >= 0 && idx + 2 < len(text) {
+			if text[idx + 2] == 'Z' {
+				return false // zombie: terminated, awaiting reap
+			}
+		}
+	}
+	return true
+}
+
+@(test)
+test_exec_cmd_capture_bounded_waits_for_background_helper_output :: proc(t: ^testing.T) {
+	// The leader exits immediately while a background helper still
+	// owns stdout and writes later. EAGAIN after the leader is
+	// reaped is not EOF: the capture must keep polling within the
+	// bound and return the helper's output, not completed=true
+	// with only the leader's prefix.
+	buf: [256]u8
+	out, _, completed := exec_cmd_capture_bounded(
+		"sh",
+		[]string{"sh", "-c", `(sleep 0.3; printf late) & printf early`},
+		buf[:],
+		5 * time.Second,
+	)
+	testing.expect(t, completed, "capture completes once helper closes stdout")
+	testing.expect_value(t, out, "earlylate")
+}
+
+@(test)
+test_exec_cmd_capture_bounded_deadline_kills_orphaned_helper :: proc(t: ^testing.T) {
+	// Leader exits at once; the background helper keeps stdout open
+	// past the deadline. The capture must report not-completed and
+	// kill the orphaned process group instead of leaving the
+	// helper running.
+	dir, derr := os.make_directory_temp("", "ubrew-capture-helper-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	pid_file := fmt.tprintf("%s/helper.pid", dir)
+	buf: [256]u8
+	start := time.tick_now()
+	_, _, completed := exec_cmd_capture_bounded(
+		"sh",
+		[]string{"sh", "-c", `sleep 30 & printf %s $! > "$1"; printf early`, "sh", pid_file},
+		buf[:],
+		300 * time.Millisecond,
+	)
+	testing.expect(t, !completed, "helper past deadline does not complete")
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "deadline returns promptly")
+	helper_pid := 0
+	if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil {
+		if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok {
+			helper_pid = int(parsed)
+		}
+		delete(data, context.allocator)
+	}
+	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
+	if helper_pid <= 0 do return
+	terminated := false
+	for _ in 0 ..< 2000 {
+		if !capture_test_pid_running(helper_pid) {
+			terminated = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	if !terminated {
+		_ = posix.kill(posix.pid_t(helper_pid), .SIGKILL)
+	}
+	testing.expect(t, terminated, "orphaned helper must be killed at the deadline")
+}
+
+@(test)
+test_reset_after_fork_clears_deferred_capture_reaps :: proc(t: ^testing.T) {
+	// Simulate a concurrent thread holding the deferred-reap mutex
+	// at fork time: the child inherits it locked (the holder does
+	// not exist there), so without the reset its first bounded
+	// capture would deadlock draining deferred reaps. The reset
+	// must also drop the inherited registrations, which name the
+	// parent's children.
+	defer_capture_reap_pid(posix.getpid()) // inherited-entry stand-in; drained below
+	sync.mutex_lock(&deferred_capture_reap_mu)
+	pid := posix.fork()
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		if len(deferred_capture_reap_pids) != 0 {
+			posix._exit(2)
+		}
+		buf: [64]u8
+		out, _, completed := exec_cmd_capture_bounded("printf", []string{"printf", "ok"}, buf[:], 5 * time.Second)
+		if !completed || out != "ok" {
+			posix._exit(3)
+		}
+		posix._exit(0)
+	}
+	sync.mutex_unlock(&deferred_capture_reap_mu)
+	testing.expect(t, pid > 0, "fork must succeed")
+	if pid > 0 {
+		status: c.int
+		testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+		testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "fork child reset deferred reaps and captured (status %d)", status)
+	}
+	// Remove the stand-in entry (not our child: drains as ECHILD).
+	drain_deferred_capture_reaps()
 }
