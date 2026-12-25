@@ -151,6 +151,15 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	testing.expect(t, compare_versions("1..0", "1") == .EQ, "inner empty segment is zero")
 	testing.expect(t, compare_versions("1.a", "1") == .GT, "non-numeric tail segment is newer")
 	testing.expect(t, compare_versions("1", "1.a") == .LT, "non-numeric tail segment is newer (reversed)")
+	// Prefixed zero spellings are not trailing zeros: only a bare
+	// digit run counts, else 1.0 == 1.0.0x0 while 1.0.0 < 1.0.0x0
+	// through the segment comparator (non-transitive).
+	testing.expect(t, compare_versions("1.0", "1.0.0x0") == .LT, "0x0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0x0", "1.0") == .GT, "0x0 tail is not zero (reversed)")
+	testing.expect(t, compare_versions("1.0", "1.0.0o0") == .LT, "0o0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0b0", "1.0") == .GT, "0b0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0", "1.0.0x0") == .LT, "segment order agrees with exhausted side")
+	testing.expect(t, compare_versions("1.0.00", "1.0") == .EQ, "bare zero run still equivalent")
 }
 
 @(test)

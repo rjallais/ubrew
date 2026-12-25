@@ -444,6 +444,36 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("plink --", "", ""),
 		"core.sshCommand=plink -batch --",
 	)
+	// A shell -c wrapper's "--" is its $0 placeholder, not SSH's
+	// terminator: options inserted before it would become $0/$1 and
+	// corrupt the arguments the wrapper forwards via "$@". They go
+	// after the placeholder, into SSH's own argument list.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec "$REVIEW_SSH" "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	// A named $0 placeholder works the same, and an existing
+	// forwarded BatchMode=no is rewritten in place.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash -ec 'exec ssh "$@"' wrapper -o BatchMode=no`, "", "ssh"),
+		`core.sshCommand=bash -ec 'exec ssh "$@"' wrapper -o BatchMode=yes`,
+	)
+	// No $0 word yet: a placeholder must be injected ahead of the
+	// options or -o itself would become $0.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"'`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// SSH's own terminator after the placeholder still bounds the
+	// insert.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' -- --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' -- -o BatchMode=yes --`,
+	)
 	// A BatchMode after "--" is not an option and must not suppress
 	// the insert (nor be rewritten).
 	testing.expect_value(

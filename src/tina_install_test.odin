@@ -310,6 +310,11 @@ test_install_note_completion_propagates :: proc(t: ^testing.T) {
 @(test)
 test_run_parallel_install_tina_empty :: proc(t: ^testing.T) {
 	// Empty batch returns without booting TINA (safe in the test runner).
+	// Guarded like the other queue-consuming tests: the call drains
+	// the deferred-recovery queue before its empty-batch return, so
+	// unguarded it could consume a parallel recovery test's entry
+	// and run its recovery outside the queue mutex.
+	sync.guard(&installer_globals_test_mutex)
 	ok, backend_available := run_parallel_install_tina(nil, nil, nil, nil, false)
 	testing.expect(t, ok, "empty batch must succeed without booting")
 	testing.expect(t, backend_available, "empty batch must not report an unavailable backend")
@@ -436,6 +441,18 @@ test_opt_links_point_to_keg_in :: proc(t: ^testing.T) {
 	_ = os.symlink(target, strings.concatenate({prefix_b, "/opt/foo"}, context.temp_allocator))
 	testing.expect(t, opt_links_point_to_keg_in([]string{prefix_a, prefix_b}, "foo", target), "complete opt links")
 	testing.expect(t, !opt_links_point_to_keg_in(nil, "foo", target), "no prefixes is not evidence")
+
+	// Error-bearing classification: confirmed absence/other target
+	// is a Mismatch; an opt path that cannot be inspected (parent
+	// is a regular file: ENOTDIR) is Unknown, never a Mismatch, so
+	// recovery cannot clean up on a transient read failure.
+	testing.expect_value(t, opt_links_point_to_keg_state_in([]string{prefix_a, prefix_b}, "foo", target), Keg_Selection_State.Match)
+	testing.expect_value(t, opt_links_point_to_keg_state_in([]string{prefix_a}, "missing", target), Keg_Selection_State.Mismatch)
+	blocker := strings.concatenate({base, "/blocker"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	testing.expect_value(t, opt_links_point_to_keg_state_in([]string{blocker}, "foo", target), Keg_Selection_State.Unknown)
+	// A conclusive Mismatch defeats commitment even beside Unknown.
+	testing.expect_value(t, opt_links_point_to_keg_state_in([]string{blocker, prefix_a}, "missing", target), Keg_Selection_State.Mismatch)
 }
 
 @(test)
@@ -938,6 +955,34 @@ test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T)
 	testing.expect(t, rec.removed_target && !rec.committed_target, "retained fresh target not signal-committed")
 	_ = os.remove(fmt.tprintf("%s/prefix/opt/bar", base))
 	_ = os.remove(fmt.tprintf("%s/prefix/var/homebrew/linked/bar", base))
+
+	// Selection inspection inconclusive: the completed replacement
+	// (receipt + opt link at target, parked backup already gone)
+	// must be retained while the linked record cannot be inspected
+	// (linked/ replaced by a regular file: ENOTDIR, not absence).
+	// Folding that error into "not committed" would delete the
+	// replacement with no old version left. Once inspection works
+	// again, the same signals commit it and drop the marker.
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg), "{}")
+	_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+	_ = os.symlink(bar_keg, fmt.tprintf("%s/prefix/opt/bar", base))
+	_ = os.remove_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/prefix/var/homebrew/linked", base), "file, not a directory")
+	rec = recover_marker_owned_kegs("bar", "1.0", "", "4242")
+	testing.expect(t, rec.incomplete && !rec.removed_target && !rec.committed_target, "uninspectable linked record retains recovery")
+	testing.expect(t, os.is_dir(bar_keg), "completed keg retained while record uninspectable")
+	testing.expect(t, os.exists(bar_marker), "marker retained while record uninspectable")
+	_ = os.remove(fmt.tprintf("%s/prefix/var/homebrew/linked", base))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink("../../../Cellar/bar/1.0", fmt.tprintf("%s/prefix/var/homebrew/linked/bar", base))
+	rec = recover_marker_owned_kegs("bar", "1.0", "", "4242")
+	testing.expect(t, rec.committed_target && !rec.removed_target && !rec.incomplete, "retry commits once record inspectable")
+	testing.expect(t, os.is_dir(bar_keg), "completed keg remains after retry")
+	testing.expect(t, !os.exists(bar_marker), "marker dropped after retry")
+	_ = os.remove(fmt.tprintf("%s/prefix/opt/bar", base))
+	_ = os.remove(fmt.tprintf("%s/prefix/var/homebrew/linked/bar", base))
+	_ = os.remove_all(bar_keg)
 
 	// Committed evidence queued for deferred recovery persists in
 	// the payload and the drain preserves the keg.

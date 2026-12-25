@@ -378,6 +378,15 @@ test_keg_receipt_keg_only_requires_matching_receipt :: proc(t: ^testing.T) {
 	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew keg-only receipt accepted")
 	_ = os.write_entire_file_from_string(receipt, `{"keg_only":true,"source":{"tap":"homebrew/core","versions":{"stable":"2.0"}}}`)
 	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew version mismatch rejected")
+	// Error-bearing classification: a contradiction is a conclusive
+	// Mismatch, but a torn/unparseable receipt is Unknown — recovery
+	// must retain the keg rather than clean up on inconclusive
+	// keg-only evidence.
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Mismatch)
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":tru`)
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Unknown)
+	_ = os.remove(receipt)
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Mismatch)
 }
 
 @(test)

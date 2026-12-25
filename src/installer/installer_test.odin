@@ -869,6 +869,37 @@ test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_remove_owned_link_normalizes_absolute_targets :: proc(t: ^testing.T) {
+	// An absolute target spelling through the owned keg but
+	// resolving elsewhere (Cellar/app/1.0/../2.0/...) is foreign:
+	// prefix-matching the uncleaned target would claim and delete
+	// version 2.0's link during 1.0 cleanup. A dangling target that
+	// cleans back inside the keg is still owned.
+	base := test_cellar(t, "remove-owned-link-dotdot")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/2.0/bin/app", base), "bin")
+
+	foreign_link := fmt.tprintf("%s/opt-foreign", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/1.0/../2.0/bin/app", base), foreign_link)
+	testing.expect(t, !link_points_to_keg(foreign_link, keg), "dotdot target into 2.0 is not owned by 1.0")
+	testing.expect(t, remove_owned_link(foreign_link, keg), "foreign dotdot link preserved complete")
+	if _, lerr := os.read_link(foreign_link, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "foreign dotdot link still present")
+	}
+
+	dangling := fmt.tprintf("%s/opt-dangling", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/2.0/../1.0/bin/app", base), dangling)
+	testing.expect(t, link_points_to_keg(dangling, keg), "dangling dotdot target into 1.0 is owned")
+	testing.expect(t, remove_owned_link(dangling, keg), "dangling owned link cleanup complete")
+	if _, lerr := os.read_link(dangling, context.temp_allocator); lerr == nil {
+		testing.expect(t, false, "dangling owned link removed")
+	}
+}
+
+@(test)
 test_cask_metadata_caskfile_exists :: proc(t: ^testing.T) {
 	// Font-install rollback keys on this: no caskfile means the
 	// partial install is invisible to installed checks and must be

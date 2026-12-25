@@ -216,23 +216,49 @@ snapshot_keg_repair_parent :: proc(
 // too. A file without a keg_only field says nothing about keg-only;
 // explicit keg_only=false anywhere, or identity fields in either
 // file that contradict name/version, are doubt and return false.
+// Keg_Selection_State classifies selection evidence for a keg:
+// Match (evidence proves this keg is the selection), Mismatch
+// (inspection conclusively proves it is not), or Unknown
+// (inspection failed, so neither is proven). Destructive recovery
+// must distinguish Mismatch from Unknown: folding an inspection
+// error into "not committed" authorizes deleting a completed
+// replacement whose old backup is already gone.
+Keg_Selection_State :: enum {
+	Match,
+	Mismatch,
+	Unknown,
+}
+
 @(private)
 keg_receipt_keg_only :: proc(keg, name, version: string) -> bool {
+	return keg_receipt_keg_only_state(keg, name, version) == .Match
+}
+
+@(private)
+keg_receipt_keg_only_state :: proc(keg, name, version: string) -> Keg_Selection_State {
 	found_true := false
+	inconclusive := false
 	receipt_files := []string{"INSTALL_RECEIPT.json", "TAB_FORMULA.json"}
 	for file in receipt_files {
 		data, rerr := os.read_entire_file(fmt.tprintf("%s/%s", keg, file), context.temp_allocator)
 		if rerr != nil {
+			if rerr != .Not_Exist {
+				// Present but unreadable: it might carry the
+				// keg-only evidence (or a contradiction).
+				inconclusive = true
+			}
 			continue
 		}
 		val, jerr := json.parse(data)
 		delete(data, context.temp_allocator)
 		if jerr != nil {
+			inconclusive = true // torn/corrupt receipt: not proof either way
 			continue
 		}
 		obj, is_obj := val.(json.Object)
 		if !is_obj {
 			json.destroy_value(val)
+			inconclusive = true
 			continue
 		}
 		// Identity fields, when present, must not contradict this
@@ -276,10 +302,13 @@ keg_receipt_keg_only :: proc(keg, name, version: string) -> bool {
 		}
 		json.destroy_value(val)
 		if contradiction {
-			return false
+			return .Mismatch
 		}
 	}
-	return found_true
+	if inconclusive {
+		return .Unknown
+	}
+	return found_true ? .Match : .Mismatch
 }
 
 // keg_record_or_keg_only reports whether the selection evidence for
@@ -289,16 +318,29 @@ keg_receipt_keg_only :: proc(keg, name, version: string) -> bool {
 // uninspectable records are never folded into absence.
 @(private)
 keg_record_or_keg_only :: proc(name, version, keg: string) -> bool {
+	return keg_record_or_keg_only_state(name, version, keg) == .Match
+}
+
+// keg_record_or_keg_only_state is keg_record_or_keg_only with the
+// inspection outcome preserved: an uninspectable record (or an
+// unreadable keg-only receipt) is Unknown, never a Mismatch, so
+// recovery retains the target instead of cleaning it up on a guess.
+// A confirmed external (non-symlink) record is a Mismatch: it is
+// conclusively neither a record at this version nor absent.
+@(private)
+keg_record_or_keg_only_state :: proc(name, version, keg: string) -> Keg_Selection_State {
 	record_version, state := installer.linked_keg_record_state(name)
 	switch state {
 	case .Symlink:
-		return record_version == version
+		return record_version == version ? .Match : .Mismatch
 	case .Absent:
-		return keg_receipt_keg_only(keg, name, version)
-	case .External, .Unknown:
-		return false
+		return keg_receipt_keg_only_state(keg, name, version)
+	case .External:
+		return .Mismatch
+	case .Unknown:
+		return .Unknown
 	}
-	return false
+	return .Unknown
 }
 
 destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := context.allocator) {

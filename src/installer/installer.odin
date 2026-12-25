@@ -902,7 +902,13 @@ promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: str
 // link belong to our keg" checks version-independent.
 resolve_link_absolute :: proc(link_path, raw_target: string) -> string {
 	if strings.has_prefix(raw_target, "/") {
-		return raw_target
+		// Clean absolute targets too: /Cellar/foo/1/../2/bin/tool
+		// resolves into version 2, and returning it verbatim would
+		// prefix-match keg /Cellar/foo/1 in ownership checks.
+		// filepath.clean is lexical, so dangling owned links still
+		// resolve without the target existing.
+		cleaned, _ := filepath.clean(raw_target, context.temp_allocator)
+		return cleaned
 	}
 	joined := fmt.tprintf("%s/%s", dir_name(link_path), raw_target)
 	cleaned, _ := filepath.clean(joined, context.temp_allocator)
@@ -984,7 +990,10 @@ link_targets_keg :: proc(abs_target, keg_dir: string) -> bool {
 	if len(abs_target) == 0 || len(keg_dir) == 0 {
 		return false
 	}
-	trimmed_keg := strings.trim_right(keg_dir, "/")
+	// Normalize the keg spelling the same way targets are cleaned,
+	// so a keg_dir carrying .. or . segments still matches.
+	cleaned_keg, _ := filepath.clean(keg_dir, context.temp_allocator)
+	trimmed_keg := strings.trim_right(cleaned_keg, "/")
 	dir := fmt.tprintf("%s/", trimmed_keg)
 	if abs_target == trimmed_keg || strings.has_prefix(abs_target, dir) {
 		return true

@@ -6834,10 +6834,12 @@ compare_versions :: proc(a_in, b_in: string) -> Order {
  			if len(sb) == 0 {
  				continue
  			}
- 			val_b, is_num_b := strconv.parse_u64(sb)
- 			if is_num_b && val_b > 0 {
- 				return .LT
- 			} else if !is_num_b {
+ 			// Only a bare digit run can be a trailing zero:
+ 			// parse_u64 would also accept 0x0/0o0/0b0 as zero,
+ 			// making 1.0 == 1.0.0x0 while the segment comparator
+ 			// ranks 1.0.0 < 1.0.0x0 (non-transitive ordering).
+ 			num_b, suffix_b := version_segment_split(sb)
+ 			if suffix_b != "" || compare_version_numbers(num_b, "") == .GT {
  				return .LT
  			}
  			continue
@@ -6847,10 +6849,8 @@ compare_versions :: proc(a_in, b_in: string) -> Order {
  			if len(sa) == 0 {
  				continue
  			}
- 			val_a, is_num_a := strconv.parse_u64(sa)
- 			if is_num_a && val_a > 0 {
- 				return .GT
- 			} else if !is_num_a {
+ 			num_a, suffix_a := version_segment_split(sa)
+ 			if suffix_a != "" || compare_version_numbers(num_a, "") == .GT {
  				return .GT
  			}
  			continue

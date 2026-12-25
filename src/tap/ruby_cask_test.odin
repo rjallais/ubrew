@@ -917,10 +917,49 @@ test_heredoc_terminator_trailing_whitespace_is_body :: proc(t: ^testing.T) {
 
 	// Indentation and a CRLF line ending still terminate.
 	tracker: Ruby_Noncode_Tracker
-	testing.expect(t, ruby_line_is_code(&tracker, "  caveats <<~EOS"), "opener is code")
-	testing.expect(t, !ruby_line_is_code(&tracker, "    EOS "), "trailing space is body")
-	testing.expect(t, !ruby_line_is_code(&tracker, "\tEOS\r"), "indented CRLF terminator")
-	testing.expect(t, ruby_line_is_code(&tracker, "  url \"https://example.com/app.tar.gz\""), "code resumes after terminator")
+	_, opener_is_code := ruby_effective_code_line(&tracker, "  caveats <<~EOS")
+	testing.expect(t, opener_is_code, "opener is code")
+	_, body_is_code := ruby_effective_code_line(&tracker, "    EOS ")
+	testing.expect(t, !body_is_code, "trailing space is body")
+	_, term_is_code := ruby_effective_code_line(&tracker, "\tEOS\r")
+	testing.expect(t, !term_is_code, "indented CRLF terminator")
+	_, url_is_code := ruby_effective_code_line(&tracker, "  url \"https://example.com/app.tar.gz\"")
+	testing.expect(t, url_is_code, "code resumes after terminator")
+}
+
+@(test)
+test_multiline_literal_closing_suffix_keeps_scope :: proc(t: ^testing.T) {
+	// Code after a multiline literal closes (`}; end`) is real code:
+	// discarding the suffix left preflight open, so the postflight
+	// write below was misattributed as a preflight file.
+	fixture := "cask \"suffix-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  preflight do\n" +
+		"    note = %q{\n" +
+		"text\n" +
+		"}; end\n" +
+		"  postflight do\n" +
+		"    File.write(\"post-only.txt\", \"later\")\n" +
+		"  end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "suffix-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "suffix fixture parses")
+	testing.expect_value(t, len(c.preflight_files), 0)
+
+	// Same for top-level scope: a helper method whose closing `end`
+	// shares the literal's closing line must not swallow the real
+	// cask header that follows.
+	helper := "def helper\n" +
+		"  note = %q{\n" +
+		"text\n" +
+		"}; end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found := top_level_cask_token(helper)
+	testing.expect(t, found, "cask header after helper method found")
+	testing.expect_value(t, token, "real-app")
 }
 
 @(test)

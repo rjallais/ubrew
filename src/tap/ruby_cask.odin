@@ -163,10 +163,11 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -308,10 +309,11 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -337,7 +339,14 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			continue
 		}
 
-		if trimmed == "end" {
+		// A closer may share the line with preceding code, e.g. the
+		// `; end` suffix after a multiline literal closes; judge it
+		// on the masked line so a quoted " end" cannot close a block.
+		masked := trimmed
+		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
+			masked = strings.trim_space(masked[:comment_idx])
+		}
+		if is_ruby_block_closer(strings.trim_space(strip_quoted_literals(masked))) {
 			nesting -= 1
 			if nesting < 2 {
 				in_macos = false
@@ -607,10 +616,11 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 	for i < len(lines) {
 		line := lines[i]
 		i += 1
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		logical := strings.trim_space(line)
+		logical := strings.trim_space(code_line)
 		for {
 			code := logical
 			if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
@@ -619,11 +629,12 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 			if strings.has_suffix(code, "\\") && i < len(lines) {
 				next := lines[i]
 				i += 1
-				if !ruby_line_is_code(&noncode, next) {
+				next_code, next_is_code := ruby_effective_code_line(&noncode, next)
+				if !next_is_code {
 					logical = code
 					break
 				}
-				logical = fmt.tprintf("%s %s", strings.trim_space(code[:len(code) - 1]), strings.trim_space(next))
+				logical = fmt.tprintf("%s %s", strings.trim_space(code[:len(code) - 1]), strings.trim_space(next_code))
 				continue
 			}
 			logical = code
@@ -667,10 +678,11 @@ extract_cask_string_field :: proc(src, key: string) -> string {
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
 		}
@@ -737,10 +749,11 @@ parse_simple_symbol_hash :: proc(src, key: string) -> ([dynamic]string, [dynamic
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
 		}
@@ -923,10 +936,11 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 	defer strings.builder_destroy(&stmt)
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if in_sha256 {
 			// Continue appending until we hit a line that doesn't end with
 			// a comma (the statement is finished).
@@ -974,10 +988,11 @@ extract_binary_and_artifact_directives :: proc(
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	for line, idx in lines {
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(line)
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 {
 			continue
 		}
@@ -1456,7 +1471,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
 // by line, so directive scanners never treat heredoc/comment/
 // literal text as code (e.g. an embedded example `cask "x" do` or
 // `url "..."` must not supply real fields). The zero value is ready
-// to use; feed every line, in order, to ruby_line_is_code. Queued
+// to use; feed every line, in order, to ruby_effective_code_line. Queued
 // heredoc terminators are slices of the scanned source, so the
 // source must outlive the scan.
 Ruby_Noncode_Tracker :: struct {
@@ -1497,19 +1512,24 @@ heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
 	return candidate == term
 }
 
-// ruby_line_is_code reports whether line is Ruby code rather than
-// heredoc body/terminator, block-comment text, or multiline percent-literal
-// content, updating the tracker for heredocs and literals the line
-// opens. The line that opens a heredoc or literal is code; its body
-// starts on the next line. A literal's closing line is not a
-// directive line, but code after the closing delimiter can still
-// open a heredoc or another literal, so it is scanned for those.
-ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool {
+// ruby_effective_code_line returns the code portion of line, or
+// ("", false) when the line is heredoc body/terminator, block-comment
+// text, or multiline percent-literal content. It updates the tracker
+// for heredocs and literals the line opens. The line that opens a
+// heredoc or literal is code; its body starts on the next line.
+// When a multiline literal closes mid-line, only the suffix after
+// the closing delimiter is code, and that suffix is returned so
+// scope consumers see e.g. the `end` in `}; end` (discarding it left
+// the enclosing block open and misattributed following blocks).
+// Literal contents before the delimiter stay excluded. The suffix
+// can still open a heredoc or another literal, so it is scanned for
+// those before returning.
+ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> (string, bool) {
 	if tracker.in_block_comment {
 		if is_ruby_block_comment_end(line) {
 			tracker.in_block_comment = false
 		}
-		return false
+		return "", false
 	}
 	if tracker.heredoc_count > 0 {
 		term := tracker.heredoc_terms[tracker.heredoc_head]
@@ -1520,27 +1540,28 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 				tracker.heredoc_head = 0
 			}
 		}
-		return false
+		return "", false
 	}
 	if tracker.literal.active {
 		rest, closed := ruby_literal_continuation(&tracker.literal, line)
 		if !closed {
-			return false
+			return "", false
 		}
 		tracker.literal = {}
 		remainder := line[rest:]
+		code := remainder
 		if comment_idx := find_unquoted_comment_index(remainder); comment_idx >= 0 {
-			remainder = remainder[:comment_idx]
+			code = remainder[:comment_idx]
 		}
-		if strings.contains(remainder, "<<") {
-			queue_heredoc_terminators(tracker, remainder)
+		if strings.contains(code, "<<") {
+			queue_heredoc_terminators(tracker, code)
 		}
-		ruby_scan_line_literals(remainder, &tracker.literal)
-		return false
+		ruby_scan_line_literals(code, &tracker.literal)
+		return remainder, true
 	}
 	if is_ruby_block_comment_begin(line) {
 		tracker.in_block_comment = true
-		return false
+		return "", false
 	}
 	// Code line: queue any heredocs it opens (comment text and quoted
 	// literals cannot open one) and record any literal it leaves open.
@@ -1552,7 +1573,7 @@ ruby_line_is_code :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> bool 
 		queue_heredoc_terminators(tracker, code)
 	}
 	ruby_scan_line_literals(code, &tracker.literal)
-	return true
+	return line, true
 }
 
 // ruby_bare_shift_context reports whether a bare `<<IDENT` at pos is
@@ -1739,11 +1760,12 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 	i := 0
 	for i < len(lines) {
 		line := lines[i]
-		trimmed := strings.trim_space(line)
 		i += 1
-		if !ruby_line_is_code(&noncode, line) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
 			continue
 		}
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}

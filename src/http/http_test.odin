@@ -80,6 +80,11 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("-x http://first.example.com:3128\nsocks5 = 127.0.0.1:1080\n", &cfg)
 	testing.expect(t, cfg.has_proxy && cfg.proxy == "socks5://127.0.0.1:1080", "later socks5 wins over -x")
+	// socks5-hostname has no libcurl scheme of that name; it maps to
+	// socks5h:// (proxy-side hostname resolution).
+	cfg = {}
+	parse_curlrc_proxy_into("socks5-hostname = localhost:1080\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "socks5h://localhost:1080", "socks5-hostname maps to socks5h scheme")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy = \"\"\n", &cfg)
 	testing.expect(t, cfg.has_proxy && cfg.proxy == "", "empty curlrc proxy disables proxying")
@@ -93,6 +98,24 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_proxy && !cfg.has_noproxy, "no proxy options means no forwarding")
+}
+
+@(test)
+test_curlrc_candidates_order :: proc(t: ^testing.T) {
+	// Curl's search order: CURL_HOME first, then the XDG file before
+	// $HOME/.curlrc when both exist.
+	candidates := curlrc_candidates("/curlhome", "/xdg", "/home")
+	testing.expect_value(t, len(candidates), 3)
+	testing.expect_value(t, candidates[0], "/curlhome/.curlrc")
+	testing.expect_value(t, candidates[1], "/xdg/curlrc")
+	testing.expect_value(t, candidates[2], "/home/.curlrc")
+	// Without XDG_CONFIG_HOME the default XDG location stays a
+	// fallback after $HOME/.curlrc.
+	candidates = curlrc_candidates("", "", "/home")
+	testing.expect_value(t, len(candidates), 2)
+	testing.expect_value(t, candidates[0], "/home/.curlrc")
+	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
+	testing.expect_value(t, len(curlrc_candidates("", "", "")), 0)
 }
 
 @(test)
@@ -216,12 +239,18 @@ no_proxy_with_loopback :: proc(existing: string, allocator := context.temp_alloc
 // value could re-expose another still running; the added loopback entry
 // is harmless to the remaining tests. Production proxy behaviour is
 // untouched.
+// The environment bypass alone is not enough: apply_curlrc_proxy sets
+// an explicit CURLOPT_NOPROXY from the developer's .curlrc, which
+// overrides the environment, so a curlrc bypass list without loopback
+// would still route fixtures to the proxy. Suppress .curlrc proxy
+// forwarding for the whole test process as well.
 // Runs once at process startup, before the test runner spawns parallel
 // workers: setenv racing other workers' getenv (live_tests_enabled,
 // libcurl proxy lookup) is not thread-safe under glibc.
 @(init)
 isolate_loopback_from_proxy_init :: proc "contextless" () {
 	context = runtime.default_context()
+	curlrc_proxy_disabled = true
 	isolate_loopback_from_proxy()
 }
 

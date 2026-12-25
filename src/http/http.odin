@@ -480,10 +480,13 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "socks4", "socks4a", "socks5", "socks5-hostname":
 			// SOCKS proxy spellings: translate to the equivalent
 			// proxy URL unless the value already carries a scheme.
+			// libcurl has no socks5-hostname:// scheme; that option
+			// (resolve hostnames at the proxy) is socks5h://.
 			if strings.contains(value, "://") {
 				cfg.proxy = value
 			} else {
-				cfg.proxy = fmt.tprintf("%s://%s", name, value)
+				scheme := "socks5h" if name == "socks5-hostname" else name
+				cfg.proxy = fmt.tprintf("%s://%s", scheme, value)
 			}
 			cfg.has_proxy = true
 			cfg.has_proxy_type = false
@@ -563,23 +566,37 @@ load_curlrc_proxy_into :: proc(path: string, cfg: ^Curlrc_Proxy, depth: int) {
 	parse_curlrc_proxy_into(strings.join(lines[chunk_start:], "\n", context.temp_allocator), cfg)
 }
 
-// curlrc_path locates the config file the curl tool would read:
-// $CURL_HOME/.curlrc, else $HOME/.curlrc, else the XDG location.
+// curlrc_candidates lists the config files the curl tool would try,
+// in its search order: $CURL_HOME/.curlrc, then
+// $XDG_CONFIG_HOME/curlrc, then $HOME/.curlrc (with the default XDG
+// location $HOME/.config/curlrc last when XDG_CONFIG_HOME is unset).
+// XDG precedes $HOME/.curlrc: when both exist curl reads the XDG
+// file, so checking HOME first would apply the wrong proxy config.
 @(private)
-curlrc_path :: proc() -> string {
+curlrc_candidates :: proc(curl_home, xdg, home: string) -> [dynamic]string {
 	candidates := make([dynamic]string, context.temp_allocator)
-	if curl_home := os.get_env("CURL_HOME", context.temp_allocator); len(curl_home) > 0 {
+	if len(curl_home) > 0 {
 		append(&candidates, fmt.tprintf("%s/.curlrc", curl_home))
 	}
-	home := os.get_env("HOME", context.temp_allocator)
+	if len(xdg) > 0 {
+		append(&candidates, fmt.tprintf("%s/curlrc", xdg))
+	}
 	if len(home) > 0 {
 		append(&candidates, fmt.tprintf("%s/.curlrc", home))
+		if len(xdg) == 0 {
+			append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
+		}
 	}
-	if xdg := os.get_env("XDG_CONFIG_HOME", context.temp_allocator); len(xdg) > 0 {
-		append(&candidates, fmt.tprintf("%s/curlrc", xdg))
-	} else if len(home) > 0 {
-		append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
-	}
+	return candidates
+}
+
+@(private)
+curlrc_path :: proc() -> string {
+	candidates := curlrc_candidates(
+		os.get_env("CURL_HOME", context.temp_allocator),
+		os.get_env("XDG_CONFIG_HOME", context.temp_allocator),
+		os.get_env("HOME", context.temp_allocator),
+	)
 	for candidate in candidates {
 		if os.is_file(candidate) {
 			return candidate
@@ -617,11 +634,23 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 	return g_proxy_header_list
 }
 
+// curlrc_proxy_disabled suppresses .curlrc proxy forwarding. Only
+// the package tests set it (at process startup, before test workers
+// spawn): an explicit CURLOPT_NOPROXY from a developer's .curlrc
+// overrides the no_proxy environment bypass the loopback fixtures
+// rely on, routing fixture requests to a real proxy. Production
+// never sets it.
+@(private)
+curlrc_proxy_disabled: bool
+
 // apply_curlrc_proxy forwards `.curlrc` proxy settings to a handle.
 // Called for every download path (configure_common and the parallel
 // spawn_slot), mirroring apply_ca_bundle.
 @(private)
 apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
+	if curlrc_proxy_disabled {
+		return
+	}
 	path := curlrc_path()
 	if len(path) == 0 {
 		return

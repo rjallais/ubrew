@@ -1178,21 +1178,52 @@ Marker_Recovery :: struct {
 // non-forced upgrade never parks one).
 @(private)
 opt_links_point_to_keg_in :: proc(prefixes: []string, name, target_path: string) -> bool {
+	return opt_links_point_to_keg_state_in(prefixes, name, target_path) == .Match
+}
+
+// opt_links_point_to_keg_state_in classifies the opt links with the
+// inspection outcome preserved: a link that cannot be read is
+// Unknown, not a Mismatch, so recovery never treats a transient
+// read failure as proof the selection lies elsewhere. A confirmed
+// absent/non-symlink entry, or a link proven to point at another
+// keg, is a Mismatch and conclusively defeats commitment even if
+// another prefix is Unknown.
+@(private)
+opt_links_point_to_keg_state_in :: proc(prefixes: []string, name, target_path: string) -> Keg_Selection_State {
+	if len(prefixes) == 0 {
+		return .Mismatch
+	}
+	unknown := false
 	for prefix in prefixes {
-		if !installer.link_points_to_keg(fmt.tprintf("%s/opt/%s", prefix, name), target_path) {
-			return false
+		opt_link := fmt.tprintf("%s/opt/%s", prefix, name)
+		target, conclusive := read_raw_link_target(opt_link, context.temp_allocator)
+		if !conclusive {
+			unknown = true
+			continue
+		}
+		if len(target) == 0 {
+			return .Mismatch // confirmed absent or non-symlink entry
+		}
+		abs := installer.resolve_link_absolute(opt_link, target)
+		if !installer.link_targets_keg(abs, target_path) {
+			return .Mismatch
 		}
 	}
-	return len(prefixes) > 0
+	return unknown ? .Unknown : .Match
 }
 
 // opt_links_point_to_keg is opt_links_point_to_keg_in over the real prefixes.
 @(private)
 opt_links_point_to_keg :: proc(name, target_path: string) -> bool {
+	return opt_links_point_to_keg_state(name, target_path) == .Match
+}
+
+@(private)
+opt_links_point_to_keg_state :: proc(name, target_path: string) -> Keg_Selection_State {
 	if installer.HOMEBREW_PREFIX == installer.PREFIX {
-		return opt_links_point_to_keg_in([]string{installer.PREFIX}, name, target_path)
+		return opt_links_point_to_keg_state_in([]string{installer.PREFIX}, name, target_path)
 	}
-	return opt_links_point_to_keg_in([]string{installer.PREFIX, installer.HOMEBREW_PREFIX}, name, target_path)
+	return opt_links_point_to_keg_state_in([]string{installer.PREFIX, installer.HOMEBREW_PREFIX}, name, target_path)
 }
 
 // remove_owned_opt_link removes opt_link only when inspection proves it
@@ -1407,17 +1438,50 @@ recover_marker_owned_kegs :: proc(
 				// backup for old_version blocks it as before; a
 				// fresh install parks nothing, so the absent
 				// `.ubrew_bak_` path is the same check.
-				signal_committed := !target_retained && target_state == .Directory &&
-					path_confirmed_absent(parked_path) && receipt_present &&
-					keg_record_or_keg_only(name, version, target_path) &&
-					opt_links_point_to_keg(name, target_path)
+				// Selection inspection is error-bearing: a
+				// linked-record or opt-link read failure is
+				// Unknown, not proof of a different selection.
+				// Folding it into signal_committed=false would
+				// authorize the destructive cleanup below over
+				// a completed replacement whose parked backup
+				// is already deleted, leaving neither version.
+				// Cleanup requires a conclusive Mismatch from
+				// at least one check; Unknown with no Mismatch
+				// retains target, marker, and payload for retry.
+				signal_committed := false
+				selection_unknown := false
+				if !target_retained && target_state == .Directory &&
+				   path_confirmed_absent(parked_path) && receipt_present {
+					record_state := keg_record_or_keg_only_state(name, version, target_path)
+					opt_state := opt_links_point_to_keg_state(name, target_path)
+					signal_committed = record_state == .Match && opt_state == .Match
+					// Retention matters when the target may be
+					// the sole copy: a fresh install, a
+					// same-version reinstall, or a forced
+					// replacement whose parked old keg is
+					// already deleted. When a distinct old keg
+					// is still present, cleanup is a rollback
+					// to it (retained-target evidence below
+					// still prevents a later miscommit), so
+					// an uninspectable opt link there keeps
+					// the existing partial-cleanup progress.
+					sole_copy := len(old_version) == 0 || old_version == version ||
+						inspect_dir(fmt.tprintf("%s/%s", cellar_dir, old_version)) != .Directory
+					selection_unknown = sole_copy &&
+						record_state != .Mismatch && opt_state != .Mismatch &&
+						(record_state == .Unknown || opt_state == .Unknown)
+					if selection_unknown {
+						fmt.eprintf("Warning: could not inspect selection for %s %s; retaining recovery for retry\n", name, version)
+						rec.incomplete = true
+					}
+				}
 				// Persist conservative retained-target evidence
 				// before removing any links (see the function
 				// comment): only when this pass will actually
 				// enter link removal, never over a committed
 				// target or an uninspectable receipt.
 				evidence_blocked := false
-				if !committed_evidence && !signal_committed &&
+				if !committed_evidence && !signal_committed && !selection_unknown &&
 				   target_state == .Directory && !receipt_unknown &&
 				   evidence_payload != nil {
 					conservative := evidence_payload^
@@ -1453,6 +1517,13 @@ recover_marker_owned_kegs :: proc(
 					// receipt merely could not be inspected. Keep
 					// keg and marker; rec.incomplete retains the
 					// recovery payload for retry.
+				} else if selection_unknown {
+					// Selection inspection inconclusive (see
+					// above): keep keg, marker, and links;
+					// rec.incomplete retains the recovery
+					// payload for retry. Confirmed-incomplete
+					// targets (a conclusive Mismatch) still
+					// reach the cleanup below.
 				} else if target_state == .Directory {
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs

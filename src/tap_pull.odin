@@ -666,6 +666,76 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 	return false
 }
 
+// tap_shell_c_boundary detects a shell `-c` wrapper in executable
+// position (`sh -c 'exec "$MY_SSH" "$@"' --`): the word after the
+// script is the wrapper's $0 placeholder and only the words after it
+// are forwarded to SSH, so the wrapper's `--` is a positional
+// boundary, not SSH's option terminator. Inserting options before it
+// would assign them to $0/$1 and corrupt the forwarded arguments.
+// Returns the index of the $0 word (scans and insertion start after
+// it); when the command ends at the script there is no $0 yet, so
+// needs_placeholder asks the caller to inject a `--` placeholder
+// ahead of the inserted options or they would become $0 themselves.
+@(private)
+tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (boundary_idx: int, needs_placeholder, is_wrapper: bool) {
+	program := strings.to_lower(tap_shell_decode(words[program_idx]), context.temp_allocator)
+	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	switch program {
+	case "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "yash",
+	     "sh.exe", "bash.exe", "zsh.exe":
+	case:
+		return program_idx, false, false
+	}
+	i := program_idx + 1
+	for i < len(words) {
+		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
+			i += 1 if attached else 2
+			continue
+		}
+		word := tap_shell_decode(words[i])
+		if len(word) < 2 || word[0] != '-' || word == "--" {
+			// A script file operand (or the end of options):
+			// not a -c wrapper whose arguments we can model.
+			return program_idx, false, false
+		}
+		if word[1] == '-' {
+			i += 1 // long shell option, e.g. --login
+			continue
+		}
+		script_idx := -1
+		consumed_next := false
+		for j := 1; j < len(word); j += 1 {
+			switch word[j] {
+			case 'c':
+				// -c takes the rest of the word, or the next
+				// word, as the script.
+				script_idx = i if j < len(word) - 1 else i + 1
+				j = len(word)
+			case 'o':
+				// -o takes an option name operand.
+				consumed_next = j == len(word) - 1
+				j = len(word)
+			}
+		}
+		if script_idx >= 0 {
+			if script_idx >= len(words) {
+				return program_idx, false, false // malformed: no script
+			}
+			if script_idx + 1 < len(words) {
+				return script_idx + 1, false, true
+			}
+			return script_idx, true, true
+		}
+		i += 2 if consumed_next else 1
+	}
+	return program_idx, false, false
+}
+
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
@@ -673,7 +743,10 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	if program_idx < 0 {
 		program_idx = 0 // explicit ssh variant: first word is the program
 	}
-	insert_at, is_operand := tap_ssh_scan(words, false, program_idx)
+	// Behind a shell -c wrapper, SSH's own argument list starts
+	// after the $0 placeholder; scan and insert only there.
+	scan_idx, needs_placeholder, _ := tap_shell_c_boundary(words, program_idx)
+	insert_at, is_operand := tap_ssh_scan(words, false, scan_idx)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
 	found_at := -1
@@ -682,7 +755,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	// splitting an option from its operand.
 	expandable_at := -1
 	expandable_insert_at := -1
-	for i := program_idx + 1; i < insert_at; i += 1 {
+	for i := scan_idx + 1; i < insert_at; i += 1 {
 		if tap_shell_word_expandable(words[i]) {
 			expandable_at = i
 			// An option operand keeps its option and a redirection
@@ -693,7 +766,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			break
 		}
 	}
-	for i := program_idx + 1; i < insert_at; i += 1 {
+	for i := scan_idx + 1; i < insert_at; i += 1 {
 		if is_operand[i] {
 			continue
 		}
@@ -731,7 +804,14 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		// explicit setting; the enforced value must come first.
 		inject_at(&words, expandable_insert_at, "-o", "BatchMode=yes")
 	} else if !found {
-		inject_at(&words, insert_at, "-o", "BatchMode=yes")
+		if needs_placeholder {
+			// No $0 word yet: without a placeholder the
+			// inserted option would become $0 and only its
+			// operand would be forwarded to SSH.
+			inject_at(&words, insert_at, "--", "-o", "BatchMode=yes")
+		} else {
+			inject_at(&words, insert_at, "-o", "BatchMode=yes")
+		}
 	}
 	return strings.join(words[:], " ", context.temp_allocator)
 }
@@ -775,8 +855,9 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	if program_idx < 0 {
 		program_idx = 0 // explicit plink variant: first word is the program
 	}
-	insert_at, is_operand := tap_ssh_scan(words, true, program_idx)
-	for i in program_idx + 1 ..< insert_at {
+	scan_idx, needs_placeholder, _ := tap_shell_c_boundary(words, program_idx)
+	insert_at, is_operand := tap_ssh_scan(words, true, scan_idx)
+	for i in scan_idx + 1 ..< insert_at {
 		word := words[i]
 		if is_operand[i] {
 			continue
@@ -785,7 +866,11 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 			return command
 		}
 	}
-	inject_at(&words, insert_at, "-batch")
+	if needs_placeholder {
+		inject_at(&words, insert_at, "--", "-batch")
+	} else {
+		inject_at(&words, insert_at, "-batch")
+	}
 	return strings.join(words[:], " ", context.temp_allocator)
 }
 
