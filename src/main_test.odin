@@ -4,6 +4,7 @@ import "core:testing"
 import "core:os"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "installer"
 
 // test_cask_is_installed exercises the cask installation-state predicate
@@ -12,6 +13,7 @@ import "installer"
 // version dirs beside incomplete metadata (either signal counts).
 @(test)
 test_cask_is_installed :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
 	if tmp_dir == "" {
 		tmp_dir = "/tmp"
@@ -307,6 +309,7 @@ test_cask_removal_metadata_matches :: proc(t: ^testing.T) {
 // replacement does not proceed over orphaned artifacts.
 @(test)
 test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-conflict-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return

@@ -16,11 +16,26 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import "formula"
 import "installer"
 import "platform"
+
+// installer_globals_test_mutex serializes every test that rebinds
+// the process-wide installer path globals (UBREW_ROOT, CELLAR_DIR,
+// PREFIX, HOMEBREW_PREFIX, CASKROOM_DIR) or drives the global
+// deferred-recovery queue (queue/drain/consume). The odin test
+// runner executes tests across threads (CI does not set
+// ODIN_TEST_THREADS=1), so two such tests running concurrently
+// see each other's temp roots: recovery then inspects/persists
+// under the wrong base and the evidence gate blocks or the keg
+// is simply not there. Same pattern as hist_test_mutex in
+// history_writer_test.odin. Guard first, before any defer, so the
+// globals are restored before the lock is released.
+@(private)
+installer_globals_test_mutex: sync.Mutex
 
 @(test)
 test_install_child_argv_basic :: proc(t: ^testing.T) {
@@ -710,6 +725,7 @@ test_deferred_recovery_markers_owned_scans_all_parked_backups :: proc(t: ^testin
 
 @(test)
 test_consume_deferred_recovery_retained_unreadable_report :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	// A retained report the parent could not read may carry the
 	// only committed evidence for a fresh install (empty
 	// old_version). While it stays unreadable, consume must retain
@@ -783,6 +799,7 @@ test_consume_deferred_recovery_retained_unreadable_report :: proc(t: ^testing.T)
 
 @(test)
 test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-recovery-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return
@@ -1162,6 +1179,7 @@ test_install_cleanup_kill_active_lost_never_signals_group :: proc(t: ^testing.T)
 
 @(test)
 test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	// A keg with bin -> libexec/bin stages PREFIX/bin/tool via
 	// link_keg_bin, but unlink_keg_files skips the top-level bin
 	// symlink: recovery must clean staging-bin links separately
@@ -1239,6 +1257,7 @@ test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
 
 @(test)
 test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	// Incomplete cleanup that removed links and retained the
 	// target must persist target_retained (and mutation evidence)
 	// on the payload, in both consume and drain, even though
@@ -1394,6 +1413,7 @@ test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T
 
 @(test)
 test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	// Retained-target evidence must be durable before recovery
 	// removes any links. If the evidence write fails (recovery
 	// write failing), consume and drain must leave the
