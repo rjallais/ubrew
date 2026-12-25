@@ -963,6 +963,30 @@ test_cask_lock_excludes_other_processes :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cask_lock_key_within_name_max :: proc(t: ^testing.T) {
+	// A 246-byte token passes cask_token_safe, but cask-<token>.lock
+	// is 256 bytes: ENAMETOOLONG at NAME_MAX=255 stopped both install
+	// and removal. The key must bound the basename while distinct
+	// long tokens sharing a prefix keep distinct locks, and short
+	// tokens keep their readable key.
+	testing.expect_value(t, cask_lock_key("font-app"), "font-app")
+	long_a := strings.repeat("a", 246, context.temp_allocator)
+	long_b := strings.concatenate({strings.repeat("a", 245, context.temp_allocator), "b"}, context.temp_allocator)
+	ka := cask_lock_key(long_a)
+	kb := cask_lock_key(long_b)
+	testing.expect(t, ka != kb, "distinct long tokens must not share a cask lock")
+	testing.expect(t, len("cask-") + len(ka) + len(".lock") <= 255, "cask lock basename within NAME_MAX")
+	// The lock is actually acquirable for the 246-byte token.
+	base := test_cellar(t, "cask-lock-long")
+	defer os.remove_all(base)
+	fd, ok := acquire_cask_lock_at(base, long_a)
+	testing.expect(t, ok, "cask lock for 246-byte token must be acquired")
+	if ok {
+		posix.close(fd)
+	}
+}
+
+@(test)
 test_linked_keg_record_state_at :: proc(t: ^testing.T) {
 	// An unreadable or non-symlink linked record is not absent:
 	// repair must preserve external state and keep unknown state

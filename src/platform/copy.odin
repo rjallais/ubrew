@@ -1017,12 +1017,30 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	total := 0
 	eof := false
 	reaped := false
+	// lost: ownership of the leader is gone (ECHILD — an inherited
+	// SIGCHLD=SIG_IGN auto-reaped it), so its numeric PID/group may
+	// already belong to an unrelated process and must never be
+	// signalled, however the deadline expires.
+	lost := false
 	for {
 		if _, cancelled := cancellation_requested(); cancelled || time.tick_since(start) >= timeout {
 			// Kill the whole group (git may have spawned helpers
 			// holding the pipe), then reap within a short grace so
-			// no zombie or lock-holding orphan survives.
-			if !reaped {
+			// no zombie or lock-holding orphan survives. Establish
+			// ownership first: a leader that auto-reaped under
+			// SIGCHLD=SIG_IGN while a successful read continued
+			// before reap polling is .Lost, and signalling its
+			// retired PID (kill_live_process_group's direct-PID
+			// fallback included) could kill an unrelated process
+			// that reused it. Retire a lost leader unsignalled.
+			if !reaped && peek_child_exit(pid) == .Lost {
+				lost = true
+				reaped = true
+				_, _ = try_reap_pid(pid) // unregister; ECHILD expected
+			}
+			if lost {
+				// Signal neither PID nor group (see above).
+			} else if !reaped {
 				kill_live_process_group(pid, .SIGKILL)
 			} else if !eof {
 				// Leader reaped but a background helper still owns
@@ -1074,9 +1092,16 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 			}
 		}
 		if !reaped {
-			done, _ := try_reap_pid(pid)
+			done, reap_status := try_reap_pid_status(pid)
 			if done {
 				reaped = true
+				if reap_status == -1 {
+					// ECHILD, not a reap: ownership was lost
+					// (auto-reaped under SIGCHLD=SIG_IGN), so the
+					// deadline path must not signal the group
+					// even though a helper may still own stdout.
+					lost = true
+				}
 				// Drain whatever the child wrote before exiting;
 				// the pipe is nonblocking, so this terminates.
 				// EAGAIN/EINTR is not EOF: a background helper may

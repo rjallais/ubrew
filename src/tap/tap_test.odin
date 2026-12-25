@@ -773,3 +773,29 @@ test_cask_ruby_valid_header_forms_and_noncode :: proc(t: ^testing.T) {
     after_heredoc := fmt.tprintf("%scask \"app\" do\n%s", heredoc_helper, body)
     testing.expect(t, cask_ruby_valid(after_heredoc, "app"), "cask after heredoc example must validate")
 }
+
+@(test)
+test_cask_ruby_valid_continued_and_nested_headers :: proc(t: ^testing.T) {
+    body := "  version \"1.0\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    // Explicit backslash continuation before `do` is a real header.
+    continued := fmt.tprintf("cask \"app\" \\\n  do\n%s", body)
+    testing.expect(t, cask_ruby_valid(continued, "app"), "continued cask header must validate")
+    // Continuation before the token works too.
+    continued_token := fmt.tprintf("cask \\\n  \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(continued_token, "app"), "header continued before token must validate")
+    // A header nested in a helper method declares no cask when the
+    // file loads: the root candidate must be rejected so lookup
+    // reaches the real Casks/app.rb instead of caching the helper.
+    nested_def := fmt.tprintf("def example_cask\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_def, "app"), "header nested in def must not validate")
+    nested_class := fmt.tprintf("class Helper\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_class, "app"), "header nested in class must not validate")
+    nested_block := fmt.tprintf("tap_helper do\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_block, "app"), "header nested in do block must not validate")
+    // A real top-level header after a closed helper still counts,
+    // including after an endless method (no `end` to close it).
+    after_def := fmt.tprintf("def helper\n  1\nend\ncask \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(after_def, "app"), "top-level cask after helper def must validate")
+    after_endless := fmt.tprintf("def helper = 1\ncask \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(after_endless, "app"), "top-level cask after endless def must validate")
+}

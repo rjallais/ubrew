@@ -4357,10 +4357,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // only the in-memory report when there is no result file,
         // so a kill after commit but before payload removal left
         // a pre-mutation payload with target_committed=false and
-        // no report reference, and recovery — empty old_version,
-        // so no signal-based committed branch — deleted the
-        // completed fresh keg. Updating the payload first makes
-        // that kill safe; the removal below then retires it.
+        // no report reference, and recovery deleted the completed
+        // fresh keg. Updating the payload first makes that kill
+        // safe; the removal below then retires it. If this write
+        // itself fails and the process is killed before the payload
+        // removal, recovery's signal-based committed branch
+        // (receipt + linked record + opt links at the target, no
+        // old_version required) still preserves the completed keg.
         if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file) {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
         }

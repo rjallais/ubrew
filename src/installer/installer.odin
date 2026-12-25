@@ -2806,6 +2806,57 @@ cask_metadata_caskfile_exists :: proc(cask_dir, flat: string) -> bool {
 	return false
 }
 
+// lock_key_encode maps an arbitrary formula/cask name to a lock-file
+// key that is unambiguous (distinct names never share a key: every
+// byte outside [A-Za-z0-9.-] becomes _XX hex, so `org/repo_a/b` and
+// `org/repo/a_b` differ, unlike a plain `/` -> `_` flattening) and
+// bounded: an encoding longer than max_len is truncated and suffixed
+// with `~h` + the SHA-256 of the full name. `~` never appears in a
+// plain encoding (it encodes as _7e), so a truncated key cannot
+// collide with any name's plain encoding. Temp-allocated.
+lock_key_encode :: proc(name: string, max_len: int) -> string {
+	builder := strings.builder_make(context.temp_allocator)
+	hex_digits := "0123456789abcdef"
+	for i in 0 ..< len(name) {
+		b := name[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		   (b >= '0' && b <= '9') || b == '.' || b == '-' {
+			strings.write_byte(&builder, b)
+		} else {
+			strings.write_byte(&builder, '_')
+			strings.write_byte(&builder, hex_digits[b >> 4])
+			strings.write_byte(&builder, hex_digits[b & 0xf])
+		}
+	}
+	encoded := strings.to_string(builder)
+	if len(encoded) <= max_len {
+		return encoded
+	}
+	digest := hash.hash_bytes(hash.Algorithm.SHA256, transmute([]u8)name, context.temp_allocator)
+	encoded_digest, enc_err := hex.encode(digest, context.temp_allocator)
+	if enc_err != nil {
+		// Allocation failure only; a truncated key is still bounded.
+		return encoded[:max_len]
+	}
+	// 2 ("~h") + 64 hex chars of digest.
+	keep := max_len - 66
+	if keep < 0 {
+		keep = 0
+	}
+	return fmt.tprintf("%s~h%s", encoded[:keep], string(encoded_digest))
+}
+
+// cask_lock_key is the bounded, collision-resistant lock key for a
+// flattened cask token: `cask-<key>.lock` stays within the 255-byte
+// NAME_MAX even for a 246-byte token, which a plain interpolation
+// overflowed (256 bytes, ENAMETOOLONG on install and removal alike).
+// Install and removal both key through acquire_cask_lock_at, so they
+// always take the same lock for the same flattened token.
+cask_lock_key :: proc(flat: string) -> string {
+	// 255 - len("cask-") - len(".lock") = 245.
+	return lock_key_encode(flat, 245)
+}
+
 // acquire_cask_lock blocks until this process holds the per-cask
 // install lock for flat (the Caskroom directory name), serializing
 // install/remove of the same cask across processes. Without it, two
@@ -2830,7 +2881,7 @@ acquire_cask_lock :: proc(flat: string) -> (posix.FD, bool) {
 acquire_cask_lock_at :: proc(root, flat: string) -> (posix.FD, bool) {
 	dir := fmt.tprintf("%s/db/locks", root)
 	_ = os.make_directory_all(dir, os.perm(0o755))
-	lock_path := fmt.tprintf("%s/cask-%s.lock", dir, flat)
+	lock_path := fmt.tprintf("%s/cask-%s.lock", dir, cask_lock_key(flat))
 	fd := posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
 	if fd == -1 {
 		return -1, false

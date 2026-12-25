@@ -1442,17 +1442,12 @@ tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string, branch_rep
 // in a helper file) do not count either.
 @(private)
 has_cask_header :: proc(src: string) -> bool {
-	rest := src
-	noncode: Ruby_Noncode_Tracker
-	for line in strings.split_lines_iterator(&rest) {
-		if !ruby_line_is_code(&noncode, line) {
-			continue
-		}
-		if _, ok := parse_cask_header_line(strings.trim_space(line)); ok {
-			return true
-		}
-	}
-	return false
+	// Top-level only, with explicit line continuations joined: a
+	// header nested in a helper method declares no cask when the
+	// file loads, and `cask "app" \\` continued onto the next
+	// physical line is still a real header.
+	_, ok := top_level_cask_token(src)
+	return ok
 }
 
 // cask_ruby_valid reports whether src parses as a cask with a download

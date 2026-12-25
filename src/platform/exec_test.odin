@@ -356,6 +356,57 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation (status %d)", status)
 }
 
+@(test)
+test_exec_cmd_capture_bounded_sigchld_ignored :: proc(t: ^testing.T) {
+	// With SIGCHLD inherited as SIG_IGN the capture leader
+	// auto-reaps: ownership is lost before the deadline, so the
+	// timeout path must retire it without signalling its retired
+	// PID/group (which may have been reused), while a leader still
+	// running at the deadline is killed as usual. Forked because
+	// the disposition is process-wide and tests run in parallel.
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN)
+		buf: [256]u8
+		// Leader exits at once (auto-reaped, .Lost); a helper keeps
+		// stdout open past the deadline. Must report not-completed
+		// promptly, signalling neither PID nor group.
+		start := time.tick_now()
+		_, _, completed := exec_cmd_capture_bounded(
+			"sh",
+			[]string{"sh", "-c", `(sleep 1; printf late) & printf early`},
+			buf[:],
+			300 * time.Millisecond,
+		)
+		if completed {
+			posix._exit(3)
+		}
+		if time.tick_since(start) >= 5 * time.Second {
+			posix._exit(4)
+		}
+		// Leader still running at the deadline: ownership is
+		// established by the peek, so the group kill proceeds and
+		// the capture returns promptly instead of waiting out sleep.
+		start = time.tick_now()
+		_, _, completed = exec_cmd_capture_bounded("sleep", []string{"sleep", "30"}, buf[:], 200 * time.Millisecond)
+		if completed {
+			posix._exit(5)
+		}
+		if time.tick_since(start) >= 5 * time.Second {
+			posix._exit(6)
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "SIG_IGN bounded capture retired lost leader and killed running leader (status %d)", status)
+}
+
 @(private)
 capture_test_pid_running :: proc(pid: int) -> bool {
 	if pid <= 0 {

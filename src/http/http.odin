@@ -85,6 +85,14 @@ option :: enum c.int {
 	ACCEPT_ENCODING  = OPTTYPE_OBJECTPOINT   + 102,
 	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
 	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
+	PROXY            = OPTTYPE_OBJECTPOINT   + 4,
+	PROXYUSERPWD     = OPTTYPE_OBJECTPOINT   + 6,
+	HTTPPROXYTUNNEL  = OPTTYPE_LONG          + 61,
+	PROXYTYPE        = OPTTYPE_LONG          + 101,
+	PROXYAUTH        = OPTTYPE_LONG          + 111,
+	NOPROXY          = OPTTYPE_OBJECTPOINT   + 177,
+	PROXYHEADER      = OPTTYPE_OBJECTPOINT   + 228,
+	PRE_PROXY        = OPTTYPE_OBJECTPOINT   + 262,
 }
 
 INFO_LONG :: 0x200000
@@ -311,6 +319,350 @@ apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 }
 
+// Curlrc_Proxy carries the proxy settings a `.curlrc` configured for
+// the curl tool. Libcurl does not read `.curlrc`, so without
+// forwarding these, downloads that previously went through a
+// curlrc-only proxy (the curl subprocess read the file) silently go
+// direct and fail on networks that require that proxy. Proxy
+// environment variables need no forwarding: libcurl reads them itself
+// when CURLOPT_PROXY is unset, and an explicit curlrc proxy (even an
+// empty one, which disables proxying) overrides them, matching the
+// curl tool.
+Curlrc_Proxy :: struct {
+	proxy:           string,
+	has_proxy:       bool,
+	proxy_type:      c.long, // CURLOPT_PROXYTYPE, when has_proxy_type
+	has_proxy_type:  bool,
+	noproxy:         string,
+	has_noproxy:     bool,
+	proxy_user:      string,
+	has_proxy_user:  bool,
+	preproxy:        string,
+	has_preproxy:    bool,
+	proxytunnel:     bool,
+	has_proxytunnel: bool,
+	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
+	has_proxy_auth:  bool,
+	proxy_headers:   [dynamic]string,
+}
+
+// CURLAUTH_* / CURLPROXY_* values from curl.h.
+CURLAUTH_BASIC     :: c.long(1 << 0)
+CURLAUTH_DIGEST    :: c.long(1 << 1)
+CURLAUTH_NEGOTIATE :: c.long(1 << 2)
+CURLAUTH_NTLM      :: c.long(1 << 3)
+CURLAUTH_ANY       :: c.long(~u32(0))
+CURLPROXY_HTTP_1_0 :: c.long(1)
+
+// curlrc_unquote decodes a config value: double-quoted values process
+// backslash escapes, single-quoted are literal, unquoted run to end
+// of line. Temp-allocated when decoding changes the bytes.
+@(private)
+curlrc_unquote :: proc(value: string) -> string {
+	v := strings.trim_space(value)
+	if len(v) >= 2 && v[0] == '"' {
+		builder := strings.builder_make(context.temp_allocator)
+		i := 1
+		for i < len(v) && v[i] != '"' {
+			if v[i] == '\\' && i + 1 < len(v) {
+				i += 1
+				switch v[i] {
+				case 'n':
+					strings.write_byte(&builder, '\n')
+				case 't':
+					strings.write_byte(&builder, '\t')
+				case 'r':
+					strings.write_byte(&builder, '\r')
+				case:
+					strings.write_byte(&builder, v[i])
+				}
+			} else {
+				strings.write_byte(&builder, v[i])
+			}
+			i += 1
+		}
+		return strings.to_string(builder)
+	}
+	if len(v) >= 2 && v[0] == '\'' {
+		if end := strings.index_byte(v[1:], '\''); end >= 0 {
+			return v[1:1 + end]
+		}
+		return v[1:]
+	}
+	return v
+}
+
+// curlrc_option splits one config line into option name and raw
+// value. Accepts long names with or without `--`, short `-x`/`-U`/`-p`
+// forms, and whitespace/`=`/`:` separators. ok=false for blank,
+// comment, and unparseable lines.
+@(private)
+curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
+	trimmed := strings.trim_space(line)
+	if len(trimmed) == 0 || trimmed[0] == '#' {
+		return "", "", false
+	}
+	rest := trimmed
+	if strings.has_prefix(rest, "--") {
+		rest = rest[2:]
+	} else if rest[0] == '-' && len(rest) > 1 {
+		// Short option: single letter, value glued or separated.
+		switch rest[1] {
+		case 'x':
+			name = "proxy"
+		case 'U':
+			name = "proxy-user"
+		case 'p':
+			name = "proxytunnel"
+		case 'K':
+			name = "config"
+		case:
+			return "", "", false
+		}
+		return name, strings.trim_space(rest[2:]), true
+	}
+	i := 0
+	for i < len(rest) {
+		b := rest[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		   (b >= '0' && b <= '9') || b == '-' || b == '.' {
+			i += 1
+		} else {
+			break
+		}
+	}
+	if i == 0 {
+		return "", "", false
+	}
+	name = rest[:i]
+	rest = strings.trim_space(rest[i:])
+	if len(rest) > 0 && (rest[0] == '=' || rest[0] == ':') {
+		rest = strings.trim_space(rest[1:])
+	}
+	return name, rest, true
+}
+
+@(private)
+curlrc_bool_value :: proc(value: string, default_value: bool) -> bool {
+	v := strings.to_lower(curlrc_unquote(value), context.temp_allocator)
+	switch v {
+	case "":
+		return default_value
+	case "true", "yes", "on", "1":
+		return true
+	case "false", "no", "off", "0":
+		return false
+	}
+	return default_value
+}
+
+// parse_curlrc_proxy_into folds one config file's proxy options into
+// cfg, in order (later options win, as in the curl tool). Non-proxy
+// options are ignored: only the proxy configuration is preserved.
+// String fields slice into content or the temp allocator.
+parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
+	for line in strings.split_lines(content, context.temp_allocator) {
+		name, raw_value, ok := curlrc_option(line)
+		if !ok {
+			continue
+		}
+		value := curlrc_unquote(raw_value)
+		switch name {
+		case "proxy":
+			cfg.proxy = value
+			cfg.has_proxy = true
+			cfg.has_proxy_type = false
+		case "proxy1.0":
+			cfg.proxy = value
+			cfg.has_proxy = true
+			cfg.proxy_type = CURLPROXY_HTTP_1_0
+			cfg.has_proxy_type = true
+		case "socks4", "socks4a", "socks5", "socks5-hostname":
+			// SOCKS proxy spellings: translate to the equivalent
+			// proxy URL unless the value already carries a scheme.
+			if strings.contains(value, "://") {
+				cfg.proxy = value
+			} else {
+				cfg.proxy = fmt.tprintf("%s://%s", name, value)
+			}
+			cfg.has_proxy = true
+			cfg.has_proxy_type = false
+		case "noproxy":
+			cfg.noproxy = value
+			cfg.has_noproxy = true
+		case "proxy-user":
+			cfg.proxy_user = value
+			cfg.has_proxy_user = true
+		case "preproxy":
+			cfg.preproxy = value
+			cfg.has_preproxy = true
+		case "proxytunnel":
+			cfg.proxytunnel = curlrc_bool_value(raw_value, true)
+			cfg.has_proxytunnel = true
+		case "no-proxytunnel":
+			cfg.proxytunnel = false
+			cfg.has_proxytunnel = true
+		case "proxy-anyauth":
+			cfg.proxy_auth = CURLAUTH_ANY
+			cfg.has_proxy_auth = true
+		case "proxy-basic":
+			cfg.proxy_auth = CURLAUTH_BASIC
+			cfg.has_proxy_auth = true
+		case "proxy-digest":
+			cfg.proxy_auth = CURLAUTH_DIGEST
+			cfg.has_proxy_auth = true
+		case "proxy-negotiate":
+			cfg.proxy_auth = CURLAUTH_NEGOTIATE
+			cfg.has_proxy_auth = true
+		case "proxy-ntlm":
+			cfg.proxy_auth = CURLAUTH_NTLM
+			cfg.has_proxy_auth = true
+		case "proxy-header":
+			if cfg.proxy_headers.allocator.procedure == nil {
+				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
+			}
+			append(&cfg.proxy_headers, value)
+		}
+	}
+}
+
+// curlrc_include_path returns the file a `config`/`-K` line includes.
+@(private)
+curlrc_include_path :: proc(line: string) -> (string, bool) {
+	name, raw_value, ok := curlrc_option(line)
+	if !ok || name != "config" {
+		return "", false
+	}
+	path := curlrc_unquote(raw_value)
+	return path, len(path) > 0
+}
+
+// load_curlrc_proxy_into reads path and folds its proxy options into
+// cfg, processing `config` includes inline (options after an include
+// override the included file's, as in the curl tool). Depth-bounded
+// so include cycles terminate.
+@(private)
+load_curlrc_proxy_into :: proc(path: string, cfg: ^Curlrc_Proxy, depth: int) {
+	if depth > 8 {
+		return
+	}
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		return
+	}
+	chunk_start := 0
+	content := string(data)
+	lines := strings.split_lines(content, context.temp_allocator)
+	for line, idx in lines {
+		if include, is_include := curlrc_include_path(line); is_include {
+			parse_curlrc_proxy_into(strings.join(lines[chunk_start:idx], "\n", context.temp_allocator), cfg)
+			load_curlrc_proxy_into(include, cfg, depth + 1)
+			chunk_start = idx + 1
+		}
+	}
+	parse_curlrc_proxy_into(strings.join(lines[chunk_start:], "\n", context.temp_allocator), cfg)
+}
+
+// curlrc_path locates the config file the curl tool would read:
+// $CURL_HOME/.curlrc, else $HOME/.curlrc, else the XDG location.
+@(private)
+curlrc_path :: proc() -> string {
+	candidates := make([dynamic]string, context.temp_allocator)
+	if curl_home := os.get_env("CURL_HOME", context.temp_allocator); len(curl_home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.curlrc", curl_home))
+	}
+	home := os.get_env("HOME", context.temp_allocator)
+	if len(home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.curlrc", home))
+	}
+	if xdg := os.get_env("XDG_CONFIG_HOME", context.temp_allocator); len(xdg) > 0 {
+		append(&candidates, fmt.tprintf("%s/curlrc", xdg))
+	} else if len(home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
+	}
+	for candidate in candidates {
+		if os.is_file(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// Proxy headers from .curlrc, as a libcurl slist built once and kept
+// for the process lifetime (bounded by the config file): handles
+// borrow it, so it must outlive every transfer.
+@(private)
+g_proxy_header_mu: sync.Mutex
+@(private)
+g_proxy_header_list: ^slist
+@(private)
+g_proxy_header_key: string // joined headers the cached list was built from
+
+@(private)
+proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
+	key := strings.join(headers, "\n", context.temp_allocator)
+	sync.guard(&g_proxy_header_mu)
+	if g_proxy_header_list != nil && g_proxy_header_key == key {
+		return g_proxy_header_list
+	}
+	list, ok := build_headers_slist(api, headers)
+	if !ok {
+		return nil
+	}
+	// A changed config replaces the cache; the old list is left for
+	// the process lifetime rather than freed, since an in-flight
+	// transfer may still borrow it.
+	g_proxy_header_list = list
+	g_proxy_header_key = strings.clone(key, context.allocator)
+	return g_proxy_header_list
+}
+
+// apply_curlrc_proxy forwards `.curlrc` proxy settings to a handle.
+// Called for every download path (configure_common and the parallel
+// spawn_slot), mirroring apply_ca_bundle.
+@(private)
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
+	path := curlrc_path()
+	if len(path) == 0 {
+		return
+	}
+	cfg: Curlrc_Proxy
+	load_curlrc_proxy_into(path, &cfg, 0)
+	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
+		value_c, err := strings.clone_to_cstring(value, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, opt, value_c)
+			delete(value_c, context.allocator)
+		}
+	}
+	if cfg.has_proxy {
+		set_string_option(api, h, .PROXY, cfg.proxy)
+	}
+	if cfg.has_proxy_type {
+		api.easy_setopt(h, .PROXYTYPE, cfg.proxy_type)
+	}
+	if cfg.has_noproxy {
+		set_string_option(api, h, .NOPROXY, cfg.noproxy)
+	}
+	if cfg.has_proxy_user {
+		set_string_option(api, h, .PROXYUSERPWD, cfg.proxy_user)
+	}
+	if cfg.has_preproxy {
+		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)
+	}
+	if cfg.has_proxytunnel {
+		api.easy_setopt(h, .HTTPPROXYTUNNEL, c.long(1) if cfg.proxytunnel else c.long(0))
+	}
+	if cfg.has_proxy_auth {
+		api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth)
+	}
+	if len(cfg.proxy_headers) > 0 {
+		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {
+			api.easy_setopt(h, .PROXYHEADER, list)
+		}
+	}
+}
+
 configure_common :: proc(
 	api: ^Curl_API,
 	h: ^CURL,
@@ -328,6 +680,7 @@ configure_common :: proc(
 	delete(url_c, context.allocator)
 
 	apply_ca_bundle(api, h)
+	apply_curlrc_proxy(api, h)
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 	api.easy_setopt(h, .MAXREDIRS, c.long(50))
 	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
@@ -783,6 +1136,7 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
+		apply_curlrc_proxy(api, h)
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 		api.easy_setopt(h, .MAXREDIRS, c.long(50))
 		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))

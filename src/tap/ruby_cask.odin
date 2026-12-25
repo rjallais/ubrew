@@ -480,21 +480,179 @@ parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
 	return "", false
 }
 
-// extract_cask_token reads the cask name from the first real
-// `cask "name" do` (or `cask("name") do`) header line. Headers inside
-// heredocs or =begin/=end block comments do not count. Returns "" if
-// not found; the result is heap-allocated.
-extract_cask_token :: proc(src: string) -> string {
+// ruby_def_is_endless reports whether a masked `def ...` segment is
+// an endless method definition (`def foo = expr`, `def foo(x) = x`),
+// which has no matching `end`. A setter (`def foo=(v)`) and operator
+// methods (`def ==(other)`) still open a block. The endless `=` sits
+// at paren depth 0; a default argument's `=` is inside the parens.
+@(private)
+ruby_def_is_endless :: proc(seg: string) -> bool {
+	depth := 0
+	for i in 0 ..< len(seg) {
+		switch seg[i] {
+		case '(', '[':
+			depth += 1
+		case ')', ']':
+			depth -= 1
+		case '=':
+			if depth != 0 {
+				continue
+			}
+			next := seg[i + 1] if i + 1 < len(seg) else byte(0)
+			prev := seg[i - 1] if i > 0 else byte(0)
+			if next == '=' || next == '~' || next == '>' ||
+			   prev == '=' || prev == '!' || prev == '<' || prev == '>' {
+				continue // comparison operator method / expression
+			}
+			if next == '(' && prev != ' ' && prev != '\t' {
+				continue // setter: def foo=(v)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ruby_block_depth_delta returns the net block-scope change of one
+// masked (literals blanked, comment stripped) logical line: anchored
+// class/module/def/if/unless/case/begin/while/until/for and `do`
+// blocks open, `end` closes, and net `{`/`}` covers brace blocks.
+// Modifier conditionals (`x if y`) are not anchored and do not open.
+// Semicolon-separated segments are judged independently so one-line
+// `def foo; end` nets to zero.
+@(private)
+ruby_block_depth_delta :: proc(masked: string) -> int {
+	delta := 0
+	for seg in strings.split(masked, ";", context.temp_allocator) {
+		s := strings.trim_space(seg)
+		if len(s) == 0 {
+			continue
+		}
+		for i in 0 ..< len(s) {
+			if s[i] == '{' {
+				delta += 1
+			} else if s[i] == '}' {
+				delta -= 1
+			}
+		}
+		if s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
+		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") {
+			delta -= 1
+			s = strings.trim_space(s[len("end"):])
+			if len(s) == 0 {
+				continue
+			}
+		} else if strings.has_suffix(s, " end") {
+			delta -= 1 // one-line block: opener below cancels this
+		}
+		opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
+		anchored := ""
+		for kw in opener_keywords {
+			if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
+			   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
+			   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+				anchored = kw
+				break
+			}
+		}
+		if len(anchored) > 0 {
+			if anchored != "def" || !ruby_def_is_endless(s) {
+				delta += 1
+			}
+			continue
+		}
+		if strings.contains(s, " def ") || strings.contains(s, "\tdef ") {
+			// `private def foo` and friends.
+			if !ruby_def_is_endless(s) {
+				delta += 1
+			}
+			continue
+		}
+		assignment_openers := []string{"= if ", "= unless ", "= case ", "= begin", "(if ", "(unless ", "(case "}
+		opened := false
+		for pat in assignment_openers {
+			if strings.contains(s, pat) {
+				delta += 1
+				opened = true
+				break
+			}
+		}
+		if opened {
+			continue
+		}
+		if is_ruby_block_opener(s) {
+			delta += 1
+		}
+	}
+	return delta
+}
+
+// top_level_cask_token returns the token of the first cask header
+// declared at Ruby top level, if any. Explicit backslash
+// continuations are joined before validating, so
+//   cask "app" \
+//     do
+// is the header it is in Ruby. Headers inside heredocs, block
+// comments, or percent literals do not count (noncode tracker), and
+// neither does a header nested in a helper method/class/block:
+// loading such a file declares no cask, so a root-level helper must
+// not shadow the real Casks/<name>.rb. The token slices a
+// temp-allocated logical line; clone it to keep it.
+top_level_cask_token :: proc(src: string) -> (string, bool) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
-	for line in lines {
+	depth := 0
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		i += 1
 		if !ruby_line_is_code(&noncode, line) {
 			continue
 		}
-		if token, ok := parse_cask_header_line(strings.trim_space(line)); ok {
-			return strings.clone(token, context.allocator)
+		logical := strings.trim_space(line)
+		for {
+			code := logical
+			if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+				code = strings.trim_space(code[:comment_idx])
+			}
+			if strings.has_suffix(code, "\\") && i < len(lines) {
+				next := lines[i]
+				i += 1
+				if !ruby_line_is_code(&noncode, next) {
+					logical = code
+					break
+				}
+				logical = fmt.tprintf("%s %s", strings.trim_space(code[:len(code) - 1]), strings.trim_space(next))
+				continue
+			}
+			logical = code
+			break
 		}
+		if len(logical) == 0 {
+			continue
+		}
+		if depth == 0 {
+			if token, ok := parse_cask_header_line(logical); ok {
+				return token, true
+			}
+		}
+		depth += ruby_block_depth_delta(strings.trim_space(strip_quoted_literals(logical)))
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return "", false
+}
+
+// extract_cask_token reads the cask name from the first top-level
+// `cask "name" do` (or `cask("name") do`) header, joining explicit
+// line continuations. Headers inside heredocs, block comments, or
+// nested scopes do not count. Returns "" if not found; the result
+// is heap-allocated.
+extract_cask_token :: proc(src: string) -> string {
+	if token, ok := top_level_cask_token(src); ok {
+		return strings.clone(token, context.allocator)
 	}
 	return ""
 }

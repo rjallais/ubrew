@@ -575,10 +575,15 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				payload.target_committed = true
 			}
 		}
+		// The payload as loaded is the durable evidence state:
+		// target_retained on it is already persisted, so the
+		// pre-link-removal gate only has to persist when it is
+		// not yet set (or refresh attempt_mutated).
 		rec := recover_marker_owned_kegs(
 			name, payload.version, payload.old_version,
 			fmt.tprintf("%d", payload.pid),
 			payload.target_retained, payload.target_committed,
+			&payload, payload.target_retained,
 		)
 		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
@@ -1048,9 +1053,10 @@ persist_deferred_entry_recovery_no_replace :: proc(entry: Deferred_Install_Reap)
 	return persist_deferred_entry_recovery_mode(entry, true)
 }
 
+// deferred_entry_payload is the on-disk form of an in-memory entry.
 @(private)
-persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_replace: bool) -> bool {
-	payload := Deferred_Recovery_Payload{
+deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recovery_Payload {
+	return Deferred_Recovery_Payload{
 		pid = i64(entry.pid),
 		name = entry.name,
 		version = entry.version,
@@ -1069,6 +1075,11 @@ persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_re
 		snapshot_selection_generation = entry.snapshot.selection_generation,
 		result_file = entry.result_file,
 	}
+}
+
+@(private)
+persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_replace: bool) -> bool {
+	payload := deferred_entry_payload(entry)
 	if no_replace {
 		return persist_deferred_recovery_no_replace(installer.UBREW_ROOT, payload)
 	}
@@ -1152,6 +1163,12 @@ Marker_Recovery :: struct {
 	// this pass, so retained-target evidence must be persisted with
 	// any queued recovery (see Deferred_Recovery_Payload).
 	retained_target: bool,
+	// retained_evidence_persisted: conservative retained-target
+	// evidence was durably persisted before any link removal in
+	// this pass (or was already durable), so a later write failure
+	// cannot leave target_retained=false on disk over a partially
+	// unlinked target.
+	retained_evidence_persisted: bool,
 }
 
 // opt_links_point_to_keg_in reports whether opt/<name> under every given
@@ -1260,16 +1277,29 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // evidence for the target keg (kernel committed_version report or
 // post-success version report, keg + receipt present when the
 // parent validated it): the target is then preserved and marked
-// committed instead of removed as incomplete — a fresh install
-// has no old_version, so the signal-based committed branch below
-// can never prove it — while owned parked backups are still
-// restored. The keg and receipt are rechecked here; marker
-// ownership still decides whether the marker may be dropped.
+// committed instead of removed as incomplete, while owned parked
+// backups are still restored. The keg and receipt are rechecked
+// here; marker ownership still decides whether the marker may be
+// dropped.
+//
+// evidence_payload, when given, is this attempt's recovery payload:
+// after the committed-target check and before removing any links,
+// conservative retained-target evidence (target_retained and
+// attempt_mutated) is persisted through it. If that write fails and
+// the evidence was not already durable
+// (retained_evidence_already_persisted), links are left unchanged
+// and recovery stays incomplete: removing links first and then
+// failing to persist would leave target_retained=false on disk, and
+// the retry — access restored, receipt/record/opt links surviving —
+// would take the committed branch, skip repair, and consume the
+// payload with the removed links still absent.
 @(private)
 recover_marker_owned_kegs :: proc(
 	name, version, old_version, expected_pid: string,
 	target_retained := false,
 	target_committed := false,
+	evidence_payload: ^Deferred_Recovery_Payload = nil,
+	retained_evidence_already_persisted := false,
 ) -> (rec: Marker_Recovery) {
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
 	// First remove an incomplete target keg created by this attempt
@@ -1366,17 +1396,57 @@ recover_marker_owned_kegs :: proc(
 				// committed signal below is satisfied by the
 				// failure itself. Keep it pending until the
 				// cleanup in the else branch succeeds.
+				// Signal-based commitment needs no old_version: a
+				// fresh install whose committed-evidence write
+				// failed (payload still target_committed=false,
+				// marker still owned) is proven complete by the
+				// same receipt + linked record/keg-only + opt
+				// links at the target, and deleting it would lose
+				// the completed keg. target_retained still blocks
+				// this branch (see above), and a surviving parked
+				// backup for old_version blocks it as before; a
+				// fresh install parks nothing, so the absent
+				// `.ubrew_bak_` path is the same check.
+				signal_committed := !target_retained && target_state == .Directory &&
+					path_confirmed_absent(parked_path) && receipt_present &&
+					keg_record_or_keg_only(name, version, target_path) &&
+					opt_links_point_to_keg(name, target_path)
+				// Persist conservative retained-target evidence
+				// before removing any links (see the function
+				// comment): only when this pass will actually
+				// enter link removal, never over a committed
+				// target or an uninspectable receipt.
+				evidence_blocked := false
+				if !committed_evidence && !signal_committed &&
+				   target_state == .Directory && !receipt_unknown &&
+				   evidence_payload != nil {
+					conservative := evidence_payload^
+					conservative.target_retained = true
+					conservative.attempt_mutated = true
+					if persist_deferred_recovery(installer.UBREW_ROOT, conservative) {
+						rec.retained_evidence_persisted = true
+						evidence_payload.target_retained = true
+						evidence_payload.attempt_mutated = true
+					} else if retained_evidence_already_persisted {
+						rec.retained_evidence_persisted = true
+					} else {
+						evidence_blocked = true
+						rec.incomplete = true
+						rec.retained_target = true
+						fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving links unchanged for retry\n", name)
+					}
+				}
 				if committed_evidence {
 					// Kernel committed this keg (evidence above):
 					// keep it, drop only this attempt's marker.
 					// Parked backups are still restored below.
 					_ = os.remove(target_marker)
-				} else if !target_retained && len(old_version) > 0 && target_state == .Directory && path_confirmed_absent(parked_path) &&
-				   receipt_present &&
-				   keg_record_or_keg_only(name, version, target_path) &&
-				   opt_links_point_to_keg(name, target_path) {
+				} else if signal_committed {
 					rec.committed_target = true
 					_ = os.remove(target_marker)
+				} else if evidence_blocked {
+					// Retained evidence could not be persisted:
+					// keg, marker, and links all stay for retry.
 				} else if target_state == .Directory && receipt_unknown {
 					// Receipt state unknown (see above): deleting the
 					// target could destroy a committed keg whose
@@ -1747,11 +1817,25 @@ drain_deferred_install_reaps :: proc() {
 				}
 			}
 			force := entry.force if entry.has_recovery else true
+			// Same pre-link-removal evidence gate as consume: the
+			// drain's later payload writes can fail (or the command
+			// exit first), so retained evidence must be durable
+			// before links are removed, not only refreshed after.
+			evidence_payload := deferred_entry_payload(entry)
+			evidence_payload.force = force
 			rec := recover_marker_owned_kegs(
 				entry.name, entry.version, entry.old_version,
 				fmt.tprintf("%d", entry.pid), entry.target_retained,
 				entry.target_committed,
+				&evidence_payload,
+				entry.recovery_persisted && entry.target_retained,
 			)
+			if rec.retained_evidence_persisted {
+				entry.has_recovery = true
+				entry.recovery_persisted = true
+				entry.target_retained = entry.target_retained || evidence_payload.target_retained
+				entry.attempt_mutated = entry.attempt_mutated || evidence_payload.attempt_mutated
+			}
 			if rec.removed_target {
 				entry.target_retained = false
 				entry.target_committed = false
@@ -1797,7 +1881,7 @@ drain_deferred_install_reaps :: proc() {
 					// with target_retained=false lets the next
 					// consume mistake the retained keg for a
 					// committed replacement and skip repair.
-					entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+					entry.recovery_persisted = persist_deferred_entry_recovery(entry) || rec.retained_evidence_persisted
 					fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
 					destroy_deferred_entry(&entry)
 				} else {
@@ -1812,7 +1896,7 @@ drain_deferred_install_reaps :: proc() {
 					// in-memory entry's: an incomplete pass that
 					// removed links and retained the target must
 					// not leave target_retained=false on disk.
-					entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+					entry.recovery_persisted = persist_deferred_entry_recovery(entry) || rec.retained_evidence_persisted
 					entry.child_reaped = true
 					sync.mutex_lock(&deferred_install_reap_mu)
 					append(&deferred_install_reaps, entry)
@@ -2660,10 +2744,37 @@ run_parallel_install_tina :: proc(
 					}
 					rec.incomplete = true
 				} else {
+					// Same pre-link-removal evidence gate as
+					// consume/drain: queueing below can fail to
+					// persist, so retained evidence must be
+					// durable before links are removed. The
+					// child's own payload, when present, is the
+					// already-durable state.
+					evidence_payload := Deferred_Recovery_Payload{
+						pid = i64(jobs[i].child_pid),
+						name = jobs[i].name,
+						version = jobs[i].version,
+						old_version = jobs[i].old_version,
+						force = jobs[i].force,
+						attempt_mutated = (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
+						snapshot_name = effective_snapshot.name,
+						snapshot_failed_version = effective_snapshot.failed_version,
+						snapshot_old_linked_version = effective_snapshot.old_linked_version,
+						snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
+						snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
+						snapshot_old_version = effective_snapshot.old_version,
+						target_retained = child_target_retained,
+						target_committed = child_target_committed,
+						snapshot_inspection_failed = effective_snapshot.inspection_failed,
+						snapshot_selection_generation = effective_snapshot.selection_generation,
+						result_file = retained_result_file,
+					}
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, jobs[i].old_version,
 						expected_pid, child_target_retained,
 						child_target_committed,
+						&evidence_payload,
+						existing_ok && existing.target_retained,
 					)
 				}
 				committed_replacement = committed_replacement || rec.committed_target
@@ -2733,6 +2844,12 @@ run_parallel_install_tina :: proc(
 					} else {
 						fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 					}
+				} else if rec.retained_evidence_persisted {
+					// Recovery completed after the evidence gate
+					// persisted a payload: retire it so a later
+					// install does not replay retained evidence
+					// over the recovered state.
+					remove_deferred_recovery_file(installer.UBREW_ROOT, jobs[i].name, jobs[i].child_pid)
 				}
 				if existing_ok {
 					destroy_deferred_recovery_payload(&existing)

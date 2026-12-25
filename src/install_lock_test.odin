@@ -67,3 +67,24 @@ test_lock_contention_errno_classification :: proc(t: ^testing.T) {
 	testing.expect(t, !lock_contention_errno(.EBADF))
 	testing.expect(t, !lock_contention_errno(.EINVAL))
 }
+
+@(test)
+test_formula_lock_path_distinct_for_ambiguous_names :: proc(t: ^testing.T) {
+	// org/repo_a/b and org/repo/a_b are distinct formulas; a plain
+	// `/` -> `_` flattening gave both org_repo_a_b.lock, so legacy
+	// workers in one process shared a per-process fcntl lock and
+	// either closing its descriptor dropped the other's protection.
+	a := formula_lock_path("org/repo_a/b")
+	b := formula_lock_path("org/repo/a_b")
+	testing.expect(t, a != b, "ambiguous formula names must not share a lock file")
+	testing.expect(t, formula_lock_path("wget") != a, "bare name differs from qualified")
+	// Overlong names stay within NAME_MAX (255) including ".lock",
+	// and distinct overlong names sharing a prefix still differ.
+	long_a := strings.repeat("a", 300, context.temp_allocator)
+	long_b := strings.concatenate({strings.repeat("a", 299, context.temp_allocator), "b"}, context.temp_allocator)
+	pa := formula_lock_path(long_a)
+	pb := formula_lock_path(long_b)
+	testing.expect(t, pa != pb, "distinct overlong names must not share a lock file")
+	base := pa[strings.last_index_byte(pa, '/') + 1:]
+	testing.expect(t, len(base) <= 255, "lock basename within NAME_MAX")
+}

@@ -28,9 +28,13 @@ import "installer"
 
 @(private)
 formula_lock_path :: proc(name: string) -> string {
-	// Canonical names are bare, but never let a name escape the locks dir.
-	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
-	return fmt.tprintf("%s/db/locks/%s.lock", installer.UBREW_ROOT, safe)
+	// Unambiguous, bounded encoding (see installer.lock_key_encode):
+	// distinct names such as org/repo_a/b and org/repo/a_b must not
+	// share a lock file — fcntl locks are per-process, so two legacy
+	// workers on one shared file would each believe they held it,
+	// and either closing its descriptor would drop the other's
+	// protection. 250 = 255 (NAME_MAX) - len(".lock").
+	return fmt.tprintf("%s/db/locks/%s.lock", installer.UBREW_ROOT, installer.lock_key_encode(name, 250))
 }
 
 @(private)

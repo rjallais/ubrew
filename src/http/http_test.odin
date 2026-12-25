@@ -54,6 +54,48 @@ test_ca_bundle_from_env :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_parse_curlrc_proxy :: proc(t: ^testing.T) {
+	// Libcurl does not read .curlrc: proxy settings configured only
+	// there must be parsed and forwarded, or downloads that used the
+	// curl subprocess go direct and fail behind a required proxy.
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into(
+		"# comment\n" +
+		"proxy = \"http://proxy.example.com:8080\"\n" +
+		"noproxy = localhost,127.0.0.1\n" +
+		"proxy-user = alice:secret\n" +
+		"proxytunnel\n" +
+		"proxy-header = \"X-Proxy-Auth: token\"\n" +
+		"user-agent = ignored\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "http://proxy.example.com:8080", "curlrc proxy parsed")
+	testing.expect(t, cfg.has_noproxy && cfg.noproxy == "localhost,127.0.0.1", "curlrc noproxy parsed")
+	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "curlrc proxy-user parsed")
+	testing.expect(t, cfg.has_proxytunnel && cfg.proxytunnel, "curlrc proxytunnel parsed")
+	testing.expect(t, len(cfg.proxy_headers) == 1 && cfg.proxy_headers[0] == "X-Proxy-Auth: token", "curlrc proxy-header parsed")
+
+	// Short forms, SOCKS spellings, later options winning, and an
+	// explicit empty proxy (disables proxying, overriding env vars).
+	cfg = {}
+	parse_curlrc_proxy_into("-x http://first.example.com:3128\nsocks5 = 127.0.0.1:1080\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "socks5://127.0.0.1:1080", "later socks5 wins over -x")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "", "empty curlrc proxy disables proxying")
+	cfg = {}
+	parse_curlrc_proxy_into("--proxy1.0 proxy.example.com:8080\nproxy-anyauth\nno-proxytunnel\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "proxy.example.com:8080", "proxy1.0 host parsed")
+	testing.expect(t, cfg.has_proxy_type && cfg.proxy_type == CURLPROXY_HTTP_1_0, "proxy1.0 type parsed")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "proxy-anyauth parsed")
+	testing.expect(t, cfg.has_proxytunnel && !cfg.proxytunnel, "no-proxytunnel parsed")
+	// No proxy options: nothing forwarded, libcurl env vars apply.
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy && !cfg.has_noproxy, "no proxy options means no forwarding")
+}
+
+@(test)
 test_fetch_parallel_outcome_staging_failure_wins :: proc(t: ^testing.T) {
 	// A staging cleanup failure after a 304 must not report Ok, and
 	// after a 404 must not report the speculative-probe Not_Found.
