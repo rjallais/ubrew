@@ -749,6 +749,12 @@ test_cask_ruby_valid_rejects_helper_file :: proc(t: ^testing.T) {
     // A valid root-level cask still validates.
     cask_src := "cask \"app\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
     testing.expect(t, cask_ruby_valid(cask_src, "app"), "valid cask must validate")
+    // A candidate declaring a different token must not validate for
+    // the requested name, or it would be cached/returned as "app"
+    // and shadow the correct candidate in a later repository.
+    other_src := "cask \"other\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/other-1.0.tar.gz\"\n  binary \"other\"\nend\n"
+    testing.expect(t, !cask_ruby_valid(other_src, "app"), "mismatched-token cask must not validate")
+    testing.expect(t, cask_ruby_valid(other_src, "other"), "same cask validates under its declared token")
 }
 
 @(test)

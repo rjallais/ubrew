@@ -319,15 +319,21 @@ apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 }
 
-// Curlrc_Proxy carries the proxy settings a `.curlrc` configured for
-// the curl tool. Libcurl does not read `.curlrc`, so without
-// forwarding these, downloads that previously went through a
+// Curlrc_Proxy carries the proxy and CA settings a `.curlrc`
+// configured for the curl tool. Libcurl does not read `.curlrc`, so
+// without forwarding these, downloads that previously went through a
 // curlrc-only proxy (the curl subprocess read the file) silently go
-// direct and fail on networks that require that proxy. Proxy
+// direct and fail on networks that require that proxy, and a custom
+// issuer named only by cacert/capath fails verification. Proxy
 // environment variables need no forwarding: libcurl reads them itself
 // when CURLOPT_PROXY is unset, and an explicit curlrc proxy (even an
 // empty one, which disables proxying) overrides them, matching the
-// curl tool.
+// curl tool. The same precedence applies to CA settings: an explicit
+// curlrc cacert/capath overrides the env-derived CAINFO/CAPATH from
+// apply_ca_bundle (CURL_CA_BUNDLE is only the curl tool's fallback
+// when no cacert is configured, and it does not read SSL_CERT_FILE /
+// SSL_CERT_DIR at all), so apply_curlrc_proxy runs after
+// apply_ca_bundle at both call sites.
 Curlrc_Proxy :: struct {
 	proxy:           string,
 	has_proxy:       bool,
@@ -344,6 +350,10 @@ Curlrc_Proxy :: struct {
 	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
 	has_proxy_auth:  bool,
 	proxy_headers:   [dynamic]string,
+	cacert:          string,
+	has_cacert:      bool,
+	capath:          string,
+	has_capath:      bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -456,9 +466,9 @@ curlrc_bool_value :: proc(value: string, default_value: bool) -> bool {
 	return default_value
 }
 
-// parse_curlrc_proxy_into folds one config file's proxy options into
-// cfg, in order (later options win, as in the curl tool). Non-proxy
-// options are ignored: only the proxy configuration is preserved.
+// parse_curlrc_proxy_into folds one config file's proxy and CA
+// options into cfg, in order (later options win, as in the curl
+// tool). Other options are ignored.
 // String fields slice into content or the temp allocator.
 parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 	for line in strings.split_lines(content, context.temp_allocator) {
@@ -520,6 +530,12 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-ntlm":
 			cfg.proxy_auth = CURLAUTH_NTLM
 			cfg.has_proxy_auth = true
+		case "cacert":
+			cfg.cacert = value
+			cfg.has_cacert = true
+		case "capath":
+			cfg.capath = value
+			cfg.has_capath = true
 		case "proxy-header":
 			if cfg.proxy_headers.allocator.procedure == nil {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
@@ -643,9 +659,13 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 @(private)
 curlrc_proxy_disabled: bool
 
-// apply_curlrc_proxy forwards `.curlrc` proxy settings to a handle.
-// Called for every download path (configure_common and the parallel
-// spawn_slot), mirroring apply_ca_bundle.
+// apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
+// handle. Called for every download path (configure_common and the
+// parallel spawn_slot) after apply_ca_bundle, so an explicit curlrc
+// cacert/capath overrides the env-derived CAINFO/CAPATH (see
+// Curlrc_Proxy). An empty cacert/capath is not forwarded: libcurl
+// treats an empty CAINFO as an error rather than a reset, so an
+// invalid empty config value must not break every download.
 @(private)
 apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	if curlrc_proxy_disabled {
@@ -684,6 +704,12 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 	if cfg.has_proxy_auth {
 		api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth)
+	}
+	if cfg.has_cacert && len(cfg.cacert) > 0 {
+		set_string_option(api, h, .CAINFO, cfg.cacert)
+	}
+	if cfg.has_capath && len(cfg.capath) > 0 {
+		set_string_option(api, h, .CAPATH, cfg.capath)
 	}
 	if len(cfg.proxy_headers) > 0 {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {

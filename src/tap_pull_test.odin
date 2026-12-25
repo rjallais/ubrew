@@ -517,6 +517,32 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"'`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh "$@"' -- -o BatchMode=yes`,
 	)
+	// A wrapper forwarding $0 needs no placeholder: the inserted -o
+	// becomes $0 and reaches SSH first, while an injected `--` would
+	// be forwarded ahead of the options and break the pull. Same for
+	// ${0} and for the plink -batch transport.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$0" "$@"'`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$0" "$@"' -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "${0}" "$@"'`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "${0}" "$@"' -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec plink "$0" "$@"'`, "", "plink"),
+		`core.sshCommand=sh -c 'exec plink "$0" "$@"' -batch`,
+	)
+	// An escaped \$0 is literal text, not forwarding: the $@-only
+	// placeholder is still required.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "\$0" "$@"'`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "\$0" "$@"' -- -o BatchMode=yes`,
+	)
 	// SSH's own terminator after the placeholder still bounds the
 	// insert.
 	testing.expect_value(

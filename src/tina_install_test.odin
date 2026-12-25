@@ -20,6 +20,7 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import "formula"
+import "history"
 import "installer"
 import "platform"
 
@@ -816,6 +817,127 @@ test_consume_deferred_recovery_retained_unreadable_report :: proc(t: ^testing.T)
 	testing.expect(t, !os.exists(marker), "owned target marker dropped")
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed")
 	testing.expect(t, !os.exists(report_path), "retained report removed after consume")
+}
+
+@(test)
+test_consume_deferred_recovery_records_pending_history_once :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// The parent could not read the report, so it recorded no
+	// history and queued recovery with both history events
+	// pending. While the report stays unreadable nothing is
+	// recorded; once readable and confirming commitment, consume
+	// submits the missing Uninstall + Install exactly once before
+	// discarding report and payload.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-pending-history-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/1.0", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_1.0.active", foo_cellar), "4242\n")
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	report_path := fmt.tprintf("%s/report", blocker)
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_inspection_failed = true,
+		result_file = report_path,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload with pending history")
+	testing.expect(t, !consume_deferred_recovery("foo"), "unreadable report blocks consume")
+	testing.expect(t, !os.exists(history.HISTORY_FILE), "no history recorded while report unreadable")
+
+	_ = os.remove(blocker)
+	_ = os.make_directory_all(blocker, os.perm(0o755))
+	_ = os.write_entire_file_from_string(report_path,
+		"removed_existing=1\nremoved_ubrew_owned=1\nremoved_version=0.9\nprior_version=0.9\ncommitted_version=1.0\n")
+	testing.expect(t, consume_deferred_recovery("foo"), "readable committed report lets consume complete")
+	testing.expect(t, os.is_dir(keg), "committed keg preserved")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 2)
+	if len(foo_entries) == 2 {
+		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "0.9", "pending Uninstall recorded first")
+		testing.expect(t, foo_entries[1].action == "install" && foo_entries[1].version == "1.0", "pending Install recorded (prior removal, not Upgrade)")
+	}
+	// Payload and report are consumed: a second pass records nothing.
+	testing.expect(t, consume_deferred_recovery("foo"), "second consume is a no-op")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 2)
+}
+
+@(test)
+test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-deferred")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	// Prior retained, another old keg removed: Uninstall for the
+	// removed keg plus Upgrade from the prior version.
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.5",
+		prior_version = "1.0",
+		committed_version = "2.0",
+	}
+	submit_pending_deferred_history("bar", "2.0", "1.0", true, true, report, true, Marker_Recovery{})
+	// A removed target records no Install, only the proven Uninstall.
+	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true})
+	// Nothing pending (parent already recorded): nothing submitted.
+	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{})
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	bar := entries["bar"]
+	testing.expect_value(t, len(bar), 2)
+	if len(bar) == 2 {
+		testing.expect(t, bar[0].action == "uninstall" && bar[0].version == "0.5", "removed keg Uninstall recorded")
+		testing.expect(t, bar[1].action == "upgrade" && bar[1].version == "2.0" && bar[1].from_version == "1.0", "Upgrade recorded from prior version")
+	}
+	baz := entries["baz"]
+	testing.expect_value(t, len(baz), 1)
+	if len(baz) == 1 {
+		testing.expect(t, baz[0].action == "uninstall", "removed target records only Uninstall")
+	}
+	testing.expect_value(t, len(entries["qux"]), 0)
 }
 
 @(test)

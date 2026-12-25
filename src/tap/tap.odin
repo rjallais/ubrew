@@ -1459,15 +1459,22 @@ has_cask_header :: proc(src: string) -> bool {
 // explicitly: parse_ruby_cask falls back to the requested token when
 // no header exists, so a root-level Formula with a url would
 // otherwise validate (and be cached) as a cask. Valid root-level
-// casks carry the header and still pass.
+// casks carry the header and still pass. The declared token must
+// also match the requested cask_name (see below).
 @(private)
 cask_ruby_valid :: proc(src, cask_name: string) -> bool {
 	if !has_cask_header(src) {
 		return false
 	}
 	rc, parsed := parse_ruby_cask(src, cask_name)
+	// A candidate declaring a different token (e.g. a root app.rb
+	// declaring cask "other") is not this cask: accepting it would
+	// cache/return "other" under the requested name and shadow the
+	// correct candidate in a later repository. Reject so lookup
+	// continues; a matching root-level cask stays valid.
+	matches := parsed && rc.token == cask_name
 	destroy_ruby_cask(rc)
-	return parsed
+	return matches
 }
 
 @(private)

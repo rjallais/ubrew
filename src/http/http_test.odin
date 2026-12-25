@@ -98,6 +98,16 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_proxy && !cfg.has_noproxy, "no proxy options means no forwarding")
+	// cacert/capath are parsed for CAINFO/CAPATH forwarding (libcurl
+	// never reads .curlrc, so a custom issuer named only there would
+	// fail verification). Later options win; quoted values unquote.
+	cfg = {}
+	parse_curlrc_proxy_into("cacert = /etc/first-ca.pem\n--cacert \"/etc/custom ca.pem\"\ncapath: /etc/ssl/certs\n", &cfg)
+	testing.expect(t, cfg.has_cacert && cfg.cacert == "/etc/custom ca.pem", "curlrc cacert parsed, later wins")
+	testing.expect(t, cfg.has_capath && cfg.capath == "/etc/ssl/certs", "curlrc capath parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "no CA options means env CA settings stand")
 }
 
 @(test)

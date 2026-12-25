@@ -1064,7 +1064,13 @@ fetch_cask_tap :: proc(token: string) -> (c: cask.Cask, tap_name: string, ok: bo
 	defer delete(ruby_src)
 
 	rc, parsed := tap.parse_ruby_cask(ruby_src, resolved_cask_name)
-	if !parsed {
+	if !parsed || rc.token != resolved_cask_name {
+		// Never return a cask declaring a different token than the
+		// one requested (fetch_cask_ruby already rejects such
+		// candidates; this keeps the API boundary sound on its own).
+		if parsed {
+			tap.destroy_ruby_cask(rc)
+		}
 		return c, "", false
 	}
 	defer tap.destroy_ruby_cask(rc)

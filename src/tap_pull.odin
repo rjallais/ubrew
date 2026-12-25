@@ -666,6 +666,53 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 	return false
 }
 
+// tap_shell_script_forwards_zero reports whether the wrapper script
+// forwards its $0 (or ${0...}) to the transport. Such a wrapper
+// needs no injected placeholder: the first inserted option becomes
+// $0 and is forwarded as SSH's first argument, while injecting `--`
+// would forward that `--` ahead of the options and SSH would treat
+// the following -o as the destination. A $0 inside single quotes or
+// escaped is literal text, not forwarding.
+@(private)
+tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
+	script := tap_shell_decode(script_word)
+	quote: u8 = 0
+	for i := 0; i < len(script); i += 1 {
+		c := script[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' && i + 1 < len(script) {
+			i += 1
+			continue
+		}
+		if quote == 0 && (c == '\'' || c == '"') {
+			quote = c
+			continue
+		}
+		if quote == '"' && c == '"' {
+			quote = 0
+			continue
+		}
+		if c == '$' && i + 1 < len(script) {
+			if script[i + 1] == '0' {
+				return true
+			}
+			if script[i + 1] == '{' && i + 2 < len(script) && script[i + 2] == '0' &&
+			   (i + 3 >= len(script) || script[i + 3] == '}' || script[i + 3] == ':' ||
+			    script[i + 3] == '-' || script[i + 3] == '+' || script[i + 3] == '=' ||
+			    script[i + 3] == '?' || script[i + 3] == '#' || script[i + 3] == '%' ||
+			    script[i + 3] == '/' || script[i + 3] == '[') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // tap_shell_c_boundary detects a shell `-c` wrapper in executable
 // position (`sh -c 'exec "$MY_SSH" "$@"' --`): the word after the
 // script is the wrapper's $0 placeholder and only the words after it
@@ -675,7 +722,10 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 // Returns the index of the $0 word (scans and insertion start after
 // it); when the command ends at the script there is no $0 yet, so
 // needs_placeholder asks the caller to inject a `--` placeholder
-// ahead of the inserted options or they would become $0 themselves.
+// ahead of the inserted options or they would become $0 themselves
+// — unless the script forwards $0 to the transport, in which case
+// becoming $0 is exactly how the first option reaches SSH and an
+// injected `--` would be forwarded ahead of it as a bogus argument.
 @(private)
 tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (boundary_idx: int, needs_placeholder, is_wrapper: bool) {
 	program := strings.to_lower(tap_shell_decode(words[program_idx]), context.temp_allocator)
@@ -717,7 +767,7 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 			if script_idx + 1 < len(words) {
 				return script_idx + 1, false, true
 			}
-			return script_idx, true, true
+			return script_idx, !tap_shell_script_forwards_zero(words[script_idx]), true
 		}
 		if len(word) < 2 || (word[0] != '-' && word[0] != '+') {
 			if !pending_c {
@@ -728,7 +778,7 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 			if i + 1 < len(words) {
 				return i + 1, false, true
 			}
-			return i, true, true
+			return i, !tap_shell_script_forwards_zero(words[i]), true
 		}
 		if word[1] == '-' {
 			i += 1 // long shell option, e.g. --login

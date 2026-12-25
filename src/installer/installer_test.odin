@@ -353,6 +353,10 @@ test_cellar :: proc(t: ^testing.T, name: string) -> string {
 	if tmp_dir == "" {
 		tmp_dir = "/tmp"
 	}
+	// Normalize a trailing separator (TMPDIR=/tmp/): fixture paths
+	// built from an unclean root carry /tmp//, which ownership
+	// helpers comparing against cleaned symlink targets reject.
+	tmp_dir = strings.trim_right(tmp_dir, "/")
 	base := fmt.tprintf("%s/ubrew-installer-test-%s", tmp_dir, name)
 	os.remove_all(base)
 	if err := os.make_directory_all(base); err != nil {
