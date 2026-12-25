@@ -919,11 +919,11 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		prior_version = "1.0",
 		committed_version = "2.0",
 	}
-	submit_pending_deferred_history("bar", "2.0", "1.0", true, true, report, true, Marker_Recovery{})
+	submit_pending_deferred_history("bar", "2.0", "1.0", true, true, report, true, Marker_Recovery{}, "deferred:bar:1:report")
 	// A removed target records no Install, only the proven Uninstall.
-	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true})
+	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:baz:1:report")
 	// Nothing pending (parent already recorded): nothing submitted.
-	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{})
+	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{}, "deferred:qux:1:report")
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
 	bar := entries["bar"]
@@ -938,6 +938,166 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		testing.expect(t, baz[0].action == "uninstall", "removed target records only Uninstall")
 	}
 	testing.expect_value(t, len(entries["qux"]), 0)
+}
+
+@(test)
+test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-idempotent")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.9",
+		prior_version = "0.9",
+		committed_version = "1.0",
+	}
+	// First submission saves both events; the acknowledgement
+	// (clearing the pending flags) is then lost, so a retry with
+	// the same attempt identity must settle without duplicating.
+	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report")
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report")
+	testing.expect(t, install_settled && uninstall_settled, "retry settles both flags")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	testing.expect_value(t, len(entries["foo"]), 2)
+	if len(entries["foo"]) == 2 {
+		testing.expect_value(t, entries["foo"][0].event_id, "deferred:foo:4242:report:uninstall")
+		testing.expect_value(t, entries["foo"][1].event_id, "deferred:foo:4242:report:install")
+	}
+	// A genuinely new attempt (different identity) records again.
+	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:5555:report2")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 4)
+}
+
+@(test)
+test_merge_history_flags_settlement_wins :: proc(t: ^testing.T) {
+	// Another consumer settled Uninstall; a stale pending copy
+	// must not resurrect it.
+	pending, settled := merge_history_flags(true, false, false, true)
+	testing.expect(t, !pending && settled, "settled wins over stale pending")
+	pending, settled = merge_history_flags(false, true, true, false)
+	testing.expect(t, !pending && settled, "local settlement wins over remote pending")
+	pending, settled = merge_history_flags(true, false, false, false)
+	testing.expect(t, pending && !settled, "unsettled pending preserved")
+	pending, settled = merge_history_flags(false, false, true, false)
+	testing.expect(t, pending && !settled, "remote pending adopted")
+}
+
+@(test)
+test_deferred_history_classification_unreadable_committed_report :: proc(t: ^testing.T) {
+	// Committed replacement but unreadable report: both events
+	// stay pending for the deferred pass; the batch must not
+	// guess Upgrade vs Install.
+	install_pending, uninstall_pending := deferred_history_pending(true, true, false)
+	testing.expect(t, install_pending && uninstall_pending, "committed + unreadable defers both")
+	install_pending, uninstall_pending = deferred_history_pending(true, false, false)
+	testing.expect(t, !install_pending && !uninstall_pending, "committed + readable records at batch end")
+	install_pending, uninstall_pending = deferred_history_pending(false, false, true)
+	testing.expect(t, install_pending && !uninstall_pending, "commit reported but unvalidated defers install only")
+	install_pending, uninstall_pending = deferred_history_pending(false, true, false)
+	testing.expect(t, install_pending && uninstall_pending, "unreadable report defers both")
+	testing.expect(t, queue_history_install_pending(true, true, true, false), "unreadable committed queues pending install")
+	testing.expect(t, !queue_history_install_pending(true, false, true, false), "readable committed does not queue duplicate install")
+	testing.expect(t, queue_history_install_pending(true, false, false, false), "uncommitted queues pending install")
+	testing.expect(t, !queue_history_install_pending(true, true, true, true), "removed target queues no install")
+	testing.expect(t, !queue_history_install_pending(false, true, false, false), "nothing pending queues nothing")
+}
+
+@(test)
+test_deferred_supplement_preserves_lock_busy_history :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// The child's payload already exists without the parent's
+	// pending-history flags or report path. A lock-blocked parent
+	// publish must not overwrite it, and the parent's evidence
+	// must survive in a supplement the consumer merges.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-supplement-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/1.0", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_1.0.active", foo_cellar), "4242\n")
+	report_path := fmt.tprintf("%s/report", base)
+	_ = os.write_entire_file_from_string(report_path,
+		"removed_existing=1\nremoved_ubrew_owned=1\nremoved_version=0.9\nprior_version=0.9\ncommitted_version=1.0\n")
+	child_payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_inspection_failed = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, child_payload), "persist child payload")
+	parent_payload := child_payload
+	parent_payload.result_file = report_path
+	parent_payload.history_install_pending = true
+	parent_payload.history_uninstall_pending = true
+	persisted, existed := persist_deferred_recovery_no_replace_existed(base, parent_payload)
+	testing.expect(t, persisted && existed, "lock-busy publish finds child payload")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok && !loaded.history_install_pending && len(loaded.result_file) == 0,
+		"child payload untouched by lock-busy publish")
+	destroy_deferred_recovery_payload(&loaded)
+	testing.expect(t, persist_deferred_supplement(base, parent_payload), "persist supplement")
+	testing.expect(t, has_pending_deferred_recovery("foo"), "supplement counts as pending recovery")
+	testing.expect(t, consume_deferred_recovery("foo"), "consume merges supplement and completes")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	testing.expect_value(t, len(entries["foo"]), 2)
+	supplement_paths, _, supplement_scan_ok := deferred_supplement_paths(base, "foo")
+	testing.expect(t, supplement_scan_ok && len(supplement_paths) == 0, "supplement retired after merge")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "main payload consumed")
+	// Orphan supplement (main payload already gone) still settles
+	// its owed history exactly once.
+	orphan_report := fmt.tprintf("%s/report2", base)
+	_ = os.write_entire_file_from_string(orphan_report,
+		"removed_existing=1\nremoved_ubrew_owned=1\nremoved_version=0.9\nprior_version=0.9\ncommitted_version=1.0\n")
+	orphan := parent_payload
+	orphan.pid = 5555
+	orphan.result_file = orphan_report
+	testing.expect(t, persist_deferred_supplement(base, orphan), "persist orphan supplement")
+	testing.expect(t, consume_deferred_recovery("foo"), "orphan supplement settles")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 4)
+	testing.expect(t, consume_deferred_recovery("foo"), "second consume is a no-op")
+	names3, entries3 := history.load(context.allocator)
+	defer history.destroy(&names3, &entries3)
+	testing.expect_value(t, len(entries3["foo"]), 4)
 }
 
 @(test)
@@ -1906,7 +2066,7 @@ test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^tes
 		prior_version = "0.9",
 		committed_version = "1.0",
 	}
-	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{})
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:1:report")
 	testing.expect(t, !install_settled && !uninstall_settled, "unwritable history leaves both flags unsettled for retention")
 }
 

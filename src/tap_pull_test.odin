@@ -804,4 +804,35 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
+	// Setup commands before the SSH invocation: options belong at
+	// SSH, never before the setup command's expandable operand
+	// (`cd -o BatchMode=yes "$HOME"` would fail before SSH starts).
+	// Embedded in a shell -c wrapper, forwarding after $0 carries
+	// the option to SSH; an embedded BatchMode=no or expandable
+	// option word after SSH is still handled inside the script.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME" && exec ssh "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME" && exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME" && exec ssh -o BatchMode=no "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME" && exec ssh -o BatchMode=yes "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME" && exec ssh $SSH_OPTS "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME" && exec ssh -o BatchMode=yes $SSH_OPTS "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && exec ssh -o BatchMode=no`, "ssh"),
+		`cd "$HOME" && exec ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"; ssh`, "ssh"),
+		`cd "$HOME"; ssh -o BatchMode=yes`,
+	)
 }

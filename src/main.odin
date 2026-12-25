@@ -1241,8 +1241,28 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	return satisfied
 }
 
+// Upgrade_Request is one named upgrade target. typed requests (from
+// Brewfile entries) carry the entry's package kind: a brew entry must
+// never select a same-named cask the Brewfile does not list, and a
+// cask entry (including qualified alice/tools/app) must select its
+// cask even when a same-named formula is installed. Untyped requests
+// (bare CLI names) select both kinds, subject to --formula/--cask.
+Upgrade_Request :: struct {
+	name:    string,
+	is_cask: bool,
+	typed:   bool,
+}
+
+@(private)
+upgrade_request_kinds :: proc(req: Upgrade_Request, formula_only, cask_only: bool) -> (formula, cask: bool) {
+	if req.typed {
+		return !req.is_cask && !cask_only, req.is_cask && !formula_only
+	}
+	return !cask_only, !formula_only
+}
+
 bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) {
-	pkgs_to_upgrade := make([dynamic]string, context.temp_allocator)
+	pkgs_to_upgrade := make([dynamic]Upgrade_Request, context.temp_allocator)
 	for e in entries {
 		if e.kind == "tap" {
 			taps := tap.read_taps()
@@ -1277,7 +1297,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 			} else {
 				fmt.printf("Using %s\n", e.name)
 				if upgrade_active {
-					append(&pkgs_to_upgrade, e.name)
+					append(&pkgs_to_upgrade, Upgrade_Request{name = e.name, is_cask = false, typed = true})
 				}
 			}
 		} else if e.kind == "cask" {
@@ -1289,7 +1309,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 			} else {
 				fmt.printf("Using %s\n", e.name)
 				if upgrade_active {
-					append(&pkgs_to_upgrade, e.name)
+					append(&pkgs_to_upgrade, Upgrade_Request{name = e.name, is_cask = true, typed = true})
 				}
 			}
 		} else if e.kind == "mas" || e.kind == "vscode" || e.kind == "go" || e.kind == "cargo" || e.kind == "uv" || e.kind == "flatpak" || e.kind == "winget" || e.kind == "krew" || e.kind == "npm" {
@@ -1297,7 +1317,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 		}
 	}
 	if len(pkgs_to_upgrade) > 0 {
-		run_upgrade(pkgs_to_upgrade[:])
+		run_upgrade_internal(nil, pkgs_to_upgrade[:])
 	}
 }
 
@@ -3583,7 +3603,7 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // is set only by the successful-commit update below; pre-mutation
 // and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "") -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false) -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
@@ -3598,15 +3618,23 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_old_hb_opt = snap.old_hb_opt_target,
         snapshot_old_version = snap.old_version,
         target_committed = target_committed,
+        target_retained = target_retained,
         snapshot_inspection_failed = snap.inspection_failed,
         snapshot_selection_generation = snap.selection_generation,
         result_file = result_file,
     })
 }
 
-// cleanup_kernel_failed_attempt removes a failed attempt's target keg
-// and repairs prefix links. complete is false when cleanup could not
-// finish (target keg not removable, or link repair incomplete): the
+// cleanup_kernel_failed_attempt removes a failed attempt's target keg.
+// It deliberately does NOT repair prefix links: when the target is
+// retained, the caller must first persist target_retained evidence,
+// and only then restore the previous selection — repair onto a
+// retained same-version keg restores its linked record and opt links,
+// and if the payload write afterwards failed, the surviving
+// pre-mutation payload (target_retained=false) would let recovery
+// accept the failed keg as committed. If that evidence cannot be
+// persisted, the caller skips repair entirely (fail-closed).
+// complete is false when the target keg could not be removed: the
 // caller must persist deferred recovery before the ownership marker
 // is dropped, and retain the marker while target_retained so the next
 // install's consume_deferred_recovery can prove ownership, retry the
@@ -3616,7 +3644,6 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
 @(private)
 cleanup_kernel_failed_attempt :: proc(
     f: formula.Formula,
-    snap: Keg_Repair_Snapshots,
     target_marker, expected_pid: string,
 ) -> (bool, bool) {
     complete := true
@@ -3666,9 +3693,6 @@ cleanup_kernel_failed_attempt :: proc(
     if f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
         installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid)
-    }
-    if !repair_prefix_links_after_failure(snap) {
-        complete = false
     }
     return complete, target_retained
 }
@@ -4280,7 +4304,30 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 delete(candidate, context.allocator)
             }
         }
-        cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, keg_snap, target_marker, owner_pid)
+        cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, target_marker, owner_pid)
+        // Persist retained-target evidence BEFORE restoring the
+        // previous selection: repair onto a retained same-version
+        // keg restores its linked record and opt links, satisfying
+        // every signal-based committed check, so the evidence must
+        // already be durable if the later payload write fails (the
+        // atomic writer would preserve the pre-mutation payload with
+        // target_retained=false). If the evidence cannot be
+        // persisted, skip repair: leaving the selection unrestored
+        // keeps recovery fail-closed, and the retained marker plus
+        // the surviving payload retry cleanup on the next install.
+        retained_evidence_persisted := false
+        if target_retained {
+            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = true)
+            if !retained_evidence_persisted {
+                fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving link selection unrestored for recovery\n", f.name)
+                cleanup_complete = false
+            }
+        }
+        if !target_retained || retained_evidence_persisted {
+            if !repair_prefix_links_after_failure(keg_snap) {
+                cleanup_complete = false
+            }
+        }
         // Report a clean rollback: cleanup repaired links from
         // this lock-time snapshot, so the parent must not replay
         // its stale pre-batch snapshot over a selection change
@@ -4293,30 +4340,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // standalone callers have no parent to queue recovery, so
             // without the payload consume_deferred_recovery would never
             // retry, and without the marker it could not prove the
-            // surviving keg is this attempt's to remove.
+            // surviving keg is this attempt's to remove. Retained
+            // evidence persisted above already carries the same
+            // payload, so a second write is only needed when it did
+            // not land.
             retain_target_marker = target_retained && len(target_marker) > 0
-            persisted := persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
-                pid = i64(os.get_pid()),
-                name = f.name,
-                version = f.version,
-                old_version = old_version,
-                force = force,
-                attempt_mutated = true,
-                snapshot_name = keg_snap.name,
-                snapshot_failed_version = keg_snap.failed_version,
-                snapshot_old_linked_version = keg_snap.old_linked_version,
-                snapshot_old_prefix_opt = keg_snap.old_prefix_opt_target,
-                snapshot_old_hb_opt = keg_snap.old_hb_opt_target,
-                snapshot_old_version = keg_snap.old_version,
-                // Persist retained-target evidence with the payload:
-                // link repair may already have restored the record/opt
-                // links onto the failed keg (same-version reinstall),
-                // and recovery must not then accept it as committed.
-                target_retained = target_retained,
-                snapshot_inspection_failed = keg_snap.inspection_failed,
-                snapshot_selection_generation = keg_snap.selection_generation,
-                result_file = rep.result_file,
-            })
+            persisted := retained_evidence_persisted ||
+                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = target_retained)
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
                 retain_target_marker = len(target_marker) > 0
@@ -8435,6 +8465,14 @@ print_upgrade_usage :: proc() {
 }
 
 run_upgrade :: proc(args: []string) {
+	run_upgrade_internal(args, nil)
+}
+
+// run_upgrade_internal is run_upgrade with optional typed requests
+// (Brewfile entries, see Upgrade_Request): typed kinds are preserved
+// through selection instead of flattening to bare names that would
+// select both a formula and a same-named cask.
+run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) {
 	// Homebrew parity: refresh taps/API before upgrading (freshness-gated).
 	// Skipped for --help invocations.
 	has_help := false
@@ -8559,14 +8597,21 @@ run_upgrade :: proc(args: []string) {
 		delete(installed_casks)
 	}
 
-	if len(pkg_names) > 0 {
-		for name in pkg_names {
+	requests := make([dynamic]Upgrade_Request, context.temp_allocator)
+	append(&requests, ..typed_requests)
+	for name in pkg_names {
+		append(&requests, Upgrade_Request{name = name})
+	}
+	if len(requests) > 0 {
+		for req in requests {
+			name := req.name
+			select_formula, select_cask := upgrade_request_kinds(req, formula_only, cask_only)
 			found_formula := false
 			found_cask := false
 			formula_ver := ""
 			cask_ver := ""
 
-			if !cask_only {
+			if select_formula {
 				if keg_path, ok := exec_formula_latest_keg(name); ok {
 					if idx := strings.last_index(keg_path, "/"); idx >= 0 {
 						found_formula = true
@@ -8577,8 +8622,10 @@ run_upgrade :: proc(args: []string) {
 			// A same-named installed cask is a target too, even when a
 			// formula also exists (qualified Brewfile cask alice/tools/app
 			// with Cellar/app present): skipping the cask lookup here
-			// would silently leave the cask unupgraded.
-			if !formula_only {
+			// would silently leave the cask unupgraded. A typed brew
+			// entry is the exception: select_cask is false for it, so
+			// an unlisted same-named cask is never upgraded.
+			if select_cask {
 				if c_vers := cask_entry_installed_versions(installer.CASKROOM_DIR, name); len(c_vers) > 0 {
 					found_cask = true
 					cask_ver = c_vers[len(c_vers)-1]
@@ -8586,9 +8633,9 @@ run_upgrade :: proc(args: []string) {
 			}
 
 			if !found_formula && !found_cask {
-				if formula_only {
+				if select_formula && !select_cask {
 					fmt.printf("Error: formula '%s' is not installed\n", name)
-				} else if cask_only {
+				} else if select_cask && !select_formula {
 					fmt.printf("Error: cask '%s' is not installed\n", name)
 				} else {
 					fmt.printf("Error: formula or cask '%s' is not installed\n", name)
@@ -8810,7 +8857,7 @@ run_upgrade :: proc(args: []string) {
 			}
 		} else {
 			on_request := true
-			if len(pkg_names) == 0 {
+			if len(pkg_names) == 0 && len(typed_requests) == 0 {
 				old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, pkg.name, pkg.old_version)
 				if receipt, ok := installer.read_install_receipt(old_keg_dir, context.temp_allocator); ok {
 					on_request = receipt.installed_on_request

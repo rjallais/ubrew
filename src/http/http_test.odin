@@ -108,6 +108,22 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "no CA options means env CA settings stand")
+	// Unquoted values stop at whitespace (curl tokenization): a
+	// trailing comment is not part of the proxy URL, CA path, or
+	// include path. Quoted values keep their spaces.
+	cfg = {}
+	parse_curlrc_proxy_into(
+		"proxy = http://proxy.example:8080 #comment\n" +
+		"cacert = /etc/ca.pem # comment\n" +
+		"noproxy = localhost,127.0.0.1\t#comment\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "http://proxy.example:8080", "unquoted proxy stops at whitespace")
+	testing.expect(t, cfg.has_cacert && cfg.cacert == "/etc/ca.pem", "unquoted cacert stops at whitespace")
+	testing.expect(t, cfg.has_noproxy && cfg.noproxy == "localhost,127.0.0.1", "unquoted noproxy stops at tab")
+	if include, is_include := curlrc_include_path("config = /etc/extra.curlrc # comment"); true {
+		testing.expect(t, is_include && include == "/etc/extra.curlrc", "unquoted include path stops at whitespace")
+	}
 }
 
 @(test)

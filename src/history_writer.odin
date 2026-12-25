@@ -33,6 +33,10 @@ History_Op :: struct {
 	name:        string, // borrowed; see above
 	version:     string, // borrowed
 	old_version: string, // borrowed; Upgrade only
+	// event_id, when set, makes submission idempotent: the same
+	// deferred event recorded twice (acknowledgement write failed
+	// after the save) lands once. Borrowed like the other strings.
+	event_id:    string,
 }
 
 History_Writer :: struct {
@@ -98,13 +102,20 @@ history_writer_submit :: proc(writer: ^History_Writer, op: History_Op) -> bool {
 	h_names, h_entries := history.load(context.allocator)
 	defer history.destroy(&h_names, &h_entries)
 
+	added := false
 	switch op.kind {
 	case .Uninstall:
-		history.record_uninstall(&h_names, &h_entries, op.name, op.version)
+		added = history.record_uninstall(&h_names, &h_entries, op.name, op.version, event_id = op.event_id)
 	case .Install:
-		history.record_install(&h_names, &h_entries, op.name, op.version)
+		added = history.record_install(&h_names, &h_entries, op.name, op.version, event_id = op.event_id)
 	case .Upgrade:
-		history.record_upgrade(&h_names, &h_entries, op.name, op.version, op.old_version)
+		added = history.record_upgrade(&h_names, &h_entries, op.name, op.version, op.old_version, event_id = op.event_id)
+	}
+	if !added {
+		// Duplicate event_id: this exact deferred event is
+		// already persisted, so submission is settled without
+		// rewriting the file.
+		return true
 	}
 	return history.save(h_names, h_entries)
 }

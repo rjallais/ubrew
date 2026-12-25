@@ -271,6 +271,12 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 // child, so registering would deadlock — and the inherited
 // registrations name the parent's children (a sibling test's shell
 // process group), which forwarding must never signal from here.
+// capture_fork_mu has it too on non-Linux platforms: a sibling
+// thread holding it across pipe creation or fork_guarded leaves the
+// child's copy locked forever (the parent's unlock cannot reach it),
+// and the child's first bounded capture would deadlock before its
+// deadline starts. Reset it as well; parent-side fork
+// synchronization is unaffected.
 // The deferred capture-reap registry has the same hazard:
 // exec_cmd_capture_bounded drains it (locking its mutex) before
 // spawning, so an inherited locked mutex would deadlock the child
@@ -282,6 +288,7 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 // allocate.
 @(private)
 reset_active_child_registry_after_fork :: proc() {
+	capture_fork_mu = {}
 	active_child_pids_mu = {}
 	if active_child_pids.allocator.procedure != nil {
 		clear(&active_child_pids)
@@ -837,6 +844,29 @@ peek_child_exit :: proc(pid: posix.pid_t) -> Child_Exit_Peek {
 	return .Exited_Failed
 }
 
+// move_fd_above_stdio relocates a setup descriptor (capture pipe
+// write end, /dev/null) above the standard descriptors in a forked
+// child, closing the original. When stdin/stdout/stderr were closed
+// in the parent, the pipe or /dev/null can occupy descriptor 0, 1,
+// or 2 itself: dup2(1, 1) is then a no-op and the following close(1)
+// would close the very redirection target just installed (captured
+// output silently empty), and closing a /dev/null that landed on 0
+// after dup2-ing it to 2 would close the child's stdin. Moving
+// setup descriptors above 2 first makes every dup2+close pair safe.
+// Falls back to the original descriptor if the dup fails.
+@(private)
+move_fd_above_stdio :: proc(fd: posix.FD) -> posix.FD {
+	if fd > 2 {
+		return fd
+	}
+	moved := posix.fcntl(fd, .DUPFD_CLOEXEC, c.int(3))
+	if moved < 0 {
+		return fd
+	}
+	posix.close(fd)
+	return posix.FD(moved)
+}
+
 // exec_cmd_capture_status is exec_cmd_capture plus ok: false when the
 // command could not run (fork/pipe failure, exec failure such as a
 // dangling PATH symlink) or exited nonzero. Callers for whom empty
@@ -863,16 +893,20 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 
 	pid := fork_guarded()
 	if pid == 0 {
-		// Child: redirect stdout to pipe write end
+		// Child: redirect stdout to pipe write end. Move the
+		// write end above stdio first: it may itself be
+		// descriptor 1 when stdout was closed (see
+		// move_fd_above_stdio).
+		pipe_write := move_fd_above_stdio(pipe_fds[1])
 		posix.close(pipe_fds[0])
-		posix.dup2(pipe_fds[1], posix.FD(1))
-		posix.close(pipe_fds[1])
+		posix.dup2(pipe_write, posix.FD(1))
+		posix.close(pipe_write)
 
 		// Redirect stderr to /dev/null to suppress noisy warnings/errors from captured commands
 		if suppress_stderr {
 			null_handle, open_err := os.open("/dev/null", os.O_WRONLY)
 			if open_err == nil {
-				null_fd := posix.FD(os.fd(null_handle))
+				null_fd := move_fd_above_stdio(posix.FD(os.fd(null_handle)))
 				posix.dup2(null_fd, posix.FD(2))
 				posix.close(null_fd)
 			}
@@ -1034,11 +1068,18 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	pid := fork_guarded()
 	if pid == 0 {
 		_ = posix.setpgid(0, 0)
+		// Move setup descriptors above stdio first: with
+		// stdin/stdout closed the pipe can occupy 0 and 1, and
+		// dup2(1, 1) followed by close(1) would close the
+		// capture writer, yielding completed empty output;
+		// /dev/null can likewise land on 0 (see
+		// move_fd_above_stdio).
+		pipe_write := move_fd_above_stdio(pipe_fds[1])
 		posix.close(pipe_fds[0])
-		posix.dup2(pipe_fds[1], posix.FD(1))
-		posix.close(pipe_fds[1])
+		posix.dup2(pipe_write, posix.FD(1))
+		posix.close(pipe_write)
 		if null_handle, open_err := os.open("/dev/null", os.O_RDWR); open_err == nil {
-			null_fd := posix.FD(os.fd(null_handle))
+			null_fd := move_fd_above_stdio(posix.FD(os.fd(null_handle)))
 			posix.dup2(null_fd, posix.FD(0))
 			if suppress_stderr {
 				posix.dup2(null_fd, posix.FD(2))

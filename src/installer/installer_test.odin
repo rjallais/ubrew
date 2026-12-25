@@ -1067,4 +1067,12 @@ test_remove_cask_artifact_propagates_failures :: proc(t: ^testing.T) {
 	testing.expect(t, !remove_cask_artifact(dir_path), "non-empty dir as file removal fails")
 	testing.expect(t, os.is_dir(dir_path), "failed artifact remains for retry")
 	testing.expect(t, remove_cask_artifact(dir_path, true), "tree artifact removed with all=true")
+	// A parent directory replaced by a regular file: the artifact
+	// under it cannot exist (removal fails ENOTDIR, not Not_Exist),
+	// so it counts as absent and the replacement file is preserved.
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "replacement")
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/tool", blocker)), "artifact under non-directory parent counts as absent")
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/sub/tool", blocker), true), "tree artifact under non-directory parent counts as absent")
+	testing.expect(t, os.is_file(blocker), "replacement parent file preserved")
 }

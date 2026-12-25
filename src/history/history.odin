@@ -48,6 +48,12 @@ Entry :: struct {
 	timestamp:     string,
 	from_version:  string,
 	from_revision: int,
+	// event_id identifies one deferred-history submission attempt
+	// (see submit_pending_deferred_history): recording the same
+	// event_id twice is a no-op, so an acknowledgement write that
+	// fails after the event saved cannot duplicate it on retry.
+	// Empty for ordinary events; absent in older history files.
+	event_id:      string,
 }
 
 has_from_version :: proc(e: Entry) -> bool {
@@ -97,6 +103,11 @@ write_entry_json :: proc(b: ^strings.Builder, e: Entry) {
 	if has_from_revision(e) {
 		strings.write_string(b, ",\"from_revision\":")
 		fmt.sbprintf(b, "%d", e.from_revision)
+	}
+	if len(e.event_id) > 0 {
+		strings.write_string(b, ",\"event_id\":\"")
+		json_escape(b, e.event_id)
+		strings.write_rune(b, '"')
 	}
 	strings.write_rune(b, '}')
 }
@@ -154,6 +165,9 @@ load :: proc(allocator := context.allocator) -> (names: [dynamic]string, entries
 			}
 			if v, ok := item_obj["from_revision"]; ok {
 				if n, ok2 := v.(json.Integer); ok2 { e.from_revision = int(n) }
+			}
+			if v, ok := item_obj["event_id"]; ok {
+				if s, ok2 := v.(json.String); ok2 { e.event_id = strings.clone(string(s), allocator) }
 			}
 			append(&entries, e)
 		}
@@ -214,10 +228,23 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	return true
 }
 
+// record appends one entry and returns whether it was added. A
+// non-empty event_id already present for name is a duplicate
+// submission of the same deferred event: nothing is appended and
+// false is returned, so the caller can treat it as already recorded.
 record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
                name: string, version: string, action: Action,
                from_version: string = NO_FROM_VERSION, from_revision: int = NO_FROM_REVISION,
-               allocator := context.allocator) {
+               allocator := context.allocator, event_id: string = "") -> bool {
+	if len(event_id) > 0 {
+		if existing, ok := entries_map^[name]; ok {
+			for e in existing {
+				if e.event_id == event_id {
+					return false
+				}
+			}
+		}
+	}
 	ts := strings.clone(iso8601_now(), allocator)
 	entry := Entry{
 		version =       strings.clone(version, allocator),
@@ -226,6 +253,7 @@ record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
 		timestamp =     ts,
 		from_version =  strings.clone(from_version, allocator),
 		from_revision = from_revision,
+		event_id =      strings.clone(event_id, allocator),
 	}
 
 	if existing, ok := entries_map^[name]; ok {
@@ -238,22 +266,25 @@ record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
 		entries_map^[cloned_name] = entries
 		append(names, cloned_name)
 	}
+	return true
 }
 
 record_install :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
-                       name: string, version: string, allocator := context.allocator) {
-	record(names, entries_map, name, version, .Install, allocator = allocator)
+                       name: string, version: string, allocator := context.allocator,
+                       event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Install, allocator = allocator, event_id = event_id)
 }
 
 record_upgrade :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
                        name: string, version: string, from_ver: string, from_rev: int = 0,
-                       allocator := context.allocator) {
-	record(names, entries_map, name, version, .Upgrade, from_ver, from_rev, allocator)
+                       allocator := context.allocator, event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Upgrade, from_ver, from_rev, allocator, event_id)
 }
 
 record_uninstall :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
-                         name: string, version: string, allocator := context.allocator) {
-	record(names, entries_map, name, version, .Uninstall, allocator = allocator)
+                         name: string, version: string, allocator := context.allocator,
+                         event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Uninstall, allocator = allocator, event_id = event_id)
 }
 
 destroy :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry) {
@@ -264,6 +295,7 @@ destroy :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry
 			delete(e.action)
 			delete(e.from_version)
 			delete(e.timestamp)
+			delete(e.event_id)
 		}
 		delete(entries)
 	}

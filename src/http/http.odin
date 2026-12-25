@@ -365,8 +365,10 @@ CURLAUTH_ANY       :: c.long(~u32(0))
 CURLPROXY_HTTP_1_0 :: c.long(1)
 
 // curlrc_unquote decodes a config value: double-quoted values process
-// backslash escapes, single-quoted are literal, unquoted run to end
-// of line. Temp-allocated when decoding changes the bytes.
+// backslash escapes, single-quoted are literal, unquoted values stop
+// at the first whitespace (curl's tokenization: a trailing comment
+// after an unquoted proxy is not part of the URL). Quoted values keep
+// their spaces. Temp-allocated when decoding changes the bytes.
 @(private)
 curlrc_unquote :: proc(value: string) -> string {
 	v := strings.trim_space(value)
@@ -398,6 +400,11 @@ curlrc_unquote :: proc(value: string) -> string {
 			return v[1:1 + end]
 		}
 		return v[1:]
+	}
+	for i in 0 ..< len(v) {
+		if v[i] == ' ' || v[i] == '\t' {
+			return v[:i]
+		}
 	}
 	return v
 }

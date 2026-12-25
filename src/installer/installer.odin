@@ -4165,12 +4165,78 @@ clear_desktop_mime_defaults :: proc(desktop_filename: string) {
 // reported so remove_cask can refuse to proceed: deleting the
 // Caskroom entry anyway would leave e.g. a dangling BIN_DIR symlink
 // and let a conflicting replacement start over it.
+// artifact_path_confirmed_absent reports whether path provably
+// cannot exist because an ancestor is a confirmed non-directory
+// (or a dangling symlink, or a missing intermediate under an
+// existing directory). Removal through such an ancestor fails with
+// ENOTDIR, which the Odin error mapping does not fold into
+// .Not_Exist, yet the artifact is just as absent. Permission and
+// other inspection failures are not absence: an existing immediate
+// parent directory (removal failed for another reason) or an
+// uninspectable ancestor returns false. The replacement ancestor
+// itself is never touched.
+@(private)
+artifact_path_confirmed_absent :: proc(path: string) -> bool {
+	trimmed := strings.trim_right(path, "/")
+	if len(trimmed) == 0 {
+		return false
+	}
+	skipped_missing := false
+	ancestor := trimmed
+	for {
+		idx := strings.last_index_byte(ancestor, '/')
+		if idx < 0 {
+			return false
+		}
+		ancestor = ancestor[:idx] if idx > 0 else "/"
+		fi, err := os.lstat(ancestor, context.temp_allocator)
+		if err == nil {
+			type := fi.type
+			os.file_info_delete(fi, context.temp_allocator)
+			#partial switch type {
+			case .Directory:
+				// An existing immediate parent means removal
+				// failed for another reason; a directory above
+				// a confirmed-missing intermediate proves the
+				// artifact absent.
+				return skipped_missing
+			case .Symlink:
+				target_fi, target_err := os.stat(ancestor, context.temp_allocator)
+				if target_err == nil {
+					target_type := target_fi.type
+					os.file_info_delete(target_fi, context.temp_allocator)
+					return target_type != .Directory || skipped_missing
+				}
+				// Dangling symlink ancestor: nothing can exist
+				// through it. Other stat failures are unknown.
+				return target_err == .Not_Exist
+			case:
+				return true // regular file or other non-directory
+			}
+		}
+		if err != .Not_Exist {
+			// ENOTDIR here means a higher ancestor is the
+			// non-directory; keep walking to confirm it.
+			// Permission errors likewise only resolve by
+			// finding a confirmed non-directory above.
+			if ancestor == "/" {
+				return false
+			}
+			continue
+		}
+		skipped_missing = true
+		if ancestor == "/" {
+			return false
+		}
+	}
+}
+
 remove_cask_artifact :: proc(path: string, all := false) -> bool {
 	if len(path) == 0 {
 		return true // no artifact path recorded: nothing to remove
 	}
 	err := os.remove_all(path) if all else os.remove(path)
-	if err == nil || err == .Not_Exist {
+	if err == nil || err == .Not_Exist || artifact_path_confirmed_absent(path) {
 		return true
 	}
 	fmt.printf("ubrew: failed to remove cask artifact %s: %v\n", path, err)

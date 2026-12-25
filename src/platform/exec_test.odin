@@ -304,6 +304,39 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_exec_cmd_capture_closed_stdio :: proc(t: ^testing.T) {
+	// With stdin and stdout closed, the capture pipe occupies
+	// descriptors 0 and 1: dup2(1, 1) is a no-op and a following
+	// close(1) would close the capture writer, reporting completed
+	// empty output. Setup descriptors must move above stdio first.
+	// Forked because closing stdio is process-wide.
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		posix.close(posix.FD(0))
+		posix.close(posix.FD(1))
+		buf: [256]u8
+		output, _, completed := exec_cmd_capture_bounded("printf", []string{"printf", "captured"}, buf[:], 5 * time.Second)
+		if !completed || output != "captured" {
+			posix._exit(3)
+		}
+		// The unbounded capture has the same descriptor hazard.
+		output2, _ := exec_cmd_capture("printf", []string{"printf", "again"}, buf[:])
+		if output2 != "again" {
+			posix._exit(4)
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "capture works with closed stdio (status %d)", status)
+}
+
+@(test)
 test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 	// Fork: the child arms the cancellation guard (as the pull
 	// supervisors do), a signaler delivers SIGTERM while a hanging

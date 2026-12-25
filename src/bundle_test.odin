@@ -361,3 +361,21 @@ test_cask_entry_latest_installed_version_metadata_only :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(strings.concatenate({base, "/named/unknown"}, context.temp_allocator), os.perm(0o755))
 	testing.expect_value(t, cask_entry_latest_installed_version(base, "named"), "stable")
 }
+
+@(test)
+test_upgrade_request_kinds_preserves_brewfile_type :: proc(t: ^testing.T) {
+	// A Brewfile brew entry selects only the formula, never an
+	// unlisted same-named cask; a cask entry selects only its cask
+	// even when a same-named formula is installed.
+	formula, cask := upgrade_request_kinds(Upgrade_Request{name = "foo", typed = true}, false, false)
+	testing.expect(t, formula && !cask, "brew entry selects formula only")
+	formula, cask = upgrade_request_kinds(Upgrade_Request{name = "alice/tools/app", is_cask = true, typed = true}, false, false)
+	testing.expect(t, !formula && cask, "qualified cask entry selects cask only")
+	// Bare CLI names keep selecting both kinds, subject to flags.
+	formula, cask = upgrade_request_kinds(Upgrade_Request{name = "foo"}, false, false)
+	testing.expect(t, formula && cask, "bare name selects both")
+	formula, cask = upgrade_request_kinds(Upgrade_Request{name = "foo"}, true, false)
+	testing.expect(t, formula && !cask, "--formula restricts bare name")
+	formula, cask = upgrade_request_kinds(Upgrade_Request{name = "foo"}, false, true)
+	testing.expect(t, !formula && cask, "--cask restricts bare name")
+}

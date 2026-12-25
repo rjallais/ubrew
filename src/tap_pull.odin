@@ -325,7 +325,7 @@ tap_ssh_command_transform :: proc(command, variant: string) -> string {
 // keeps syntactic=false: an expandable program proves nothing about
 // the variant, so Git's own probing decides.
 @(private)
-tap_ssh_program_index :: proc(words: [dynamic]string, syntactic := false) -> int {
+tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 	is_assignment :: proc(word: string) -> bool {
 		eq := strings.index_byte(word, '=')
 		if eq <= 0 {
@@ -476,7 +476,7 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 		return v
 	}
 	words := tap_shell_words(command)
-	program_idx := tap_ssh_program_index(words)
+	program_idx := tap_ssh_program_index(words[:])
 	if program_idx < 0 {
 		return "auto"
 	}
@@ -799,6 +799,66 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 }
 
 
+// tap_program_basename is the lowercased final path component of a
+// program word, for invocation matching.
+@(private)
+tap_program_basename :: proc(word: string) -> string {
+	program := strings.to_lower(tap_shell_decode(word), context.temp_allocator)
+	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	return program
+}
+
+// tap_ssh_invocation_index locates the actual SSH (or plink)
+// invocation in a compound shell command whose first simple command
+// is setup, e.g. `cd "$HOME" && exec ssh "$@"`: treating `cd` as
+// the SSH program would insert options before "$HOME", which cd
+// rejects, so the pull fails before SSH starts. Only a program in
+// command position (start, or after a shell separator, unwrapping
+// assignments/env/command/exec) whose basename matches counts; an
+// argument that merely spells ssh does not. Returns -1 when no
+// such invocation is proven, leaving the caller's fallback (the
+// first program is the transport under an explicit variant).
+@(private)
+tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
+	command_start := true
+	for i in 0 ..< len(words) {
+		if command_start {
+			if idx := tap_ssh_program_index(words[i:], true); idx >= 0 {
+				program := tap_program_basename(words[i + idx])
+				for name in names {
+					if program == name {
+						return i + idx
+					}
+				}
+			}
+			command_start = false
+		}
+		word := tap_shell_decode(words[i])
+		switch word {
+		case "&&", "||", ";", "|", "&", "(", "then", "do", "else":
+			command_start = true
+		case:
+			// Separator attached to the previous word
+			// (`cd "$HOME"; exec ssh ...`): the next word
+			// starts a command. A quoted word cannot end
+			// with a bare separator here because decoding
+			// would keep the quote character in the raw
+			// word; check the raw suffix instead.
+			raw := words[i]
+			if strings.has_suffix(raw, ";") || strings.has_suffix(raw, "&&") ||
+			   strings.has_suffix(raw, "||") {
+				command_start = true
+			}
+		}
+	}
+	return -1
+}
+
 // tap_ssh_rewrite_embedded_batch_mode enforces BatchMode at the SSH
 // invocation inside a shell -c wrapper script (`sh -c 'exec ssh -o
 // BatchMode=no "$@"' --`): options inserted after the $0 placeholder
@@ -819,9 +879,15 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	if len(inner) == 0 {
 		return false
 	}
-	program_idx := tap_ssh_program_index(inner, true)
+	program_idx := tap_ssh_program_index(inner[:], true)
 	if program_idx < 0 {
 		program_idx = 0
+	}
+	// Setup commands may precede the SSH invocation inside the
+	// script (`cd "$HOME" && exec ssh "$@"`): options belong at
+	// SSH, never before the setup command's expandable operand.
+	if invocation := tap_ssh_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
+		program_idx = invocation
 	}
 	insert_at, is_operand := tap_ssh_scan(inner, false, program_idx)
 	// Positional forwarding ("$@", "$0", "${0}", ...) ends the
@@ -898,13 +964,23 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		// aborting on an empty token list.
 		return command
 	}
-	program_idx := tap_ssh_program_index(words, true)
+	program_idx := tap_ssh_program_index(words[:], true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit ssh variant: first word is the program
 	}
 	// Behind a shell -c wrapper, SSH's own argument list starts
 	// after the $0 placeholder; scan and insert only there.
 	scan_idx, needs_placeholder, _, script_idx := tap_shell_c_boundary(words, program_idx)
+	if script_idx < 0 {
+		// Compound command with setup before SSH (`cd "$HOME"
+		// && exec ssh "$@"` as the whole GIT_SSH_COMMAND):
+		// scan and insert at the SSH invocation, not at the
+		// setup command.
+		if invocation := tap_ssh_invocation_index(words[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
+			program_idx = invocation
+			scan_idx = invocation
+		}
+	}
 	// An embedded BatchMode=no inside the wrapper script precedes
 	// anything forwarded after $0; rewrite it in place first.
 	embedded_batch_yes := tap_ssh_rewrite_embedded_batch_mode(&words, script_idx)
@@ -1018,11 +1094,17 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 		// reject (see tap_ssh_ensure_batch_mode).
 		return command
 	}
-	program_idx := tap_ssh_program_index(words, true)
+	program_idx := tap_ssh_program_index(words[:], true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit plink variant: first word is the program
 	}
-	scan_idx, needs_placeholder, _, _ := tap_shell_c_boundary(words, program_idx)
+	scan_idx, needs_placeholder, _, script_idx := tap_shell_c_boundary(words, program_idx)
+	if script_idx < 0 {
+		if invocation := tap_ssh_invocation_index(words[:], []string{"plink", "plink.exe", "putty", "putty.exe"}); invocation >= 0 {
+			program_idx = invocation
+			scan_idx = invocation
+		}
+	}
 	insert_at, is_operand := tap_ssh_scan(words, true, scan_idx)
 	for i in scan_idx + 1 ..< insert_at {
 		word := words[i]

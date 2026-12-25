@@ -141,6 +141,14 @@ Deferred_Install_Reap :: struct {
 	// history the parent already recorded.
 	history_install_pending:   bool,
 	history_uninstall_pending: bool,
+	// history_install_settled / history_uninstall_settled: a
+	// consumer already settled that event (recorded it, or proved
+	// it not owed) while the other flag or recovery remained
+	// pending. Settlement is tracked separately from pending so a
+	// stale queued entry/payload merging later cannot resurrect a
+	// cleared flag by OR-ing its older pending=true over it.
+	history_install_settled:   bool,
+	history_uninstall_settled: bool,
 	snapshot:         Keg_Repair_Snapshots, // all strings owned clones
 	attempts:        int,
 }
@@ -269,6 +277,11 @@ Deferred_Recovery_Payload :: struct {
 	// Absent in older payloads (false: no deferred history owed).
 	history_install_pending:       bool   `json:"history_install_pending"`,
 	history_uninstall_pending:     bool   `json:"history_uninstall_pending"`,
+	// history_install_settled / history_uninstall_settled mirror
+	// Deferred_Install_Reap's settlement flags (see there). Absent
+	// in older payloads (false: nothing settled yet).
+	history_install_settled:       bool   `json:"history_install_settled"`,
+	history_uninstall_settled:     bool   `json:"history_uninstall_settled"`,
 }
 
 @(private)
@@ -328,7 +341,14 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 	if !deferred_recovery_payload_valid(payload, payload.name) {
 		return false
 	}
-	dir := deferred_recovery_dir(root)
+	return persist_payload_to_path(deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid)), payload)
+}
+
+// persist_payload_to_path atomically writes payload to an explicit
+// path (temp file + rename in the same directory).
+@(private)
+persist_payload_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> bool {
+	dir := os.dir(final_path)
 	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
 		return false
 	}
@@ -337,7 +357,6 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 		return false
 	}
 	defer delete(data)
-	final_path := deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid))
 	tmp_path := fmt.tprintf("%s.tmp-%d", final_path, os.get_pid())
 	if werr := os.write_entire_file(tmp_path, data); werr != nil {
 		_ = os.remove(tmp_path)
@@ -365,36 +384,51 @@ deferred_recovery_tmp_counter: i64
 
 @(private)
 persist_deferred_recovery_no_replace :: proc(root: string, payload: Deferred_Recovery_Payload) -> bool {
+	persisted, _ := persist_deferred_recovery_no_replace_existed(root, payload)
+	return persisted
+}
+
+// persist_deferred_recovery_no_replace_existed additionally reports
+// whether an attempt payload already existed (the child's own), in
+// which case this payload's extra evidence was NOT written and the
+// caller must preserve it in a supplement record instead (see
+// persist_deferred_supplement).
+@(private)
+persist_deferred_recovery_no_replace_existed :: proc(root: string, payload: Deferred_Recovery_Payload) -> (persisted, existed: bool) {
 	if !deferred_recovery_payload_valid(payload, payload.name) {
-		return false
+		return false, false
 	}
-	dir := deferred_recovery_dir(root)
+	return persist_payload_no_replace_to_path(deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid)), payload)
+}
+
+@(private)
+persist_payload_no_replace_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> (persisted, existed: bool) {
+	dir := os.dir(final_path)
 	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
-		return false
+		return false, false
 	}
 	data, merr := json.marshal(payload)
 	if merr != nil {
-		return false
+		return false, false
 	}
 	defer delete(data)
-	final_path := deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid))
 	seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
 	tmp_path := fmt.tprintf("%s.tmp-%d-%d", final_path, os.get_pid(), seq)
 	if werr := os.write_entire_file(tmp_path, data); werr != nil {
 		_ = os.remove(tmp_path)
-		return false
+		return false, false
 	}
 	switch platform.rename_no_replace(tmp_path, final_path) {
 	case .Ok:
-		return true
+		return true, false
 	case .Exists:
 		_ = os.remove(tmp_path)
-		return true // attempt payload already durable; keep it
+		return true, true // attempt payload already durable; keep it
 	case .Unsupported, .Failed:
 		_ = os.remove(tmp_path)
-		return false
+		return false, false
 	}
-	return false
+	return false, false
 }
 
 @(private)
@@ -492,6 +526,202 @@ remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
 	_ = os.remove(deferred_recovery_path(root, name, pid))
 }
 
+// Deferred supplement records preserve evidence a lock-blocked
+// parent could not merge into the child's existing payload without
+// the formula lock: pending/settled history flags, the retained
+// report path, and retained/committed/mutation evidence. Publishing
+// no-replace over the child's payload reports success without
+// writing, so without a supplement that evidence would live only in
+// the parent's memory and die with it — the on-disk payload would
+// carry no pending-history flags and no result_file, and the owed
+// events would never be recorded. A supplement is a separate
+// per-attempt record (<name>-<child pid>.supplement-<parent
+// pid>-<seq>.json, same payload format) created no-replace under a
+// unique name, so concurrent parents never overwrite each other and
+// the child's snapshot is never rewritten without the lock.
+// Consumers merge supplements under the formula lock (consume
+// pre-merges into the main payload and deletes them; queue/drain
+// merge in memory) and an orphan supplement whose main payload was
+// already consumed settles its history directly. Event-id
+// deduplication and settlement flags make re-merging idempotent.
+@(private)
+Deferred_Supplement :: struct {
+	path:    string, // temp-allocated
+	payload: Deferred_Recovery_Payload,
+}
+
+// deferred_supplement_worthy reports whether payload carries
+// evidence that must survive even when the child's payload already
+// exists on disk.
+@(private)
+deferred_supplement_worthy :: proc(payload: Deferred_Recovery_Payload) -> bool {
+	return payload.history_install_pending || payload.history_uninstall_pending ||
+		payload.history_install_settled || payload.history_uninstall_settled ||
+		len(payload.result_file) > 0 || payload.target_retained ||
+		payload.target_committed || payload.attempt_mutated
+}
+
+// persist_deferred_supplement publishes payload as a new supplement
+// record for its attempt. Unique naming + no-replace creation means
+// an existing supplement is never overwritten; a name collision
+// (parent PID reuse) retries with the next sequence.
+@(private)
+persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Payload) -> bool {
+	if !deferred_recovery_payload_valid(payload, payload.name) {
+		return false
+	}
+	safe, _ := strings.replace_all(payload.name, "/", "_", context.temp_allocator)
+	for _ in 0 ..< 16 {
+		seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
+		path := fmt.tprintf("%s/%s-%d.supplement-%d-%d.json",
+			deferred_recovery_dir(root), safe, payload.pid, os.get_pid(), seq)
+		persisted, existed := persist_payload_no_replace_to_path(path, payload)
+		if persisted && !existed {
+			return true
+		}
+		if !existed {
+			return false
+		}
+	}
+	return false
+}
+
+// deferred_supplement_paths lists supplement records for name with
+// their attempt PIDs. A missing directory yields an empty list; any
+// other enumeration failure returns ok=false.
+@(private)
+deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids: []posix.pid_t, ok: bool) {
+	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	prefix := fmt.tprintf("%s-", safe)
+	dir := deferred_recovery_dir(root)
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		if err == .Not_Exist {
+			return nil, nil, true
+		}
+		return nil, nil, false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	found_paths := make([dynamic]string, context.temp_allocator)
+	found_pids := make([dynamic]posix.pid_t, context.temp_allocator)
+	for info in infos {
+		if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
+		   !strings.has_suffix(info.name, ".json") {
+			continue
+		}
+		rest := info.name[len(prefix):len(info.name) - len(".json")]
+		marker := strings.index(rest, ".supplement-")
+		if marker <= 0 {
+			continue
+		}
+		pid_part := rest[:marker]
+		pid_value := 0
+		digits := true
+		for i in 0 ..< len(pid_part) {
+			if pid_part[i] < '0' || pid_part[i] > '9' {
+				digits = false
+				break
+			}
+			pid_value = pid_value * 10 + int(pid_part[i] - '0')
+		}
+		if !digits || pid_value <= 0 {
+			continue
+		}
+		append(&found_paths, strings.clone(info.fullpath, context.temp_allocator))
+		append(&found_pids, posix.pid_t(pid_value))
+	}
+	return found_paths[:], found_pids[:], true
+}
+
+// load_deferred_supplements loads supplement records for one attempt
+// (pid > 0) or every attempt of name (pid == 0). Unreadable records
+// set read_failed so callers retain rather than discard the only
+// copy of owed history; invalid records are discarded. Payload
+// strings are context.allocator-owned; destroy with
+// destroy_deferred_supplements.
+@(private)
+load_deferred_supplements :: proc(root, name: string, pid: posix.pid_t) -> (supplements: [dynamic]Deferred_Supplement, read_failed: bool) {
+	supplements = make([dynamic]Deferred_Supplement, context.temp_allocator)
+	paths, pids, scan_ok := deferred_supplement_paths(root, name)
+	if !scan_ok {
+		return supplements, true
+	}
+	for path, i in paths {
+		if pid > 0 && pids[i] != pid {
+			continue
+		}
+		payload, ok, failed := load_deferred_recovery(path, name)
+		if failed {
+			read_failed = true
+			continue
+		}
+		if !ok {
+			_ = os.remove(path)
+			continue
+		}
+		if pid > 0 && posix.pid_t(payload.pid) != pid {
+			destroy_deferred_recovery_payload(&payload)
+			continue
+		}
+		append(&supplements, Deferred_Supplement{path = path, payload = payload})
+	}
+	return supplements, read_failed
+}
+
+@(private)
+destroy_deferred_supplements :: proc(supplements: ^[dynamic]Deferred_Supplement) {
+	for &supplement in supplements {
+		destroy_deferred_recovery_payload(&supplement.payload)
+	}
+}
+
+// merge_deferred_supplement folds a supplement's evidence into dst
+// (the main payload or an entry-shaped payload): history flags merge
+// settlement-aware, retained/committed/mutation evidence ORs, and
+// the retained report path fills an empty one. dst's snapshot and
+// identity stay authoritative.
+@(private)
+merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred_Recovery_Payload) {
+	dst.history_install_pending, dst.history_install_settled = merge_history_flags(
+		dst.history_install_pending, dst.history_install_settled,
+		src.history_install_pending, src.history_install_settled)
+	dst.history_uninstall_pending, dst.history_uninstall_settled = merge_history_flags(
+		dst.history_uninstall_pending, dst.history_uninstall_settled,
+		src.history_uninstall_pending, src.history_uninstall_settled)
+	dst.target_retained = dst.target_retained || src.target_retained
+	dst.target_committed = dst.target_committed || src.target_committed
+	dst.attempt_mutated = dst.attempt_mutated || src.attempt_mutated
+	dst.force = dst.force || src.force
+	if len(dst.snapshot_name) == 0 && len(src.snapshot_name) > 0 {
+		delete(dst.snapshot_name)
+		delete(dst.snapshot_failed_version)
+		delete(dst.snapshot_old_linked_version)
+		delete(dst.snapshot_old_prefix_opt)
+		delete(dst.snapshot_old_hb_opt)
+		delete(dst.snapshot_old_version)
+		dst.snapshot_name = strings.clone(src.snapshot_name)
+		dst.snapshot_failed_version = strings.clone(src.snapshot_failed_version)
+		dst.snapshot_old_linked_version = strings.clone(src.snapshot_old_linked_version)
+		dst.snapshot_old_prefix_opt = strings.clone(src.snapshot_old_prefix_opt)
+		dst.snapshot_old_hb_opt = strings.clone(src.snapshot_old_hb_opt)
+		dst.snapshot_old_version = strings.clone(src.snapshot_old_version)
+		dst.snapshot_inspection_failed = src.snapshot_inspection_failed
+		dst.snapshot_selection_generation = src.snapshot_selection_generation
+	}
+	if len(dst.result_file) == 0 && len(src.result_file) > 0 {
+		delete(dst.result_file, context.allocator)
+		dst.result_file = strings.clone(src.result_file, context.allocator)
+	}
+	if len(dst.version) == 0 && len(src.version) > 0 {
+		delete(dst.version, context.allocator)
+		dst.version = strings.clone(src.version, context.allocator)
+	}
+	if len(dst.old_version) == 0 && len(src.old_version) > 0 {
+		delete(dst.old_version, context.allocator)
+		dst.old_version = strings.clone(src.old_version, context.allocator)
+	}
+}
+
 // has_pending_deferred_recovery reports whether persisted recovery
 // payloads exist for name (or the directory cannot be enumerated, in
 // which case payloads may exist unseen). The install job filter uses
@@ -503,7 +733,11 @@ has_pending_deferred_recovery :: proc(name: string) -> bool {
 		return false
 	}
 	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
-	return !scan_ok || len(candidate_paths) > 0
+	if !scan_ok || len(candidate_paths) > 0 {
+		return true
+	}
+	supplement_paths, _, supplement_ok := deferred_supplement_paths(installer.UBREW_ROOT, name)
+	return !supplement_ok || len(supplement_paths) > 0
 }
 
 // retained_report_evidence re-reads a child result report retained
@@ -539,6 +773,35 @@ destroy_retained_report :: proc(report: ^Install_Kernel_Report) {
 	report^ = {}
 }
 
+// deferred_history_event_id is the attempt-specific identity base
+// for deferred history events: formula, child PID, and the retained
+// result report's basename (a per-job temp file, unique to this
+// attempt and carried identically on the payload, supplement, and
+// in-memory entry). Deriving it from durable attempt fields means
+// every consumer of the same attempt computes the same identity
+// without a separate generation/persistence step, while a later
+// attempt — even one reusing the child PID — has a different report
+// file and therefore different events. Temp-allocated.
+@(private)
+deferred_history_event_id :: proc(name: string, pid: posix.pid_t, result_file: string) -> string {
+	base := result_file
+	if idx := strings.last_index_byte(base, '/'); idx >= 0 {
+		base = base[idx + 1:]
+	}
+	return fmt.tprintf("deferred:%s:%d:%s", name, pid, base)
+}
+
+// merge_history_flags merges one deferred-history flag pair:
+// settlement by any consumer wins over a stale pending flag from
+// another copy of the same attempt, while newly pending work (no
+// settlement recorded) is preserved.
+@(private)
+merge_history_flags :: proc(dst_pending, dst_settled, src_pending, src_settled: bool) -> (pending, settled: bool) {
+	settled = dst_settled || src_settled
+	pending = (dst_pending || src_pending) && !settled
+	return pending, settled
+}
+
 // submit_pending_deferred_history records the history event(s) the
 // parent owed this attempt but could not submit (see
 // Deferred_Install_Reap.history_install_pending), now that the
@@ -549,9 +812,13 @@ destroy_retained_report :: proc(report: ^Install_Kernel_Report) {
 // requires the report's committed_version to match the target and
 // recovery not to have removed that keg, with a proven prior
 // removal turning the Upgrade into an Install. The caller must
-// submit before discarding the report/payload and must not submit
-// again on a retry (the pending flags are consumed with them), so
-// each event lands exactly once. The batch outcome stays Failed:
+// submit before discarding the report/payload. Submission is
+// idempotent across an interrupted acknowledgement: saving an event
+// and clearing its pending flag are separate writes, so each event
+// carries an attempt-specific event_id (event_id_base + kind) that
+// history.record deduplicates — a retry after the acknowledgement
+// write failed (or the process died between the two) settles
+// without appending the event again. The batch outcome stays Failed:
 // recording history does not retroactively succeed the batch.
 // Returns which pending flags are settled: an event that was not
 // owed under the rules above, or whose history write persisted. A
@@ -561,7 +828,7 @@ destroy_retained_report :: proc(report: ^Install_Kernel_Report) {
 // evidence of the event. Settled flags clear individually so a
 // retry never resubmits an event that did persist.
 @(private)
-submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery) -> (install_settled, uninstall_settled: bool) {
+submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery, event_id_base: string) -> (install_settled, uninstall_settled: bool) {
 	install_settled = !install_pending
 	uninstall_settled = !uninstall_pending
 	if !present {
@@ -574,7 +841,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 		if report.removed_existing && report.removed_ubrew_owned &&
 		   len(report.removed_version) > 0 &&
 		   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, report.removed_version) {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = report.removed_version})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = report.removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base)})
 		} else {
 			uninstall_settled = true
 		}
@@ -585,9 +852,9 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 			removed_prior := report.removed_existing && len(prior_version) > 0 &&
 				report.removed_version == prior_version
 			if len(prior_version) > 0 && prior_version != version && !removed_prior {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = name, version = version, old_version = prior_version})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = name, version = version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base)})
 			} else {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = name, version = version})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = name, version = version, event_id = fmt.tprintf("%s:install", event_id_base)})
 			}
 		} else {
 			install_settled = true
@@ -612,6 +879,10 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		return true
 	}
 	complete := true
+	if _, _, supplement_scan_ok := deferred_supplement_paths(installer.UBREW_ROOT, name); !supplement_scan_ok {
+		fmt.eprintf("Error: could not enumerate deferred recovery supplements for %s; refusing to install until recovery state can be inspected\n", name)
+		return false
+	}
 	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
 	if !scan_ok {
 		// The recovery directory could not be enumerated: persisted
@@ -637,6 +908,37 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			}
 			continue
 		}
+		// Merge supplement records for this attempt (evidence a
+		// lock-blocked parent could not write into the child's
+		// payload: pending history, retained report path) and
+		// persist the merged payload before retiring them, so
+		// the evidence is durable in exactly one place. An
+		// unreadable supplement or a failed merged persist
+		// retains everything untouched for retry.
+		supplements, supplement_read_failed := load_deferred_supplements(installer.UBREW_ROOT, name, posix.pid_t(payload.pid))
+		if supplement_read_failed {
+			complete = false
+			fmt.eprintf("Warning: deferred recovery supplement for %s unreadable; retaining for retry\n", name)
+			destroy_deferred_supplements(&supplements)
+			destroy_deferred_recovery_payload(&payload)
+			continue
+		}
+		if len(supplements) > 0 {
+			for supplement in supplements {
+				merge_deferred_supplement(&payload, supplement.payload)
+			}
+			if !persist_payload_to_path(path, payload) {
+				complete = false
+				fmt.eprintf("Warning: could not persist merged deferred recovery for %s; retaining supplements for retry\n", name)
+				destroy_deferred_supplements(&supplements)
+				destroy_deferred_recovery_payload(&payload)
+				continue
+			}
+			for supplement in supplements {
+				_ = os.remove(supplement.path)
+			}
+		}
+		destroy_deferred_supplements(&supplements)
 		// Read the retained report up front: pending history owed
 		// from it must be submitted before any discard below, and a
 		// still-unreadable report retains the payload while history
@@ -672,10 +974,17 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			if history_pending {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
-					report, report_present, Marker_Recovery{})
+					report, report_present, Marker_Recovery{},
+					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
 				if !install_settled || !uninstall_settled {
 					// History write failed: retain payload and
 					// report with only the unsettled flags.
+					if payload.history_install_pending && install_settled {
+						payload.history_install_settled = true
+					}
+					if payload.history_uninstall_pending && uninstall_settled {
+						payload.history_uninstall_settled = true
+					}
 					payload.history_install_pending = payload.history_install_pending && !install_settled
 					payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
 					_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
@@ -777,7 +1086,14 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				if history_pending && !report_failed {
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 						payload.history_install_pending, payload.history_uninstall_pending,
-						report, report_present, rec)
+						report, report_present, rec,
+						deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+					if payload.history_install_pending && install_settled {
+						payload.history_install_settled = true
+					}
+					if payload.history_uninstall_pending && uninstall_settled {
+						payload.history_uninstall_settled = true
+					}
 					payload.history_install_pending = payload.history_install_pending && !install_settled
 					payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
 					history_settled = install_settled && uninstall_settled
@@ -807,7 +1123,14 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			if history_pending && !report_failed {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
-					report, report_present, rec)
+					report, report_present, rec,
+					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+				if payload.history_install_pending && install_settled {
+					payload.history_install_settled = true
+				}
+				if payload.history_uninstall_pending && uninstall_settled {
+					payload.history_uninstall_settled = true
+				}
 				payload.history_install_pending = payload.history_install_pending && !install_settled
 				payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
 				history_settled = install_settled && uninstall_settled
@@ -829,6 +1152,74 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		destroy_retained_report(&report)
 		destroy_deferred_recovery_payload(&payload)
 	}
+	// Orphan supplements: records whose main payload is gone
+	// (consumed by a competitor between the lock-blocked parent's
+	// existed check and its supplement write, or retired by the
+	// drain). Their owed history still settles here, exactly once
+	// via event-id deduplication; a supplement whose main payload
+	// still exists was retained above and is left for its merge.
+	orphans, orphan_read_failed := load_deferred_supplements(installer.UBREW_ROOT, name, 0)
+	if orphan_read_failed {
+		complete = false
+		fmt.eprintf("Warning: deferred recovery supplement for %s unreadable; retaining for retry\n", name)
+	}
+	for &orphan in orphans {
+		payload := &orphan.payload
+		if os.exists(deferred_recovery_path(installer.UBREW_ROOT, name, posix.pid_t(payload.pid))) {
+			continue
+		}
+		if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {
+			// Recovery for this attempt may still be owed;
+			// settling history or discarding evidence now could
+			// record an install recovery later removes.
+			complete = false
+			fmt.eprintf("Warning: deferred recovery supplement for %s retained while attempt markers remain\n", name)
+			continue
+		}
+		if !payload.history_install_pending && !payload.history_uninstall_pending {
+			_ = os.remove(orphan.path)
+			if len(payload.result_file) > 0 {
+				_ = os.remove(payload.result_file)
+			}
+			continue
+		}
+		report: Install_Kernel_Report
+		report_present, _, report_failed := false, false, false
+		if len(payload.result_file) > 0 {
+			report, report_present, _, report_failed = retained_report_evidence(payload.result_file, payload.version)
+		}
+		if report_failed {
+			complete = false
+			fmt.eprintf("Warning: retained install report %s for %s unreadable; retaining supplement for retry\n", payload.result_file, name)
+			destroy_retained_report(&report)
+			continue
+		}
+		install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
+			payload.history_install_pending, payload.history_uninstall_pending,
+			report, report_present, Marker_Recovery{},
+			deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+		destroy_retained_report(&report)
+		if payload.history_install_pending && install_settled {
+			payload.history_install_settled = true
+		}
+		if payload.history_uninstall_pending && uninstall_settled {
+			payload.history_uninstall_settled = true
+		}
+		payload.history_install_pending = payload.history_install_pending && !install_settled
+		payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
+		if payload.history_install_pending || payload.history_uninstall_pending {
+			complete = false
+			if !persist_payload_to_path(orphan.path, payload^) {
+				fmt.eprintf("Warning: could not persist pending history supplement for %s; retaining for retry\n", name)
+			}
+			continue
+		}
+		_ = os.remove(orphan.path)
+		if len(payload.result_file) > 0 {
+			_ = os.remove(payload.result_file)
+		}
+	}
+	destroy_deferred_supplements(&orphans)
 	return complete
 }
 
@@ -1061,13 +1452,38 @@ queue_deferred_recovery :: proc(
 	effective_result_file := result_file
 	effective_history_install_pending := history_install_pending
 	effective_history_uninstall_pending := history_uninstall_pending
+	effective_history_install_settled := false
+	effective_history_uninstall_settled := false
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
 	existing_read_failed := false
+	supplements: [dynamic]Deferred_Supplement
+	supplement_read_failed := false
+	defer destroy_deferred_supplements(&supplements)
 	if held {
 		existing, existing_ok, existing_read_failed = load_deferred_recovery(
 			deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
 		)
+		// Supplement records from an earlier lock-blocked parent
+		// carry evidence the child's payload lacks; merge them
+		// under the lock and delete them once the merged payload
+		// persists below.
+		supplements, supplement_read_failed = load_deferred_supplements(installer.UBREW_ROOT, name, pid)
+		for supplement in supplements {
+			src := supplement.payload
+			effective_history_install_pending, effective_history_install_settled = merge_history_flags(
+				effective_history_install_pending, effective_history_install_settled,
+				src.history_install_pending, src.history_install_settled)
+			effective_history_uninstall_pending, effective_history_uninstall_settled = merge_history_flags(
+				effective_history_uninstall_pending, effective_history_uninstall_settled,
+				src.history_uninstall_pending, src.history_uninstall_settled)
+			effective_retained = effective_retained || src.target_retained
+			effective_committed = effective_committed || src.target_committed
+			effective_mutated = effective_mutated || src.attempt_mutated
+			if len(effective_result_file) == 0 {
+				effective_result_file = src.result_file
+			}
+		}
 		if !lock_held && !existing_ok && !existing_read_failed &&
 		   deferred_recovery_superseded(name, version, pid) {
 			// A competitor already consumed this attempt's recovery
@@ -1078,30 +1494,43 @@ queue_deferred_recovery :: proc(
 			// instead of discarding the only history evidence (the
 			// consume superseded branch then retains, submits, and
 			// discards once the report reads).
-			if history_install_pending || history_uninstall_pending {
-				report, present, _, report_failed := retained_report_evidence(result_file, version)
+			if effective_history_install_pending || effective_history_uninstall_pending {
+				report, present, _, report_failed := retained_report_evidence(effective_result_file, version)
 				if report_failed {
 					destroy_retained_report(&report)
 				} else {
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
-						history_install_pending, history_uninstall_pending,
-						report, present, Marker_Recovery{})
+						effective_history_install_pending, effective_history_uninstall_pending,
+						report, present, Marker_Recovery{},
+						deferred_history_event_id(name, pid, effective_result_file))
 					destroy_retained_report(&report)
 					if install_settled && uninstall_settled {
-						if len(result_file) > 0 {
-							_ = os.remove(result_file)
+						if len(effective_result_file) > 0 {
+							_ = os.remove(effective_result_file)
+						}
+						for supplement in supplements {
+							_ = os.remove(supplement.path)
 						}
 						return
 					}
 					// History write failed: fall through and queue
 					// with only the unsettled flags, retaining
 					// the report as their evidence.
-					effective_history_install_pending = history_install_pending && !install_settled
-					effective_history_uninstall_pending = history_uninstall_pending && !uninstall_settled
+					if effective_history_install_pending && install_settled {
+						effective_history_install_settled = true
+					}
+					if effective_history_uninstall_pending && uninstall_settled {
+						effective_history_uninstall_settled = true
+					}
+					effective_history_install_pending = effective_history_install_pending && !install_settled
+					effective_history_uninstall_pending = effective_history_uninstall_pending && !uninstall_settled
 				}
 			} else {
-				if len(result_file) > 0 {
-					_ = os.remove(result_file)
+				if len(effective_result_file) > 0 {
+					_ = os.remove(effective_result_file)
+				}
+				for supplement in supplements {
+					_ = os.remove(supplement.path)
 				}
 				return
 			}
@@ -1114,8 +1543,12 @@ queue_deferred_recovery :: proc(
 		effective_retained = effective_retained || existing.target_retained
 		effective_committed = effective_committed || existing.target_committed
 		effective_mutated = effective_mutated || existing.attempt_mutated
-		effective_history_install_pending = effective_history_install_pending || existing.history_install_pending
-		effective_history_uninstall_pending = effective_history_uninstall_pending || existing.history_uninstall_pending
+		effective_history_install_pending, effective_history_install_settled = merge_history_flags(
+			effective_history_install_pending, effective_history_install_settled,
+			existing.history_install_pending, existing.history_install_settled)
+		effective_history_uninstall_pending, effective_history_uninstall_settled = merge_history_flags(
+			effective_history_uninstall_pending, effective_history_uninstall_settled,
+			existing.history_uninstall_pending, existing.history_uninstall_settled)
 		if len(effective_result_file) == 0 {
 			effective_result_file = existing.result_file
 		}
@@ -1136,6 +1569,29 @@ queue_deferred_recovery :: proc(
 			}
 		}
 	}
+	effective_payload := Deferred_Recovery_Payload{
+		pid = i64(pid),
+		name = name,
+		version = version,
+		old_version = old_version,
+		force = force,
+		attempt_mutated = effective_mutated,
+		snapshot_name = effective_snapshot.name,
+		snapshot_failed_version = effective_snapshot.failed_version,
+		snapshot_old_linked_version = effective_snapshot.old_linked_version,
+		snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
+		snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
+		snapshot_old_version = effective_snapshot.old_version,
+		target_retained = effective_retained,
+		target_committed = effective_committed,
+		snapshot_inspection_failed = effective_snapshot.inspection_failed,
+		snapshot_selection_generation = effective_snapshot.selection_generation,
+		result_file = effective_result_file,
+		history_install_pending = effective_history_install_pending,
+		history_uninstall_pending = effective_history_uninstall_pending,
+		history_install_settled = effective_history_install_settled,
+		history_uninstall_settled = effective_history_uninstall_settled,
+	}
 	persisted := false
 	if !held {
 		// A competitor holds the formula lock. Recovery must still
@@ -1148,55 +1604,43 @@ queue_deferred_recovery :: proc(
 		// payload if a competitor already consumed recovery and
 		// committed a healthy selection before it landed. The
 		// drain still merges/persists under the lock later.
-		persisted = persist_deferred_recovery_no_replace(installer.UBREW_ROOT, Deferred_Recovery_Payload{
-			pid = i64(pid),
-			name = name,
-			version = version,
-			old_version = old_version,
-			force = force,
-			attempt_mutated = effective_mutated,
-			snapshot_name = effective_snapshot.name,
-			snapshot_failed_version = effective_snapshot.failed_version,
-			snapshot_old_linked_version = effective_snapshot.old_linked_version,
-			snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
-			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
-			snapshot_old_version = effective_snapshot.old_version,
-			target_retained = effective_retained,
-			target_committed = effective_committed,
-			snapshot_inspection_failed = effective_snapshot.inspection_failed,
-			snapshot_selection_generation = effective_snapshot.selection_generation,
-			result_file = effective_result_file,
-			history_install_pending = effective_history_install_pending,
-			history_uninstall_pending = effective_history_uninstall_pending,
-		})
+		existed := false
+		persisted, existed = persist_deferred_recovery_no_replace_existed(installer.UBREW_ROOT, effective_payload)
+		if (existed || !persisted) && deferred_supplement_worthy(effective_payload) {
+			// The child's payload already exists (or publishing
+			// failed): this parent's pending-history flags,
+			// retained report path, and other evidence were not
+			// written anywhere. Preserve them in a separate
+			// supplement record the consumer merges under the
+			// lock, instead of losing them when this process
+			// exits. The child's snapshot stays untouched.
+			if persist_deferred_supplement(installer.UBREW_ROOT, effective_payload) {
+				if existed {
+					persisted = true
+				}
+			} else {
+				fmt.eprintf("Warning: could not persist deferred recovery supplement for %s; pending history will only be retried by this process\n", name)
+			}
+		}
 		if !persisted {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
 		}
 	} else if existing_read_failed {
 		fmt.eprintf("Warning: existing deferred recovery payload for %s unreadable; retaining it untouched\n", name)
 	} else {
-		persisted = persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
-			pid = i64(pid),
-			name = name,
-			version = version,
-			old_version = old_version,
-			force = force,
-			attempt_mutated = effective_mutated,
-			snapshot_name = effective_snapshot.name,
-			snapshot_failed_version = effective_snapshot.failed_version,
-			snapshot_old_linked_version = effective_snapshot.old_linked_version,
-			snapshot_old_prefix_opt = effective_snapshot.old_prefix_opt_target,
-			snapshot_old_hb_opt = effective_snapshot.old_hb_opt_target,
-			snapshot_old_version = effective_snapshot.old_version,
-			target_retained = effective_retained,
-			target_committed = effective_committed,
-			snapshot_inspection_failed = effective_snapshot.inspection_failed,
-			snapshot_selection_generation = effective_snapshot.selection_generation,
-			result_file = effective_result_file,
-			history_install_pending = effective_history_install_pending,
-			history_uninstall_pending = effective_history_uninstall_pending,
-		})
-		if !persisted {
+		persisted = persist_deferred_recovery(installer.UBREW_ROOT, effective_payload)
+		if supplement_read_failed {
+			// An unreadable supplement stays on disk for a later
+			// merge; the main payload above must still persist.
+			fmt.eprintf("Warning: deferred recovery supplement for %s unreadable; retaining it for retry\n", name)
+		}
+		if persisted {
+			// Supplements are merged into the durable payload
+			// now; retire their records.
+			for supplement in supplements {
+				_ = os.remove(supplement.path)
+			}
+		} else {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
 		}
 	}
@@ -1220,8 +1664,12 @@ queue_deferred_recovery :: proc(
 			entry.attempt_mutated = effective_mutated
 			entry.target_retained = entry.target_retained || effective_retained
 			entry.target_committed = entry.target_committed || effective_committed
-			entry.history_install_pending = entry.history_install_pending || effective_history_install_pending
-			entry.history_uninstall_pending = entry.history_uninstall_pending || effective_history_uninstall_pending
+			entry.history_install_pending, entry.history_install_settled = merge_history_flags(
+				entry.history_install_pending, entry.history_install_settled,
+				effective_history_install_pending, effective_history_install_settled)
+			entry.history_uninstall_pending, entry.history_uninstall_settled = merge_history_flags(
+				entry.history_uninstall_pending, entry.history_uninstall_settled,
+				effective_history_uninstall_pending, effective_history_uninstall_settled)
 			if len(effective_result_file) > 0 && entry.result_file != effective_result_file {
 				delete(entry.result_file, context.allocator)
 				entry.result_file = strings.clone(effective_result_file, context.allocator)
@@ -1248,6 +1696,8 @@ queue_deferred_recovery :: proc(
 		result_file = strings.clone(effective_result_file, context.allocator),
 		history_install_pending = effective_history_install_pending,
 		history_uninstall_pending = effective_history_uninstall_pending,
+		history_install_settled = effective_history_install_settled,
+		history_uninstall_settled = effective_history_uninstall_settled,
 		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
 	if existing_ok {
@@ -1271,7 +1721,17 @@ persist_deferred_entry_recovery :: proc(entry: Deferred_Install_Reap) -> bool {
 // persist_deferred_recovery_no_replace).
 @(private)
 persist_deferred_entry_recovery_no_replace :: proc(entry: Deferred_Install_Reap) -> bool {
-	return persist_deferred_entry_recovery_mode(entry, true)
+	payload := deferred_entry_payload(entry)
+	persisted, existed := persist_deferred_recovery_no_replace_existed(installer.UBREW_ROOT, payload)
+	if (existed || !persisted) && deferred_supplement_worthy(payload) {
+		// The child's payload already exists: preserve this
+		// entry's pending history / report path in a supplement
+		// record instead of losing it on process exit.
+		if persist_deferred_supplement(installer.UBREW_ROOT, payload) && existed {
+			return true
+		}
+	}
+	return persisted
 }
 
 // deferred_entry_payload is the on-disk form of an in-memory entry.
@@ -1297,6 +1757,8 @@ deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recover
 		result_file = entry.result_file,
 		history_install_pending = entry.history_install_pending,
 		history_uninstall_pending = entry.history_uninstall_pending,
+		history_install_settled = entry.history_install_settled,
+		history_uninstall_settled = entry.history_uninstall_settled,
 	}
 }
 
@@ -2110,8 +2572,12 @@ drain_deferred_install_reaps :: proc() {
 					entry.target_retained = entry.target_retained || existing.target_retained
 					entry.target_committed = entry.target_committed || existing.target_committed
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
-					entry.history_install_pending = entry.history_install_pending || existing.history_install_pending
-					entry.history_uninstall_pending = entry.history_uninstall_pending || existing.history_uninstall_pending
+					entry.history_install_pending, entry.history_install_settled = merge_history_flags(
+						entry.history_install_pending, entry.history_install_settled,
+						existing.history_install_pending, existing.history_install_settled)
+					entry.history_uninstall_pending, entry.history_uninstall_settled = merge_history_flags(
+						entry.history_uninstall_pending, entry.history_uninstall_settled,
+						existing.history_uninstall_pending, existing.history_uninstall_settled)
 					if len(entry.result_file) == 0 && len(existing.result_file) > 0 {
 						entry.result_file = strings.clone(existing.result_file, context.allocator)
 					}
@@ -2138,6 +2604,72 @@ drain_deferred_install_reaps :: proc() {
 					destroy_deferred_recovery_payload(&existing)
 				}
 			}
+			// Supplement records from a lock-blocked parent carry
+			// pending history / report evidence the child's
+			// payload lacks; merge them under the lock. They are
+			// not deleted here: consume's pre-merge/orphan pass
+			// retires them, and event-id deduplication plus
+			// settlement flags make re-merging idempotent. An
+			// unreadable supplement retains the entry, like an
+			// unreadable payload, so its owed history is not
+			// discarded with the report.
+			supplements, supplement_read_failed := load_deferred_supplements(installer.UBREW_ROOT, entry.name, entry.pid)
+			if supplement_read_failed {
+				destroy_deferred_supplements(&supplements)
+				entry.attempts += 1
+				posix.close(lock_fd)
+				if entry.attempts >= 32 {
+					fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+					destroy_deferred_entry(&entry)
+				} else {
+					entry.child_reaped = true
+					entry.has_recovery = true
+					sync.mutex_lock(&deferred_install_reap_mu)
+					append_deferred_install_reap(entry)
+					sync.mutex_unlock(&deferred_install_reap_mu)
+				}
+				continue
+			}
+			for supplement in supplements {
+				src := supplement.payload
+				entry.has_recovery = true
+				entry.history_install_pending, entry.history_install_settled = merge_history_flags(
+					entry.history_install_pending, entry.history_install_settled,
+					src.history_install_pending, src.history_install_settled)
+				entry.history_uninstall_pending, entry.history_uninstall_settled = merge_history_flags(
+					entry.history_uninstall_pending, entry.history_uninstall_settled,
+					src.history_uninstall_pending, src.history_uninstall_settled)
+				entry.target_retained = entry.target_retained || src.target_retained
+				entry.target_committed = entry.target_committed || src.target_committed
+				entry.attempt_mutated = entry.attempt_mutated || src.attempt_mutated
+				if len(entry.result_file) == 0 && len(src.result_file) > 0 {
+					entry.result_file = strings.clone(src.result_file, context.allocator)
+				}
+				if len(entry.old_version) == 0 && len(src.old_version) > 0 {
+					delete(entry.old_version, context.allocator)
+					entry.old_version = strings.clone(src.old_version, context.allocator)
+				}
+				if len(entry.snapshot.name) == 0 && len(src.snapshot_name) > 0 {
+					merged := clone_keg_repair_snapshots(Keg_Repair_Snapshots{
+						name = src.snapshot_name,
+						failed_version = src.snapshot_failed_version,
+						old_linked_version = src.snapshot_old_linked_version,
+						old_prefix_opt_target = src.snapshot_old_prefix_opt,
+						old_hb_opt_target = src.snapshot_old_hb_opt,
+						old_version = src.snapshot_old_version,
+						inspection_failed = src.snapshot_inspection_failed,
+						selection_generation = src.snapshot_selection_generation,
+					})
+					delete(entry.snapshot.name, context.allocator)
+					delete(entry.snapshot.failed_version, context.allocator)
+					delete(entry.snapshot.old_linked_version, context.allocator)
+					delete(entry.snapshot.old_prefix_opt_target, context.allocator)
+					delete(entry.snapshot.old_hb_opt_target, context.allocator)
+					delete(entry.snapshot.old_version, context.allocator)
+					entry.snapshot = merged
+				}
+			}
+			destroy_deferred_supplements(&supplements)
 			// Read the retained report up front, as in consume:
 			// pending history must be submitted before any discard,
 			// and an unreadable report retains the entry while
@@ -2187,8 +2719,15 @@ drain_deferred_install_reaps :: proc() {
 				if entry.history_install_pending || entry.history_uninstall_pending {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
-						report, report_present, Marker_Recovery{})
+						report, report_present, Marker_Recovery{},
+						deferred_history_event_id(entry.name, entry.pid, entry.result_file))
 					if !install_settled || !uninstall_settled {
+						if entry.history_install_pending && install_settled {
+							entry.history_install_settled = true
+						}
+						if entry.history_uninstall_pending && uninstall_settled {
+							entry.history_uninstall_settled = true
+						}
 						entry.history_install_pending = entry.history_install_pending && !install_settled
 						entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
 						entry.has_recovery = true
@@ -2268,7 +2807,14 @@ drain_deferred_install_reaps :: proc() {
 				if (entry.history_install_pending || entry.history_uninstall_pending) && !report_failed {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
-						report, report_present, rec)
+						report, report_present, rec,
+						deferred_history_event_id(entry.name, entry.pid, entry.result_file))
+					if entry.history_install_pending && install_settled {
+						entry.history_install_settled = true
+					}
+					if entry.history_uninstall_pending && uninstall_settled {
+						entry.history_uninstall_settled = true
+					}
 					entry.history_install_pending = entry.history_install_pending && !install_settled
 					entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
 					history_settled = install_settled && uninstall_settled
@@ -2349,7 +2895,14 @@ drain_deferred_install_reaps :: proc() {
 			if (entry.history_install_pending || entry.history_uninstall_pending) && !report_failed {
 				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
-					report, report_present, rec)
+					report, report_present, rec,
+					deferred_history_event_id(entry.name, entry.pid, entry.result_file))
+				if entry.history_install_pending && install_settled {
+					entry.history_install_settled = true
+				}
+				if entry.history_uninstall_pending && uninstall_settled {
+					entry.history_uninstall_settled = true
+				}
 				entry.history_install_pending = entry.history_install_pending && !install_settled
 				entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
 				history_settled = install_settled && uninstall_settled
@@ -2454,6 +3007,32 @@ Install_History_Ops :: struct {
 @(private)
 successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read_failed: bool, child_pid: posix.pid_t, name: string) -> bool {
 	return outcome == .Installed && report_read_failed && child_pid > 0 && !strings.contains(name, "/")
+}
+
+// deferred_history_pending classifies history the parent cannot
+// record at batch end. An unreadable report defers BOTH decisions,
+// even when commitment is already proven (version file + keg +
+// receipt): the report hides whether the prior keg was removed
+// (Uninstall + Install) or retained (Upgrade), so recording Upgrade
+// from the parent's prior version now would be a guess the deferred
+// Uninstall cannot later correct. A readable commit report whose
+// keg could not yet be validated defers only Install/Upgrade.
+@(private)
+deferred_history_pending :: proc(committed_replacement, report_read_failed, commit_reported: bool) -> (install_pending, uninstall_pending: bool) {
+	install_pending = report_read_failed || (!committed_replacement && commit_reported)
+	uninstall_pending = report_read_failed
+	return install_pending, uninstall_pending
+}
+
+// queue_history_install_pending reports whether a pending
+// Install/Upgrade must ride with queued recovery: not when recovery
+// removed the target (no Install is owed), and not when the batch
+// itself records it (commitment validated with a readable report).
+// With an unreadable report the batch records nothing, so the
+// pending flag carries even for a proven-committed target.
+@(private)
+queue_history_install_pending :: proc(install_pending, report_read_failed, committed_replacement, removed_target: bool) -> bool {
+	return install_pending && !removed_target && (report_read_failed || !committed_replacement)
 }
 
 // prior_known is false when the child's report is absent after a protocol
@@ -3113,18 +3692,17 @@ run_parallel_install_tina :: proc(
 			// keg on target_committed=false.
 			retained_result_file = jobs[i].result_file
 		}
-		// History this parent cannot record for a failed child:
-		// an unreadable report hides both the removal facts
-		// (Uninstall) and, unless commitment is already validated
-		// for recording below, the committed version
-		// (Install/Upgrade); a readable commit report whose keg
-		// could not yet be validated likewise leaves the
-		// Install/Upgrade unrecorded. The flags ride with any
-		// queued recovery so the deferred pass that reads the
-		// report submits exactly the missing event(s); the batch
-		// outcome stays Failed either way.
-		history_install_pending := !committed_replacement && (report_read_failed || commit_reported)
-		history_uninstall_pending := report_read_failed
+		// History this parent cannot record for a failed child
+		// (see deferred_history_pending): an unreadable report
+		// defers both decisions even when commitment is proven,
+		// because the removal facts decide Install vs Upgrade.
+		// The flags ride with any queued recovery so the deferred
+		// pass that reads the report submits exactly the missing
+		// event(s); the batch outcome stays Failed either way.
+		history_install_pending, history_uninstall_pending := deferred_history_pending(
+			committed_replacement, report_read_failed, commit_reported)
+		history_install_settled := false
+		history_uninstall_settled := false
 		report_retained := false
 		history_deferred := false
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
@@ -3186,6 +3764,20 @@ run_parallel_install_tina :: proc(
 				if existing_ok {
 					child_target_retained = existing.target_retained
 					child_target_committed = child_target_committed || existing.target_committed
+					// Preserve any history settlement already
+					// recorded on the existing payload: the
+					// evidence payload below may overwrite it
+					// before link removal, and resurrecting a
+					// settled flag would resubmit its event.
+					history_install_pending, history_install_settled = merge_history_flags(
+						history_install_pending, history_install_settled,
+						existing.history_install_pending, existing.history_install_settled)
+					history_uninstall_pending, history_uninstall_settled = merge_history_flags(
+						history_uninstall_pending, history_uninstall_settled,
+						existing.history_uninstall_pending, existing.history_uninstall_settled)
+					if len(retained_result_file) == 0 {
+						retained_result_file = existing.result_file
+					}
 					if prefer_existing_snapshot(effective_snapshot.inspection_failed, effective_snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 						effective_snapshot = Keg_Repair_Snapshots{
@@ -3255,6 +3847,8 @@ run_parallel_install_tina :: proc(
 						result_file = retained_result_file,
 						history_install_pending = history_install_pending,
 						history_uninstall_pending = history_uninstall_pending,
+						history_install_settled = history_install_settled,
+						history_uninstall_settled = history_uninstall_settled,
 					}
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, jobs[i].old_version,
@@ -3329,7 +3923,7 @@ run_parallel_install_tina :: proc(
 						// committed_version as target evidence
 						// then (uninstall-only pending guard).
 						result_file = retained_result_file if !rec.removed_target || history_uninstall_pending else "",
-						history_install_pending = history_install_pending && !committed_replacement && !rec.removed_target,
+						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
 					)
 					report_retained = len(retained_result_file) > 0 && (!rec.removed_target || history_uninstall_pending)
@@ -3353,7 +3947,7 @@ run_parallel_install_tina :: proc(
 						rec.retained_target || child_target_retained, true,
 						(child_target_committed || rec.committed_target) && !rec.removed_target,
 						result_file = retained_result_file,
-						history_install_pending = history_install_pending && !committed_replacement && !rec.removed_target,
+						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
 					)
 					report_retained = len(retained_result_file) > 0
@@ -3389,6 +3983,15 @@ run_parallel_install_tina :: proc(
 			report_retained = len(retained_result_file) > 0
 			history_deferred = report_retained
 			fmt.eprintf("Warning: install report for %s unreadable; retaining report and deferring history for retry\n", jobs[i].name)
+		}
+
+		if report_read_failed && report_retained {
+			// The retained unreadable report owns both history
+			// decisions (see deferred_history_pending): the
+			// batch must not record a guessed Upgrade from the
+			// parent's prior version while the deferred pass
+			// will submit the proven events once it reads.
+			history_deferred = true
 		}
 
 		if report_retained {
