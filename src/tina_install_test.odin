@@ -903,6 +903,90 @@ test_consume_deferred_recovery_records_pending_history_once :: proc(t: ^testing.
 }
 
 @(test)
+test_consume_deferred_recovery_preserves_parent_pending_report :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// A competing consumer applies the child's payload before the
+	// supervising parent reads the report: recovery preserves the
+	// committed keg AND the report (the parent's only completion
+	// evidence for history), instead of deleting it and leaving
+	// the parent to treat its absence as conclusive. Once the
+	// parent acknowledges via a supplement with pending history,
+	// ownership transfers and the consumer deletes the report
+	// after settling.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parent-pending-report-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	names_to_seed := []string{"foo", "bar"}
+	for name in names_to_seed {
+		keg := fmt.tprintf("%s/Cellar/%s/1.0", base, name)
+		_ = os.make_directory_all(keg, os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/Cellar/%s/.ubrew_target_1.0.active", base, name), "4242\n")
+	}
+	report_path := fmt.tprintf("%s/report", base)
+	_ = os.write_entire_file_from_string(report_path,
+		"removed_existing=1\nremoved_ubrew_owned=1\nremoved_version=0.9\nprior_version=0.9\ncommitted_version=1.0\n")
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_inspection_failed = true,
+		result_file = report_path,
+		report_parent_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist child payload")
+	testing.expect(t, consume_deferred_recovery("foo"), "competitor consume completes")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "committed keg preserved")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed")
+	testing.expect(t, os.exists(report_path), "parent-pending report preserved for the parent")
+
+	// Parent acknowledgement: a supplement carrying pending
+	// history transfers report ownership to recovery.
+	bar_payload := payload
+	bar_payload.name = "bar"
+	bar_payload.snapshot_name = "bar"
+	testing.expect(t, persist_deferred_recovery(base, bar_payload), "persist bar child payload")
+	supplement := bar_payload
+	supplement.report_parent_pending = false
+	supplement.history_install_pending = true
+	supplement.history_uninstall_pending = true
+	testing.expect(t, persist_deferred_supplement(base, supplement), "persist parent supplement")
+	testing.expect(t, consume_deferred_recovery("bar"), "consume with parent supplement completes")
+	testing.expect(t, !os.exists(report_path), "acknowledged report removed after history settles")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	testing.expect_value(t, len(entries["bar"]), 2)
+}
+
+@(test)
 test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^testing.T) {
 	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("pending-deferred")
@@ -1786,7 +1870,7 @@ test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T
 	baz_payload_path := fmt.tprintf("%s/db/deferred-recovery/baz-%d.json", base, os.get_pid())
 	testing.expect(t, persist_standalone_recovery("baz", "1.0", "", false, Keg_Repair_Snapshots{name = "baz", failed_version = "1.0"}, result_file = report_path), "pre-mutation payload persists")
 	loaded, loaded_ok, _ = load_deferred_recovery(baz_payload_path, "baz")
-	testing.expect(t, loaded_ok && !loaded.target_committed && loaded.result_file == report_path, "pre-mutation payload carries report reference, uncommitted")
+	testing.expect(t, loaded_ok && !loaded.target_committed && loaded.result_file == report_path && loaded.report_parent_pending, "pre-mutation payload carries report reference, uncommitted, parent-pending")
 	if loaded_ok {
 		destroy_deferred_recovery_payload(&loaded)
 	}
@@ -1799,7 +1883,11 @@ test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T
 	testing.expect(t, consume_deferred_recovery("baz"), "committed standalone payload consumes")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", baz_cellar)), "committed fresh keg preserved")
 	testing.expect(t, !os.exists(baz_payload_path), "committed payload consumed")
-	testing.expect(t, !os.exists(report_path), "referenced report removed after consume")
+	// The report is the supervising parent's temp file and the
+	// payload says the parent may not have read it yet: consume
+	// must not delete the parent's only completion evidence. The
+	// parent's batch-end cleanup owns deletion.
+	testing.expect(t, os.exists(report_path), "parent-pending report preserved after consume")
 }
 
 @(test)

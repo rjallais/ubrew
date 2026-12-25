@@ -272,6 +272,18 @@ Deferred_Recovery_Payload :: struct {
 	// payload and report; a committed_version matching version
 	// preserves the keg. Absent in older payloads ("").
 	result_file:                   string `json:"result_file"`,
+	// report_parent_pending: result_file is the supervising
+	// parent's own report temp file, referenced by the child's
+	// pre-mutation payload before the parent has read it. A
+	// competing recovery consumer must not delete it: the parent
+	// would treat the missing report as conclusive absence and
+	// omit the committed install/removal from history. The parent
+	// owns deletion (its batch-end temp cleanup), unless it
+	// transfers ownership by queueing retained-report recovery /
+	// a supplement (parent-written payloads carry false, and
+	// merging a supplement clears it). Absent in older payloads
+	// (false: consumer deletes, the pre-existing behaviour).
+	report_parent_pending:         bool   `json:"report_parent_pending"`,
 	// history_install_pending / history_uninstall_pending mirror
 	// Deferred_Install_Reap's pending-history flags (see there).
 	// Absent in older payloads (false: no deferred history owed).
@@ -682,6 +694,11 @@ destroy_deferred_supplements :: proc(supplements: ^[dynamic]Deferred_Supplement)
 // identity stay authoritative.
 @(private)
 merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred_Recovery_Payload) {
+	// A supplement is written by the supervising parent after it
+	// attempted to read the report: its existence acknowledges the
+	// report and transfers ownership to recovery, so the consumer
+	// may delete the report once history settles.
+	dst.report_parent_pending = false
 	dst.history_install_pending, dst.history_install_settled = merge_history_flags(
 		dst.history_install_pending, dst.history_install_settled,
 		src.history_install_pending, src.history_install_settled)
@@ -872,6 +889,20 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	return install_settled, uninstall_settled
 }
 
+// remove_consumed_report deletes a recovery payload's report after
+// consumption, unless the supervising parent may still need to
+// read it (report_parent_pending): then the parent's batch-end
+// temp cleanup owns deletion. If that parent died before reading,
+// the report is a small temp file left for the OS temp reaper —
+// deleting it here would instead destroy the only completion
+// evidence a live parent is about to read.
+@(private)
+remove_consumed_report :: proc(payload: Deferred_Recovery_Payload) {
+	if len(payload.result_file) > 0 && !payload.report_parent_pending {
+		_ = os.remove(payload.result_file)
+	}
+}
+
 // consume_deferred_recovery applies persisted recovery payloads for
 // name. The caller must hold the formula install lock: that is what
 // makes the marker ownership checks sound against a competitor, and
@@ -1005,9 +1036,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				}
 			}
 			_ = os.remove(path)
-			if len(payload.result_file) > 0 {
-				_ = os.remove(payload.result_file)
-			}
+			remove_consumed_report(payload)
 			destroy_retained_report(&report)
 			destroy_deferred_recovery_payload(&payload)
 			continue
@@ -1110,9 +1139,10 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				payload.target_retained = false
 				payload.target_committed = false
 				if history_settled && len(payload.result_file) > 0 {
-					_ = os.remove(payload.result_file)
+					remove_consumed_report(payload)
 					delete(payload.result_file, context.allocator)
 					payload.result_file = ""
+					payload.report_parent_pending = false
 				}
 			} else if rec.committed_target {
 				payload.target_committed = true
@@ -1153,9 +1183,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", name)
 			} else {
 				_ = os.remove(path)
-				if len(payload.result_file) > 0 {
-					_ = os.remove(payload.result_file)
-				}
+				remove_consumed_report(payload)
 			}
 		}
 		destroy_retained_report(&report)
@@ -1187,9 +1215,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		}
 		if !payload.history_install_pending && !payload.history_uninstall_pending {
 			_ = os.remove(orphan.path)
-			if len(payload.result_file) > 0 {
-				_ = os.remove(payload.result_file)
-			}
+			remove_consumed_report(payload^)
 			continue
 		}
 		report: Install_Kernel_Report
@@ -1224,9 +1250,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			continue
 		}
 		_ = os.remove(orphan.path)
-		if len(payload.result_file) > 0 {
-			_ = os.remove(payload.result_file)
-		}
+		remove_consumed_report(payload^)
 	}
 	destroy_deferred_supplements(&orphans)
 	return complete
@@ -1931,29 +1955,17 @@ opt_links_point_to_keg_state :: proc(name, target_path: string) -> Keg_Selection
 // to belong to another selection are preserved and return false.
 @(private)
 remove_owned_opt_link :: proc(opt_link, target_path: string) -> bool {
-	if _, lerr := os.read_link(opt_link, context.temp_allocator); lerr != nil {
-		if fi, ferr := os.lstat(opt_link, context.temp_allocator); ferr == nil {
-			is_symlink := fi.type == .Symlink
-			os.file_info_delete(fi, context.temp_allocator)
-			if !is_symlink {
-				return false // non-symlink entry: external state
-			}
-			fmt.eprintf("Warning: could not read opt link %s: %v; retaining recovery for retry\n", opt_link, lerr)
-			return true
-		} else if ferr == .Not_Exist {
-			return false // confirmed missing: nothing to remove
-		} else {
-			fmt.eprintf("Warning: could not inspect opt link %s: %v; retaining recovery for retry\n", opt_link, ferr)
-			return true
-		}
-	}
-	if installer.link_points_to_keg(opt_link, target_path) {
-		if rerr := os.remove(opt_link); rerr != nil {
-			fmt.eprintf("Warning: could not remove opt link %s: %v\n", opt_link, rerr)
-			return true
-		}
-	}
-	return false
+	// Delegate to the installer's claimed removal: inspecting with
+	// link_points_to_keg and then removing unconditionally races an
+	// external replacement (Homebrew does not honor the formula
+	// lock) — the remove would delete the replacement link.
+	// remove_owned_link claims the entry atomically, re-judges the
+	// claimed target, and preserves a foreign replacement; its
+	// contract is inverted (true = cleanup complete: confirmed
+	// absent, non-symlink, foreign, or owned-and-removed; false =
+	// removal/inspection failure, retain recovery), which maps
+	// exactly onto this function's true-means-failed contract.
+	return !installer.remove_owned_link(opt_link, target_path)
 }
 
 // Path_Inspection classifies a path by lstat for recovery: present
@@ -4128,14 +4140,26 @@ run_parallel_install_tina :: proc(
 		// confirmed removal of a newer prior keg.
 		removed_version_preserved := preservation_suppresses_uninstall(
 			restored_old_version, old_keg_preserved, preserved_version, removed_version)
+		// A history event that could not persist (bounded lock wait
+		// expired, unreadable history file, save failure) must not
+		// silently vanish behind a successful batch: there is no
+		// retained pending-history record on this path, so the
+		// batch stays failed and the writer's warning names the
+		// lost event.
 		if ops.uninstall && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
-			history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version})
+			if !history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version}) {
+				failed = true
+			}
 		}
 		if ops.record && have_version {
 			if ops.upgrade {
-				history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version})
+				if !history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version}) {
+					failed = true
+				}
 			} else {
-				history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version})
+				if !history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version}) {
+					failed = true
+				}
 			}
 		}
 		if install_outcome_failed(outcomes[i], protocol_failed) {

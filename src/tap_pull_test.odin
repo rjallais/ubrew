@@ -514,6 +514,39 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c -e 'exec ssh "$@"' --`, "", "ssh"),
 		`core.sshCommand=sh -c -e 'exec ssh "$@"' -- -o BatchMode=yes`,
 	)
+	// Long shell options with a separate operand word: the operand
+	// must be consumed before locating the -c script, or it is
+	// mistaken for a script file, the wrapper is rejected, and the
+	// inserted options land after the script as $0.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash --rcfile /dev/null -c 'exec "$REVIEW_SSH" "$@"' --`, "", "ssh"),
+		`core.sshCommand=bash --rcfile /dev/null -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash --init-file /dev/null -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=bash --init-file /dev/null -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// The --option=value form is already a single word.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash --init-file=/dev/null -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=bash --init-file=/dev/null -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// Flag-only long options consume no operand: the script still
+	// follows -c and the $0 placeholder still bounds the insert.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash --login --noprofile -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=bash --login --noprofile -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// bash -O takes a shopt-name operand word, like -o.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash -O extglob -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=bash -O extglob -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
 	// A whitespace-only command has no program word: preserve it
 	// verbatim for Git to reject instead of indexing an empty
 	// token list, for both OpenSSH and plink/putty variants.

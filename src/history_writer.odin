@@ -20,7 +20,9 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
+import "core:time"
 import "history"
+import "platform"
 
 History_Op_Kind :: enum u8 {
 	Uninstall,
@@ -57,8 +59,39 @@ History_Writer :: struct {
 @(private)
 history_file_mu: sync.Mutex
 
+// A history lock holder only ever runs one load -> record -> save
+// cycle, so contention normally clears in milliseconds. The wait is
+// nevertheless bounded: a holder stopped (SIGSTOP) or stalled while
+// holding the lock must not hang every later writer forever — least
+// of all the supervised parent, which submits history after child
+// cleanup and before restoring/re-raising a captured cancellation,
+// so an unbounded SETLKW would keep the first Ctrl-C from ever
+// completing. Once cancellation is captured the remaining wait
+// shrinks to a short grace (long enough for a healthy holder to
+// finish its cycle and let the event land, short enough that the
+// cancellation still completes promptly). On expiry the submit
+// reports failure and callers owing exactly-once evidence retain
+// their pending-history flags for retry instead of the event being
+// silently dropped.
 @(private)
-acquire_history_file_lock :: proc() -> (posix.FD, bool) {
+HISTORY_LOCK_TIMEOUT :: 30 * time.Second
+@(private)
+HISTORY_LOCK_CANCEL_GRACE :: 1 * time.Second
+
+// history_lock_wait_expired reports whether the bounded lock wait
+// that started at start has run out at now, given whether a
+// cancellation has been captured meanwhile.
+@(private)
+history_lock_wait_expired :: proc(start, now: time.Tick, cancelled: bool, timeout := HISTORY_LOCK_TIMEOUT) -> bool {
+	limit := timeout
+	if cancelled && HISTORY_LOCK_CANCEL_GRACE < limit {
+		limit = HISTORY_LOCK_CANCEL_GRACE
+	}
+	return time.tick_diff(start, now) >= limit
+}
+
+@(private)
+acquire_history_file_lock :: proc(timeout := HISTORY_LOCK_TIMEOUT) -> (posix.FD, bool) {
 	dir := os.dir(history.HISTORY_FILE)
 	_ = os.make_directory_all(dir, os.perm(0o755))
 	lock_path := fmt.tprintf("%s.lock", history.HISTORY_FILE)
@@ -73,11 +106,19 @@ acquire_history_file_lock :: proc() -> (posix.FD, bool) {
 		l_type   = posix.Lock_Type.WRLCK,
 		l_whence = 0, // SEEK_SET
 	}
-	for posix.fcntl(fd, posix.FCNTL_Cmd.SETLKW, &fl) != 0 {
-		if posix.errno() != .EINTR {
+	start := time.tick_now()
+	for posix.fcntl(fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
+		err := posix.errno()
+		if err != .EINTR && err != .EACCES && err != .EAGAIN {
 			posix.close(fd)
 			return -1, false
 		}
+		_, cancelled := platform.cancellation_requested()
+		if history_lock_wait_expired(start, time.tick_now(), cancelled, timeout) {
+			posix.close(fd)
+			return -1, false
+		}
+		time.sleep(5 * time.Millisecond)
 	}
 	return fd, true
 }
@@ -99,8 +140,16 @@ history_writer_submit :: proc(writer: ^History_Writer, op: History_Op) -> bool {
 	}
 	defer posix.close(lock_fd)
 
-	h_names, h_entries := history.load(context.allocator)
+	h_names, h_entries, load_ok := history.load_checked(context.allocator)
 	defer history.destroy(&h_names, &h_entries)
+	if !load_ok {
+		// Unreadable/corrupt history: saving the partial state
+		// would atomically replace the file and erase every
+		// earlier entry and event_id. Report failure so pending
+		// history is retained for retry once the file is fixed.
+		fmt.eprintf("Warning: could not read history file %s; event not recorded\n", history.HISTORY_FILE)
+		return false
+	}
 
 	added := false
 	switch op.kind {

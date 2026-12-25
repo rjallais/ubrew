@@ -781,7 +781,19 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 			return i, !tap_shell_script_forwards_zero(words[i]), true, i
 		}
 		if word[1] == '-' {
-			i += 1 // long shell option, e.g. --login
+			// Long shell option, e.g. --login. Most are flag-only,
+			// but a few take a separate operand word (bash
+			// --rcfile/--init-file, yash --rcfile/--profile):
+			// skipping only the option would leave its operand
+			// as the first non-option word, rejecting the -c
+			// wrapper and inserting SSH options after the script
+			// where the shell assigns them to $0. The
+			// --option=value form is a single word already.
+			i += 1
+			switch word {
+			case "--rcfile", "--init-file", "--profile":
+				i += 1 // consume the operand word
+			}
 			continue
 		}
 		o_operands := 0
@@ -791,6 +803,13 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 				pending_c = true
 			case 'o':
 				o_operands += 1
+			case 'O':
+				// bash -O/+O takes a shopt-name operand word,
+				// like -o; other shells reject or flag it, so
+				// only bash consumes the following word.
+				if program == "bash" || program == "bash.exe" {
+					o_operands += 1
+				}
 			}
 		}
 		i += 1 + o_operands

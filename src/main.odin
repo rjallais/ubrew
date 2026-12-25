@@ -3622,6 +3622,10 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_inspection_failed = snap.inspection_failed,
         snapshot_selection_generation = snap.selection_generation,
         result_file = result_file,
+        // The report temp file belongs to the supervising parent,
+        // which has not read it yet when this payload is written:
+        // a competing recovery consumer must not delete it.
+        report_parent_pending = len(result_file) > 0,
     })
 }
 
