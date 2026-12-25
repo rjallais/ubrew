@@ -603,25 +603,42 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		}
 		if rec.incomplete || repair_pending {
 			complete = false
-			if repair_pending {
-				// Keg markers this attempt owned are already consumed, so
-				// the persisted payload must carry the mutation evidence
-				// itself or the retry would skip the pending repair.
-				payload.attempt_mutated = true
-				if rec.removed_target {
-					// The retained keg is gone; only the link
-					// repair is still pending. Committed evidence
-					// for the removed keg must not carry over to
-					// whatever a competitor recreates at its path.
-					payload.target_retained = false
-					payload.target_committed = false
-					if len(payload.result_file) > 0 {
-						_ = os.remove(payload.result_file)
-						delete(payload.result_file, context.allocator)
-						payload.result_file = ""
-					}
+			// Persist this pass's evidence before retaining the
+			// payload, incomplete passes included: cleanup may
+			// have removed links and then failed inspection,
+			// retaining the target, while repair was skipped
+			// precisely because recovery is incomplete. Without
+			// the updated target_retained on disk, the retry —
+			// access restored, record and opt links surviving —
+			// takes the committed-replacement branch, skips
+			// repair, and consumes the payload with the links
+			// removed on the first pass still absent. Mutation
+			// evidence likewise: keg markers this attempt owned
+			// may already be consumed, so the payload must carry
+			// it or the retry would skip the pending repair.
+			// Caller holds the formula lock, so this rewrite is
+			// serialized with consumption.
+			payload.attempt_mutated = attempt_mutated || repair_pending
+			if rec.removed_target {
+				// The retained keg is gone; only the link
+				// repair is still pending. Committed evidence
+				// for the removed keg must not carry over to
+				// whatever a competitor recreates at its path.
+				payload.target_retained = false
+				payload.target_committed = false
+				if len(payload.result_file) > 0 {
+					_ = os.remove(payload.result_file)
+					delete(payload.result_file, context.allocator)
+					payload.result_file = ""
 				}
-				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
+			} else if rec.committed_target {
+				payload.target_committed = true
+				payload.target_retained = false
+			} else if rec.retained_target {
+				payload.target_retained = true
+			}
+			if !persist_deferred_recovery(installer.UBREW_ROOT, payload) {
+				fmt.eprintf("Warning: could not persist updated deferred recovery evidence for %s; retaining %s for retry\n", name, path)
 			}
 			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
 		} else {
@@ -1745,6 +1762,9 @@ drain_deferred_install_reaps :: proc() {
 					delete(entry.result_file, context.allocator)
 					entry.result_file = ""
 				}
+			} else if rec.committed_target {
+				entry.target_committed = true
+				entry.target_retained = false
 			} else if rec.retained_target {
 				entry.target_retained = true
 			}
@@ -1769,25 +1789,30 @@ drain_deferred_install_reaps :: proc() {
 				// the retry would skip the still-pending link repair.
 				entry.attempt_mutated = attempt_mutated || repair_pending
 				if entry.attempts >= 32 && entry.has_recovery {
-					if repair_pending {
-						// The persisted payload must still carry the
-						// mutation evidence or the next install's
-						// consume would skip the pending repair.
-						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
-					}
+					// Persist this pass's evidence (retained/
+					// committed target, mutation) while still
+					// holding the formula lock, incomplete
+					// passes included: the in-memory entry is
+					// about to be dropped, and a payload left
+					// with target_retained=false lets the next
+					// consume mistake the retained keg for a
+					// committed replacement and skip repair.
+					entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 					fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
 					destroy_deferred_entry(&entry)
 				} else {
 					if !entry.has_recovery {
 						entry.has_recovery = true
 						entry.force = force
-						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
-					} else if repair_pending {
-						// Refresh (or create) the persisted payload so a
-						// later process's consume still performs the
-						// pending link/record repair.
-						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 					}
+					// Refresh (or create) the persisted payload
+					// under the formula lock so a later process's
+					// consume sees this pass's retained/committed
+					// and mutation evidence, not only the
+					// in-memory entry's: an incomplete pass that
+					// removed links and retained the target must
+					// not leave target_retained=false on disk.
+					entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 					entry.child_reaped = true
 					sync.mutex_lock(&deferred_install_reap_mu)
 					append(&deferred_install_reaps, entry)
@@ -2520,11 +2545,18 @@ run_parallel_install_tina :: proc(
 		// old_version, so no signal-based branch can prove it).
 		// Destructive recovery must not run on
 		// target_committed=false; retain the report with the queued
-		// recovery so a later pass re-reads it first. With
-		// version-file evidence the target is already proven
-		// committed and recovery is safe without the report.
+		// recovery so a later pass re-reads it first.
 		retained_result_file := ""
-		if report_read_failed && !commit_reported {
+		if report_read_failed || commit_reported {
+			// Commit-reported too: the child's pre-mutation
+			// payload references this report, and when the
+			// parent cannot take the formula lock its
+			// no-replace queue preserves that payload without
+			// the parent's stronger committed evidence. The
+			// report must survive batch-end temp cleanup so
+			// the later consumer can re-read the committed
+			// version from it instead of deleting the fresh
+			// keg on target_committed=false.
 			retained_result_file = jobs[i].result_file
 		}
 		report_retained := false
@@ -2692,7 +2724,7 @@ run_parallel_install_tina :: proc(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained, true,
-						child_target_committed && !rec.removed_target,
+						(child_target_committed || rec.committed_target) && !rec.removed_target,
 						result_file = retained_result_file if !rec.removed_target else "",
 					)
 					report_retained = len(retained_result_file) > 0 && !rec.removed_target

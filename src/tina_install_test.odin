@@ -1214,3 +1214,158 @@ test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
 	_, link_err = os.read_link(staged, context.temp_allocator)
 	testing.expect(t, link_err != nil, "retry removes staging-bin link")
 }
+
+@(test)
+test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T) {
+	// Incomplete cleanup that removed links and retained the
+	// target must persist target_retained (and mutation evidence)
+	// on the payload, in both consume and drain, even though
+	// repair was skipped while incomplete. Otherwise the retry,
+	// with access restored and record/opt links surviving, takes
+	// the committed-replacement branch, skips repair, and consumes
+	// the payload with the first pass's removed links still absent.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-retained-evidence-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	// Old 1.0 selection, failed 2.0 target with receipt, marker,
+	// staging link, and linked record at 2.0; prefix/opt is a
+	// regular file so opt inspection fails (ENOTDIR, not absence).
+	setup :: proc(base, name, pid_text: string) {
+		cellar := fmt.tprintf("%s/Cellar/%s", base, name)
+		_ = os.make_directory_all(fmt.tprintf("%s/1.0/bin", cellar), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/2.0/bin", cellar), os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/bin/%s", cellar, name), "old")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/bin/%s", cellar, name), "failed")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/INSTALL_RECEIPT.json", cellar), "{}")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_2.0.active", cellar), pid_text)
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+		_ = os.symlink(fmt.tprintf("%s/2.0/bin/%s", cellar, name), fmt.tprintf("%s/prefix/bin/%s", base, name))
+		_ = os.symlink(fmt.tprintf("../../../Cellar/%s/2.0", name), fmt.tprintf("%s/prefix/var/homebrew/linked/%s", base, name))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/prefix/opt", base), "not a directory")
+	}
+	restore_opt :: proc(base, name: string) {
+		_ = os.remove(fmt.tprintf("%s/prefix/opt", base))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+		_ = os.symlink(fmt.tprintf("%s/Cellar/%s/2.0", base, name), fmt.tprintf("%s/prefix/opt/%s", base, name))
+	}
+	snapshot_for :: proc(name: string) -> Keg_Repair_Snapshots {
+		return Keg_Repair_Snapshots{
+			name = name,
+			failed_version = "2.0",
+			old_linked_version = "1.0",
+			old_prefix_opt_target = fmt.tprintf("../Cellar/%s/1.0", name),
+			old_hb_opt_target = fmt.tprintf("../Cellar/%s/1.0", name),
+			old_version = "1.0",
+		}
+	}
+
+	// Consume path.
+	setup(base, "foo", "4242\n")
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.0",
+		attempt_mutated = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+		snapshot_old_linked_version = "1.0",
+		snapshot_old_prefix_opt = "../Cellar/foo/1.0",
+		snapshot_old_hb_opt = "../Cellar/foo/1.0",
+		snapshot_old_version = "1.0",
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist foo payload")
+	testing.expect(t, !consume_deferred_recovery("foo"), "opt inspection failure retains consume")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "failed keg retained")
+	_, bin_err := os.read_link(fmt.tprintf("%s/prefix/bin/foo", base), context.temp_allocator)
+	testing.expect(t, bin_err != nil, "first pass removed the staging link")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok && loaded.target_retained, "incomplete consume persists target_retained")
+	testing.expect(t, loaded_ok && loaded.attempt_mutated, "incomplete consume persists mutation evidence")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	// Access restored: retry must clean up and repair, not accept
+	// the retained keg as committed.
+	restore_opt(base, "foo")
+	testing.expect(t, consume_deferred_recovery("foo"), "retry consume completes")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/2.0", base)), "retained keg removed on retry")
+	bin_target, bin_err2 := os.read_link(fmt.tprintf("%s/prefix/bin/foo", base), context.temp_allocator)
+	testing.expect(t, bin_err2 == nil && bin_target == fmt.tprintf("%s/Cellar/foo/1.0/bin/foo", base), "old staging link repaired")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed on retry")
+
+	// Drain path: same evidence must reach the persisted payload,
+	// not only the in-memory entry.
+	_ = os.remove_all(fmt.tprintf("%s/prefix/opt", base))
+	setup(base, "bar", "4243\n")
+	queue_deferred_recovery(
+		4243, "bar", "2.0", "1.0", false, true,
+		snapshot_for("bar"),
+	)
+	drain_deferred_install_reaps()
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retains failed keg")
+	loaded, loaded_ok, _ = load_deferred_recovery(deferred_recovery_path(base, "bar", 4243), "bar")
+	testing.expect(t, loaded_ok && loaded.target_retained, "incomplete drain persists target_retained")
+	testing.expect(t, loaded_ok && loaded.attempt_mutated, "incomplete drain persists mutation evidence")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	restore_opt(base, "bar")
+	drain_deferred_install_reaps()
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retry removes retained keg")
+	bin_target, bin_err2 = os.read_link(fmt.tprintf("%s/prefix/bin/bar", base), context.temp_allocator)
+	testing.expect(t, bin_err2 == nil && bin_target == fmt.tprintf("%s/Cellar/bar/1.0/bin/bar", base), "drain retry repairs old staging link")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "drain retry consumes payload")
+
+	// Standalone commit evidence: the payload update at successful
+	// commit carries target_committed and the report reference, so
+	// a kill before payload removal preserves the fresh keg. The
+	// pre-mutation form carries the reference with committed false.
+	report_path := fmt.tprintf("%s/baz-report", base)
+	_ = os.write_entire_file_from_string(report_path, "removed_existing=0\ncommitted_version=1.0\n")
+	baz_cellar := fmt.tprintf("%s/Cellar/baz", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", baz_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/INSTALL_RECEIPT.json", baz_cellar), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_1.0.active", baz_cellar), fmt.tprintf("%d\n", os.get_pid()))
+	baz_payload_path := fmt.tprintf("%s/db/deferred-recovery/baz-%d.json", base, os.get_pid())
+	testing.expect(t, persist_standalone_recovery("baz", "1.0", "", false, Keg_Repair_Snapshots{name = "baz", failed_version = "1.0"}, result_file = report_path), "pre-mutation payload persists")
+	loaded, loaded_ok, _ = load_deferred_recovery(baz_payload_path, "baz")
+	testing.expect(t, loaded_ok && !loaded.target_committed && loaded.result_file == report_path, "pre-mutation payload carries report reference, uncommitted")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	testing.expect(t, persist_standalone_recovery("baz", "1.0", "", false, Keg_Repair_Snapshots{name = "baz", failed_version = "1.0"}, target_committed = true, result_file = report_path), "commit payload update persists")
+	loaded, loaded_ok, _ = load_deferred_recovery(baz_payload_path, "baz")
+	testing.expect(t, loaded_ok && loaded.target_committed && loaded.result_file == report_path, "commit payload carries committed evidence and report reference")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	testing.expect(t, consume_deferred_recovery("baz"), "committed standalone payload consumes")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", baz_cellar)), "committed fresh keg preserved")
+	testing.expect(t, !os.exists(baz_payload_path), "committed payload consumed")
+	testing.expect(t, !os.exists(report_path), "referenced report removed after consume")
+}

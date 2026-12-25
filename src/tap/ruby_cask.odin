@@ -872,10 +872,12 @@ extract_binary_and_artifact_directives :: proc(
 // -1 when the '%' is not a literal opener (modulo, %=, format). Paired
 // delimiters nest; a backslash escapes the next byte. An unterminated
 // literal runs to the end of the line. Letter forms (%q, %Q, %w, %W,
-// %i, %I, %r, %s, %x) are unambiguous once a non-alphanumeric
-// delimiter follows. The bare %(...) form is only taken with a paired
-// delimiter and not after an operand end (digit, quote, closing
-// bracket), where '%' is the modulo/format operator instead.
+// %i, %I, %r, %s, %x) need a non-alphanumeric delimiter. The bare
+// %(...) form additionally needs a paired delimiter. Neither form is
+// taken after an operand end (digit, quote, closing bracket), where
+// '%' is the modulo/format operator instead: `10 %q+1` is modulo by
+// the variable q, not a %q+...+ literal, and treating it as one
+// retains '+' as an unmatched delimiter that hides following lines.
 percent_literal_end :: proc(s: string, i: int) -> int {
 	j := i + 1
 	if j >= len(s) {
@@ -911,10 +913,11 @@ percent_literal_end :: proc(s: string, i: int) -> int {
 		}
 		close = open
 	}
-	if !letter {
-		// Bare form after an operand end is modulo/format:
-		// `10 %(3)`, `"fmt" % (x)`, `a) % (b)`. After a method
-		// name or operator it is a string: `caveats %(text)`.
+	{
+		// Percent after an operand end is modulo/format, letter
+		// forms included: `10 %(3)`, `10 %q+1`, `"fmt" % (x)`,
+		// `a) % (b)`. After a method name or operator it is a
+		// string: `caveats %(text)`, `caveats %q{text}`.
 		k := i - 1
 		for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 			k -= 1

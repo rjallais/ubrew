@@ -151,6 +151,106 @@ test_link_keg_files_handles_dangling_directory_symlink :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_claim_replaceable_link_rechecks_claimed_entry :: proc(t: ^testing.T) {
+	// Repair replacement must claim the destination and re-judge
+	// the entry actually claimed: a competitor's replacement
+	// (another formula, or another version of this formula) is
+	// preserved, only a link still pointing into the failed keg
+	// is cleared, and a non-symlink entry is never deleted.
+	base := test_cellar(t, "claim-repair-link")
+	defer os.remove_all(base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	failed_dir := fmt.tprintf("%s/Cellar/app/2.0/", base)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/prefix/bin", base))
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base), "old")
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), "failed")
+	write_test_file(t, fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base), "bar")
+	dst := fmt.tprintf("%s/prefix/bin/tool", base)
+
+	// Still the failed keg's link: cleared for the snapshot link.
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+	testing.expect(t, !os.exists(dst), "failed keg link cleared")
+
+	// Competitor replaced it with another formula's link between
+	// the ownership read and the claim: preserved untouched.
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	os.symlink(bar_tool, dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "competitor link preserved")
+	_ = os.remove(dst)
+
+	// Another version of the same formula is an external
+	// selection in repair mode, not the failed keg: preserved.
+	old_tool := fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base)
+	os.symlink(old_tool, dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == old_tool, "other-version link preserved in repair")
+	_ = os.remove(dst)
+
+	// A regular file that replaced the link is preserved.
+	write_test_file(t, dst, "mine")
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	testing.expect(t, os.exists(dst), "regular file preserved")
+	_ = os.remove(dst)
+
+	// Confirmed absence is already cleared.
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+}
+
+@(test)
+test_link_keg_files_repair_claims_destinations :: proc(t: ^testing.T) {
+	// Repair (snapshot 1.0, failed 2.0): file and directory links
+	// still pointing into the failed keg are replaced from the
+	// snapshot; a destination a competitor already repointed at
+	// another formula is preserved without failing the repair.
+	base := test_cellar(t, "link-repair-claim")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	failed_dir := fmt.tprintf("%s/Cellar/app/2.0/", base)
+	snap_keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", snap_keg))
+	mkdir_p(t, fmt.tprintf("%s/include/app", snap_keg))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/include/app", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", snap_keg), "old tool")
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", snap_keg), "old header")
+	write_test_file(t, fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base), "bar other")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), fmt.tprintf("%s/bin/tool", prefix))
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/include/app", base), fmt.tprintf("%s/include/app", prefix))
+
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(snap_keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, failed_dir, &conflicts)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, deleted, 2) // failed file link + failed dir link
+	testing.expect_value(t, linked, 2)
+	target, terr := os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/bin/tool", snap_keg), "snapshot tool link restored")
+	target, terr = os.read_link(fmt.tprintf("%s/include/app/app.h", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/include/app/app.h", snap_keg), "snapshot header link restored")
+
+	// Competitor's destination: bin/tool now points at bar.
+	// Repair must preserve it and still complete.
+	_ = os.remove(fmt.tprintf("%s/bin/tool", prefix))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base)
+	os.symlink(bar_tool, fmt.tprintf("%s/bin/tool", prefix))
+	linked, deleted, failed, conflicts = 0, 0, 0, 0
+	link_keg_files(snap_keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, failed_dir, &conflicts)
+	testing.expect_value(t, failed - conflicts, 0)
+	target, terr = os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "competitor tool link preserved by repair")
+}
+
+@(test)
 test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: ^testing.T) {
 	base := test_cellar(t, "unlink-dir-symlink")
 	defer os.remove_all(base)

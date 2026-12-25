@@ -466,6 +466,21 @@ path_search_dirs :: proc(path_value: string, present: bool) -> []string {
 	return strings.split(value, ":", context.temp_allocator)
 }
 
+// path_candidate_fits reports whether dir + "/" + bin can be handed
+// to execve at all: a candidate at or over PATH_MAX (which counts
+// the terminating NUL) can only fail ENAMETOOLONG. glibc execvp
+// skips such PATH entries and searches later directories, so the
+// manual search must skip them too instead of constructing the
+// candidate and stopping on its fatal ENAMETOOLONG. An empty dir
+// element means the current directory, spelled "." in the
+// candidate. This is pure length arithmetic on strings the parent
+// already holds; it stats nothing.
+@(private)
+path_candidate_fits :: proc(dir, bin: string) -> bool {
+	dir_len := len(dir) if len(dir) > 0 else 1
+	return dir_len + 1 + len(bin) < posix.PATH_MAX
+}
+
 // exec_error_continues_search reports whether execvp would try the
 // next PATH candidate after this execve error. glibc/POSIX execvp
 // continues only for candidate-local lookup failures: the file
@@ -564,6 +579,13 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 			// searches only the current directory.
 			path_value, path_present := os.lookup_env_alloc("PATH", context.temp_allocator)
 			for dir in path_search_dirs(path_value, path_present) {
+				// Skip overlong entries as execvp does (see
+				// path_candidate_fits): constructing the
+				// candidate would stop the search on
+				// ENAMETOOLONG before later directories.
+				if !path_candidate_fits(dir, bin) {
+					continue
+				}
 				candidate := fmt.tprintf("%s/%s", dir if len(dir) > 0 else ".", bin)
 				append(&found, strings.clone_to_cstring(candidate, context.temp_allocator))
 			}

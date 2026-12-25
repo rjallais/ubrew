@@ -957,10 +957,27 @@ end
 	testing.expect(t, ok2, "real heredoc after percent literal still tracked")
 	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
 
-	// Modulo/format percent is not a literal opener.
+	// Modulo/format percent is not a literal opener, letter forms
+	// included: `10 %q+1` is modulo by the variable q. Taking %q+
+	// as a literal opener retains '+' as an unmatched delimiter
+	// and hides the following url line from both scanners.
+	fixture3 := `cask "percent-modulo" do
+  version "1.0.0"
+  q = 2
+  unused = 10 %q+1
+  url "https://example.com/app.tar.gz"
+end
+`
+	c3, ok3 := parse_ruby_cask(fixture3, "percent-modulo")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "letter-form modulo must not break parsing")
+	testing.expect_value(t, c3.url, "https://example.com/app.tar.gz")
+
 	testing.expect_value(t, percent_literal_end("x = a % b", 6), -1)
 	testing.expect_value(t, percent_literal_end("x %= 2", 2), -1)
 	testing.expect_value(t, percent_literal_end("x = 10 %(3)", 7), -1)
+	testing.expect_value(t, percent_literal_end("unused = 10 %q+1", 12), -1)
+	testing.expect_value(t, percent_literal_end("x = a) %w[b]", 7), -1)
 	testing.expect(t, percent_literal_end("caveats %q{<<EOS}", 8) > 8, "%q literal recognized")
 }
 

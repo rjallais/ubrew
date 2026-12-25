@@ -116,6 +116,53 @@ test_path_search_dirs_absent_vs_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_path_candidate_fits_and_overlong_entry_skipped :: proc(t: ^testing.T) {
+	// Boundary: candidate length (dir + "/" + bin) must stay
+	// under PATH_MAX, which counts the terminating NUL. An empty
+	// dir element spells "." in the candidate.
+	testing.expect(t, path_candidate_fits("/usr/bin", "git"), "ordinary candidate fits")
+	testing.expect(t, path_candidate_fits("", "git"), "empty dir candidate fits")
+	at_limit := strings.repeat("a", posix.PATH_MAX - len("/git"), context.temp_allocator)
+	testing.expect(t, !path_candidate_fits(at_limit, "git"), "candidate at PATH_MAX does not fit")
+	under_limit := strings.repeat("a", posix.PATH_MAX - len("/git") - 1, context.temp_allocator)
+	testing.expect(t, path_candidate_fits(under_limit, "git"), "candidate under PATH_MAX fits")
+
+	// Integration: an overlong PATH entry before the real
+	// directory is skipped as execvp skips it, instead of
+	// stopping the manual search on ENAMETOOLONG.
+	dir, derr := os.make_directory_temp("", "ubrew-exec-path-overlong-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	real := fmt.tprintf("%s/tool", dir)
+	script := "#!/bin/sh\n[ \"$UBREW_TEST_ENV\" = \"child-only\" ]\n"
+	testing.expect(t, os.write_entire_file_from_string(real, script) == nil, "write real tool")
+	_ = posix.chmod(strings.clone_to_cstring(real, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	overlong := strings.repeat("a", posix.PATH_MAX + 64, context.temp_allocator)
+	search_path := fmt.tprintf("%s:%s", overlong, dir)
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork must succeed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		_ = os.set_env("PATH", search_path)
+		child_pid, fork_ok := exec_cmd_async_env("tool", []string{"tool"}, []string{"UBREW_TEST_ENV=child-only"})
+		if !fork_ok || !wait_pid_ok(child_pid) {
+			posix._exit(1) // overlong entry stopped the search
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "overlong PATH entry skipped (status %d)", status)
+}
+
+@(test)
 test_exec_cmd_async_env_child_path_search_skips_unusable :: proc(t: ^testing.T) {
 	// PATH lookup for env-override spawns happens in the child (the
 	// parent must not stat/access PATH entries: a stalled mount

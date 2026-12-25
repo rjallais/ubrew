@@ -1161,6 +1161,110 @@ remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exac
 	return false
 }
 
+// Claim_Replaceable_Link_Result is the outcome of claiming a link
+// destination for replacement (see claim_replaceable_link).
+Claim_Replaceable_Link_Result :: enum {
+	Cleared,   // destination is absent; caller may link/walk it
+	Preserved, // destination holds an entry that is not replaceable; skip it
+	Failed,    // destination state unknown or claim could not complete; retry
+}
+
+// claim_replaceable_link clears dst_path for replacement only when
+// the entry actually there at claim time is still replaceable
+// (link_target_replaceable: same formula, and in repair mode only
+// the failed keg). The caller judged replaceability from an earlier
+// read, but the destination is not coordinated by this formula's
+// lock: a concurrent install/link of another formula shipping the
+// same name can replace dst_path between that read and a plain
+// remove, and the remove would delete the competitor's fresh link
+// (in repair, overwriting the selection repair exists to preserve).
+// So the destination is claimed atomically first (no-replace rename
+// to a unique sibling, moving whatever entry is actually there),
+// replaceability is re-judged on the claimed entry, and only a
+// still-replaceable entry is deleted. A claimed foreign,
+// other-version, or non-symlink entry is renamed back no-replace
+// and reported Preserved; if the destination was recreated
+// meanwhile, the claimed entry is retained beside it and the result
+// is Failed rather than deleting or clobbering either entry. An
+// uninspectable claimed symlink is likewise restored and reported
+// Failed: it may still be the replaceable link, so neither deleting
+// it nor skipping it as foreign is proven safe.
+claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
+	claim_path := ""
+	claimed := false
+	for _ in 0 ..< 16 {
+		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
+		// Short sibling basename, never dst_path's own basename plus
+		// a suffix: a valid near-NAME_MAX link name would make the
+		// claim name ENAMETOOLONG and strand the replaceable link.
+		claim_name := fmt.tprintf(".ubrew-repair-%d-%d", os.get_pid(), seq)
+		if idx := strings.last_index_byte(dst_path, '/'); idx >= 0 {
+			claim_path = fmt.tprintf("%s/%s", dst_path[:idx], claim_name)
+		} else {
+			claim_path = claim_name
+		}
+		switch platform.rename_no_replace(dst_path, claim_path) {
+		case .Ok:
+			claimed = true
+		case .Exists:
+			continue // claim name taken; try the next sequence
+		case .Unsupported, .Failed:
+			// No atomic claim: a plain remove could delete a
+			// competitor's replacement. Re-inspect: confirmed
+			// absence is cleared, a proven non-replaceable link
+			// is preserved, anything else fails for retry.
+			if current, cerr := os.read_link(dst_path, context.temp_allocator); cerr == nil {
+				_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, current), formula_dir, canon, repair_failed_dir, repair_canon)
+				if !replaceable {
+					return .Preserved
+				}
+			} else if _, ferr := os.lstat(dst_path, context.temp_allocator); ferr == .Not_Exist {
+				return .Cleared
+			}
+			fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
+			return .Failed
+		}
+		break
+	}
+	if !claimed {
+		fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
+		return .Failed
+	}
+	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
+	if claimed_err == nil {
+		_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, claimed_target), formula_dir, canon, repair_failed_dir, repair_canon)
+		if replaceable {
+			if rerr := os.remove(claim_path); rerr != nil {
+				fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", dst_path, claim_path, rerr)
+				if platform.rename_no_replace(claim_path, dst_path) != .Ok {
+					fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
+				}
+				return .Failed
+			}
+			return .Cleared
+		}
+	}
+	// The entry actually claimed is not proven replaceable: put it
+	// back without replacing anything recreated at the destination.
+	uninspectable := false
+	if claimed_err != nil {
+		if fi, ferr := os.lstat(claim_path, context.temp_allocator); ferr == nil {
+			uninspectable = fi.type == .Symlink
+			os.file_info_delete(fi, context.temp_allocator)
+		} else {
+			uninspectable = true
+		}
+	}
+	switch platform.rename_no_replace(claim_path, dst_path) {
+	case .Ok:
+		return .Failed if uninspectable else .Preserved
+	case .Exists, .Unsupported, .Failed:
+		fmt.eprintf("Warning: link %s changed during replacement claim; displaced entry retained at %s\n", dst_path, claim_path)
+		return .Failed
+	}
+	return .Failed
+}
+
 // unlink_keg_bin_links removes staging bin symlinks that point at
 // keg_dir. complete is false when any owned link could not be removed
 // or inspected, or the keg bin dir could not be enumerated for a
@@ -1350,6 +1454,25 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				if dry_run {
 					fmt.printf("Would delete: %s\n", dst_path)
 					deleted^ += 1
+				} else if replaceable && !overwrite {
+					// Claim and recheck: the entry now at dst_path
+					// may be a competitor's replacement, not the
+					// replaceable link just read (see
+					// claim_replaceable_link). Overwrite keeps
+					// the plain remove: replacing whatever is
+					// there is what was explicitly asked for.
+					switch claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon) {
+					case .Cleared:
+						deleted^ += 1
+					case .Preserved:
+						if len(repair_failed_dir) == 0 {
+							failed^ += 1 // competitor's link won; not linked
+						}
+						return // repair: preserve the replacement
+					case .Failed:
+						failed^ += 1
+						return
+					}
 				} else if err := os.remove(dst_path); err != nil {
 					fmt.printf("ubrew: failed to remove %s: %v\n", dst_path, err)
 					failed^ += 1
@@ -1443,6 +1566,22 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 						if dry_run {
 							fmt.printf("Would delete: %s\n", dst_path)
 							deleted^ += 1
+						} else if replaceable && !overwrite {
+							// Claim and recheck, as in link_one: the
+							// dir link now at dst_path may be a
+							// competitor's replacement.
+							switch claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon) {
+							case .Cleared:
+								deleted^ += 1
+							case .Preserved:
+								if len(repair_failed_dir) == 0 {
+									failed^ += 1 // competitor's link won; not linked
+								}
+								continue // repair: preserve the replacement
+							case .Failed:
+								failed^ += 1
+								continue
+							}
 						} else if err := os.remove(dst_path); err != nil {
 							fmt.printf("ubrew: failed to remove %s: %v\n", dst_path, err)
 							failed^ += 1

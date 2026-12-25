@@ -3510,8 +3510,18 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // an unrestored parked backup or pending marker cleanup must survive
 // process exit so the next install's consume_deferred_recovery retries
 // it under the formula lock with this PID as marker owner.
+//
+// result_file is the supervised child's report reference, carried
+// from the pre-mutation payload on: if the child writes its commit
+// report and dies before removing the payload, and the parent
+// cannot take the formula lock to merge its stronger evidence
+// (no-replace queueing preserves this payload), the later consumer
+// re-reads the report from this reference instead of deleting a
+// completed fresh keg on target_committed=false. target_committed
+// is set only by the successful-commit update below; pre-mutation
+// and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots) -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "") -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
@@ -3525,8 +3535,10 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_old_prefix_opt = snap.old_prefix_opt_target,
         snapshot_old_hb_opt = snap.old_hb_opt_target,
         snapshot_old_version = snap.old_version,
+        target_committed = target_committed,
         snapshot_inspection_failed = snap.inspection_failed,
         snapshot_selection_generation = snap.selection_generation,
+        result_file = result_file,
     })
 }
 
@@ -3858,7 +3870,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // otherwise leaves no payload for the next install to
                 // repair links/record from. Abort before mutating if
                 // the evidence cannot be persisted.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
@@ -4016,7 +4028,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     }
                 }
                 if parkable {
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                         fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
                         return .Failed
                     }
@@ -4054,7 +4066,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     if restored {
                         rep.rollback = true
                     }
-                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                         fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                     }
                     return .Failed
@@ -4121,7 +4133,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
@@ -4140,7 +4152,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // this child already observed superseded under the
                 // lock. Abort before mutating if it cannot persist.
                 // Removed again on success / clean rollback below.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                     fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
                     restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
                     if restored {
@@ -4162,7 +4174,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 } else if !incomplete && recovery_persisted_before_mutation {
                     // Nothing mutated and backups are restored: the
@@ -4241,6 +4253,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 target_retained = target_retained,
                 snapshot_inspection_failed = keg_snap.inspection_failed,
                 snapshot_selection_generation = keg_snap.selection_generation,
+                result_file = rep.result_file,
             })
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
@@ -4337,11 +4350,27 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // install still leaves commit evidence. Outcome is preserved on
     // write failure (final report/exit code carries it), matching
     // mark_removed_existing after completion.
+    if recovery_persisted_before_mutation {
+        // Durable commitment evidence in the payload itself,
+        // standalone installs included, before the payload is
+        // cleared below: persist_committed_evidence alone updates
+        // only the in-memory report when there is no result file,
+        // so a kill after commit but before payload removal left
+        // a pre-mutation payload with target_committed=false and
+        // no report reference, and recovery — empty old_version,
+        // so no signal-based committed branch — deleted the
+        // completed fresh keg. Updating the payload first makes
+        // that kill safe; the removal below then retires it.
+        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file) {
+            fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
+        }
+    }
     _ = persist_committed_evidence(rep, f.version)
     if recovery_persisted_before_mutation {
         // Replacement committed; the pre-mutation payload has served
         // its purpose. (A kill before this line is still safe: the
-        // next consume sees the committed keg and skips repair.)
+        // payload now carries target_committed and the report
+        // reference, so the next consume preserves the keg.)
         remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
     }
     return .Success
