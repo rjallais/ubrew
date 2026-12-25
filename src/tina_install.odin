@@ -1262,18 +1262,35 @@ remove_owned_opt_link :: proc(opt_link, target_path: string) -> bool {
 	return false
 }
 
-// path_confirmed_absent reports whether lstat proves path does not
-// exist. os.is_dir/os.exists fold every stat error into "absent", so
-// recovery decisions that delete markers or payloads must use this:
-// only Not_Exist is absence, anything else is unknown.
+// Path_Inspection classifies a path by lstat for recovery: present
+// (any type), confirmed absent, or unknown when lstat fails for a
+// reason other than Not_Exist. os.is_dir/os.exists fold every stat
+// error into "absent", so recovery decisions that delete kegs,
+// markers, or payloads must distinguish unknown from absent: only
+// Not_Exist is absence, anything else retains recovery for retry.
 @(private)
-path_confirmed_absent :: proc(path: string) -> bool {
+Path_Inspection :: enum {
+	Present,
+	Absent,
+	Unknown,
+}
+
+@(private)
+inspect_path :: proc(path: string) -> Path_Inspection {
 	if fi, err := os.lstat(path, context.temp_allocator); err == nil {
 		os.file_info_delete(fi, context.temp_allocator)
-		return false
-	} else {
-		return err == .Not_Exist
+		return .Present
+	} else if err == .Not_Exist {
+		return .Absent
 	}
+	return .Unknown
+}
+
+// path_confirmed_absent reports whether lstat proves path does not
+// exist (see inspect_path).
+@(private)
+path_confirmed_absent :: proc(path: string) -> bool {
+	return inspect_path(path) == .Absent
 }
 
 // dir_inspection classifies path for recovery: present directory,
@@ -1450,29 +1467,54 @@ recover_marker_owned_kegs :: proc(
 				// retains target, marker, and payload for retry.
 				signal_committed := false
 				selection_unknown := false
-				if !target_retained && target_state == .Directory &&
-				   path_confirmed_absent(parked_path) && receipt_present {
-					record_state := keg_record_or_keg_only_state(name, version, target_path)
-					opt_state := opt_links_point_to_keg_state(name, target_path)
-					signal_committed = record_state == .Match && opt_state == .Match
-					// Retention matters when the target may be
-					// the sole copy: a fresh install, a
-					// same-version reinstall, or a forced
-					// replacement whose parked old keg is
-					// already deleted. When a distinct old keg
-					// is still present, cleanup is a rollback
-					// to it (retained-target evidence below
-					// still prevents a later miscommit), so
-					// an uninspectable opt link there keeps
-					// the existing partial-cleanup progress.
-					sole_copy := len(old_version) == 0 || old_version == version ||
-						inspect_dir(fmt.tprintf("%s/%s", cellar_dir, old_version)) != .Directory
-					selection_unknown = sole_copy &&
-						record_state != .Mismatch && opt_state != .Mismatch &&
-						(record_state == .Unknown || opt_state == .Unknown)
-					if selection_unknown {
-						fmt.eprintf("Warning: could not inspect selection for %s %s; retaining recovery for retry\n", name, version)
-						rec.incomplete = true
+				parked_unknown := false
+				if !target_retained && target_state == .Directory && receipt_present {
+					// Parked-backup inspection is error-bearing
+					// too: path_confirmed_absent alone folds an
+					// inspection error into "backup present",
+					// which bypasses the commitment check and
+					// lets cleanup delete a completed
+					// replacement whose backup is actually
+					// already deleted. A confirmed-present
+					// backup keeps rollback available; an
+					// unknown one retains target, marker, and
+					// payload until inspection is conclusive,
+					// unless commitment is already ruled out
+					// (conclusive Mismatch, or a distinct old
+					// keg still present to roll back to).
+					parked_state := inspect_path(parked_path)
+					if parked_state != .Present {
+						record_state := keg_record_or_keg_only_state(name, version, target_path)
+						opt_state := opt_links_point_to_keg_state(name, target_path)
+						// Retention matters when the target may be
+						// the sole copy: a fresh install, a
+						// same-version reinstall, or a forced
+						// replacement whose parked old keg is
+						// already deleted. When a distinct old keg
+						// is still present, cleanup is a rollback
+						// to it (retained-target evidence below
+						// still prevents a later miscommit), so
+						// an uninspectable opt link there keeps
+						// the existing partial-cleanup progress.
+						sole_copy := len(old_version) == 0 || old_version == version ||
+							inspect_dir(fmt.tprintf("%s/%s", cellar_dir, old_version)) != .Directory
+						if parked_state == .Absent {
+							signal_committed = record_state == .Match && opt_state == .Match
+							selection_unknown = sole_copy &&
+								record_state != .Mismatch && opt_state != .Mismatch &&
+								(record_state == .Unknown || opt_state == .Unknown)
+							if selection_unknown {
+								fmt.eprintf("Warning: could not inspect selection for %s %s; retaining recovery for retry\n", name, version)
+								rec.incomplete = true
+							}
+						} else {
+							parked_unknown = !committed_evidence && sole_copy &&
+								record_state != .Mismatch && opt_state != .Mismatch
+							if parked_unknown {
+								fmt.eprintf("Warning: could not inspect parked backup %s; retaining recovery for retry\n", parked_path)
+								rec.incomplete = true
+							}
+						}
 					}
 				}
 				// Persist conservative retained-target evidence
@@ -1481,7 +1523,7 @@ recover_marker_owned_kegs :: proc(
 				// enter link removal, never over a committed
 				// target or an uninspectable receipt.
 				evidence_blocked := false
-				if !committed_evidence && !signal_committed && !selection_unknown &&
+				if !committed_evidence && !signal_committed && !selection_unknown && !parked_unknown &&
 				   target_state == .Directory && !receipt_unknown &&
 				   evidence_payload != nil {
 					conservative := evidence_payload^
@@ -1517,13 +1559,14 @@ recover_marker_owned_kegs :: proc(
 					// receipt merely could not be inspected. Keep
 					// keg and marker; rec.incomplete retains the
 					// recovery payload for retry.
-				} else if selection_unknown {
-					// Selection inspection inconclusive (see
-					// above): keep keg, marker, and links;
-					// rec.incomplete retains the recovery
-					// payload for retry. Confirmed-incomplete
-					// targets (a conclusive Mismatch) still
-					// reach the cleanup below.
+				} else if selection_unknown || parked_unknown {
+					// Selection or parked-backup inspection
+					// inconclusive (see above): keep keg,
+					// marker, and links; rec.incomplete
+					// retains the recovery payload for retry.
+					// Confirmed-incomplete targets (a
+					// conclusive Mismatch) still reach the
+					// cleanup below.
 				} else if target_state == .Directory {
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs
@@ -1856,6 +1899,29 @@ drain_deferred_install_reaps :: proc() {
 					}
 					destroy_deferred_recovery_payload(&existing)
 				}
+			}
+			if entry.has_recovery &&
+			   (deferred_recovery_superseded(entry.name, entry.version, entry.pid) ||
+			    deferred_recovery_third_selection(deferred_entry_payload(entry))) {
+				// Same supersession checks as consume, under
+				// the formula lock: another installer already
+				// consumed this attempt's payload (existing_ok
+				// false above) and committed a healthy
+				// selection, so this in-memory entry is stale.
+				// Replaying it would keep its old
+				// target_retained over the healthy keg, mark
+				// the target incomplete, and republish the
+				// obsolete payload. The helpers return false
+				// while any marker is still owned or marker
+				// inspection is inconclusive, preserving those
+				// entries for the recovery pass below.
+				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
+				if len(entry.result_file) > 0 {
+					_ = os.remove(entry.result_file)
+				}
+				posix.close(lock_fd)
+				destroy_deferred_entry(&entry)
+				continue
 			}
 			if len(entry.result_file) > 0 {
 				// Retained unreadable report (see

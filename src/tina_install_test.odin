@@ -679,6 +679,10 @@ test_inspect_dir_distinguishes_unknown_from_absent :: proc(t: ^testing.T) {
 	testing.expect_value(t, inspect_dir(fmt.tprintf("%s/keg", blocker)), Dir_Inspection.Unknown)
 	testing.expect(t, !path_confirmed_absent(fmt.tprintf("%s/keg", blocker)), "stat-failing path is not confirmed absent")
 	testing.expect(t, !path_confirmed_absent(blocker), "existing file is not absent")
+	testing.expect_value(t, inspect_path(base), Path_Inspection.Present)
+	testing.expect_value(t, inspect_path(blocker), Path_Inspection.Present)
+	testing.expect_value(t, inspect_path(fmt.tprintf("%s/missing", base)), Path_Inspection.Absent)
+	testing.expect_value(t, inspect_path(fmt.tprintf("%s/keg", blocker)), Path_Inspection.Unknown)
 }
 
 @(test)
@@ -1582,4 +1586,175 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 	bin_target, bin_err2 = os.read_link(fmt.tprintf("%s/prefix/bin/bar", base), context.temp_allocator)
 	testing.expect(t, bin_err2 == nil && bin_target == fmt.tprintf("%s/Cellar/bar/1.0/bin/bar", base), "drain retry repairs old staging link")
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "drain retry consumes payload")
+}
+
+@(test)
+test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// A completed forced replacement (receipt + linked record +
+	// opt link at the target, owned marker, parked backup already
+	// deleted) must survive a transient parked-backup inspection
+	// error: folding that error into "backup present" bypassed
+	// the commitment check and cleanup deleted the replacement,
+	// leaving neither version. Unknown retains target and marker;
+	// once inspection conclusively shows the backup absent, the
+	// same signals commit it. A confirmed-present backup still
+	// allows rollback cleanup.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parked-unknown-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/2.0", foo_cellar)
+	marker := fmt.tprintf("%s/.ubrew_target_2.0.active", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(marker, "4242\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+
+	// An overlong old_version makes lstat on the parked path fail
+	// with ENAMETOOLONG (root-proof, like the ENOTDIR fixtures):
+	// inspection unknown, neither present nor confirmed absent.
+	long_old := strings.repeat("1", 300, context.temp_allocator)
+	rec := recover_marker_owned_kegs("foo", "2.0", long_old, "4242")
+	testing.expect(t, rec.incomplete && !rec.removed_target && !rec.committed_target, "uninspectable parked backup retains recovery")
+	testing.expect(t, os.is_dir(keg), "completed replacement retained while parked inspection unknown")
+	testing.expect(t, os.exists(marker), "marker retained while parked inspection unknown")
+
+	// Inspection conclusive (backup confirmed absent): commit.
+	rec = recover_marker_owned_kegs("foo", "2.0", "1.0", "4242")
+	testing.expect(t, rec.committed_target && !rec.removed_target && !rec.incomplete, "retry commits once parked backup confirmed absent")
+	testing.expect(t, os.is_dir(keg), "completed replacement remains after retry")
+	testing.expect(t, !os.exists(marker), "marker dropped after retry")
+
+	// Confirmed-present backup: rollback cleanup still proceeds.
+	_ = os.write_entire_file_from_string(marker, "4242\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar), os.perm(0o755))
+	rec = recover_marker_owned_kegs("foo", "2.0", "1.0", "4242")
+	testing.expect(t, rec.removed_target && !rec.committed_target, "present parked backup allows rollback cleanup")
+	testing.expect(t, !os.exists(keg), "target removed when backup present")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar)), "foreign parked backup left in place")
+}
+
+@(test)
+test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Reset the global queue: its backing array was allocated
+	// under a previous test's tracking allocator and freed when
+	// that test ended, so appending into the dangling capacity
+	// can overwrite this test's live entry-string clones.
+	sync.mutex_lock(&deferred_install_reap_mu)
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	// Another installer consumed this attempt's payload and
+	// committed the same version healthy; the in-memory entry
+	// still carries target_retained=true. Draining it must apply
+	// consume's supersession checks and discard the entry
+	// instead of marking the healthy keg incomplete and
+	// republishing the obsolete payload. An entry that still
+	// owns a parked-backup marker is preserved and restored.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-drain-superseded-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	// Failed foo 2.0 target (keg + receipt, no selection yet):
+	// queue its recovery with retained-target evidence, as the
+	// parent does while a competitor holds the formula lock.
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/2.0", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	report_path := fmt.tprintf("%s/report", base)
+	_ = os.write_entire_file_from_string(report_path, "committed_version=2.0\n")
+	queue_deferred_recovery(
+		4242, "foo", "2.0", "1.0", true, true,
+		Keg_Repair_Snapshots{
+			name = "foo",
+			failed_version = "2.0",
+			old_linked_version = "1.0",
+			old_prefix_opt_target = "../Cellar/foo/1.0",
+			old_hb_opt_target = "../Cellar/foo/1.0",
+			old_version = "1.0",
+		},
+		target_retained = true,
+		result_file = report_path,
+	)
+	testing.expect(t, os.exists(deferred_recovery_path(base, "foo", 4242)), "recovery queued and persisted")
+
+	// The competitor consumes the payload and commits the same
+	// version healthy (opt link + linked record at the keg, no
+	// markers): the in-memory entry is now stale.
+	_ = os.remove(deferred_recovery_path(base, "foo", 4242))
+	_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+	drain_deferred_install_reaps()
+	testing.expect(t, os.is_dir(keg), "healthy keg preserved by superseded drain")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "obsolete payload not republished")
+	testing.expect(t, !os.exists(report_path), "retained report discarded with superseded entry")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "2.0")
+	opt_target, opt_err := os.read_link(fmt.tprintf("%s/prefix/opt/foo", base), context.temp_allocator)
+	testing.expect(t, opt_err == nil && opt_target == keg, "healthy opt selection kept")
+
+	// Owned parked-backup marker: not superseded, drain restores
+	// the parked keg and keeps the healthy selection.
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_1.0.active", foo_cellar), "4242\n")
+	queue_deferred_recovery(
+		4242, "foo", "2.0", "1.0", true, false,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "2.0", old_version = "1.0"},
+	)
+	drain_deferred_install_reaps()
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", foo_cellar)), "owned parked backup restored by drain")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar)), "parked backup consumed")
+	testing.expect(t, os.is_dir(keg), "healthy keg kept while parked backup restored")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "no payload left after owned-marker drain")
 }

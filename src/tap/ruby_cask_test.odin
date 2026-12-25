@@ -1223,3 +1223,39 @@ end
 		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
 	}
 }
+
+@(test)
+test_nine_heredocs_on_one_line_all_tracked :: proc(t: ^testing.T) {
+	// Nine heredocs opened on one line: every terminator must be
+	// queued, in order. Dropping the ninth left its body's =begin
+	// to open a block comment that swallowed the real url after
+	// the ninth terminator.
+	fixture := "cask \"nine-heredocs\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats [<<~H1, <<~H2, <<~H3, <<~H4, <<~H5, <<~H6, <<~H7, <<~H8, <<~H9]\n" +
+		"one\nH1\ntwo\nH2\nthree\nH3\nfour\nH4\nfive\nH5\n" +
+		"six\nH6\nseven\nH7\neight\nH8\n=begin\nH9\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "nine-heredocs")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "ninth heredoc body must not swallow the url")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// The queue is append-only with a consuming head: a heredoc
+	// opened after earlier ones drained still tracks its own
+	// terminator, not a stale queued one.
+	tracker: Ruby_Noncode_Tracker
+	_, is_code := ruby_effective_code_line(&tracker, "  caveats <<~FIRST")
+	testing.expect(t, is_code, "first opener is code")
+	_, is_code = ruby_effective_code_line(&tracker, "FIRST")
+	testing.expect(t, !is_code, "first terminator is not code")
+	_, is_code = ruby_effective_code_line(&tracker, "  caveats <<~SECOND")
+	testing.expect(t, is_code, "second opener is code")
+	_, is_code = ruby_effective_code_line(&tracker, "FIRST")
+	testing.expect(t, !is_code, "stale terminator does not end second heredoc")
+	_, is_code = ruby_effective_code_line(&tracker, "SECOND")
+	testing.expect(t, !is_code, "second terminator is not code")
+	_, is_code = ruby_effective_code_line(&tracker, "  url \"https://example.com/app.tar.gz\"")
+	testing.expect(t, is_code, "code resumes after second terminator")
+}

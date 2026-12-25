@@ -345,3 +345,40 @@ test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^t
 	testing.expect(t, !remove_conflicting_cask("shell", "shell", "bob/tools"), "non-installed dir refused")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/shell", base)), "non-installed dir left in place")
 }
+
+@(test)
+test_get_all_versions_excludes_internal_backup_dirs :: proc(t: ^testing.T) {
+	// A parked backup (.ubrew_bak_<version>) or staging dir beside
+	// real kegs is recovery state, not an installed version:
+	// `list --versions` must not report it, even when it is the
+	// only trace of the old version during a forced switch.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-versions-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dirs := []string{"1.0", "2.0", ".ubrew_bak_1.0", ".ubrew_stage_2.0"}
+	for dir in dirs {
+		_ = os.make_directory_all(fmt.tprintf("%s/foo/%s", base, dir), os.perm(0o755))
+	}
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/foo/3.0", base), "file, not a keg")
+
+	versions := get_all_versions("foo", base)
+	defer {
+		for v in versions {
+			delete(v, context.allocator)
+		}
+		delete(versions)
+	}
+	testing.expect_value(t, len(versions), 2)
+	if len(versions) == 2 {
+		testing.expect_value(t, versions[0], "1.0")
+		testing.expect_value(t, versions[1], "2.0")
+	}
+	latest := get_latest_version("foo", base)
+	testing.expect_value(t, latest, "2.0")
+	delete(latest, context.allocator)
+}

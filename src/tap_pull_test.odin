@@ -460,6 +460,56 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`bash -ec 'exec ssh "$@"' wrapper -o BatchMode=no`, "", "ssh"),
 		`core.sshCommand=bash -ec 'exec ssh "$@"' wrapper -o BatchMode=yes`,
 	)
+	// -ce is the same flag cluster with the script in the next
+	// word, not -c with an attached script "e": options must land
+	// after the $0 placeholder or the shell forwards them as
+	// SSH's first arguments. Both transports share the boundary.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -ce 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -ce 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -ce 'exec plink "$@"' --`, "", "plink"),
+		`core.sshCommand=sh -ce 'exec plink "$@"' -- -batch`,
+	)
+	// -o inside the cluster consumes its option-name word before
+	// the script, in either letter order; a separate flag word
+	// after -c likewise precedes the script.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -co errexit 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -co errexit 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -oc errexit 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -oc errexit 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c -e 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c -e 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// A whitespace-only command has no program word: preserve it
+	// verbatim for Git to reject instead of indexing an empty
+	// token list, for both OpenSSH and plink/putty variants.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("   ", "", "ssh"),
+		"core.sshCommand=   ",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("\t ", "", "plink"),
+		"core.sshCommand=\t ",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(" ", "", "putty"),
+		"core.sshCommand= ",
+	)
 	// No $0 word yet: a placeholder must be injected ahead of the
 	// options or -o itself would become $0.
 	testing.expect_value(

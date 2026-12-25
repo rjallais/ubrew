@@ -1475,8 +1475,14 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
 // heredoc terminators are slices of the scanned source, so the
 // source must outlive the scan.
 Ruby_Noncode_Tracker :: struct {
-	heredoc_terms:    [8]string, // queued terminators, in body order
-	heredoc_indented: [8]bool,   // <<~/<<- terminators may be indented
+	// Queued terminators in body order, append-only with
+	// heredoc_head consuming from the front: a line may open any
+	// number of heredocs, and dropping terminators past a fixed
+	// capacity would let later bodies (e.g. a ninth body's
+	// =begin) be scanned as code. Temp-allocated on first queue;
+	// the tracker must not outlive the temp arena.
+	heredoc_terms:    [dynamic]string,
+	heredoc_indented: [dynamic]bool, // <<~/<<- terminators may be indented
 	heredoc_head:     int,
 	heredoc_count:    int,
 	in_block_comment: bool,
@@ -1536,9 +1542,6 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		if heredoc_line_terminates(line, term, tracker.heredoc_indented[tracker.heredoc_head]) {
 			tracker.heredoc_head += 1
 			tracker.heredoc_count -= 1
-			if tracker.heredoc_count == 0 {
-				tracker.heredoc_head = 0
-			}
 		}
 		return "", false
 	}
@@ -1659,12 +1662,13 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 			}
 			term_end = i
 		}
-		if tracker.heredoc_head + tracker.heredoc_count < len(tracker.heredoc_terms) {
-			slot := tracker.heredoc_head + tracker.heredoc_count
-			tracker.heredoc_terms[slot] = code[start:term_end]
-			tracker.heredoc_indented[slot] = indented
-			tracker.heredoc_count += 1
+		if tracker.heredoc_terms == nil {
+			tracker.heredoc_terms = make([dynamic]string, 0, 8, context.temp_allocator)
+			tracker.heredoc_indented = make([dynamic]bool, 0, 8, context.temp_allocator)
 		}
+		append(&tracker.heredoc_terms, code[start:term_end])
+		append(&tracker.heredoc_indented, indented)
+		tracker.heredoc_count += 1
 		search_from = i
 	}
 }
@@ -1915,9 +1919,6 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 				term_indented := noncode.heredoc_indented[noncode.heredoc_head]
 				noncode.heredoc_head += 1
 				noncode.heredoc_count -= 1
-				if noncode.heredoc_count == 0 {
-					noncode.heredoc_head = 0
-				}
 				for i < len(lines) {
 					cur_line := lines[i]
 					i += 1

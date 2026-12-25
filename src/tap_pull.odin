@@ -691,6 +691,15 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 	case:
 		return program_idx, false, false
 	}
+	// The script is the first non-option word after the complete
+	// option list: every letter of a cluster is a flag (`-ce` is
+	// -c plus -e, not -c with an attached script "e"; `-ec` and
+	// `-c -e` mean the same), and each `o` in a cluster consumes
+	// one following option-name word (`-co errexit 'script'`,
+	// `-oc errexit 'script'`). Reading the script early would
+	// place inserted SSH options where the shell assigns them to
+	// $0/$1 instead of forwarding them.
+	pending_c := false
 	i := program_idx + 1
 	for i < len(words) {
 		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
@@ -698,40 +707,43 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 			continue
 		}
 		word := tap_shell_decode(words[i])
-		if len(word) < 2 || word[0] != '-' || word == "--" {
-			// A script file operand (or the end of options):
-			// not a -c wrapper whose arguments we can model.
-			return program_idx, false, false
-		}
-		if word[1] == '-' {
-			i += 1 // long shell option, e.g. --login
-			continue
-		}
-		script_idx := -1
-		consumed_next := false
-		for j := 1; j < len(word); j += 1 {
-			switch word[j] {
-			case 'c':
-				// -c takes the rest of the word, or the next
-				// word, as the script.
-				script_idx = i if j < len(word) - 1 else i + 1
-				j = len(word)
-			case 'o':
-				// -o takes an option name operand.
-				consumed_next = j == len(word) - 1
-				j = len(word)
+		if word == "--" || word == "-" {
+			// End of options: with -c pending the next word is
+			// the script; without it, a script file follows.
+			if !pending_c || i + 1 >= len(words) {
+				return program_idx, false, false
 			}
-		}
-		if script_idx >= 0 {
-			if script_idx >= len(words) {
-				return program_idx, false, false // malformed: no script
-			}
+			script_idx := i + 1
 			if script_idx + 1 < len(words) {
 				return script_idx + 1, false, true
 			}
 			return script_idx, true, true
 		}
-		i += 2 if consumed_next else 1
+		if len(word) < 2 || (word[0] != '-' && word[0] != '+') {
+			if !pending_c {
+				// A script file operand: not a -c wrapper
+				// whose arguments we can model.
+				return program_idx, false, false
+			}
+			if i + 1 < len(words) {
+				return i + 1, false, true
+			}
+			return i, true, true
+		}
+		if word[1] == '-' {
+			i += 1 // long shell option, e.g. --login
+			continue
+		}
+		o_operands := 0
+		for j := 1; j < len(word); j += 1 {
+			switch word[j] {
+			case 'c':
+				pending_c = true
+			case 'o':
+				o_operands += 1
+			}
+		}
+		i += 1 + o_operands
 	}
 	return program_idx, false, false
 }
@@ -739,6 +751,13 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	words := tap_shell_words(command)
+	if len(words) == 0 {
+		// Whitespace-only command (e.g. GIT_SSH_COMMAND=" " with
+		// an explicit ssh variant): no program word to index.
+		// Preserve the original for Git to reject instead of
+		// aborting on an empty token list.
+		return command
+	}
 	program_idx := tap_ssh_program_index(words, true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit ssh variant: first word is the program
@@ -851,6 +870,11 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	words := tap_shell_words(command)
+	if len(words) == 0 {
+		// Whitespace-only command: preserve it for Git to
+		// reject (see tap_ssh_ensure_batch_mode).
+		return command
+	}
 	program_idx := tap_ssh_program_index(words, true)
 	if program_idx < 0 {
 		program_idx = 0 // explicit plink variant: first word is the program

@@ -178,7 +178,13 @@ get_all_versions :: proc(name: string, cellar: string) -> []string {
 	dir := fmt.tprintf("%s/%s", cellar, name)
 	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
 		for info in infos {
-			if os.is_dir(info.fullpath) {
+			// Internal parked/staging directories (.ubrew_bak_*,
+			// .ubrew_stage_*) are recovery state, not installed
+			// versions: listing one would report a false version
+			// while a forced switch is in flight (or after it
+			// stops before recovery). Same exclusion as linking
+			// (keg_selection_candidate).
+			if os.is_dir(info.fullpath) && keg_selection_candidate(info.name) {
 				append(&list, strings.clone(info.name, context.allocator))
 			}
 		}
