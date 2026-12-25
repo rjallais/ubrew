@@ -308,6 +308,10 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	picked_sha := ""
 
 	noncode: Ruby_Noncode_Tracker
+	// A url/sha256 directive sharing its line with a trailing block
+	// closure (`url "..."; end`) is extracted under the current scope
+	// first; the closure itself is applied before the next line.
+	pending_block_close := false
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -316,6 +320,20 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
+		}
+		if pending_block_close {
+			pending_block_close = false
+			nesting -= 1
+			if nesting < 2 {
+				in_macos = false
+				in_livecheck = false
+				in_linux = false
+			}
+			if in_linux && nesting == 2 {
+				in_kde_cond = false
+				in_gnome_cond = false
+				in_fallback_cond = false
+			}
 		}
 
 		is_block_start := false
@@ -346,19 +364,46 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
 			masked = strings.trim_space(masked[:comment_idx])
 		}
-		if is_ruby_block_closer(strings.trim_space(strip_quoted_literals(masked))) {
-			nesting -= 1
+		unquoted_masked := strip_quoted_literals(masked)
+		if is_ruby_block_closer(strings.trim_space(unquoted_masked)) {
+			// Directive before the trailing closure: keep the
+			// directive (under the scope the closure ends) and
+			// defer the closure to the next line. The masked line
+			// is length-preserving, so its `; end` index cuts the
+			// original directive text at the same place.
+			if strings.has_prefix(trimmed, "url ") || strings.has_prefix(trimmed, "sha256 ") {
+				if semi := strings.last_index(unquoted_masked, ";"); semi >= 0 &&
+				   strings.trim_space(unquoted_masked[semi + 1:]) == "end" {
+					trimmed = strings.trim_space(trimmed[:semi])
+					pending_block_close = true
+				} else {
+					nesting -= 1
+					if nesting < 2 {
+						in_macos = false
+						in_livecheck = false
+						in_linux = false
+					}
+					if in_linux && nesting == 2 {
+						in_kde_cond = false
+						in_gnome_cond = false
+						in_fallback_cond = false
+					}
+					continue
+				}
+			} else {
+				nesting -= 1
 			if nesting < 2 {
 				in_macos = false
 				in_livecheck = false
 				in_linux = false
 			}
-			if in_linux && nesting == 2 {
-				in_kde_cond = false
-				in_gnome_cond = false
-				in_fallback_cond = false
+				if in_linux && nesting == 2 {
+					in_kde_cond = false
+					in_gnome_cond = false
+					in_fallback_cond = false
+				}
+				continue
 			}
-			continue
 		}
 
 		if in_linux {

@@ -217,30 +217,6 @@ test_fetch_parallel_outcomes_classify :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Ok)
 }
 
-// no_proxy_with_loopback returns existing with 127.0.0.1 added unless it
-// (or the "*" proxy bypass) is already listed.
-@(private)
-no_proxy_with_loopback :: proc(existing: string, allocator := context.temp_allocator) -> string {
-	rest := existing
-	for len(rest) > 0 {
-		entry: string
-		if idx := strings.index(rest, ","); idx >= 0 {
-			entry = strings.trim_space(rest[:idx])
-			rest = rest[idx + 1:]
-		} else {
-			entry = strings.trim_space(rest)
-			rest = ""
-		}
-		if entry == "127.0.0.1" || entry == "*" {
-			return strings.clone(existing, allocator)
-		}
-	}
-	if len(strings.trim_space(existing)) == 0 {
-		return strings.clone("127.0.0.1", allocator)
-	}
-	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
-}
-
 // isolate_loopback_from_proxy adds 127.0.0.1 to no_proxy/NO_PROXY for the
 // test process: libcurl honours an inherited http_proxy for loopback URLs
 // (no built-in exemption), which would route fixture requests to a proxy
@@ -252,15 +228,16 @@ no_proxy_with_loopback :: proc(existing: string, allocator := context.temp_alloc
 // The environment bypass alone is not enough: apply_curlrc_proxy sets
 // an explicit CURLOPT_NOPROXY from the developer's .curlrc, which
 // overrides the environment, so a curlrc bypass list without loopback
-// would still route fixtures to the proxy. Suppress .curlrc proxy
-// forwarding for the whole test process as well.
+// would still route fixtures to the proxy. Merge loopback into any
+// forwarded curlrc bypass list for the whole test process as well —
+// without suppressing the proxy/CA settings the live tests need.
 // Runs once at process startup, before the test runner spawns parallel
 // workers: setenv racing other workers' getenv (live_tests_enabled,
 // libcurl proxy lookup) is not thread-safe under glibc.
 @(init)
 isolate_loopback_from_proxy_init :: proc "contextless" () {
 	context = runtime.default_context()
-	curlrc_proxy_disabled = true
+	curlrc_ensure_loopback_bypass = true
 	isolate_loopback_from_proxy()
 }
 
@@ -279,16 +256,19 @@ effective_no_proxy :: proc(primary, fallback: string) -> string {
 isolate_loopback_from_proxy :: proc() {
 	lower := os.get_env("no_proxy", context.temp_allocator)
 	upper := os.get_env("NO_PROXY", context.temp_allocator)
-	_ = os.set_env("no_proxy", no_proxy_with_loopback(effective_no_proxy(lower, upper)))
-	_ = os.set_env("NO_PROXY", no_proxy_with_loopback(effective_no_proxy(upper, lower)))
+	_ = os.set_env("no_proxy", noproxy_with_loopback(effective_no_proxy(lower, upper)))
+	_ = os.set_env("NO_PROXY", noproxy_with_loopback(effective_no_proxy(upper, lower)))
 }
 
 @(test)
-test_no_proxy_with_loopback :: proc(t: ^testing.T) {
-	testing.expect_value(t, no_proxy_with_loopback(""), "127.0.0.1")
-	testing.expect_value(t, no_proxy_with_loopback("example.com"), "example.com,127.0.0.1")
-	testing.expect_value(t, no_proxy_with_loopback("example.com, 127.0.0.1"), "example.com, 127.0.0.1")
-	testing.expect_value(t, no_proxy_with_loopback("*"), "*")
+test_noproxy_with_loopback :: proc(t: ^testing.T) {
+	testing.expect_value(t, noproxy_with_loopback(""), "127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("example.com"), "example.com,127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("example.com, 127.0.0.1"), "example.com, 127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("*"), "*")
+	// Bypass-all is only the complete value: a "*" list entry does
+	// not bypass loopback in libcurl, so the entry is still added.
+	testing.expect_value(t, noproxy_with_loopback("example.com,*"), "example.com,*,127.0.0.1")
 	testing.expect_value(t, effective_no_proxy("", "example.com"), "example.com")
 	testing.expect_value(t, effective_no_proxy("  ", "example.com"), "example.com")
 	testing.expect_value(t, effective_no_proxy("a.com", "b.com"), "a.com")

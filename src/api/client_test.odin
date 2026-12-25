@@ -238,3 +238,25 @@ test_parse_tap_token_one_part :: proc(t: ^testing.T) {
     testing.expect_value(t, tap_name,     "")
     testing.expect_value(t, formula_name, "wget")
 }
+
+@(test)
+test_tap_primary_candidates_owner_guard :: proc(t: ^testing.T) {
+	// Configured URL under a different owner: the convention repo
+	// (tap name's owner) is an unconfigured third source.
+	cands := tap_primary_candidates(tap.Tap{name = "vetted/tools", url = "https://github.com/alice/repo"})
+	testing.expect_value(t, len(cands), 1)
+	if len(cands) == 1 {
+		testing.expect_value(t, cands[0], "alice/repo")
+	}
+	// Same owner (any case): convention fallback preserved.
+	cands2 := tap_primary_candidates(tap.Tap{name = "alice/tools", url = "https://github.com/Alice/tools"})
+	testing.expect_value(t, len(cands2), 2)
+	if len(cands2) == 2 {
+		testing.expect_value(t, cands2[1], "alice/homebrew-tools")
+	}
+	// No configured URL: name + convention, as before.
+	cands3 := tap_primary_candidates(tap.Tap{name = "alice/tools"})
+	testing.expect_value(t, len(cands3), 2)
+	testing.expect(t, listing_convention_allowed("", "alice"), "unconfigured owner keeps fallback")
+	testing.expect(t, !listing_convention_allowed("alice/repo", "vetted"), "different owner excluded")
+}

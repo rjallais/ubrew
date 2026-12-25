@@ -382,3 +382,29 @@ test_get_all_versions_excludes_internal_backup_dirs :: proc(t: ^testing.T) {
 	testing.expect_value(t, latest, "2.0")
 	delete(latest, context.allocator)
 }
+
+@(test)
+test_cask_installed_fingerprint_detects_replacement :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-fingerprint-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dir := fmt.tprintf("%s/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", dir)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	before := cask_installed_fingerprint(dir)
+	testing.expect_value(t, cask_installed_fingerprint(dir), before)
+	// Concurrent replacement by another tap's same-token cask.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"charlie/tools","token":"app"}}`)
+	testing.expect(t, cask_installed_fingerprint(dir) != before, "receipt change must change fingerprint")
+	// A new version directory is also a different install.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", dir), os.perm(0o755))
+	testing.expect(t, cask_installed_fingerprint(dir) != before, "version change must change fingerprint")
+}

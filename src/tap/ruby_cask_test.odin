@@ -1259,3 +1259,26 @@ test_nine_heredocs_on_one_line_all_tracked :: proc(t: ^testing.T) {
 	_, is_code = ruby_effective_code_line(&tracker, "  url \"https://example.com/app.tar.gz\"")
 	testing.expect(t, is_code, "code resumes after second terminator")
 }
+
+@(test)
+test_ruby_cask_directive_before_trailing_end :: proc(t: ^testing.T) {
+	// `url "..."; end` inside on_linux: the directive belongs to the
+	// Linux scope and must not be discarded with the closure (which
+	// used to fall back to the macOS URL).
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/mac.zip\"\n" +
+		"    sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  end\n" +
+		"  on_linux do\n" +
+		"    sha256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"; end\n" +
+		"  on_linux do\n" +
+		"    url \"https://example.com/linux.tar.gz\"; end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse should succeed")
+	testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}

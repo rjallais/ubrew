@@ -547,3 +547,17 @@ test_reset_after_fork_clears_deferred_capture_reaps :: proc(t: ^testing.T) {
 	// Remove the stand-in entry (not our child: drains as ECHILD).
 	drain_deferred_capture_reaps()
 }
+
+@(test)
+test_pipe_cloexec_sets_close_on_exec :: proc(t: ^testing.T) {
+	fds: [2]posix.FD
+	testing.expect(t, pipe_cloexec(&fds), "pipe_cloexec succeeds")
+	defer {
+		posix.close(fds[0])
+		posix.close(fds[1])
+	}
+	for fd in fds {
+		flags := posix.fcntl(fd, .GETFD)
+		testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "both ends carry FD_CLOEXEC from creation")
+	}
+}

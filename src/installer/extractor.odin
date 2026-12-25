@@ -60,7 +60,7 @@ detect_package_format :: proc(file_path: string) -> Package_Format {
 // cannot inject commands. Paths travel as separate argv elements.
 rpm_extract_via_cpio :: proc(file_path, dest_dir: string) -> bool {
 	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK {
+	if !platform.pipe_cloexec(&fds) {
 		return false
 	}
 
@@ -74,7 +74,7 @@ rpm_extract_via_cpio :: proc(file_path, dest_dir: string) -> bool {
 	}
 
 	// Child 1: rpm2cpio -> stdout -> pipe write end
-	pid1 := posix.fork()
+	pid1 := platform.fork_guarded()
 	if pid1 < 0 {
 		posix.close(fds[0])
 		posix.close(fds[1])
@@ -89,7 +89,7 @@ rpm_extract_via_cpio :: proc(file_path, dest_dir: string) -> bool {
 	}
 
 	// Child 2: cpio <- stdin <- pipe read end, chdir to dest_dir
-	pid2 := posix.fork()
+	pid2 := platform.fork_guarded()
 	if pid2 < 0 {
 		posix.close(fds[0])
 		posix.close(fds[1])
@@ -147,7 +147,7 @@ extract_ar_members :: proc(file_path, out_dir: string, members: []string) -> boo
 
 	// Fallback: chdir in a child process and re-run `ar x <member>` so the
 	// extracted members land in out_dir without --output.
-	pid := posix.fork()
+	pid := platform.fork_guarded()
 	if pid < 0 {
 		return false
 	}

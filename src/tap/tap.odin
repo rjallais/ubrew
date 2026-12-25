@@ -884,12 +884,10 @@ tap_repo_path :: proc(t: Tap) -> string {
 	stripped, _ := strings.replace_all(t.url, "https://github.com/", "", allocator = context.temp_allocator)
 	stripped, _ = strings.replace_all(stripped, "http://github.com/", "", allocator = context.temp_allocator)
 	stripped, _ = strings.replace_all(stripped, "git@github.com:", "", allocator = context.temp_allocator)
-	if strings.has_suffix(stripped, ".git") {
-		stripped = stripped[:len(stripped) - 4]
-	}
-	if strings.has_suffix(stripped, "/") {
-		stripped = stripped[:len(stripped) - 1]
-	}
+	// Trailing slash first, then .git (normalize_git_url's order):
+	// ".../tools.git/" must resolve to owner/tools, not owner/tools.git.
+	stripped = strings.trim_suffix(stripped, "/")
+	stripped = strings.trim_suffix(stripped, ".git")
 	return strings.clone(stripped, context.allocator)
 }
 

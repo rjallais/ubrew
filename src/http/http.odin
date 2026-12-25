@@ -650,14 +650,47 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 	return g_proxy_header_list
 }
 
-// curlrc_proxy_disabled suppresses .curlrc proxy forwarding. Only
+// curlrc_ensure_loopback_bypass makes apply_curlrc_proxy merge a
+// loopback entry into any .curlrc noproxy list it forwards. Only
 // the package tests set it (at process startup, before test workers
 // spawn): an explicit CURLOPT_NOPROXY from a developer's .curlrc
 // overrides the no_proxy environment bypass the loopback fixtures
-// rely on, routing fixture requests to a real proxy. Production
-// never sets it.
+// rely on, routing fixture requests to a real proxy. Merging (rather
+// than suppressing .curlrc forwarding outright) keeps the proxy and
+// CA settings available to the live tests in the same process.
+// Production never sets it.
 @(private)
-curlrc_proxy_disabled: bool
+curlrc_ensure_loopback_bypass: bool
+
+// noproxy_with_loopback returns existing with 127.0.0.1 added unless
+// an explicit loopback entry is already listed, or the complete
+// value is "*" — libcurl recognises bypass-all only for the whole
+// value, so "example.com,*" does not bypass anything by itself and
+// still needs the loopback entry.
+@(private)
+noproxy_with_loopback :: proc(existing: string, allocator := context.temp_allocator) -> string {
+	if strings.trim_space(existing) == "*" {
+		return strings.clone(existing, allocator)
+	}
+	rest := existing
+	for len(rest) > 0 {
+		entry: string
+		if idx := strings.index(rest, ","); idx >= 0 {
+			entry = strings.trim_space(rest[:idx])
+			rest = rest[idx + 1:]
+		} else {
+			entry = strings.trim_space(rest)
+			rest = ""
+		}
+		if entry == "127.0.0.1" {
+			return strings.clone(existing, allocator)
+		}
+	}
+	if len(strings.trim_space(existing)) == 0 {
+		return strings.clone("127.0.0.1", allocator)
+	}
+	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
+}
 
 // apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
 // handle. Called for every download path (configure_common and the
@@ -668,9 +701,6 @@ curlrc_proxy_disabled: bool
 // invalid empty config value must not break every download.
 @(private)
 apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
-	if curlrc_proxy_disabled {
-		return
-	}
 	path := curlrc_path()
 	if len(path) == 0 {
 		return
@@ -691,7 +721,11 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 		api.easy_setopt(h, .PROXYTYPE, cfg.proxy_type)
 	}
 	if cfg.has_noproxy {
-		set_string_option(api, h, .NOPROXY, cfg.noproxy)
+		noproxy := cfg.noproxy
+		if curlrc_ensure_loopback_bypass {
+			noproxy = noproxy_with_loopback(noproxy)
+		}
+		set_string_option(api, h, .NOPROXY, noproxy)
 	}
 	if cfg.has_proxy_user {
 		set_string_option(api, h, .PROXYUSERPWD, cfg.proxy_user)

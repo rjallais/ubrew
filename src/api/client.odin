@@ -3152,6 +3152,27 @@ synth_tap_listing_from_dir :: proc(dest: string) -> (data: []u8, ok: bool) {
 // The first one that returns a non-empty JSON array is used.
 // In shared mode with a local clone the listing is synthesized from the
 // working tree instead, skipping the network entirely.
+// listing_convention_allowed reports whether the homebrew-<repo>
+// convention candidate (owned by the tap name's owner) may be tried
+// for a tap whose configured URL names configured_owner_repo. The
+// convention repo belongs to the tap name's owner; when the
+// configured URL names another owner's repo, the convention repo is
+// a third, unconfigured source whose listing must not be cached
+// under this tap (same owner rule as tap_cask_ruby_urls /
+// fetch_formula_ruby). An unparseable/absent configured repo keeps
+// the convention fallback.
+@(private)
+listing_convention_allowed :: proc(configured_owner_repo, tap_name_owner: string) -> bool {
+	if len(configured_owner_repo) == 0 {
+		return true
+	}
+	owner := configured_owner_repo
+	if slash := strings.index(owner, "/"); slash >= 0 {
+		owner = owner[:slash]
+	}
+	return strings.equal_fold(owner, tap_name_owner)
+}
+
 fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
 	// Shared mode with a local clone: synthesize the listing from the
 	// working tree — no Contents API round-trip, no cache staleness.
@@ -3192,13 +3213,15 @@ fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
         }
         delete(repo_candidates)
     }
-    if owner_repo := extract_owner_repo_from_github_url(t.url); len(owner_repo) > 0 {
-        append(&repo_candidates, owner_repo)
+    configured_owner_repo := extract_owner_repo_from_github_url(t.url)
+    if len(configured_owner_repo) > 0 {
+        append(&repo_candidates, configured_owner_repo)
     }
 
     // Derive the "homebrew-" variant from t.name (e.g. "pkgxdev/made" ->
     // "pkgxdev/homebrew-made") if it differs from the canonical owner/repo.
-    if slash := strings.index(t.name, "/"); slash >= 0 {
+    if slash := strings.index(t.name, "/"); slash >= 0 &&
+       listing_convention_allowed(configured_owner_repo, t.name[:slash]) {
         user := t.name[:slash]
         repo := t.name[slash + 1:]
         hb := strings.clone(fmt.tprintf("%s/homebrew-%s", user, repo), context.allocator)
@@ -3889,18 +3912,22 @@ refresh_homebrew_api_lists :: proc() -> bool {
 
 tap_primary_candidates :: proc(t: tap.Tap, allocator := context.allocator) -> []string {
 	out := make([dynamic]string, allocator)
+	configured_owner_repo := ""
 	// Primary: the owner/repo from the explicit URL (if given), otherwise
 	// the tap's own name (e.g. "valkyrie00/bbrew" -> "valkyrie00/bbrew").
 	if len(t.url) > 0 {
-		if owner_repo := extract_owner_repo_from_github_url(t.url); len(owner_repo) > 0 {
-			append(&out, owner_repo)
+		configured_owner_repo = extract_owner_repo_from_github_url(t.url)
+		if len(configured_owner_repo) > 0 {
+			append(&out, configured_owner_repo)
 		}
 	} else if strings.contains(t.name, "/") {
 		append(&out, t.name)
 	}
 	// Secondary: homebrew-<repo> variant (for taps named like
-	// "valkyrie00/bbrew" that are actually at "valkyrie00/homebrew-bbrew").
-	if strings.contains(t.name, "/") {
+	// "valkyrie00/bbrew" that are actually at "valkyrie00/homebrew-bbrew"),
+	// only when its owner matches the configured URL's owner.
+	if strings.contains(t.name, "/") &&
+	   listing_convention_allowed(configured_owner_repo, t.name[:strings.index(t.name, "/")]) {
 		slash := strings.index(t.name, "/")
 		user := t.name[:slash]
 		repo := t.name[slash + 1:]

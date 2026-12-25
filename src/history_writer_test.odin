@@ -135,6 +135,23 @@ Hist_Submit_Args :: struct {
 	idx:    int,
 }
 
+// Each thread gets its own writer instance, as the pool,
+// deferred-recovery, and supervised-child paths do: serialization
+// must come from the shared history lock, not a shared instance.
+Hist_Own_Writer_Args :: struct {
+	idx: int,
+}
+
+hist_own_writer_thread :: proc(t: ^thread.Thread) {
+	args := cast(^Hist_Own_Writer_Args)t.data
+	writer: History_Writer
+	name := fmt.aprintf("own-writer-pkg-%d", args.idx)
+	defer delete(name)
+	ver := fmt.aprintf("2.0.%d", args.idx)
+	defer delete(ver)
+	history_writer_submit(&writer, History_Op{kind = .Install, name = name, version = ver})
+}
+
 hist_submit_thread :: proc(t: ^thread.Thread) {
 	args := cast(^Hist_Submit_Args)t.data
 	name := fmt.aprintf("concurrent-pkg-%d", args.idx)
@@ -183,4 +200,51 @@ test_history_writer_concurrent_no_lost_updates :: proc(t: ^testing.T) {
 			testing.expect_value(t, len(entries[name]), 1)
 		}
 	}
+}
+
+
+@(test)
+test_history_writer_distinct_instances_no_lost_updates :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("own-writers")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+	args := make([]Hist_Own_Writer_Args, HIST_CONCURRENT_N, context.allocator)
+	defer delete(args)
+	threads := make([]^thread.Thread, HIST_CONCURRENT_N, context.allocator)
+	defer delete(threads)
+	for i in 0 ..< HIST_CONCURRENT_N {
+		args[i] = Hist_Own_Writer_Args{idx = i}
+		th := thread.create(hist_own_writer_thread)
+		th.data = &args[i]
+		thread.start(th)
+		threads[i] = th
+	}
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	testing.expect_value(t, len(names), HIST_CONCURRENT_N)
+	for i in 0 ..< HIST_CONCURRENT_N {
+		name := fmt.tprintf("own-writer-pkg-%d", i)
+		testing.expectf(t, name in entries, "%s must be recorded", name)
+	}
+}
+
+@(test)
+test_history_writer_submit_reports_save_failure :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("save-failure")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+	// history.json as a directory: readable state, unwritable file.
+	_ = os.make_directory_all(history.HISTORY_FILE, os.perm(0o755))
+	writer: History_Writer
+	testing.expect(t, !history_writer_submit(&writer, History_Op{kind = .Install, name = "tree", version = "9.1.0"}), "save failure must be reported, not discarded")
 }

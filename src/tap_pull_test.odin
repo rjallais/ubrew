@@ -460,6 +460,28 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`bash -ec 'exec ssh "$@"' wrapper -o BatchMode=no`, "", "ssh"),
 		`core.sshCommand=bash -ec 'exec ssh "$@"' wrapper -o BatchMode=yes`,
 	)
+	// An embedded BatchMode=no inside the wrapper script precedes
+	// the forwarded arguments and OpenSSH keeps the first value, so
+	// it is rewritten inside the script; the $0 boundary is intact
+	// and no outer option is appended after it.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh -o BatchMode=no "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh -o BatchMode=yes "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh -oBatchMode=no "$@"' wrapper`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh -oBatchMode=yes "$@"' wrapper`,
+	)
+	// An embedded expandable word could introduce BatchMode=no
+	// ahead of the forwarded arguments: enforce inside the script,
+	// before the expansion.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh $SSH_OPTS "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh -o BatchMode=yes $SSH_OPTS "$@"' --`,
+	)
 	// -ce is the same flag cluster with the script in the next
 	// word, not -c with an attached script "e": options must land
 	// after the $0 placeholder or the shell forwards them as

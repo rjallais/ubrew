@@ -30,9 +30,63 @@ when ODIN_OS == .Linux {
 		ioctl :: proc "c" (fd: c.int, request: c.int, arg: c.int) -> c.int ---
 		@(link_name="sendfile")
 		sendfile :: proc "c" (out_fd: c.int, in_fd: c.int, offset: rawptr, count: c.size_t) -> c.ssize_t ---
+		@(link_name="pipe2")
+		pipe2 :: proc "c" (fds: ^c.int, flags: c.int) -> c.int ---
 	}
 
 	FICLONE :: c.int(0x40049409)
+}
+
+// Capture-pipe creation and forking are synchronized so a sibling
+// fork can never inherit a capture pipe without FD_CLOEXEC: setting
+// the flag after pipe() does not change a descriptor a concurrent
+// fork already inherited, and that child would hold the write end
+// open past the capture child's exit, delaying EOF. On Linux,
+// pipe2(O_CLOEXEC) sets the flag atomically at creation. Elsewhere
+// (no pipe2, e.g. macOS) pipe()+fcntl runs under capture_fork_mu,
+// and every production fork goes through fork_guarded, which takes
+// the same mutex around fork() — so no fork can slip between pipe
+// creation and flag assignment. The child copy of the mutex stays
+// locked; production children only dup/exec/_exit, never re-enter.
+@(private)
+capture_fork_mu: sync.Mutex
+
+pipe_cloexec :: proc(fds: ^[2]posix.FD) -> bool {
+	when ODIN_OS == .Linux {
+		raw: [2]c.int
+		if pipe2(&raw[0], c.int(posix.O_CLOEXEC)) != 0 {
+			return false
+		}
+		fds[0] = posix.FD(raw[0])
+		fds[1] = posix.FD(raw[1])
+		return true
+	} else {
+		sync.mutex_lock(&capture_fork_mu)
+		defer sync.mutex_unlock(&capture_fork_mu)
+		if posix.pipe(fds) != .OK {
+			return false
+		}
+		for fd in fds {
+			if fd_flags := posix.fcntl(fd, .GETFD); fd_flags >= 0 {
+				_ = posix.fcntl(fd, .SETFD, fd_flags | posix.FD_CLOEXEC)
+			}
+		}
+		return true
+	}
+}
+
+fork_guarded :: proc() -> posix.pid_t {
+	when ODIN_OS == .Linux {
+		// pipe2(O_CLOEXEC) is atomic; no fork synchronization needed.
+		return posix.fork()
+	} else {
+		sync.mutex_lock(&capture_fork_mu)
+		pid := posix.fork()
+		if pid != 0 {
+			sync.mutex_unlock(&capture_fork_mu)
+		}
+		return pid
+	}
 }
 
 clone_tree :: proc(src: string, dst: string) -> bool {
@@ -426,7 +480,7 @@ exec_cmd :: proc(bin: string, args: []string) -> bool {
 
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 
-	pid := posix.fork()
+	pid := fork_guarded()
 	if pid == 0 {
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
@@ -615,7 +669,7 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 	posix.sigaddset(&block_mask, .SIGINT)
 	posix.sigaddset(&block_mask, .SIGTERM)
 	posix.pthread_sigmask(.BLOCK, &block_mask, &old_mask)
-	pid := posix.fork()
+	pid := fork_guarded()
 	if pid == 0 {
 		// Give every supervised child its own process group so cleanup can
 		// terminate the whole job tree (git helpers, tar/make descendants).
@@ -803,11 +857,11 @@ exec_cmd_capture_status :: proc(bin: string, args: []string, buf: []u8, suppress
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 
 	pipe_fds: [2]posix.FD
-	if posix.pipe(&pipe_fds) != .OK {
+	if !pipe_cloexec(&pipe_fds) {
 		return "", false, false
 	}
 
-	pid := posix.fork()
+	pid := fork_guarded()
 	if pid == 0 {
 		// Child: redirect stdout to pipe write end
 		posix.close(pipe_fds[0])
@@ -961,16 +1015,12 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 
 	pipe_fds: [2]posix.FD
-	if posix.pipe(&pipe_fds) != .OK {
+	// Cloexec on both ends, atomically where supported (see
+	// pipe_cloexec): a concurrent sibling spawn must not inherit
+	// the write end and hold this capture's pipe open past the
+	// child's exit. dup2 clears it on the child's stdout.
+	if !pipe_cloexec(&pipe_fds) {
 		return "", false, false
-	}
-	// Cloexec on both ends: a concurrent sibling spawn must not
-	// inherit the write end and hold this capture's pipe open past
-	// the child's exit. dup2 clears it on the child's stdout.
-	for fd in pipe_fds {
-		if fd_flags := posix.fcntl(fd, .GETFD); fd_flags >= 0 {
-			_ = posix.fcntl(fd, .SETFD, fd_flags | posix.FD_CLOEXEC)
-		}
 	}
 	// Block cancellation signals around fork, as exec_cmd_async
 	// does: a signal forwarded into the fork/exec window stays
@@ -981,7 +1031,7 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	posix.sigaddset(&block_mask, .SIGINT)
 	posix.sigaddset(&block_mask, .SIGTERM)
 	posix.pthread_sigmask(.BLOCK, &block_mask, &old_mask)
-	pid := posix.fork()
+	pid := fork_guarded()
 	if pid == 0 {
 		_ = posix.setpgid(0, 0)
 		posix.close(pipe_fds[0])
@@ -1175,7 +1225,7 @@ exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {
 	argv[len(args)] = nil
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 	dir_cstr := strings.clone_to_cstring(dir, context.temp_allocator)
-	pid := posix.fork()
+	pid := fork_guarded()
 	if pid == 0 {
 		if posix.chdir(dir_cstr) != .OK {
 			posix._exit(127)

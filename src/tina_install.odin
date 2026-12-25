@@ -553,27 +553,47 @@ destroy_retained_report :: proc(report: ^Install_Kernel_Report) {
 // again on a retry (the pending flags are consumed with them), so
 // each event lands exactly once. The batch outcome stays Failed:
 // recording history does not retroactively succeed the batch.
+// Returns which pending flags are settled: an event that was not
+// owed under the rules above, or whose history write persisted. A
+// persistence failure (e.g. history.json readable but not writable)
+// leaves its flag unsettled; the caller must retain the payload,
+// report, and that flag for retry instead of discarding the only
+// evidence of the event. Settled flags clear individually so a
+// retry never resubmits an event that did persist.
 @(private)
-submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery) {
+submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery) -> (install_settled, uninstall_settled: bool) {
+	install_settled = !install_pending
+	uninstall_settled = !uninstall_pending
 	if !present {
-		return
+		// Conclusively absent report: no event can be proven;
+		// settle both, as before.
+		return true, true
 	}
 	writer: History_Writer
-	if uninstall_pending && report.removed_existing && report.removed_ubrew_owned &&
-	   len(report.removed_version) > 0 &&
-	   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, report.removed_version) {
-		history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = report.removed_version})
-	}
-	if install_pending && len(version) > 0 && report.committed_version == version && !rec.removed_target {
-		prior_version := report.prior_version
-		removed_prior := report.removed_existing && len(prior_version) > 0 &&
-			report.removed_version == prior_version
-		if len(prior_version) > 0 && prior_version != version && !removed_prior {
-			history_writer_submit(&writer, History_Op{kind = .Upgrade, name = name, version = version, old_version = prior_version})
+	if uninstall_pending {
+		if report.removed_existing && report.removed_ubrew_owned &&
+		   len(report.removed_version) > 0 &&
+		   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, report.removed_version) {
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = report.removed_version})
 		} else {
-			history_writer_submit(&writer, History_Op{kind = .Install, name = name, version = version})
+			uninstall_settled = true
 		}
 	}
+	if install_pending {
+		if len(version) > 0 && report.committed_version == version && !rec.removed_target {
+			prior_version := report.prior_version
+			removed_prior := report.removed_existing && len(prior_version) > 0 &&
+				report.removed_version == prior_version
+			if len(prior_version) > 0 && prior_version != version && !removed_prior {
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = name, version = version, old_version = prior_version})
+			} else {
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = name, version = version})
+			}
+		} else {
+			install_settled = true
+		}
+	}
+	return install_settled, uninstall_settled
 }
 
 // consume_deferred_recovery applies persisted recovery payloads for
@@ -650,9 +670,21 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				continue
 			}
 			if history_pending {
-				submit_pending_deferred_history(name, payload.version, payload.old_version,
+				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, Marker_Recovery{})
+				if !install_settled || !uninstall_settled {
+					// History write failed: retain payload and
+					// report with only the unsettled flags.
+					payload.history_install_pending = payload.history_install_pending && !install_settled
+					payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
+					_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
+					complete = false
+					fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", name)
+					destroy_retained_report(&report)
+					destroy_deferred_recovery_payload(&payload)
+					continue
+				}
 			}
 			_ = os.remove(path)
 			if len(payload.result_file) > 0 {
@@ -741,16 +773,18 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				// Install for a removed target, only a proven
 				// Uninstall), and the flags clear so the retry
 				// cannot submit it twice.
+				history_settled := true
 				if history_pending && !report_failed {
-					submit_pending_deferred_history(name, payload.version, payload.old_version,
+					install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 						payload.history_install_pending, payload.history_uninstall_pending,
 						report, report_present, rec)
-					payload.history_install_pending = false
-					payload.history_uninstall_pending = false
+					payload.history_install_pending = payload.history_install_pending && !install_settled
+					payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
+					history_settled = install_settled && uninstall_settled
 				}
 				payload.target_retained = false
 				payload.target_committed = false
-				if len(payload.result_file) > 0 {
+				if history_settled && len(payload.result_file) > 0 {
 					_ = os.remove(payload.result_file)
 					delete(payload.result_file, context.allocator)
 					payload.result_file = ""
@@ -769,14 +803,27 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			// Recovery complete: submit any history the parent
 			// owed this attempt before discarding the report
 			// and payload that prove it, exactly once.
+			history_settled := true
 			if history_pending && !report_failed {
-				submit_pending_deferred_history(name, payload.version, payload.old_version,
+				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, rec)
+				payload.history_install_pending = payload.history_install_pending && !install_settled
+				payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
+				history_settled = install_settled && uninstall_settled
 			}
-			_ = os.remove(path)
-			if len(payload.result_file) > 0 {
-				_ = os.remove(payload.result_file)
+			if !history_settled {
+				// Recovery applied but its history event did not
+				// persist: retain payload and report (flags above
+				// carry only the unsettled event) for retry.
+				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
+				complete = false
+				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", name)
+			} else {
+				_ = os.remove(path)
+				if len(payload.result_file) > 0 {
+					_ = os.remove(payload.result_file)
+				}
 			}
 		}
 		destroy_retained_report(&report)
@@ -1036,14 +1083,21 @@ queue_deferred_recovery :: proc(
 				if report_failed {
 					destroy_retained_report(&report)
 				} else {
-					submit_pending_deferred_history(name, version, old_version,
+					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
 						history_install_pending, history_uninstall_pending,
 						report, present, Marker_Recovery{})
 					destroy_retained_report(&report)
-					if len(result_file) > 0 {
-						_ = os.remove(result_file)
+					if install_settled && uninstall_settled {
+						if len(result_file) > 0 {
+							_ = os.remove(result_file)
+						}
+						return
 					}
-					return
+					// History write failed: fall through and queue
+					// with only the unsettled flags, retaining
+					// the report as their evidence.
+					effective_history_install_pending = history_install_pending && !install_settled
+					effective_history_uninstall_pending = history_uninstall_pending && !uninstall_settled
 				}
 			} else {
 				if len(result_file) > 0 {
@@ -1519,6 +1573,15 @@ recover_marker_owned_kegs :: proc(
 	retained_evidence_already_persisted := false,
 ) -> (rec: Marker_Recovery) {
 	cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+	// cleanup_attempted separates evidence that target cleanup
+	// actually began (links/record/keg removal entered) from an
+	// inspection-only failure that left the target untouched.
+	// Only the former may persist retained-target evidence:
+	// target_retained disables signal-based commitment detection,
+	// so classifying an unmodified, possibly completed replacement
+	// as retained after an inconclusive inspection would make the
+	// retry delete it once inspection succeeds.
+	cleanup_attempted := false
 	// First remove an incomplete target keg created by this attempt
 	// (only when its ownership marker matches this child's PID), for
 	// both forced and non-forced bottle installs, so the next retry
@@ -1737,6 +1800,7 @@ recover_marker_owned_kegs :: proc(
 					// conclusive Mismatch) still reach the
 					// cleanup below.
 				} else if target_state == .Directory {
+					cleanup_attempted = true
 					// Remove any links created by the failed target
 					// before deleting it (important for fresh installs
 					// and upgrades alike).
@@ -1819,11 +1883,14 @@ recover_marker_owned_kegs :: proc(
 			rec.retained_target = true
 		}
 	}
-	if rec.incomplete && len(version) > 0 && !rec.removed_target && !rec.committed_target &&
+	if rec.incomplete && cleanup_attempted && len(version) > 0 && !rec.removed_target && !rec.committed_target &&
 	   rec.target_marker_owned {
-		// Owned target survived this pass (cleanup or inspection
-		// failed): callers queueing recovery must persist the
-		// retained-target evidence with it.
+		// Owned target survived actual cleanup: callers queueing
+		// recovery must persist the retained-target evidence with
+		// it. An inspection-only failure (selection, parked-backup,
+		// receipt, or target state unknown) never reaches cleanup
+		// and must not set it — see cleanup_attempted above; the
+		// retry re-inspects and can still prove commitment.
 		if inspect_dir(fmt.tprintf("%s/%s", cellar_dir, version)) != .Absent {
 			rec.retained_target = true
 		}
@@ -2118,9 +2185,20 @@ drain_deferred_install_reaps :: proc() {
 					continue
 				}
 				if entry.history_install_pending || entry.history_uninstall_pending {
-					submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
+					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{})
+					if !install_settled || !uninstall_settled {
+						entry.history_install_pending = entry.history_install_pending && !install_settled
+						entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
+						entry.has_recovery = true
+						entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+						fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)
+						posix.close(lock_fd)
+						destroy_retained_report(&report)
+						destroy_deferred_entry(&entry)
+						continue
+					}
 				}
 				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
 				if len(entry.result_file) > 0 {
@@ -2186,16 +2264,18 @@ drain_deferred_install_reaps :: proc() {
 				// report (no Install for a removed target, only a
 				// proven Uninstall) and clear the flags so a retry
 				// or the completion path cannot submit it twice.
+				history_settled := true
 				if (entry.history_install_pending || entry.history_uninstall_pending) && !report_failed {
-					submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
+					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, rec)
-					entry.history_install_pending = false
-					entry.history_uninstall_pending = false
+					entry.history_install_pending = entry.history_install_pending && !install_settled
+					entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
+					history_settled = install_settled && uninstall_settled
 				}
 				entry.target_retained = false
 				entry.target_committed = false
-				if len(entry.result_file) > 0 {
+				if history_settled && len(entry.result_file) > 0 {
 					// Committed evidence for the removed keg must
 					// not carry over to a recreated keg.
 					_ = os.remove(entry.result_file)
@@ -2265,10 +2345,23 @@ drain_deferred_install_reaps :: proc() {
 			// Recovery complete: submit any history the parent owed
 			// this attempt before discarding the report and payload
 			// that prove it, exactly once.
+			history_settled := true
 			if (entry.history_install_pending || entry.history_uninstall_pending) && !report_failed {
-				submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
+				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
 					report, report_present, rec)
+				entry.history_install_pending = entry.history_install_pending && !install_settled
+				entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
+				history_settled = install_settled && uninstall_settled
+			}
+			if !history_settled {
+				entry.has_recovery = true
+				entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)
+				posix.close(lock_fd)
+				destroy_retained_report(&report)
+				destroy_deferred_entry(&entry)
+				continue
 			}
 			if entry.has_recovery {
 				// Recovery applied: the persisted payload for this
@@ -2350,6 +2443,17 @@ Install_History_Ops :: struct {
 	uninstall: bool, // record Uninstall (forced removal completed)
 	record:    bool, // record Install/Upgrade below
 	upgrade:   bool, // record Upgrade (else Install)
+}
+
+// successful_report_history_deferred reports whether a successful
+// child's unreadable report must be retained with pending-history
+// recovery instead of recording history at batch end. A clean exit
+// does not make an inconclusive report read conclusive: the report
+// hides whether a prior keg was removed (Uninstall + Install) or
+// retained (Upgrade), and batch-end cleanup would delete it.
+@(private)
+successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read_failed: bool, child_pid: posix.pid_t, name: string) -> bool {
+	return outcome == .Installed && report_read_failed && child_pid > 0 && !strings.contains(name, "/")
 }
 
 // prior_known is false when the child's report is absent after a protocol
@@ -3022,6 +3126,7 @@ run_parallel_install_tina :: proc(
 		history_install_pending := !committed_replacement && (report_read_failed || commit_reported)
 		history_uninstall_pending := report_read_failed
 		report_retained := false
+		history_deferred := false
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			// Stage dirs are scoped to this child's PID+version, so removing
 			// them can never undo a completed replacement; do it even when
@@ -3266,6 +3371,26 @@ run_parallel_install_tina :: proc(
 			}
 		}
 
+		if successful_report_history_deferred(outcomes[i], report_read_failed, jobs[i].child_pid, jobs[i].name) {
+			// Successful child, unreadable report: retain the report
+			// with pending-history recovery and defer both history
+			// decisions until it reads, exactly as for a failed
+			// child. The target is committed (clean exit), so the
+			// deferred pass preserves the keg and submits the
+			// proven Uninstall/Install or Upgrade once.
+			queue_deferred_recovery(
+				jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
+				jobs[i].force, false, repair_snapshots[i],
+				false, false, true,
+				result_file = retained_result_file,
+				history_install_pending = true,
+				history_uninstall_pending = true,
+			)
+			report_retained = len(retained_result_file) > 0
+			history_deferred = report_retained
+			fmt.eprintf("Warning: install report for %s unreadable; retaining report and deferring history for retry\n", jobs[i].name)
+		}
+
 		if report_retained {
 			// The queued recovery owns the retained report now;
 			// exempt it from the batch-end temp-file cleanup. The
@@ -3375,6 +3500,12 @@ run_parallel_install_tina :: proc(
 		if committed_replacement && outcomes[i] == .Failed {
 			ops.record = true
 			ops.upgrade = is_upgrade && !removed_prior
+		}
+		if history_deferred {
+			// Removal facts are in the retained unreadable report;
+			// recording Upgrade/Install now would guess them.
+			ops.uninstall = false
+			ops.record = false
 		}
 		// Restored/preserved evidence suppresses the Uninstall only
 		// when it concerns the very version that was removed. The

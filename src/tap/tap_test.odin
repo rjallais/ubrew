@@ -805,3 +805,13 @@ test_cask_ruby_valid_continued_and_nested_headers :: proc(t: ^testing.T) {
     after_endless := fmt.tprintf("def helper = 1\ncask \"app\" do\n%s", body)
     testing.expect(t, cask_ruby_valid(after_endless, "app"), "top-level cask after endless def must validate")
 }
+
+@(test)
+test_tap_repo_path_git_slash :: proc(t: ^testing.T) {
+	// ".git/" must normalize like normalize_git_url: slash first.
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git/"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools/"}), "alice/tools")
+	urls := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git/"}, "app", "HEAD", "")
+	testing.expect(t, len(urls) > 0 && urls[0] == "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/app.rb", "cask candidate uses configured repo")
+}

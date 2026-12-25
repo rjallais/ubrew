@@ -1880,3 +1880,112 @@ test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_dir(keg), "healthy keg kept while parked backup restored")
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "no payload left after owned-marker drain")
 }
+
+@(test)
+test_successful_child_unreadable_report_defers_history :: proc(t: ^testing.T) {
+	testing.expect(t, successful_report_history_deferred(.Installed, true, 4242, "foo"), "installed + unreadable report defers")
+	testing.expect(t, !successful_report_history_deferred(.Installed, false, 4242, "foo"), "readable report records at batch end")
+	testing.expect(t, !successful_report_history_deferred(.Failed, true, 4242, "foo"), "failed child uses recovery path")
+	testing.expect(t, !successful_report_history_deferred(.Installed, true, 0, "foo"), "no child pid cannot queue")
+	testing.expect(t, !successful_report_history_deferred(.Installed, true, 4242, "tap/foo"), "qualified name cannot queue")
+}
+
+@(test)
+test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-save-failure")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	_ = os.make_directory_all(history.HISTORY_FILE, os.perm(0o755))
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.9",
+		prior_version = "0.9",
+		committed_version = "1.0",
+	}
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{})
+	testing.expect(t, !install_settled && !uninstall_settled, "unwritable history leaves both flags unsettled for retention")
+}
+
+@(test)
+test_inspection_only_recovery_does_not_persist_retained_target :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Two-pass consumer: a completed forced replacement (old keg and
+	// parked backup already gone) whose opt link cannot be inspected
+	// on the first pass must not persist target_retained — that flag
+	// disables signal-based commitment detection, so the retry would
+	// delete the only remaining keg. Once inspection succeeds, the
+	// retry proves commitment and preserves it.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-inspection-only-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	cellar := fmt.tprintf("%s/Cellar/foo", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0/bin", cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/bin/foo", cellar), "new")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/INSTALL_RECEIPT.json", cellar), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_2.0.active", cellar), "4242\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(fmt.tprintf("%s/2.0/bin/foo", cellar), fmt.tprintf("%s/prefix/bin/foo", base))
+	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+	// prefix/opt as a regular file: opt inspection is Unknown.
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/prefix/opt", base), "not a directory")
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.0",
+		attempt_mutated = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+		snapshot_old_linked_version = "1.0",
+		snapshot_old_prefix_opt = "../Cellar/foo/1.0",
+		snapshot_old_hb_opt = "../Cellar/foo/1.0",
+		snapshot_old_version = "1.0",
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload")
+	testing.expect(t, !consume_deferred_recovery("foo"), "opt inspection failure retains consume")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/2.0", cellar)), "target untouched by inspection-only pass")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "payload retained")
+	if loaded_ok {
+		testing.expect(t, !loaded.target_retained, "inspection-only failure must not persist target_retained")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+
+	// Inspection succeeds on retry: commitment is proven and the
+	// completed replacement is preserved, payload consumed.
+	_ = os.remove(fmt.tprintf("%s/prefix/opt", base))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.symlink(fmt.tprintf("%s/2.0", cellar), fmt.tprintf("%s/prefix/opt/foo", base))
+	testing.expect(t, consume_deferred_recovery("foo"), "retry completes")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/2.0", cellar)), "completed replacement preserved")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed")
+}

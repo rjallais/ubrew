@@ -3230,6 +3230,26 @@ cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_
 	return recorded_token, basename, false
 }
 
+// cask_installed_fingerprint identifies the installed cask a removal
+// plan was made for: recorded receipt provenance plus the sorted
+// top-level entry names (version dirs, .metadata). Removal metadata
+// is fetched before the per-cask lock is taken, so a concurrent
+// replacement of the same token could otherwise make the fetched
+// artifact list delete the replacement's links and Caskroom entry;
+// the fingerprint is re-read under the lock and removal aborts on
+// mismatch. Temp-allocated.
+cask_installed_fingerprint :: proc(cask_dir: string) -> string {
+	tap, token := cask_receipt_source(cask_dir)
+	names := make([dynamic]string, context.temp_allocator)
+	if infos, err := os.read_directory_by_path(cask_dir, -1, context.temp_allocator); err == nil {
+		for info in infos {
+			append(&names, info.name)
+		}
+	}
+	slice.sort(names[:])
+	return fmt.tprintf("%s\x00%s\x00%s", tap, token, strings.join(names[:], "\x00", context.temp_allocator))
+}
+
 remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 	return remove_cask_installed(cask_token, "", "", force, false)
 }
@@ -3296,6 +3316,8 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		}
 	}
 
+	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+
 	if !require_artifact_cleanup {
 		// Resolve metadata from the selected directory's recorded
 		// provenance, not the requested token (see
@@ -3348,6 +3370,23 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 			fmt.printf("ubrew: '%s' does not appear to be a ubrew-managed cask; skipping fallback removal\n", cask_token)
 			return false
 		}
+		cleanup_name := installed_name
+		if cleanup_name == "" {
+			cleanup_name = caskroom_cask_dir
+			if idx := strings.last_index_byte(cleanup_name, '/'); idx >= 0 {
+				cleanup_name = cleanup_name[idx + 1:]
+			}
+		}
+		lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+		if !lock_ok {
+			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
+			return false
+		}
+		defer posix.close(lock_fd)
+		if cask_installed_fingerprint(caskroom_cask_dir) != installed_fingerprint {
+			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+			return false
+		}
 		_ = os.remove_all(caskroom_cask_dir)
 		fmt.printf("==> Removed %s from Caskroom (offline fallback)\n", cask_token)
 		return true
@@ -3365,7 +3404,24 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 			cleanup_name = cleanup_name[idx + 1:]
 		}
 	}
-	return installer.remove_cask(c, cleanup_name)
+	// The artifact list above was fetched before the cask lock: a
+	// concurrent replacement of the same token must not be removed
+	// with the previous install's artifacts. Revalidate the
+	// installed receipt/entries under the lock, then remove through
+	// the locked entry point — installer.remove_cask would take and
+	// close its own descriptor, and closing any descriptor for the
+	// lock file releases this process's fcntl lock.
+	lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+	if !lock_ok {
+		fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", c.token)
+		return false
+	}
+	defer posix.close(lock_fd)
+	if cask_installed_fingerprint(caskroom_cask_dir) != installed_fingerprint {
+		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+		return false
+	}
+	return installer.remove_cask_locked(c, cleanup_name)
 }
 
 remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
