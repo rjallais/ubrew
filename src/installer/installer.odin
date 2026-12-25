@@ -1,6 +1,7 @@
 package installer
 
 import "base:intrinsics"
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:io"
@@ -1083,7 +1084,15 @@ remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exac
 	claimed := false
 	for _ in 0 ..< 16 {
 		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
-		claim_path = fmt.tprintf("%s.ubrew-remove-%d-%d", link_path, os.get_pid(), seq)
+		// Short sibling basename, never the link's own basename plus
+		// a suffix: a valid near-NAME_MAX link name would make the
+		// claim name ENAMETOOLONG and strand the owned link.
+		claim_name := fmt.tprintf(".ubrew-remove-%d-%d", os.get_pid(), seq)
+		if idx := strings.last_index_byte(link_path, '/'); idx >= 0 {
+			claim_path = fmt.tprintf("%s/%s", link_path[:idx], claim_name)
+		} else {
+			claim_path = claim_name
+		}
 		switch platform.rename_no_replace(link_path, claim_path) {
 		case .Ok:
 			claimed = true
@@ -2658,7 +2667,70 @@ cask_metadata_caskfile_exists :: proc(cask_dir, flat: string) -> bool {
 	return false
 }
 
+// acquire_cask_lock blocks until this process holds the per-cask
+// install lock for flat (the Caskroom directory name), serializing
+// install/remove of the same cask across processes. Without it, two
+// concurrent same-token font installs race: one snapshots an empty
+// fonts directory, fails its metadata write, and its rollback
+// deletes the directory after the other copied its fonts in but
+// before it wrote metadata — the second then reports success with
+// its fonts missing. The lock is held across the snapshot,
+// installation, metadata write, and rollback (the whole
+// install_cask/remove_cask body). fcntl locks are per-process and
+// released by the kernel on process death, so there is no stale
+// state; closing the returned fd releases it. ok=false means the
+// lock could not be taken at all; the caller must not proceed
+// unlocked. `brew` does not honor this lock.
+acquire_cask_lock :: proc(flat: string) -> (posix.FD, bool) {
+	return acquire_cask_lock_at(UBREW_ROOT, flat)
+}
+
+// acquire_cask_lock_at is acquire_cask_lock against an explicit
+// root, so tests need not mutate the UBREW_ROOT global while
+// package tests run in parallel.
+acquire_cask_lock_at :: proc(root, flat: string) -> (posix.FD, bool) {
+	dir := fmt.tprintf("%s/db/locks", root)
+	_ = os.make_directory_all(dir, os.perm(0o755))
+	lock_path := fmt.tprintf("%s/cask-%s.lock", dir, flat)
+	fd := posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd == -1 {
+		return -1, false
+	}
+	fl := posix.flock {
+		l_start  = 0,
+		l_len    = 0,
+		l_pid    = 0,
+		l_type   = posix.Lock_Type.WRLCK,
+		l_whence = c.short(0), // SEEK_SET
+	}
+	for posix.fcntl(fd, posix.FCNTL_Cmd.SETLKW, &fl) != 0 {
+		if posix.errno() != .EINTR {
+			posix.close(fd)
+			return -1, false
+		}
+	}
+	return fd, true
+}
+
+// install_cask serializes same-cask installs/removals on the
+// per-cask lock (see acquire_cask_lock) for the whole install,
+// including the font snapshot/metadata/rollback sequence.
 install_cask :: proc(c: cask.Cask) -> bool {
+	flat := flatten_token(c.token)
+	if !cask_token_safe(c.token) || !cask_token_safe(flat) {
+		fmt.printf("ubrew: refusing to install cask with unsafe token: %s\n", c.token)
+		return false
+	}
+	lock_fd, lock_ok := acquire_cask_lock(flat)
+	if !lock_ok {
+		fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
+		return false
+	}
+	defer posix.close(lock_fd)
+	return install_cask_locked(c)
+}
+
+install_cask_locked :: proc(c: cask.Cask) -> bool {
 	if !cask_host_supported(c) {
 		return false
 	}
@@ -3906,7 +3978,27 @@ remove_cask_artifact :: proc(path: string, all := false) -> bool {
 	return false
 }
 
+// remove_cask takes the same per-cask lock as install_cask (keyed
+// on the Caskroom directory actually being removed), so an
+// uninstall cannot interleave with a concurrent install's
+// snapshot/rollback for the same cask.
 remove_cask :: proc(c: cask.Cask, installed_name := "") -> bool {
+	flat := installed_name if len(installed_name) > 0 else flatten_token(c.token)
+	if !cask_token_safe(c.token) || !cask_token_safe(flat) {
+		// remove_cask_locked refuses unsafe tokens; do not create
+		// a lock file from an unsafe name first.
+		return remove_cask_locked(c, installed_name)
+	}
+	lock_fd, lock_ok := acquire_cask_lock(flat)
+	if !lock_ok {
+		fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
+		return false
+	}
+	defer posix.close(lock_fd)
+	return remove_cask_locked(c, installed_name)
+}
+
+remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	home_dir := os.get_env("HOME", context.temp_allocator)
 	if home_dir == "" {
 		fmt.println("Error: $HOME is not set.")

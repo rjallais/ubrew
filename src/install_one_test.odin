@@ -8,6 +8,7 @@
 
 package main
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -110,7 +111,7 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	rep := Install_Kernel_Report{result_file = path}
 	mark_removed_existing(&rep)
 	testing.expect(t, rep.removed_existing, "removal fact set")
-	parsed, present := parse_install_result_file(path)
+	parsed, present, _ := parse_install_result_file(path)
 	testing.expect(t, present, "early report must be present")
 	testing.expect(t, parsed.removed_existing, "early report must record removal")
 
@@ -120,13 +121,13 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(tmp_path), "temp sibling renamed away")
 	_ = os.write_entire_file_from_string(tmp_path, "garbage")
 	defer os.remove(tmp_path)
-	parsed2, present2 := parse_install_result_file(path)
+	parsed2, present2, _ := parse_install_result_file(path)
 	testing.expect(t, present2 && parsed2.removed_existing, "evidence survives stale temp")
 
 	// No result file configured: in-memory only, no crash.
 	// Committed evidence persists before kernel return / marker removal.
 	mark_committed_replacement(&rep, "2.0")
-	parsed3, present3 := parse_install_result_file(path)
+	parsed3, present3, _ := parse_install_result_file(path)
 	testing.expect(t, present3 && parsed3.committed_version == "2.0", "committed version persisted")
 	testing.expect(t, parsed3.removed_existing, "removal evidence retained alongside committed")
 	// A clean-rollback report carries repair_complete so the
@@ -135,8 +136,22 @@ test_mark_removed_existing_persists_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, !parsed3.repair_complete, "early report does not claim repair complete")
 	rep.repair_complete = true
 	testing.expect(t, write_install_result_file(path, rep), "final report writes")
-	parsed4, present4 := parse_install_result_file(path)
+	parsed4, present4, _ := parse_install_result_file(path)
 	testing.expect(t, present4 && parsed4.repair_complete, "repair_complete round-trips")
+
+	// A temporarily unreadable report is not an absent report: the
+	// read failure is reported separately so recovery can retain
+	// the report instead of deleting a possibly committed keg.
+	// Confirmed absence (and no path) is not a read failure.
+	_, missing_present, missing_failed := parse_install_result_file(fmt.tprintf("%s.no-such-report", path))
+	testing.expect(t, !missing_present && !missing_failed, "missing report is absent, not unreadable")
+	_, empty_present, empty_failed := parse_install_result_file("")
+	testing.expect(t, !empty_present && !empty_failed, "no report path is absent, not unreadable")
+	blocker := strings.concatenate({path, ".blocker"}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file_from_string(blocker, "file, not a directory") == nil, "write blocker")
+	defer os.remove(blocker)
+	_, blocked_present, blocked_failed := parse_install_result_file(fmt.tprintf("%s/report", blocker))
+	testing.expect(t, !blocked_present && blocked_failed, "unreadable report reports read failure")
 
 	rep2: Install_Kernel_Report
 	testing.expect(t, mark_removed_existing(&rep2), "no result file is not a failure")
@@ -175,7 +190,7 @@ test_mark_removed_version_specific_evidence :: proc(t: ^testing.T) {
 	_ = os.close(tmp)
 	rep.result_file = path
 	testing.expect(t, write_install_result_file(path, rep), "report writes")
-	parsed, present := parse_install_result_file(path)
+	parsed, present, _ := parse_install_result_file(path)
 	testing.expect(t, present, "report present")
 	testing.expect_value(t, parsed.removed_version, "2.0")
 }
@@ -206,7 +221,7 @@ test_persist_committed_evidence_falls_back_to_version_report :: proc(t: ^testing
 	defer os.remove(result_path)
 	rep2 := Install_Kernel_Report{result_file = result_path, version_file = version_path}
 	testing.expect(t, persist_committed_evidence(&rep2, "3.0"), "result write succeeds")
-	parsed, present := parse_install_result_file(result_path)
+	parsed, present, _ := parse_install_result_file(result_path)
 	testing.expect(t, present && parsed.committed_version == "3.0", "committed version in result file")
 }
 

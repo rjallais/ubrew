@@ -7,9 +7,11 @@ package installer
 // unpack created.
 // Run with: odin test src/installer
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "../cask"
 
@@ -755,6 +757,15 @@ test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
 	testing.expect(t, !bin_complete, "uninspectable staging bin link is incomplete")
 	_, empty_complete := unlink_keg_bin_links(fmt.tprintf("%s/Cellar/app/9.9", base), fmt.tprintf("%s/bin", base))
 	testing.expect(t, empty_complete, "keg without bin dir has nothing to clean")
+
+	// A near-NAME_MAX basename must still claim: appending the claim
+	// suffix to the full basename would exceed the filesystem name
+	// limit (ENAMETOOLONG) and strand the owned link.
+	long_name := strings.repeat("a", 240, context.temp_allocator)
+	long_link := fmt.tprintf("%s/%s", base, long_name)
+	_ = os.symlink(keg, long_link)
+	testing.expect(t, remove_owned_link(long_link, keg), "long-basename owned link cleanup complete")
+	testing.expect(t, !os.exists(long_link), "long-basename owned link removed")
 }
 
 @(test)
@@ -797,6 +808,58 @@ test_dir_entries_state :: proc(t: ^testing.T) {
 	write_test_file(t, blocker, "file, not a directory")
 	testing.expect(t, dir_entries_state(fmt.tprintf("%s/fonts", blocker)) == .Unknown, "uninspectable directory is unknown, not empty")
 	testing.expect(t, dir_entries_state(blocker) == .Unknown, "regular file in place of directory is unknown, not empty")
+}
+
+@(test)
+test_cask_lock_excludes_other_processes :: proc(t: ^testing.T) {
+	// Same-token cask installs/removals serialize on the per-cask
+	// lock, so a font install's snapshot/rollback cannot delete
+	// fonts a concurrent install just copied. fcntl locks are
+	// per-process, so exclusion needs a real fork; the child sticks
+	// to async-signal-safe calls on a path prepared before the fork.
+	base := test_cellar(t, "cask-lock")
+	defer os.remove_all(base)
+	fd, ok := acquire_cask_lock_at(base, "font-app")
+	testing.expect(t, ok, "first cask lock must be acquired")
+	if !ok do return
+	lock_path := fmt.tprintf("%s/db/locks/cask-font-app.lock", base)
+	testing.expect(t, os.exists(lock_path), "cask lock file created under db/locks")
+
+	path_cstr := strings.clone_to_cstring(lock_path, context.temp_allocator)
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork must succeed")
+		posix.close(fd)
+		return
+	}
+	if pid == 0 {
+		child_fd := posix.open(path_cstr, {.RDWR}, {})
+		if child_fd == -1 {
+			posix._exit(2)
+		}
+		fl := posix.flock {
+			l_start  = 0,
+			l_len    = 0,
+			l_pid    = 0,
+			l_type   = posix.Lock_Type.WRLCK,
+			l_whence = c.short(0),
+		}
+		// Exit 0 only when the lock is correctly refused.
+		posix._exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
+	}
+	status: c.int
+	if posix.waitpid(pid, &status, nil) != pid {
+		testing.expect(t, false, "waitpid must reap the lock child")
+	} else {
+		testing.expect_value(t, status, c.int(0))
+	}
+
+	posix.close(fd)
+	fd2, ok2 := acquire_cask_lock_at(base, "font-app")
+	testing.expect(t, ok2, "cask lock must be acquirable after release")
+	if ok2 {
+		posix.close(fd2)
+	}
 }
 
 @(test)

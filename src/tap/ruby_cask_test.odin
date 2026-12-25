@@ -1008,6 +1008,41 @@ end
 }
 
 @(test)
+test_backtick_literal_not_heredoc :: proc(t: ^testing.T) {
+	// <<EOS inside a backtick command literal is shell text, not a
+	// Ruby heredoc opener: queuing EOS would skip the url line and
+	// reject the cask. A '#' inside the literal is not a comment.
+	fixture := "cask \"backtick-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  ignored = `cat <<EOS # shell comment`\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "backtick-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "backtick literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a backtick literal on the same line is
+	// still queued, and its body cannot supply the url. A backtick
+	// heredoc delimiter (<<`EOS`) is still a heredoc.
+	fixture2 := "cask \"backtick-heredoc\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats `echo hi`, <<~EOS\n" +
+		"    url \"https://evil.example.com/fake.tar.gz\"\n" +
+		"  EOS\n" +
+		"  url \"https://example.com/real.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(fixture2, "backtick-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after backtick literal still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+	term, _, heredoc_ok := find_heredoc_terminator("caveats <<`EOS`")
+	testing.expect(t, heredoc_ok && term == "EOS", "backtick heredoc delimiter still detected")
+	_, _, backtick_heredoc := find_heredoc_terminator("ignored = `cat <<EOS`")
+	testing.expect(t, !backtick_heredoc, "backtick <<EOS is not a heredoc in preflight scan")
+}
+
+@(test)
 test_preflight_heredoc_exact_termination :: proc(t: ^testing.T) {
 	// The preflight extractor's explicit heredoc consumer uses the
 	// same exact termination as the tracker: "    EOS " (trailing

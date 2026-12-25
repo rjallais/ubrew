@@ -4398,7 +4398,14 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
                 return false
             }
         } else if force {
-            remove_cask_by_token(cask_token, true)
+            // A failed removal deliberately preserved the installed
+            // cask (artifact cleanup incomplete): installing over it
+            // would mutate that preserved installation and could
+            // report success while leaving the failed artifact.
+            if !remove_cask_by_token(cask_token, true) {
+                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", cask_token)
+                return false
+            }
         } else {
             fmt.printf("==> %s is already installed\n", cask_token)
             return true
@@ -5128,8 +5135,12 @@ run_install :: proc(args: []string) {
 	}
 
 	for job in cask_jobs {
-		if job.force {
-			_ = installer.remove_cask(job.c)
+		if job.force && !installer.remove_cask(job.c) {
+			// Removal preserved the installed cask; do not install
+			// over it (see install_cask_by_token).
+			fmt.printf("Error: could not remove installed cask %s; not replacing it\n", job.c.token)
+			failed = true
+			continue
 		}
 		if !installer.install_cask(job.c) {
 			failed = true
@@ -5213,8 +5224,12 @@ run_reinstall :: proc(args: []string) {
             restore_preserved_tool(&preserved_tool)
             if cloned { delete(resolved_name) }
         } else if c, cerr := api.fetch_cask(name); cerr == nil {
-            _ = installer.remove_cask(c)
-            if !installer.install_cask(c) {
+            if !installer.remove_cask(c) {
+                // Removal preserved the installed cask; do not
+                // install over it (see install_cask_by_token).
+                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", name)
+                failed = true
+            } else if !installer.install_cask(c) {
                 failed = true
             }
             api.destroy_cask(c)
@@ -9793,6 +9808,22 @@ run_unlink :: proc(args: []string) {
                 continue
             }
             lock_fd = fd
+        }
+
+        // Consume pending deferred recovery under the formula lock
+        // before bumping the generation (same ordering as run_link):
+        // a parked backup (.ubrew_bak_<version>) must be restored to
+        // its real version first, or the version-directory walk
+        // below skips it, the existing prefix links stay in place,
+        // and the generation bump suppresses the snapshot repair
+        // that would have removed them — unlink would report
+        // success with the links retained. Dry runs take no lock
+        // and mutate nothing, so they skip consumption.
+        if !dry_run && !consume_deferred_recovery(lock_name) {
+            fmt.eprintf("Error: deferred recovery for %s is incomplete; refusing to unlink\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
         }
 
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)

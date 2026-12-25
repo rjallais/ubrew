@@ -122,6 +122,14 @@ Deferred_Install_Reap :: struct {
 	// keg (see Deferred_Recovery_Payload.target_committed); the
 	// drain must preserve the keg, not remove it as incomplete.
 	target_committed: bool,
+	// result_file: the child's result report retained because the
+	// parent could not read it (see parse_install_result_file): it
+	// may carry the only committed evidence for a fresh install,
+	// so recovery must re-read it before any destructive pass and
+	// retain both report and recovery while it stays unreadable.
+	// Owned clone; the file itself is removed once recovery
+	// completes or is discarded.
+	result_file:      string,
 	snapshot:         Keg_Repair_Snapshots, // all strings owned clones
 	attempts:        int,
 }
@@ -159,6 +167,7 @@ clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Sna
 
 @(private)
 destroy_deferred_entry :: proc(entry: ^Deferred_Install_Reap) {
+	delete(entry.result_file, context.allocator)
 	delete(entry.name, context.allocator)
 	delete(entry.version, context.allocator)
 	delete(entry.old_version, context.allocator)
@@ -223,6 +232,12 @@ Deferred_Recovery_Payload :: struct {
 	// link/unlink bumped the marker, so a later unlink still
 	// invalidates them).
 	snapshot_selection_generation: i64   `json:"snapshot_selection_generation"`,
+	// result_file: retained child result report the parent could
+	// not read when queueing (see Deferred_Install_Reap.result_file).
+	// Consume re-reads it before recovery: still unreadable retains
+	// payload and report; a committed_version matching version
+	// preserves the keg. Absent in older payloads ("").
+	result_file:                   string `json:"result_file"`,
 }
 
 @(private)
@@ -270,6 +285,7 @@ destroy_deferred_recovery_payload :: proc(payload: ^Deferred_Recovery_Payload) {
 	delete(payload.snapshot_old_prefix_opt, context.allocator)
 	delete(payload.snapshot_old_hb_opt, context.allocator)
 	delete(payload.snapshot_old_version, context.allocator)
+	delete(payload.result_file, context.allocator)
 	payload^ = {}
 }
 
@@ -459,6 +475,31 @@ has_pending_deferred_recovery :: proc(name: string) -> bool {
 	return !scan_ok || len(candidate_paths) > 0
 }
 
+// retained_report_evidence re-reads a child result report retained
+// because the parent could not read it when queueing recovery.
+// committed is attempt-owned evidence the kernel committed version
+// (the fresh-install proof no on-disk signal can replace);
+// read_failed means the report is still inconclusive and recovery
+// must retain report and payload instead of running destructively
+// with target_committed=false. A report that has since vanished or
+// carries no committed version is conclusive absence of that
+// evidence, not a failure.
+@(private)
+retained_report_evidence :: proc(result_file, version: string) -> (committed: bool, read_failed: bool) {
+	if len(result_file) == 0 {
+		return false, false
+	}
+	report, _, failed := parse_install_result_file(result_file)
+	if failed {
+		return false, true
+	}
+	committed = len(version) > 0 && report.committed_version == version
+	delete(report.removed_version, context.allocator)
+	delete(report.prior_version, context.allocator)
+	delete(report.committed_version, context.allocator)
+	return committed, false
+}
+
 // consume_deferred_recovery applies persisted recovery payloads for
 // name. The caller must hold the formula install lock: that is what
 // makes the marker ownership checks sound against a competitor, and
@@ -511,8 +552,28 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			// state (e.g. target_retained) over the healthy keg
 			// and block later installs; discard it instead.
 			_ = os.remove(path)
+			if len(payload.result_file) > 0 {
+				_ = os.remove(payload.result_file)
+			}
 			destroy_deferred_recovery_payload(&payload)
 			continue
+		}
+		if len(payload.result_file) > 0 {
+			// Retained unreadable report: re-read it before any
+			// destructive recovery. Still unreadable (and no
+			// already-validated committed evidence) retains
+			// payload and report for retry; a committed version
+			// preserves the keg.
+			report_committed, report_failed := retained_report_evidence(payload.result_file, payload.version)
+			if report_failed && !payload.target_committed {
+				complete = false
+				fmt.eprintf("Warning: retained install report %s for %s unreadable; retaining recovery for retry\n", payload.result_file, name)
+				destroy_deferred_recovery_payload(&payload)
+				continue
+			}
+			if report_committed {
+				payload.target_committed = true
+			}
 		}
 		rec := recover_marker_owned_kegs(
 			name, payload.version, payload.old_version,
@@ -554,12 +615,20 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 					// whatever a competitor recreates at its path.
 					payload.target_retained = false
 					payload.target_committed = false
+					if len(payload.result_file) > 0 {
+						_ = os.remove(payload.result_file)
+						delete(payload.result_file, context.allocator)
+						payload.result_file = ""
+					}
 				}
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 			}
 			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
 		} else {
 			_ = os.remove(path)
+			if len(payload.result_file) > 0 {
+				_ = os.remove(payload.result_file)
+			}
 		}
 		destroy_deferred_recovery_payload(&payload)
 	}
@@ -763,6 +832,10 @@ queue_deferred_recovery :: proc(
 	// in-memory entry for the drain) so a later recovery pass
 	// preserves the keg instead of removing it as incomplete.
 	target_committed := false,
+	// result_file: retained unreadable child report (see
+	// Deferred_Recovery_Payload.result_file); persisted with the
+	// payload and carried on the in-memory entry for the drain.
+	result_file := "",
 ) {
 	held := lock_held
 	if !held {
@@ -782,6 +855,7 @@ queue_deferred_recovery :: proc(
 	effective_mutated := attempt_mutated
 	effective_retained := target_retained
 	effective_committed := target_committed
+	effective_result_file := result_file
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
 	existing_read_failed := false
@@ -794,6 +868,9 @@ queue_deferred_recovery :: proc(
 			// A competitor already consumed this attempt's recovery
 			// and committed the same version; queueing the parent's
 			// stale evidence would recreate it over the healthy keg.
+			if len(result_file) > 0 {
+				_ = os.remove(result_file)
+			}
 			return
 		}
 	}
@@ -804,6 +881,9 @@ queue_deferred_recovery :: proc(
 		effective_retained = effective_retained || existing.target_retained
 		effective_committed = effective_committed || existing.target_committed
 		effective_mutated = effective_mutated || existing.attempt_mutated
+		if len(effective_result_file) == 0 {
+			effective_result_file = existing.result_file
+		}
 		if prefer_existing_snapshot(snapshot.inspection_failed, snapshot.selection_generation,
 		   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 			// The child's snapshot is the lock-time view (see
@@ -850,6 +930,7 @@ queue_deferred_recovery :: proc(
 			target_committed = effective_committed,
 			snapshot_inspection_failed = effective_snapshot.inspection_failed,
 			snapshot_selection_generation = effective_snapshot.selection_generation,
+			result_file = effective_result_file,
 		})
 		if !persisted {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
@@ -874,6 +955,7 @@ queue_deferred_recovery :: proc(
 			target_committed = effective_committed,
 			snapshot_inspection_failed = effective_snapshot.inspection_failed,
 			snapshot_selection_generation = effective_snapshot.selection_generation,
+			result_file = effective_result_file,
 		})
 		if !persisted {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
@@ -899,6 +981,10 @@ queue_deferred_recovery :: proc(
 			entry.attempt_mutated = effective_mutated
 			entry.target_retained = entry.target_retained || effective_retained
 			entry.target_committed = entry.target_committed || effective_committed
+			if len(effective_result_file) > 0 && entry.result_file != effective_result_file {
+				delete(entry.result_file, context.allocator)
+				entry.result_file = strings.clone(effective_result_file, context.allocator)
+			}
 			entry.snapshot = clone_keg_repair_snapshots(effective_snapshot)
 			if existing_ok {
 				destroy_deferred_recovery_payload(&existing)
@@ -918,6 +1004,7 @@ queue_deferred_recovery :: proc(
 		attempt_mutated = effective_mutated,
 		target_retained = effective_retained,
 		target_committed = effective_committed,
+		result_file = strings.clone(effective_result_file, context.allocator),
 		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
 	if existing_ok {
@@ -963,6 +1050,7 @@ persist_deferred_entry_recovery_mode :: proc(entry: Deferred_Install_Reap, no_re
 		target_committed = entry.target_committed,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 		snapshot_selection_generation = entry.snapshot.selection_generation,
+		result_file = entry.result_file,
 	}
 	if no_replace {
 		return persist_deferred_recovery_no_replace(installer.UBREW_ROOT, payload)
@@ -1585,6 +1673,9 @@ drain_deferred_install_reaps :: proc() {
 					entry.target_retained = entry.target_retained || existing.target_retained
 					entry.target_committed = entry.target_committed || existing.target_committed
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
+					if len(entry.result_file) == 0 && len(existing.result_file) > 0 {
+						entry.result_file = strings.clone(existing.result_file, context.allocator)
+					}
 					if prefer_existing_snapshot(entry.snapshot.inspection_failed, entry.snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 						merged := clone_keg_repair_snapshots(Keg_Repair_Snapshots{
@@ -1608,6 +1699,36 @@ drain_deferred_install_reaps :: proc() {
 					destroy_deferred_recovery_payload(&existing)
 				}
 			}
+			if len(entry.result_file) > 0 {
+				// Retained unreadable report (see
+				// retained_report_evidence): still unreadable
+				// retains recovery for a later drain/consume
+				// instead of destructive recovery with
+				// target_committed=false.
+				report_committed, report_failed := retained_report_evidence(entry.result_file, entry.version)
+				if report_failed && !entry.target_committed {
+					entry.attempts += 1
+					posix.close(lock_fd)
+					if entry.attempts >= 32 {
+						if !entry.recovery_persisted {
+							entry.has_recovery = true
+							entry.recovery_persisted = persist_deferred_entry_recovery(entry)
+						}
+						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+						destroy_deferred_entry(&entry)
+					} else {
+						entry.child_reaped = true
+						entry.has_recovery = true
+						sync.mutex_lock(&deferred_install_reap_mu)
+						append(&deferred_install_reaps, entry)
+						sync.mutex_unlock(&deferred_install_reap_mu)
+					}
+					continue
+				}
+				if report_committed {
+					entry.target_committed = true
+				}
+			}
 			force := entry.force if entry.has_recovery else true
 			rec := recover_marker_owned_kegs(
 				entry.name, entry.version, entry.old_version,
@@ -1617,6 +1738,13 @@ drain_deferred_install_reaps :: proc() {
 			if rec.removed_target {
 				entry.target_retained = false
 				entry.target_committed = false
+				if len(entry.result_file) > 0 {
+					// Committed evidence for the removed keg must
+					// not carry over to a recreated keg.
+					_ = os.remove(entry.result_file)
+					delete(entry.result_file, context.allocator)
+					entry.result_file = ""
+				}
 			} else if rec.retained_target {
 				entry.target_retained = true
 			}
@@ -1672,6 +1800,9 @@ drain_deferred_install_reaps :: proc() {
 				// Recovery applied: the persisted payload for this
 				// attempt must not be replayed by a later install.
 				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
+			}
+			if len(entry.result_file) > 0 {
+				_ = os.remove(entry.result_file)
 			}
 			posix.close(lock_fd)
 		}
@@ -2084,6 +2215,37 @@ install_reap_grace :: proc(self: ^InstallSupervisor, batch: ^Install_Batch, grac
 	}
 }
 
+// install_cleanup_kill_active SIGKILLs every active slot's process
+// group for deadline/cancellation/early-loop cleanup, returning
+// whether any slot still needs the reap grace. A .Lost slot
+// (ECHILD: auto-reaped under an inherited SIGCHLD=SIG_IGN after
+// the last polling pass) is retired without signalling: ownership
+// of its numeric PID/group ID is gone and the ID may already
+// belong to an unrelated process — the same rule install_reap_child
+// and tap_pull's cleanup apply. Confirmed exits keep the group
+// cleanup (the zombie leader still reserves the ID) and running
+// leaders are killed as before.
+@(private)
+install_cleanup_kill_active :: proc(self: ^InstallSupervisor) -> bool {
+	any_active := false
+	for &slot in self.slots {
+		if !slot.active do continue
+		if platform.peek_child_exit(slot.pid) == .Lost {
+			reaped, status := install_reap_child(slot.pid)
+			if reaped {
+				install_note_reaped(self.batch, slot.job, slot.pid, status)
+				self.done_count += 1
+				slot.active = false
+				slot.job = -1
+				continue
+			}
+		}
+		platform.kill_live_process_group(slot.pid, .SIGKILL)
+		any_active = true
+	}
+	return any_active
+}
+
 // ── Entry point ──────────────────────────────────────────────────────────
 
 // tina_backend_available reports whether core:nbio's event loop (io_uring on
@@ -2284,12 +2446,7 @@ run_parallel_install_tina :: proc(
 			install_reap_grace(&sup, &batch, 2 * time.Second)
 		}
 	}
-	any_active := false
-	for &slot in sup.slots {
-		if !slot.active do continue
-		platform.kill_live_process_group(slot.pid, .SIGKILL)
-		any_active = true
-	}
+	any_active := install_cleanup_kill_active(&sup)
 	if any_active {
 		install_reap_grace(&sup, &batch, 2 * time.Second)
 		for &slot in sup.slots {
@@ -2320,7 +2477,7 @@ run_parallel_install_tina :: proc(
 		preserved_version := ""
 		old_keg_corrupted := false
 		committed_replacement := false
-		child_report, report_present := parse_install_result_file(jobs[i].result_file)
+		child_report, report_present, report_read_failed := parse_install_result_file(jobs[i].result_file)
 		removed_completed, removed_owned, protocol_failed := install_result_removal(jobs[i].child_status, child_report, report_present)
 		// Attempt-owned commit reports: a matching version report
 		// (written only after kernel success) or the committed
@@ -2357,6 +2514,20 @@ run_parallel_install_tina :: proc(
 				committed_replacement = true
 			}
 		}
+		// An unreadable report with no version-file commit evidence
+		// is inconclusive, not absent: it may carry the kernel's
+		// committed_version for a completed fresh install (empty
+		// old_version, so no signal-based branch can prove it).
+		// Destructive recovery must not run on
+		// target_committed=false; retain the report with the queued
+		// recovery so a later pass re-reads it first. With
+		// version-file evidence the target is already proven
+		// committed and recovery is safe without the report.
+		retained_result_file := ""
+		if report_read_failed && !commit_reported {
+			retained_result_file = jobs[i].result_file
+		}
+		report_retained := false
 		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
 			// Stage dirs are scoped to this child's PID+version, so removing
 			// them can never undo a completed replacement; do it even when
@@ -2391,7 +2562,9 @@ run_parallel_install_tina :: proc(
 					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
 					repair_snapshots[i],
 					target_committed = commit_reported,
+					result_file = retained_result_file,
 				)
+				report_retained = len(retained_result_file) > 0
 				fmt.eprintf("Warning: deferring recovery for %s: its install lock is held; incomplete keg/backup left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 			} else {
 
@@ -2427,7 +2600,7 @@ run_parallel_install_tina :: proc(
 					}
 				}
 				rec: Marker_Recovery
-				if existing_read_failed && !child_target_committed {
+				if (existing_read_failed || report_read_failed) && !child_target_committed {
 					// The payload may carry target_retained=true
 					// (and the child's complete snapshot), but it
 					// cannot be read right now. Running recovery
@@ -2448,7 +2621,11 @@ run_parallel_install_tina :: proc(
 					// link repair is suppressed for a committed
 					// target, so the unknown snapshot is never
 					// replayed.
-					fmt.eprintf("Warning: deferred recovery payload for %s unreadable; retaining recovery for retry\n", jobs[i].name)
+					if report_read_failed {
+						fmt.eprintf("Warning: install report for %s unreadable; retaining report and recovery for retry\n", jobs[i].name)
+					} else {
+						fmt.eprintf("Warning: deferred recovery payload for %s unreadable; retaining recovery for retry\n", jobs[i].name)
+					}
 					rec.incomplete = true
 				} else {
 					rec = recover_marker_owned_kegs(
@@ -2516,7 +2693,9 @@ run_parallel_install_tina :: proc(
 						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained, true,
 						child_target_committed && !rec.removed_target,
+						result_file = retained_result_file if !rec.removed_target else "",
 					)
+					report_retained = len(retained_result_file) > 0 && !rec.removed_target
 					if repair_pending && !rec.incomplete {
 						fmt.eprintf("Warning: link/record repair for %s incomplete; recovery left in %s for deferred retry by a later install\n", jobs[i].name, cellar_dir)
 					} else {
@@ -2528,6 +2707,14 @@ run_parallel_install_tina :: proc(
 				}
 				posix.close(lock_fd)
 			}
+		}
+
+		if report_retained {
+			// The queued recovery owns the retained report now;
+			// exempt it from the batch-end temp-file cleanup. The
+			// consume/drain pass that completes recovery removes it.
+			delete(result_files[i], context.allocator)
+			result_files[i] = ""
 		}
 
 		// After a report write failure with completed removal, an existing

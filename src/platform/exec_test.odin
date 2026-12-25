@@ -116,28 +116,63 @@ test_path_search_dirs_absent_vs_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_exec_candidate_usable_rejects_directory :: proc(t: ^testing.T) {
-	// access(X_OK) succeeds on a searchable directory; a directory
-	// named like the program must not shadow a real executable
-	// later in PATH.
-	dir, derr := os.make_directory_temp("", "ubrew-exec-candidate-*", context.allocator)
+test_exec_cmd_async_env_child_path_search_skips_unusable :: proc(t: ^testing.T) {
+	// PATH lookup for env-override spawns happens in the child (the
+	// parent must not stat/access PATH entries: a stalled mount
+	// would block the supervisor before fork). The child execve's
+	// candidates in order: a directory named like the program and
+	// a non-executable file must not shadow the real executable
+	// later in PATH, and the env override still reaches it.
+	dir, derr := os.make_directory_temp("", "ubrew-exec-path-search-*", context.allocator)
 	testing.expect(t, derr == nil, "make_directory_temp")
 	if derr != nil do return
 	defer {
 		_ = os.remove_all(dir)
 		delete(dir)
 	}
-	fake := fmt.tprintf("%s/git", dir)
-	testing.expect(t, os.make_directory(fake) == nil, "make directory candidate")
-	testing.expect(t, !exec_candidate_usable(fake), "directory candidate must be rejected")
-	link := fmt.tprintf("%s/git-link", dir)
-	_ = os.symlink(fake, link)
-	testing.expect(t, !exec_candidate_usable(link), "symlink-to-directory candidate must be rejected")
-	real := fmt.tprintf("%s/tool", dir)
-	testing.expect(t, os.write_entire_file_from_string(real, "exit 0\n") == nil, "write tool")
-	testing.expect(t, !exec_candidate_usable(real), "non-executable file must be rejected")
+	dir1 := fmt.tprintf("%s/one", dir)
+	dir2 := fmt.tprintf("%s/two", dir)
+	dir3 := fmt.tprintf("%s/three", dir)
+	path_dirs := []string{dir1, dir2, dir3}
+	for d in path_dirs {
+		testing.expect(t, os.make_directory(d) == nil, "make PATH dir")
+	}
+	// Directory candidate first, non-executable file second.
+	testing.expect(t, os.make_directory(fmt.tprintf("%s/tool", dir1)) == nil, "make directory candidate")
+	testing.expect(t, os.write_entire_file_from_string(fmt.tprintf("%s/tool", dir2), "exit 9\n") == nil, "write non-executable candidate")
+	real := fmt.tprintf("%s/tool", dir3)
+	script := "#!/bin/sh\n[ \"$UBREW_TEST_ENV\" = \"child-only\" ]\n"
+	testing.expect(t, os.write_entire_file_from_string(real, script) == nil, "write real tool")
 	_ = posix.chmod(strings.clone_to_cstring(real, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
-	testing.expect(t, exec_candidate_usable(real), "executable file must be usable")
+
+	// Mutating PATH in this process would race the parallel
+	// platform tests that spawn sh/sleep/printf by bare name, so
+	// the PATH-dependent spawns run in a forked child that sets
+	// PATH for itself only.
+	search_path := fmt.tprintf("%s:%s:%s", dir1, dir2, dir3)
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork must succeed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		_ = os.set_env("PATH", search_path)
+		child_pid, fork_ok := exec_cmd_async_env("tool", []string{"tool"}, []string{"UBREW_TEST_ENV=child-only"})
+		if !fork_ok || !wait_pid_ok(child_pid) {
+			posix._exit(1) // search did not reach the real executable
+		}
+		// No usable candidate anywhere: the spawn child exits
+		// nonzero rather than the parent refusing synchronously.
+		missing_pid, missing_fork_ok := exec_cmd_async_env("ubrew-nonexistent-tool-xyz", []string{"ubrew-nonexistent-tool-xyz"}, []string{"UBREW_TEST_ENV=child-only"})
+		if !missing_fork_ok || wait_pid_ok(missing_pid) {
+			posix._exit(2)
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "child PATH search skips unusable candidates (status %d)", status)
 }
 
 @(test)

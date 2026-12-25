@@ -295,18 +295,23 @@ install_one_report_failure_code :: proc(outcome: Install_Kernel_Result, removed:
 // parse_install_result_file reads a report written by the child. Missing,
 // empty, or unrecognized files are reported as not present so callers can
 // apply their fallback logic instead of mistaking an unwritten temp file for
-// a completed no-removal report.
-parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Report, present: bool) {
+// a completed no-removal report. A read failure other than confirmed
+// absence is reported separately (read_failed): the report may carry
+// committed evidence the caller cannot see, so folding it into "absent"
+// would let destructive recovery delete a completed fresh installation
+// whose only commit proof is in the unreadable report. Callers must
+// retain the report and recovery for retry instead.
+parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Report, present: bool, read_failed: bool) {
 	if len(path) == 0 {
-		return report, false
+		return report, false, false
 	}
 	data, rerr := os.read_entire_file(path, context.allocator)
 	if rerr != nil {
-		return report, false
+		return report, false, rerr != .Not_Exist
 	}
 	defer delete(data, context.allocator)
 	if len(data) == 0 {
-		return report, false
+		return report, false, false
 	}
 	text := string(data)
 	for raw_line in strings.split_lines_iterator(&text) {
@@ -332,7 +337,7 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 			report.repair_complete = line[len("repair_complete="):] == "1"
 		}
 	}
-	return report, present
+	return report, present, false
 }
 
 // install_formula_one resolves, installs, and (unless record_history is

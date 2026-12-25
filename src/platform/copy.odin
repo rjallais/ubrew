@@ -466,25 +466,6 @@ path_search_dirs :: proc(path_value: string, present: bool) -> []string {
 	return strings.split(value, ":", context.temp_allocator)
 }
 
-// exec_candidate_usable reports whether a PATH candidate can be
-// exec'd: access(X_OK) alone also succeeds on a searchable
-// directory named like the program, which would shadow a real
-// executable later in PATH, so directories (including through a
-// symlink) are rejected and the search continues.
-@(private)
-exec_candidate_usable :: proc(candidate: string) -> bool {
-	if posix.access(strings.clone_to_cstring(candidate, context.temp_allocator), {.X_OK}) != .OK {
-		return false
-	}
-	fi, ferr := os.stat(candidate, context.temp_allocator)
-	if ferr != nil {
-		return false
-	}
-	is_dir := fi.type == .Directory
-	os.file_info_delete(fi, context.temp_allocator)
-	return !is_dir
-}
-
 // exec_error_continues_search reports whether execvp would try the
 // next PATH candidate after this execve error. glibc/POSIX execvp
 // continues only for candidate-local lookup failures: the file
@@ -522,10 +503,17 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 	bin_cstr := strings.clone_to_cstring(bin, context.temp_allocator)
 	// envp stays nil (execvp, inherit) unless overrides force execve
 	// with a rebuilt environment; execve does not search PATH, so a
-	// bare bin name is resolved against the effective PATH first.
-	// candidates holds every usable PATH match in order: the child
-	// tries each in turn, as execvp does, so an exec error on one
-	// (missing interpreter, format error) falls through to the next.
+	// bare bin name is expanded to one candidate per PATH directory.
+	// The parent only builds candidate strings — it must not stat or
+	// access them: a PATH entry on a stalled mount would block the
+	// supervisor before fork, where it cannot check its deadline or
+	// forward a captured Ctrl-C. The child execve's each candidate
+	// in order, as execvp does; candidate-local errors (missing
+	// file/interpreter, non-executable, directory candidate) fall
+	// through to the next via exec_error_continues_search, and
+	// ENOEXEC keeps the shell fallback. If no candidate execs, the
+	// child exits 1 and the caller sees a failed child, exactly as
+	// a failed execvp spawn reports.
 	// shell_argv is the prebuilt ENOEXEC fallback (see child below);
 	// its first two slots are filled with the candidate in the child.
 	envp: [^]cstring
@@ -577,12 +565,7 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 			path_value, path_present := os.lookup_env_alloc("PATH", context.temp_allocator)
 			for dir in path_search_dirs(path_value, path_present) {
 				candidate := fmt.tprintf("%s/%s", dir if len(dir) > 0 else ".", bin)
-				if exec_candidate_usable(candidate) {
-					append(&found, strings.clone_to_cstring(candidate, context.temp_allocator))
-				}
-			}
-			if len(found) == 0 {
-				return -1, false
+				append(&found, strings.clone_to_cstring(candidate, context.temp_allocator))
 			}
 		}
 		candidates = found[:]

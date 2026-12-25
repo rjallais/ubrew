@@ -452,6 +452,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 		target_committed = true,
 		snapshot_inspection_failed = true,
 		snapshot_selection_generation = 7,
+		result_file = "/tmp/ubrew-retained-report",
 	}
 	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload")
 	// A second attempt for the same formula gets its own file, and
@@ -485,6 +486,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			testing.expect(t, loaded.target_committed, "committed-target evidence round-trips")
 			testing.expect(t, loaded.snapshot_inspection_failed, "snapshot inspection flag round-trips")
 			testing.expect_value(t, loaded.snapshot_selection_generation, i64(7))
+			testing.expect_value(t, loaded.result_file, "/tmp/ubrew-retained-report")
 		}
 		// A payload persisted before target_retained /
 		// snapshot_inspection_failed existed must still load, with
@@ -501,6 +503,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 			testing.expect(t, !legacy.target_committed, "legacy payload has no committed-target evidence")
 			testing.expect(t, !legacy.snapshot_inspection_failed, "legacy payload snapshot flag defaults false")
 			testing.expect_value(t, legacy.snapshot_selection_generation, i64(0))
+			testing.expect_value(t, legacy.result_file, "")
 			testing.expect_value(t, legacy.version, "2.0")
 		}
 		_ = os.remove(legacy_path)
@@ -703,6 +706,79 @@ test_deferred_recovery_markers_owned_scans_all_parked_backups :: proc(t: ^testin
 	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
 	owned, unknown = deferred_recovery_markers_owned_in(fmt.tprintf("%s/foo", blocker), 4242)
 	testing.expect(t, !owned && unknown, "enumeration failure is unknown")
+}
+
+@(test)
+test_consume_deferred_recovery_retained_unreadable_report :: proc(t: ^testing.T) {
+	// A retained report the parent could not read may carry the
+	// only committed evidence for a fresh install (empty
+	// old_version). While it stays unreadable, consume must retain
+	// payload and report and leave the keg alone; once readable
+	// with committed_version matching, the keg is preserved and
+	// payload and report are consumed.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-retained-report-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/1.0", foo_cellar)
+	marker := fmt.tprintf("%s/.ubrew_target_1.0.active", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(marker, "4242\n")
+
+	// Report under a regular file: read fails with ENOTDIR, not
+	// confirmed absence.
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	report_path := fmt.tprintf("%s/report", blocker)
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		old_version = "",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_inspection_failed = true,
+		result_file = report_path,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload with retained report")
+	testing.expect(t, !consume_deferred_recovery("foo"), "unreadable retained report blocks consume")
+	testing.expect(t, os.is_dir(keg), "fresh keg preserved while report unreadable")
+	testing.expect(t, os.exists(marker), "target marker retained while report unreadable")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "foo", 4242)), "payload retained while report unreadable")
+
+	// Report becomes readable and carries committed evidence.
+	_ = os.remove(blocker)
+	_ = os.make_directory_all(blocker, os.perm(0o755))
+	_ = os.write_entire_file_from_string(report_path, "removed_existing=0\ncommitted_version=1.0\n")
+	testing.expect(t, consume_deferred_recovery("foo"), "readable committed report lets consume complete")
+	testing.expect(t, os.is_dir(keg), "committed fresh keg preserved")
+	testing.expect(t, !os.exists(marker), "owned target marker dropped")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed")
+	testing.expect(t, !os.exists(report_path), "retained report removed after consume")
 }
 
 @(test)
@@ -986,6 +1062,80 @@ test_install_reap_child_lost_never_signals_group :: proc(t: ^testing.T) {
 	testing.expect(t, done, "Lost child retired as reaped")
 	time.sleep(50 * time.Millisecond)
 	testing.expect(t, test_pid_running(desc_pid), "Lost group must not be signalled")
+}
+
+@(test)
+test_install_cleanup_kill_active_lost_never_signals_group :: proc(t: ^testing.T) {
+	// Deadline/early-loop cleanup must apply the same ownership
+	// check as install_reap_child: a slot whose leader was
+	// auto-reaped (.Lost) after the last poll is retired without
+	// signalling its numeric PID/group, which may have been reused.
+	tmp_file, ferr := os.create_temp_file("", "ubrew_cleanup_lost_*.pid")
+	testing.expect(t, ferr == nil, "create_temp_file")
+	if ferr != nil do return
+	pid_file := strings.clone(os.name(tmp_file), context.allocator)
+	defer delete(pid_file, context.allocator)
+	_ = os.close(tmp_file)
+	_ = os.remove(pid_file)
+	defer os.remove(pid_file)
+
+	script := `sleep 30 & echo $! > "$1"; exit 3`
+	pid, fork_ok := platform.exec_cmd_async("sh", []string{"sh", "-c", script, "sh", pid_file})
+	testing.expect(t, fork_ok, "fork of sh must succeed")
+	if !fork_ok do return
+	defer platform.kill_orphaned_process_group(pid, .SIGKILL)
+
+	desc_pid := 0
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil && len(data) > 0 {
+			if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok && parsed > 0 {
+				desc_pid = parsed
+			}
+			delete(data, context.allocator)
+			if desc_pid > 0 do break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, desc_pid > 0, "descendant pid recorded")
+	if desc_pid <= 0 do return
+
+	// Reap the leader ourselves: the slot now peeks .Lost, as after
+	// an auto-reap under SIGCHLD=SIG_IGN. The descendant remains in
+	// the group and must not be signalled by cleanup.
+	leader_reaped := false
+	for _ in 0 ..< 2000 {
+		if done, _ := platform.try_reap_pid_status(pid); done {
+			leader_reaped = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect(t, leader_reaped, "leader reaped before Lost peek")
+	testing.expect(t, platform.peek_child_exit(pid) == .Lost, "reaped leader peeks as Lost")
+
+	graph := dag_graph_build([][]int{{}}, context.allocator)
+	defer dag_graph_destroy(&graph, context.allocator)
+	batch := Install_Batch{
+		jobs     = make([]Install_Job, 1, context.allocator),
+		outcomes = make([]Install_Outcome, 1, context.allocator),
+		nodes    = graph.nodes,
+	}
+	defer delete(batch.jobs, context.allocator)
+	defer delete(batch.outcomes, context.allocator)
+	batch.outcomes[0] = .Running
+	sup := InstallSupervisor{batch = &batch}
+	for &slot in sup.slots {
+		slot.job = -1
+	}
+	sup.slots[0] = Install_Slot{pid = pid, job = 0, active = true}
+
+	any_active := install_cleanup_kill_active(&sup)
+	testing.expect(t, !any_active, "Lost slot needs no reap grace")
+	testing.expect(t, !sup.slots[0].active, "Lost slot retired")
+	testing.expect_value(t, batch.outcomes[0], Install_Outcome.Failed)
+	testing.expect_value(t, sup.done_count, 1)
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, test_pid_running(desc_pid), "Lost group must not be signalled by cleanup")
 }
 
 @(test)

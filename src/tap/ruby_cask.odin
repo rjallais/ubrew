@@ -1038,7 +1038,7 @@ regexp_literal_end :: proc(s: string, i: int) -> int {
 }
 
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
-// that is not enclosed within single or double quotes, a percent
+// that is not enclosed within single/double/backtick quotes, a percent
 // literal, or a regexp literal, or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
@@ -1053,7 +1053,7 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 			} else if c == in_quote {
 				in_quote = 0
 			}
-		} else if c == '"' || c == '\'' {
+		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
 		} else if c == '%' {
 			if end := percent_literal_end(s, i); end > i {
@@ -1070,13 +1070,16 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 	return -1
 }
 
-// strip_quoted_literals replaces characters inside single or double
-// quotes, percent literals (%q{...} etc.), and regexp literals with
-// spaces, preserving string length and token boundaries for outer
-// parsing. Percent and regexp literals must be masked too:
-// `caveats %q{Use <<EOS}` and `pattern = /<<EOS/` are literal
-// content, and an unmasked <<EOS would queue a phantom heredoc that
-// swallows the cask's real url line.
+// strip_quoted_literals replaces characters inside single/double/
+// backtick quotes, percent literals (%q{...} etc.), and regexp
+// literals with spaces, preserving string length and token
+// boundaries for outer parsing. Percent, regexp, and backtick
+// literals must be masked too: `caveats %q{Use <<EOS}`,
+// `pattern = /<<EOS/`, and a backtick command holding <<EOS are
+// literal content, and an unmasked <<EOS would queue a phantom
+// heredoc that swallows the cask's real url line. A heredoc
+// delimiter itself (<<`EOS`) still leaves << visible, and the
+// heredoc scanners read the delimiter from the original text.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
 	bytes := make([]byte, len(s), allocator)
 	in_quote: byte = 0
@@ -1097,7 +1100,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			} else {
 				bytes[i] = ' '
 			}
-		} else if c == '"' || c == '\'' {
+		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
 			bytes[i] = ' '
 		} else if c == '%' {
