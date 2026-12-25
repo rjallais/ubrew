@@ -868,6 +868,55 @@ end
 
 
 @(test)
+test_end_marker_data_section_not_scanned :: proc(t: ^testing.T) {
+	// A cask example in the __END__ data section is DATA text, not
+	// a declaration: it must not parse as a download.
+	data_only := "__END__\n" +
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/documentation-example.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(data_only, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, !ok, "cask after __END__ must not parse")
+	testing.expect_value(t, c.url, "")
+
+	// An actual root cask before the marker stays valid, and the
+	// data section cannot shadow its url.
+	with_real := "cask \"real-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/real.tar.gz\"\n" +
+		"end\n" +
+		"__END__\n" +
+		"cask \"real-app\" do\n" +
+		"  url \"https://evil.example.com/fake.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(with_real, "real-app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "root cask before __END__ should parse")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// __END__ inside tracked non-code content (heredoc body, block
+	// comment) is embedded text, not the marker; an indented
+	// __END__ is ordinary code. The real url after all three must
+	// still be found.
+	embedded := "cask \"embedded-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats <<~EOS\n" +
+		"__END__\n" +
+		"  EOS\n" +
+		"=begin\n" +
+		"__END__\n" +
+		"=end\n" +
+		"  x = __END__\n" +
+		"  url \"https://example.com/embedded.tar.gz\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(embedded, "embedded-app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "__END__ in heredoc/comment must not end scanning")
+	testing.expect_value(t, c3.url, "https://example.com/embedded.tar.gz")
+}
+
+@(test)
 test_shift_expression_before_url_not_heredoc :: proc(t: ^testing.T) {
     // 1<<BITS is a shift, not a heredoc opener: queuing BITS as a
     // terminator would skip the url line and reject the cask.

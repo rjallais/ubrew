@@ -108,6 +108,19 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "no CA options means env CA settings stand")
+	// proxy-cacert/proxy-capath verify an HTTPS proxy itself and
+	// must reach CURLOPT_PROXY_CAINFO/CAPATH (246/247), separately
+	// from the origin cacert/capath. Later options win.
+	testing.expect_value(t, int(option.PROXY_CAINFO), 10246)
+	testing.expect_value(t, int(option.PROXY_CAPATH), 10247)
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-cacert = /etc/first-proxy-ca.pem\n--proxy-cacert \"/etc/proxy ca.pem\"\nproxy-capath: /etc/proxy-certs\n", &cfg)
+	testing.expect(t, cfg.has_proxy_cacert && cfg.proxy_cacert == "/etc/proxy ca.pem", "curlrc proxy-cacert parsed, later wins")
+	testing.expect(t, cfg.has_proxy_capath && cfg.proxy_capath == "/etc/proxy-certs", "curlrc proxy-capath parsed")
+	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "proxy CA options do not set origin CA")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_cacert && !cfg.has_proxy_capath, "no proxy CA options means nothing forwarded")
 	// Unquoted values stop at whitespace (curl tokenization): a
 	// trailing comment is not part of the proxy URL, CA path, or
 	// include path. Quoted values keep their spaces.

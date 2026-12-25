@@ -809,9 +809,18 @@ merge_history_flags :: proc(dst_pending, dst_settled, src_pending, src_settled: 
 // rules for a failed-but-committed child: Uninstall names the
 // removed keg only when the report proves a completed ubrew-owned
 // removal recovery did not restore/preserve; Install/Upgrade
-// requires the report's committed_version to match the target and
-// recovery not to have removed that keg, with a proven prior
-// removal turning the Upgrade into an Install. The caller must
+// requires committed evidence for the target — the report's
+// committed_version matching it, or target_committed, the
+// attempt-owned commitment evidence retained with the pending
+// history (version report + report-failure exit, or a clean exit,
+// validated by the parent when it deferred) — and recovery not to
+// have removed that keg, with a proven prior removal turning the
+// Upgrade into an Install. The retained evidence matters when a
+// successful child's early removal report never gained a
+// committed_version because its later report writes failed: the
+// readable report then supplies only the removal facts, and
+// rejecting the Install on the missing field would record only
+// the Uninstall for a replacement that remains installed. The caller must
 // submit before discarding the report/payload. Submission is
 // idempotent across an interrupted acknowledgement: saving an event
 // and clearing its pending flag are separate writes, so each event
@@ -828,7 +837,7 @@ merge_history_flags :: proc(dst_pending, dst_settled, src_pending, src_settled: 
 // evidence of the event. Settled flags clear individually so a
 // retry never resubmits an event that did persist.
 @(private)
-submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery, event_id_base: string) -> (install_settled, uninstall_settled: bool) {
+submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery, event_id_base: string, target_committed: bool) -> (install_settled, uninstall_settled: bool) {
 	install_settled = !install_pending
 	uninstall_settled = !uninstall_pending
 	if !present {
@@ -847,7 +856,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 		}
 	}
 	if install_pending {
-		if len(version) > 0 && report.committed_version == version && !rec.removed_target {
+		if len(version) > 0 && (report.committed_version == version || target_committed) && !rec.removed_target {
 			prior_version := report.prior_version
 			removed_prior := report.removed_existing && len(prior_version) > 0 &&
 				report.removed_version == prior_version
@@ -975,7 +984,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, Marker_Recovery{},
-					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed)
 				if !install_settled || !uninstall_settled {
 					// History write failed: retain payload and
 					// report with only the unsettled flags.
@@ -1087,7 +1096,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 						payload.history_install_pending, payload.history_uninstall_pending,
 						report, report_present, rec,
-						deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+						deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed)
 					if payload.history_install_pending && install_settled {
 						payload.history_install_settled = true
 					}
@@ -1124,7 +1133,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, rec,
-					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed)
 				if payload.history_install_pending && install_settled {
 					payload.history_install_settled = true
 				}
@@ -1197,7 +1206,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 			payload.history_install_pending, payload.history_uninstall_pending,
 			report, report_present, Marker_Recovery{},
-			deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file))
+			deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed)
 		destroy_retained_report(&report)
 		if payload.history_install_pending && install_settled {
 			payload.history_install_settled = true
@@ -1502,7 +1511,7 @@ queue_deferred_recovery :: proc(
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
 						effective_history_install_pending, effective_history_uninstall_pending,
 						report, present, Marker_Recovery{},
-						deferred_history_event_id(name, pid, effective_result_file))
+						deferred_history_event_id(name, pid, effective_result_file), effective_committed)
 					destroy_retained_report(&report)
 					if install_settled && uninstall_settled {
 						if len(effective_result_file) > 0 {
@@ -2720,7 +2729,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{},
-						deferred_history_event_id(entry.name, entry.pid, entry.result_file))
+						deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed)
 					if !install_settled || !uninstall_settled {
 						if entry.history_install_pending && install_settled {
 							entry.history_install_settled = true
@@ -2808,7 +2817,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, rec,
-						deferred_history_event_id(entry.name, entry.pid, entry.result_file))
+						deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed)
 					if entry.history_install_pending && install_settled {
 						entry.history_install_settled = true
 					}
@@ -2896,7 +2905,7 @@ drain_deferred_install_reaps :: proc() {
 				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
 					report, report_present, rec,
-					deferred_history_event_id(entry.name, entry.pid, entry.result_file))
+					deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed)
 				if entry.history_install_pending && install_settled {
 					entry.history_install_settled = true
 				}

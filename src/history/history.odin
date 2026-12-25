@@ -1,5 +1,6 @@
 package history
 
+import "base:intrinsics"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -220,13 +221,32 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	os.make_directory_all(dir, os.perm(0o755))
 
 	output := strings.to_string(b)
-	werr := os.write_entire_file_from_string(HISTORY_FILE, output)
-	if werr != nil {
+	// Atomic replace via a unique sibling temp file, renamed over
+	// HISTORY_FILE while the caller's lock is held: an in-place
+	// truncating write killed mid-write (e.g. a supervised child's
+	// deadline SIGKILL) would leave history.json empty or partial,
+	// and load would drop every earlier entry and event_id. The
+	// temp name is unique per process and save (pid + atomic
+	// sequence) so concurrent savers never share a temp file; a
+	// killed writer leaves at most a stale temp sibling, never a
+	// torn HISTORY_FILE.
+	seq := intrinsics.atomic_add(&save_tmp_counter, i64(1))
+	tmp_path := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), seq)
+	if werr := os.write_entire_file_from_string(tmp_path, output); werr != nil {
+		_ = os.remove(tmp_path)
 		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, werr)
+		return false
+	}
+	if rerr := os.rename(tmp_path, HISTORY_FILE); rerr != nil {
+		_ = os.remove(tmp_path)
+		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, rerr)
 		return false
 	}
 	return true
 }
+
+@(private)
+save_tmp_counter: i64
 
 // record appends one entry and returns whether it was added. A
 // non-empty event_id already present for name is a duplicate

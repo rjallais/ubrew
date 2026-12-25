@@ -919,11 +919,11 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		prior_version = "1.0",
 		committed_version = "2.0",
 	}
-	submit_pending_deferred_history("bar", "2.0", "1.0", true, true, report, true, Marker_Recovery{}, "deferred:bar:1:report")
+	submit_pending_deferred_history("bar", "2.0", "1.0", true, true, report, true, Marker_Recovery{}, "deferred:bar:1:report", false)
 	// A removed target records no Install, only the proven Uninstall.
-	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:baz:1:report")
+	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:baz:1:report", false)
 	// Nothing pending (parent already recorded): nothing submitted.
-	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{}, "deferred:qux:1:report")
+	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{}, "deferred:qux:1:report", false)
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
 	bar := entries["bar"]
@@ -938,6 +938,66 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		testing.expect(t, baz[0].action == "uninstall", "removed target records only Uninstall")
 	}
 	testing.expect_value(t, len(entries["qux"]), 0)
+}
+
+@(test)
+test_submit_pending_deferred_history_retained_commitment :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-retained-commitment")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	// Early removal report from a successful child whose later
+	// report writes failed: no committed_version, but the parent
+	// retained proven commitment (target_committed) with the
+	// pending history. The forced replacement must record the
+	// Install (prior removed), not only the Uninstall.
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.9",
+		prior_version = "0.9",
+	}
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:7:report", true)
+	testing.expect(t, install_settled && uninstall_settled, "both flags settle")
+	// Without retained commitment, the same report proves no
+	// Install: only the Uninstall is recorded.
+	submit_pending_deferred_history("bar", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:bar:7:report", false)
+	// Retained commitment with a retained prior version records an
+	// Upgrade from the report's removal facts.
+	upgrade_report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.5",
+		prior_version = "0.9",
+	}
+	submit_pending_deferred_history("baz", "1.0", "0.9", true, true, upgrade_report, true, Marker_Recovery{}, "deferred:baz:7:report", true)
+	// Retained commitment never resurrects a removed target.
+	submit_pending_deferred_history("qux", "1.0", "0.9", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:qux:7:report", true)
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo := entries["foo"]
+	testing.expect_value(t, len(foo), 2)
+	if len(foo) == 2 {
+		testing.expect(t, foo[0].action == "uninstall" && foo[0].version == "0.9", "forced replacement Uninstall recorded")
+		testing.expect(t, foo[1].action == "install" && foo[1].version == "1.0", "retained commitment records Install without committed_version")
+	}
+	bar := entries["bar"]
+	testing.expect_value(t, len(bar), 1)
+	if len(bar) == 1 {
+		testing.expect(t, bar[0].action == "uninstall", "no commitment evidence records only Uninstall")
+	}
+	baz := entries["baz"]
+	testing.expect_value(t, len(baz), 2)
+	if len(baz) == 2 {
+		testing.expect(t, baz[1].action == "upgrade" && baz[1].version == "1.0" && baz[1].from_version == "0.9", "retained commitment + retained prior records Upgrade")
+	}
+	qux := entries["qux"]
+	testing.expect_value(t, len(qux), 1)
+	if len(qux) == 1 {
+		testing.expect(t, qux[0].action == "uninstall", "removed target records only Uninstall despite retained commitment")
+	}
 }
 
 @(test)
@@ -958,8 +1018,8 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 	// First submission saves both events; the acknowledgement
 	// (clearing the pending flags) is then lost, so a retry with
 	// the same attempt identity must settle without duplicating.
-	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report")
-	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report")
+	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report", false)
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:4242:report", false)
 	testing.expect(t, install_settled && uninstall_settled, "retry settles both flags")
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
@@ -969,7 +1029,7 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 		testing.expect_value(t, entries["foo"][1].event_id, "deferred:foo:4242:report:install")
 	}
 	// A genuinely new attempt (different identity) records again.
-	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:5555:report2")
+	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:5555:report2", false)
 	names2, entries2 := history.load(context.allocator)
 	defer history.destroy(&names2, &entries2)
 	testing.expect_value(t, len(entries2["foo"]), 4)
@@ -2066,7 +2126,7 @@ test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^tes
 		prior_version = "0.9",
 		committed_version = "1.0",
 	}
-	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:1:report")
+	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:1:report", false)
 	testing.expect(t, !install_settled && !uninstall_settled, "unwritable history leaves both flags unsettled for retention")
 }
 

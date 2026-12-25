@@ -93,6 +93,8 @@ option :: enum c.int {
 	NOPROXY          = OPTTYPE_OBJECTPOINT   + 177,
 	PROXYHEADER      = OPTTYPE_OBJECTPOINT   + 228,
 	PRE_PROXY        = OPTTYPE_OBJECTPOINT   + 262,
+	PROXY_CAINFO     = OPTTYPE_OBJECTPOINT   + 246,
+	PROXY_CAPATH     = OPTTYPE_OBJECTPOINT   + 247,
 }
 
 INFO_LONG :: 0x200000
@@ -324,7 +326,8 @@ apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
 // without forwarding these, downloads that previously went through a
 // curlrc-only proxy (the curl subprocess read the file) silently go
 // direct and fail on networks that require that proxy, and a custom
-// issuer named only by cacert/capath fails verification. Proxy
+// issuer named only by cacert/capath (or, for an HTTPS proxy,
+// proxy-cacert/proxy-capath) fails verification. Proxy
 // environment variables need no forwarding: libcurl reads them itself
 // when CURLOPT_PROXY is unset, and an explicit curlrc proxy (even an
 // empty one, which disables proxying) overrides them, matching the
@@ -350,10 +353,14 @@ Curlrc_Proxy :: struct {
 	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
 	has_proxy_auth:  bool,
 	proxy_headers:   [dynamic]string,
-	cacert:          string,
-	has_cacert:      bool,
-	capath:          string,
-	has_capath:      bool,
+	cacert:           string,
+	has_cacert:       bool,
+	capath:           string,
+	has_capath:       bool,
+	proxy_cacert:     string,
+	has_proxy_cacert: bool,
+	proxy_capath:     string,
+	has_proxy_capath: bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -543,6 +550,12 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "capath":
 			cfg.capath = value
 			cfg.has_capath = true
+		case "proxy-cacert":
+			cfg.proxy_cacert = value
+			cfg.has_proxy_cacert = true
+		case "proxy-capath":
+			cfg.proxy_capath = value
+			cfg.has_proxy_capath = true
 		case "proxy-header":
 			if cfg.proxy_headers.allocator.procedure == nil {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
@@ -751,6 +764,15 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 	if cfg.has_capath && len(cfg.capath) > 0 {
 		set_string_option(api, h, .CAPATH, cfg.capath)
+	}
+	// Proxy CA settings verify an HTTPS proxy itself, separately
+	// from the origin CA above; like cacert/capath, an empty value
+	// is not forwarded (libcurl treats it as an error, not a reset).
+	if cfg.has_proxy_cacert && len(cfg.proxy_cacert) > 0 {
+		set_string_option(api, h, .PROXY_CAINFO, cfg.proxy_cacert)
+	}
+	if cfg.has_proxy_capath && len(cfg.proxy_capath) > 0 {
+		set_string_option(api, h, .PROXY_CAPATH, cfg.proxy_capath)
 	}
 	if len(cfg.proxy_headers) > 0 {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {

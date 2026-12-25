@@ -1512,7 +1512,8 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
 }
 
 // Ruby_Noncode_Tracker tracks heredoc bodies, =begin/=end block
-// comments, and multiline percent literals while scanning Ruby source
+// comments, multiline percent literals, and the terminal __END__
+// data section while scanning Ruby source
 // by line, so directive scanners never treat heredoc/comment/
 // literal text as code (e.g. an embedded example `cask "x" do` or
 // `url "..."` must not supply real fields). The zero value is ready
@@ -1532,6 +1533,10 @@ Ruby_Noncode_Tracker :: struct {
 	heredoc_count:    int,
 	in_block_comment: bool,
 	literal:          Ruby_Literal_State,
+	// in_data_section: a column-zero __END__ marker outside tracked
+	// non-code content ended the program; every later line is DATA
+	// text, never code, so the state is terminal.
+	in_data_section: bool,
 }
 
 // is_ruby_block_comment_begin/end report =begin/=end markers, which
@@ -1563,9 +1568,18 @@ heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
 	return candidate == term
 }
 
+// is_ruby_end_marker reports Ruby's __END__ data-section marker,
+// which Ruby only recognizes as the whole line at column zero
+// (a trailing CR from CRLF source aside): indented, suffixed, or
+// commented forms are ordinary code.
+is_ruby_end_marker :: proc(line: string) -> bool {
+	return strings.trim_suffix(line, "\r") == "__END__"
+}
+
 // ruby_effective_code_line returns the code portion of line, or
 // ("", false) when the line is heredoc body/terminator, block-comment
-// text, or multiline percent-literal content. It updates the tracker
+// text, multiline percent-literal content, or the __END__ marker /
+// its data section. It updates the tracker
 // for heredocs and literals the line opens. The line that opens a
 // heredoc or literal is code; its body starts on the next line.
 // When a multiline literal closes mid-line, only the suffix after
@@ -1576,6 +1590,9 @@ heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
 // can still open a heredoc or another literal, so it is scanned for
 // those before returning.
 ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> (string, bool) {
+	if tracker.in_data_section {
+		return "", false
+	}
 	if tracker.in_block_comment {
 		if is_ruby_block_comment_end(line) {
 			tracker.in_block_comment = false
@@ -1609,6 +1626,14 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 	}
 	if is_ruby_block_comment_begin(line) {
 		tracker.in_block_comment = true
+		return "", false
+	}
+	// Only reached outside tracked non-code content (block comment,
+	// heredoc body, multiline literal all returned above), so a
+	// column-zero __END__ here is Ruby's data-section marker, not
+	// embedded text. Actual code before it stays valid.
+	if is_ruby_end_marker(line) {
+		tracker.in_data_section = true
 		return "", false
 	}
 	// Code line: queue any heredocs it opens (comment text and quoted
