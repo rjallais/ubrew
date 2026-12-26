@@ -190,13 +190,29 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("negotiate\nntlm\n", &cfg)
 	testing.expect(t, cfg.has_http_auth && cfg.http_auth == (CURLAUTH_NEGOTIATE | CURLAUTH_NTLM), "negotiate and ntlm accumulate")
-	// Proxy auth methods accumulate into their mask likewise.
+	// Proxy auth does not accumulate: the curl tool selects a
+	// single method (anyauth > negotiate > ntlm > digest >
+	// basic, either order), so a combined mask must not let a
+	// Basic-only proxy receive credentials the tool would have
+	// withheld. Origin auth above still accumulates.
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-digest\nproxy-basic\n", &cfg)
-	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == (CURLAUTH_DIGEST | CURLAUTH_BASIC), "proxy digest and basic accumulate")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_DIGEST, "proxy digest selected over basic")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-basic\nproxy-digest\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_DIGEST, "proxy digest selected over basic, reversed order")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-negotiate\nproxy-ntlm\n", &cfg)
-	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == (CURLAUTH_NEGOTIATE | CURLAUTH_NTLM), "proxy negotiate and ntlm accumulate")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_NEGOTIATE, "proxy negotiate selected over ntlm")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-basic\nproxy-anyauth\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "proxy anyauth selected over basic")
+	// pinnedpubkey must be preserved for CURLOPT_PINNEDPUBLICKEY
+	// (10230); dropping it silently unpins the transfer.
+	testing.expect_value(t, int(option.PINNEDPUBLICKEY), 10230)
+	cfg = {}
+	parse_curlrc_proxy_into("pinnedpubkey = sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", &cfg)
+	testing.expect(t, cfg.has_pinned_pubkey && cfg.pinned_pubkey == "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "curlrc pinnedpubkey parsed")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_http_auth, "no auth method means Basic default stands")
@@ -286,7 +302,14 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected HTTPAUTH must refuse the transfer")
 	fake_rejected_option = .PROXYAUTH
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXYAUTH must refuse the transfer")
+	// A pin libcurl cannot apply must likewise refuse rather
+	// than proceed unpinned.
+	cfg = {}
+	parse_curlrc_proxy_into("pinnedpubkey = sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", &cfg)
+	fake_rejected_option = .PINNEDPUBLICKEY
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PINNEDPUBLICKEY must refuse the transfer")
 	fake_reject_enabled = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted pin applies cleanly")
 }
 
 @(test)

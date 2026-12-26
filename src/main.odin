@@ -3373,8 +3373,8 @@ cask_dir_expected_provenance_matches :: proc(cask_dir, expected_tap, expected_to
 // removes nothing and returns false, stopping the replacement
 // instead of deleting the Caskroom directory and orphaning the old
 // artifacts.
-remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded_token: string) -> bool {
-	return remove_cask_installed(basename, installed_name, recorded_tap, true, true, "", recorded_tap, recorded_token)
+remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded_token: string, lock_held := false) -> bool {
+	return remove_cask_installed(basename, installed_name, recorded_tap, true, true, "", recorded_tap, recorded_token, lock_held)
 }
 
 // remove_cask_installed is remove_cask_by_token's core. With
@@ -3393,8 +3393,12 @@ remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded
 // the directory still holds the cask the metadata plan was made
 // for; the current receipt is compared against the expected
 // provenance before metadata resolution and again under the
-// removal lock.
-remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "", expected_recorded_tap := "", expected_recorded_token := "") -> bool {
+// removal lock. lock_held: the caller already holds the per-cask
+// lock for the cleanup directory (install_cask_by_token holds it
+// across conflict removal and reinstall); acquiring again would
+// take a second descriptor whose close releases the caller's
+// fcntl lock, reopening the race the held lock closes.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "", expected_recorded_tap := "", expected_recorded_token := "", lock_held := false) -> bool {
 	if !installer.cask_token_safe(cask_token) ||
 	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
@@ -3511,12 +3515,14 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 				cleanup_name = cleanup_name[idx + 1:]
 			}
 		}
-		lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
-		if !lock_ok {
-			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
-			return false
+		if !lock_held {
+			lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+			if !lock_ok {
+				fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
+				return false
+			}
+			defer posix.close(lock_fd)
 		}
-		defer posix.close(lock_fd)
 		if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
 			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
 			return false
@@ -3551,12 +3557,14 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	// the locked entry point — installer.remove_cask would take and
 	// close its own descriptor, and closing any descriptor for the
 	// lock file releases this process's fcntl lock.
-	lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
-	if !lock_ok {
-		fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", c.token)
-		return false
+	if !lock_held {
+		lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+		if !lock_ok {
+			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", c.token)
+			return false
+		}
+		defer posix.close(lock_fd)
 	}
-	defer posix.close(lock_fd)
 	// Revalidate the caller's recorded provenance under the lock
 	// as well as the fingerprint: the artifact list was fetched
 	// for that provenance, so a directory whose receipt no longer
@@ -3645,9 +3653,16 @@ deferred_history_only :: proc(name: string) -> bool {
 // supplement record is consumed only after the main payloads, so
 // the Install settles first and history stays in operation order
 // even though the keg is removed while history is unwritable.
+// It is published BEFORE the keg deletion, marked removal_pending:
+// publishing after deletion meant a publication failure or a
+// process stop in between left replay able to record the earlier
+// Install with no Uninstall, and the deleted keg could no longer
+// supply the version/ownership to reconstruct it. Returns the
+// record path (context.allocator-owned) so the caller can clear
+// removal_pending once deletion completes.
 @(private)
-queue_removal_history_obligation :: proc(name, version: string) -> bool {
-    return persist_deferred_supplement(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+queue_removal_history_obligation :: proc(name, version: string) -> (string, bool) {
+    return persist_deferred_supplement_path(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
         version = version,
@@ -3656,8 +3671,50 @@ queue_removal_history_obligation :: proc(name, version: string) -> bool {
         removed_version = version,
         removed_ubrew_owned = true,
         standalone_history_obligation = true,
+        removal_pending = true,
         history_event_id = new_history_event_id(name),
     })
+}
+
+// pending_removal_obligation finds an earlier removal attempt's
+// still-unfinished obligation for name/version (published before
+// a deletion that then failed or was interrupted), so a retry
+// reuses that record instead of queueing a second Uninstall for
+// the same removal. An empty version matches any: the keg facts
+// are already gone, so no new obligation could be queued anyway.
+// Caller must hold the formula lock. Path is
+// context.allocator-owned.
+@(private)
+pending_removal_obligation :: proc(name, version: string) -> (string, bool) {
+    supplements, read_failed := load_deferred_supplements(installer.UBREW_ROOT, name, 0)
+    defer destroy_deferred_supplements(&supplements)
+    if read_failed {
+        return "", false
+    }
+    for supplement in supplements {
+        payload := supplement.payload
+        if payload.removal_pending && deferred_supplement_standalone_obligation(payload) &&
+           (len(version) == 0 || payload.version == version) {
+            return strings.clone(supplement.path, context.allocator), true
+        }
+    }
+    return "", false
+}
+
+// complete_removal_obligation clears removal_pending on the
+// record at path after its keg deletion completed, marking the
+// history as owed for a finished removal. Best-effort: consume
+// also treats confirmed absence of the formula directory as
+// completion, so a failed clear does not strand the obligation.
+@(private)
+complete_removal_obligation :: proc(path, name: string) {
+    payload, ok, _ := load_deferred_recovery(path, name)
+    if !ok {
+        return
+    }
+    defer destroy_deferred_recovery_payload(&payload)
+    payload.removal_pending = false
+    _ = persist_payload_to_path(path, payload)
 }
 
 // remove_formula removes a formula under its install lock, first
@@ -3707,14 +3764,43 @@ remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -
                 ver = strings.clone(keg_path[idx+1:], context.temp_allocator)
             }
         }
-        if !remove_formula_locked(name, missing_ok, false) {
-            return false
-        }
+        // Publish the Uninstall obligation before deleting the
+        // keg (see queue_removal_history_obligation), reusing an
+        // interrupted earlier attempt's record when one exists.
+        // If publication fails, refuse the deletion: removing
+        // first would destroy the facts needed to reconstruct
+        // the obligation, and replay could then record the
+        // pending Install with no matching Uninstall.
+        obligation_path := ""
         if record_history && ubrew_owned && len(ver) > 0 {
-            if !queue_removal_history_obligation(name, ver) {
-                fmt.eprintf("Warning: history event not recorded for %s %s; the removal itself completed\n", name, ver)
+            if existing, found := pending_removal_obligation(name, ver); found {
+                obligation_path = existing
+            } else if path, queued := queue_removal_history_obligation(name, ver); queued {
+                obligation_path = path
+            } else {
+                fmt.eprintf("Error: could not queue removal history for %s %s; leaving it in place\n", name, ver)
                 return false
             }
+        } else if record_history {
+            // No facts to queue a new obligation from, but an
+            // interrupted attempt's record may still be owed its
+            // completion clear below.
+            if existing, found := pending_removal_obligation(name, ver); found {
+                obligation_path = existing
+            }
+        }
+        defer if len(obligation_path) > 0 {
+            delete(obligation_path, context.allocator)
+        }
+        if !remove_formula_locked(name, missing_ok, false) {
+            // Deletion unfinished: the obligation stays
+            // removal_pending, so consume will not settle its
+            // Uninstall while the keg remains, and a retry
+            // reuses the same record.
+            return false
+        }
+        if len(obligation_path) > 0 {
+            complete_removal_obligation(obligation_path, name)
         }
         return true
     }
@@ -4964,6 +5050,23 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
     defer api.destroy_cask(c)
 
     flat := installer.flatten_token(c.token)
+    if !installer.cask_token_safe(c.token) || !installer.cask_token_safe(flat) {
+        fmt.printf("ubrew: refusing to install cask with unsafe token: %s\n", c.token)
+        return false
+    }
+    // Hold the per-cask lock across the installed check, any
+    // conflict/force removal, and the install itself: releasing
+    // it between removal and install_cask let a concurrent
+    // same-token install complete in the gap and then be
+    // overwritten by this one (both reporting success). Removal
+    // and install therefore run through their locked entry
+    // points, which must not take/close a second descriptor.
+    lock_fd, lock_ok := installer.acquire_cask_lock(flat)
+    if !lock_ok {
+        fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
+        return false
+    }
+    defer posix.close(lock_fd)
     if cask_is_installed(flat) {
         // A qualified request whose basename directory holds a
         // same-named cask from a different tap (known receipt
@@ -5002,7 +5105,7 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
             if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
                 basename = basename[idx + 1:]
             }
-            if !remove_conflicting_cask(flat, basename, recorded_tap, recorded_token) {
+            if !remove_conflicting_cask(flat, basename, recorded_tap, recorded_token, lock_held = true) {
                 fmt.printf("Error: could not remove conflicting cask %s from %s\n", flat, recorded_tap)
                 return false
             }
@@ -5011,7 +5114,9 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
             // cask (artifact cleanup incomplete): installing over it
             // would mutate that preserved installation and could
             // report success while leaving the failed artifact.
-            if !remove_cask_by_token(cask_token, true) {
+            // Remove the exact directory checked above, under
+            // the held lock (see lock acquisition).
+            if !remove_cask_installed(cask_token, flat, "", true, false, lock_held = true) {
                 fmt.printf("Error: could not remove installed cask %s; not replacing it\n", cask_token)
                 return false
             }
@@ -5021,7 +5126,7 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
         }
     }
 
-    return installer.install_cask(c)
+    return installer.install_cask_locked(c)
 }
 
 // cask_is_installed reports whether a cask has a real install in the shared

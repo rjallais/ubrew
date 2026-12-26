@@ -250,10 +250,33 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	// torn HISTORY_FILE.
 	seq := intrinsics.atomic_add(&save_tmp_counter, i64(1))
 	tmp_path := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), seq)
-	if werr := os.write_entire_file_from_string(tmp_path, output); werr != nil {
+	// Preserve an existing HISTORY_FILE's mode: the rename makes
+	// the temp file's permissions govern, so a hand-restricted
+	// 0600 history would otherwise widen to the default 0644
+	// (before umask) after the next save. A new file keeps the
+	// default mode.
+	perm := os.Permissions_Default_File
+	existing_mode: os.Permissions
+	has_existing_mode := false
+	if fi, serr := os.stat(HISTORY_FILE, context.temp_allocator); serr == nil {
+		existing_mode = fi.mode
+		has_existing_mode = true
+		perm = fi.mode
+		os.file_info_delete(fi, context.temp_allocator)
+	}
+	if werr := os.write_entire_file_from_string(tmp_path, output, perm); werr != nil {
 		_ = os.remove(tmp_path)
 		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, werr)
 		return false
+	}
+	// Creation mode is still subject to umask; chmod the temp
+	// file to the exact existing mode before publishing it.
+	if has_existing_mode {
+		if cerr := os.chmod(tmp_path, existing_mode); cerr != nil {
+			_ = os.remove(tmp_path)
+			fmt.printf("Warning: failed to preserve history file mode for %s: %v\n", HISTORY_FILE, cerr)
+			return false
+		}
 	}
 	if rerr := os.rename(tmp_path, HISTORY_FILE); rerr != nil {
 		_ = os.remove(tmp_path)

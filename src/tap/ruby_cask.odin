@@ -1046,7 +1046,12 @@ ruby_def_endless_parts :: proc(seg: string) -> (string, string, bool) {
 // `= kw` or `(kw` as a whole word: an assigned or parenthesized
 // block expression. Postfix uses (`x = compute while y`) have the
 // keyword after a value, not after '='/'(', and longer identifiers
-// (`= whilex`) fail the word-boundary check.
+// (`= whilex`) fail the word-boundary check. The keyword must sit
+// within two whitespace bytes of the '='/'(': a masked literal is
+// blanked to spaces, so a wider gap is a literal operand between
+// them (`value = "x" if true` is a postfix conditional on the
+// literal, not an assigned `if`), matching the gap rule in
+// ruby_nested_expr_opener_count_excluding.
 @(private)
 ruby_assigned_opener :: proc(s, kw: string) -> bool {
 	for i in 0 ..< len(s) {
@@ -1056,6 +1061,9 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 		j := i + 1
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
 			j += 1
+		}
+		if j - (i + 1) > 2 {
+			continue // masked literal operand intervenes
 		}
 		if j + len(kw) > len(s) || s[j:j + len(kw)] != kw {
 			continue

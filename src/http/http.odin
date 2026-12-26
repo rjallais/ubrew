@@ -104,6 +104,7 @@ option :: enum c.int {
 	HTTPAUTH         = OPTTYPE_LONG          + 107,
 	NETRC            = OPTTYPE_LONG          + 51,
 	NETRC_FILE       = OPTTYPE_OBJECTPOINT   + 118,
+	PINNEDPUBLICKEY  = OPTTYPE_OBJECTPOINT   + 230,
 	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
 	REDIR_PROTOCOLS_STR = OPTTYPE_OBJECTPOINT + 319,
 }
@@ -421,6 +422,12 @@ Curlrc_Proxy :: struct {
 	has_key_type:    bool,
 	key_passwd:      string,
 	has_key_passwd:  bool,
+	// Public-key pin (`pinnedpubkey`), forwarded as
+	// CURLOPT_PINNEDPUBLICKEY: without it an endpoint with an
+	// otherwise-valid certificate the pin rejects supplies
+	// responses the curl tool would have refused.
+	pinned_pubkey:     string,
+	has_pinned_pubkey: bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -633,6 +640,33 @@ curlrc_expand_protocols :: proc(value: string, redir: bool) -> string {
 	return strings.join(parts[:], ",", context.temp_allocator)
 }
 
+// select_proxy_auth folds one proxy-auth option into cfg using
+// the curl tool's selection precedence (see the proxy-* cases in
+// parse_curlrc_proxy_into): a lower-precedence method never
+// widens an already-selected stronger one.
+@(private)
+select_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long) {
+	rank :: proc(m: c.long) -> int {
+		switch m {
+		case CURLAUTH_ANY:
+			return 5
+		case CURLAUTH_NEGOTIATE:
+			return 4
+		case CURLAUTH_NTLM:
+			return 3
+		case CURLAUTH_DIGEST:
+			return 2
+		case CURLAUTH_BASIC:
+			return 1
+		}
+		return 0
+	}
+	if !cfg.has_proxy_auth || rank(method) > rank(cfg.proxy_auth) {
+		cfg.proxy_auth = method
+	}
+	cfg.has_proxy_auth = true
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -712,28 +746,33 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "no-proxytunnel":
 			cfg.proxytunnel = false
 			cfg.has_proxytunnel = true
-		// Proxy auth methods accumulate likewise.
+		// Proxy auth does NOT accumulate, unlike origin auth
+		// above: the curl tool resolves the configured methods
+		// locally to a single selection (anyauth over negotiate
+		// over ntlm over digest over basic, regardless of
+		// order; verified with `curl --libcurl` probes).
+		// Passing a combined mask would let a Basic-only proxy
+		// receive reusable credentials under a configuration
+		// where the tool required Digest.
 		case "proxy-anyauth":
-			cfg.proxy_auth |= CURLAUTH_ANY
-			cfg.has_proxy_auth = true
+			select_proxy_auth(cfg, CURLAUTH_ANY)
 		case "proxy-basic":
-			cfg.proxy_auth |= CURLAUTH_BASIC
-			cfg.has_proxy_auth = true
+			select_proxy_auth(cfg, CURLAUTH_BASIC)
 		case "proxy-digest":
-			cfg.proxy_auth |= CURLAUTH_DIGEST
-			cfg.has_proxy_auth = true
+			select_proxy_auth(cfg, CURLAUTH_DIGEST)
 		case "proxy-negotiate":
-			cfg.proxy_auth |= CURLAUTH_NEGOTIATE
-			cfg.has_proxy_auth = true
+			select_proxy_auth(cfg, CURLAUTH_NEGOTIATE)
 		case "proxy-ntlm":
-			cfg.proxy_auth |= CURLAUTH_NTLM
-			cfg.has_proxy_auth = true
+			select_proxy_auth(cfg, CURLAUTH_NTLM)
 		case "cacert":
 			cfg.cacert = value
 			cfg.has_cacert = true
 		case "capath":
 			cfg.capath = value
 			cfg.has_capath = true
+		case "pinnedpubkey":
+			cfg.pinned_pubkey = value
+			cfg.has_pinned_pubkey = true
 		case "proxy-cacert":
 			cfg.proxy_cacert = value
 			cfg.has_proxy_cacert = true
@@ -1098,6 +1137,21 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 		// As HTTPAUTH above: a rejected proxy method must not
 		// degrade to Basic proxy credentials.
 		if api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth) != .E_OK {
+			return false
+		}
+	}
+	if cfg.has_pinned_pubkey && len(cfg.pinned_pubkey) > 0 {
+		// Fail closed: a pin libcurl cannot apply (built
+		// without pinning support) must refuse the transfer
+		// rather than proceed unpinned. An empty value clears
+		// the pin, as in the curl tool, and forwards nothing.
+		pin_c, pin_err := strings.clone_to_cstring(cfg.pinned_pubkey, context.allocator)
+		if pin_err != nil {
+			return false
+		}
+		pin_rc := api.easy_setopt(h, .PINNEDPUBLICKEY, pin_c)
+		delete(pin_c, context.allocator)
+		if pin_rc != .E_OK {
 			return false
 		}
 	}
@@ -1527,9 +1581,11 @@ fetch_parallel_outcomes :: proc(
 	}
 	defer api.multi_cleanup(multi)
 
-	// Merge the configured .curlrc origin headers ahead of the
-	// caller-supplied ones, as configure_common does; the shared
-	// slist is freed only after every transfer completes.
+	// One .curlrc snapshot for the whole batch: headers merge
+	// ahead of the caller-supplied ones here, and every slot
+	// applies this same snapshot's proxy/CA/protocol policy.
+	// Rereading the config per slot could pair the batch's
+	// snapshotted credentials with a rotated trust policy.
 	curlrc_cfg := load_curlrc()
 	shared_headers, hdr_ok := build_headers_slist(api, merge_curlrc_headers(curlrc_cfg.headers[:], headers)[:])
 	if !hdr_ok {
@@ -1584,6 +1640,7 @@ fetch_parallel_outcomes :: proc(
 		slot: ^Parallel_Slot,
 		url, out_path: string,
 		shared_headers: ^slist,
+		curlrc_cfg: ^Curlrc_Proxy,
 		z_file: string,
 		connect_timeout, timeout: c.long,
 		accept_encoding: bool,
@@ -1625,7 +1682,7 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
-		if applied, _ := apply_curlrc_proxy(api, h); !applied {
+		if !apply_curlrc_config(api, h, curlrc_cfg) {
 			// A configured protocol restriction or auth method
 			// could not be applied; refuse this transfer instead
 			// of running it unrestricted or with Basic credentials.
@@ -1688,6 +1745,7 @@ fetch_parallel_outcomes :: proc(
 		slots: []Parallel_Slot,
 		urls, out_files, z_files: []string,
 		shared_headers: ^slist,
+		curlrc_cfg: ^Curlrc_Proxy,
 		connect_timeout, timeout: c.long,
 		next_idx: ^int,
 		active_count: ^int,
@@ -1703,7 +1761,7 @@ fetch_parallel_outcomes :: proc(
 			z_file := z_files[idx] if len(z_files) > idx else ""
 			// A spawn failure keeps the pre-filled Failed outcome.
 			slot.idx = idx
-			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout, accept_encoding) {
+			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, curlrc_cfg, z_file, connect_timeout, timeout, accept_encoding) {
 				active_count^ += 1
 			} else {
 				all_ok^ = false
@@ -1712,7 +1770,7 @@ fetch_parallel_outcomes :: proc(
 		}
 	}
 
-	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
 
 	running: c.int = 0
 	for completed < len(urls) {
@@ -1802,7 +1860,7 @@ fetch_parallel_outcomes :: proc(
 				}
 			}
 		}
-		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
 		if completed >= len(urls) {
 			break
 		}

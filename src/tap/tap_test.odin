@@ -814,4 +814,13 @@ test_tap_repo_path_git_slash :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools/"}), "alice/tools")
 	urls := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git/"}, "app", "HEAD", "")
 	testing.expect(t, len(urls) > 0 && urls[0] == "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/app.rb", "cask candidate uses configured repo")
+	// SSH URI spellings normalize to the same owner/repo, so
+	// cask candidates request the configured repo (and the
+	// configured-owner restriction sees alice, not the URI).
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "ssh://git@github.com/alice/tools.git"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "ssh://git@github.com:22/alice/tools"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "git@github.com:alice/tools.git"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "ssh://git@gitlab.com/alice/tools.git"}), "")
+	ssh_urls := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "ssh://git@github.com/alice/tools.git"}, "app", "HEAD", "")
+	testing.expect(t, len(ssh_urls) > 0 && ssh_urls[0] == "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/app.rb", "SSH URI cask candidate uses configured repo")
 }

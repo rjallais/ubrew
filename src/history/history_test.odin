@@ -187,6 +187,17 @@ test_save_replaces_atomically_and_cleans_temp :: proc(t: ^testing.T) {
         testing.expect_value(t, len(infos), 1)
     }
 
+    // A hand-restricted mode survives the atomic replace: the
+    // renamed temp file must not widen 0600 to the default.
+    _ = os.chmod(HISTORY_FILE, os.perm(0o600))
+    testing.expect(t, save(names, entries), "save over restricted history succeeds")
+    if fi, serr := os.stat(HISTORY_FILE, context.temp_allocator); serr == nil {
+        testing.expect_value(t, fi.mode, os.perm(0o600))
+        os.file_info_delete(fi, context.temp_allocator)
+    } else {
+        testing.expect(t, false, "stat restricted history")
+    }
+
     // A save whose rename cannot land (HISTORY_FILE is now a
     // directory) fails, cleans its temp file, and leaves the
     // existing path untouched instead of truncating it.

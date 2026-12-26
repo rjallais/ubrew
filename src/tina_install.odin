@@ -334,6 +334,16 @@ Deferred_Recovery_Payload :: struct {
 	// deferred_supplement_standalone_obligation for the legacy
 	// shape such records were written with before this field.
 	standalone_history_obligation: bool   `json:"standalone_history_obligation"`,
+	// removal_pending: a standalone removal obligation published
+	// BEFORE the keg deletion it records (so a crash or a failed
+	// publication cannot leave replay with the earlier Install
+	// and no Uninstall). While true, the deletion is unfinished:
+	// consume must not settle the Uninstall while the formula
+	// directory still exists. The remover clears it after
+	// deletion; confirmed absence of the directory also proves
+	// completion when that clear never landed. Absent in older
+	// payloads (false: deletion already completed).
+	removal_pending:               bool   `json:"removal_pending"`,
 	// history_event_id: unique identity base for this attempt's
 	// deferred history events, persisted with the payload so a
 	// retry settles under the same identity while a distinct
@@ -849,8 +859,18 @@ deferred_supplement_worthy :: proc(payload: Deferred_Recovery_Payload) -> bool {
 // (parent PID reuse) retries with the next sequence.
 @(private)
 persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Payload) -> bool {
+	_, ok := persist_deferred_supplement_path(root, payload)
+	return ok
+}
+
+// persist_deferred_supplement_path is persist_deferred_supplement
+// plus the published record's path (context.allocator-owned), for
+// a caller that must later update its own record in place (the
+// removal obligation's removal_pending clear).
+@(private)
+persist_deferred_supplement_path :: proc(root: string, payload: Deferred_Recovery_Payload) -> (string, bool) {
 	if !deferred_recovery_payload_valid(payload, payload.name) {
-		return false
+		return "", false
 	}
 	key := deferred_supplement_key(payload.name)
 	for _ in 0 ..< 16 {
@@ -859,13 +879,13 @@ persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Pay
 			deferred_recovery_dir(root), key, payload.pid, os.get_pid(), seq)
 		persisted, existed := persist_payload_no_replace_to_path(path, payload)
 		if persisted && !existed {
-			return true
+			return strings.clone(path, context.allocator), true
 		}
 		if !existed {
-			return false
+			return "", false
 		}
 	}
-	return false
+	return "", false
 }
 
 // deferred_supplement_paths lists supplement records for name with
@@ -1667,6 +1687,21 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			}
 			fmt.eprintf("Warning: deferred recovery supplement for %s retained while attempt markers remain\n", name)
 			continue
+		}
+		if payload.removal_pending && deferred_supplement_standalone_obligation(payload^) {
+			// Published before its keg deletion: while the
+			// formula directory still exists (or cannot be
+			// inspected) the deletion is unfinished, so the
+			// Uninstall must not settle and later records
+			// must not leapfrog it. Confirmed absence proves
+			// the deletion completed even if the remover
+			// died before clearing removal_pending.
+			if inspect_path(fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)) != .Absent {
+				complete = false
+				history_barrier = true
+				fmt.eprintf("Warning: deferred removal for %s unfinished; retaining obligation for retry\n", name)
+				continue
+			}
 		}
 		if !payload.history_install_pending && !payload.history_uninstall_pending {
 			_ = os.remove(orphan.path)
@@ -2918,7 +2953,17 @@ recover_marker_owned_kegs :: proc(
 						}
 					}
 					if committed_persisted {
-						_ = os.remove(target_marker)
+						// A marker that cannot be removed
+						// retains recovery for retry:
+						// consuming the payload would
+						// strand the owned marker with
+						// nothing left to clean it up.
+						// committed_target stands; only
+						// marker cleanup is still owed.
+						if merr := os.remove(target_marker); merr != nil && merr != .Not_Exist {
+							fmt.eprintf("Warning: could not remove target marker %s; retaining recovery for retry\n", target_marker)
+							rec.incomplete = true
+						}
 					} else {
 						rec.incomplete = true
 						fmt.eprintf("Warning: could not persist committed-target evidence for %s; retaining marker and recovery for retry\n", name)
@@ -3003,7 +3048,13 @@ recover_marker_owned_kegs :: proc(
 					}
 				}
 				if inspect_dir(target_path) == .Absent {
-					_ = os.remove(target_marker)
+					// As above: marker-removal failure
+					// retains recovery; removed_target
+					// stands, only cleanup is owed.
+					if merr := os.remove(target_marker); merr != nil && merr != .Not_Exist {
+						fmt.eprintf("Warning: could not remove target marker %s; retaining recovery for retry\n", target_marker)
+						rec.incomplete = true
+					}
 				}
 				// rmdir(2) removes cellar_dir only if it is now empty.
 				_ = os.remove(cellar_dir)

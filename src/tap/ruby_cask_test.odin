@@ -1607,6 +1607,28 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	testing.expect(t, ok9, "assigned-loop cask parses")
 	testing.expect_value(t, c9.sha256, real_sha)
 
+	// A postfix conditional on a literal assignment
+	// (`value = "x" if true`) opens nothing: the masked literal
+	// blanks to spaces, and treating the gap as plain whitespace
+	// made it an assigned `if` whose phantom scope kept helper
+	// exclusion active past the helper's `end`, dropping the
+	// sha256 after it. A genuine assigned `if` still opens.
+	postfix_literal := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    value = \"x\" if true\n" +
+		"    other = if true\n" +
+		"      \"y\"\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9b, ok9b := parse_ruby_cask(postfix_literal, "app")
+	defer destroy_ruby_cask(c9b)
+	testing.expect(t, ok9b, "postfix-literal helper cask parses")
+	testing.expect_value(t, c9b.sha256, real_sha)
+
 	// An unparenthesized default argument (`def helper value = 1`)
 	// is a regular definition requiring `end`, not an endless one:
 	// treating it as endless made the helper's `end` close the

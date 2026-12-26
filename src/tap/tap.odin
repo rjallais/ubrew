@@ -684,20 +684,9 @@ derive_branch_from_url :: proc(url: string) -> (string, bool, string) {
 		return strings.clone("main", context.allocator), false, strings.clone("", context.allocator)
 	}
 
-	repo := ""
-	if strings.has_prefix(url, "https://github.com/") {
-		repo = url[len("https://github.com/"):]
-	} else if strings.has_prefix(url, "http://github.com/") {
-		repo = url[len("http://github.com/"):]
-	} else if strings.has_prefix(url, "git@github.com:") {
-		repo = url[len("git@github.com:"):]
-	}
-
+	repo := github_repo_path(url)
 	if len(repo) == 0 {
 		return strings.clone("main", context.allocator), false, strings.clone("", context.allocator)
-	}
-	if strings.has_suffix(repo, ".git") {
-		repo = repo[:len(repo) - 4]
 	}
 
 	repo_candidates := make([dynamic]string, context.temp_allocator)
@@ -770,19 +759,8 @@ derive_branches_batch :: proc(urls: []string) -> []string {
 	}
 
 	for url, idx in urls {
-		repo := ""
-		if strings.has_prefix(url, "https://github.com/") {
-			repo = url[len("https://github.com/"):]
-		} else if strings.has_prefix(url, "http://github.com/") {
-			repo = url[len("http://github.com/"):]
-		} else if strings.has_prefix(url, "git@github.com:") {
-			repo = url[len("git@github.com:"):]
-		}
-
+		repo := github_repo_path(url)
 		if len(repo) > 0 {
-			if strings.has_suffix(repo, ".git") {
-				repo = repo[:len(repo) - 4]
-			}
 			api_url := fmt.tprintf("https://api.github.com/repos/%s?ref=default", repo)
 
 			temp_f, terr := os.create_temp_file("", "ubrew_branch_*.json")
@@ -874,21 +852,55 @@ tap_from_entry :: proc(e: Read_Tap_Entry) -> Tap {
 	}
 }
 
+// github_repo_path extracts the "user/repo" portion from a GitHub
+// repository URL in any spelling git accepts for a remote:
+// https/http/git/ssh URIs (with optional user and port, e.g.
+// "ssh://git@github.com/alice/tools.git",
+// "ssh://git@github.com:22/alice/tools") and the scp-style
+// "git@github.com:alice/tools". Returns "" for non-GitHub URLs.
+// The result slices into url.
+@(private)
+github_repo_path :: proc(url: string) -> string {
+	rest := strings.trim_space(url)
+	path := ""
+	if idx := strings.index(rest, "://"); idx >= 0 {
+		authority_and_path := rest[idx + 3:]
+		slash := strings.index_byte(authority_and_path, '/')
+		if slash < 0 {
+			return ""
+		}
+		authority := authority_and_path[:slash]
+		if at := strings.last_index_byte(authority, '@'); at >= 0 {
+			authority = authority[at + 1:]
+		}
+		if colon := strings.index_byte(authority, ':'); colon >= 0 {
+			authority = authority[:colon] // port
+		}
+		if !strings.equal_fold(authority, "github.com") {
+			return ""
+		}
+		path = authority_and_path[slash + 1:]
+	} else if strings.has_prefix(rest, "git@github.com:") {
+		path = rest[len("git@github.com:"):]
+	} else {
+		return ""
+	}
+	// Trailing slash first, then .git (normalize_git_url's order):
+	// ".../tools.git/" must resolve to owner/tools, not owner/tools.git.
+	path = strings.trim_suffix(path, "/")
+	path = strings.trim_suffix(path, ".git")
+	return path
+}
+
 // tap_repo_path extracts the "user/repo" portion from a tap's GitHub URL.
 // e.g. "https://github.com/pkgxdev/homebrew-made" -> "pkgxdev/homebrew-made".
 // Returns "" if the URL is not a recognizable GitHub URL.
 tap_repo_path :: proc(t: Tap) -> string {
-	if !strings.contains(t.url, "github.com") {
+	repo := github_repo_path(t.url)
+	if len(repo) == 0 {
 		return ""
 	}
-	stripped, _ := strings.replace_all(t.url, "https://github.com/", "", allocator = context.temp_allocator)
-	stripped, _ = strings.replace_all(stripped, "http://github.com/", "", allocator = context.temp_allocator)
-	stripped, _ = strings.replace_all(stripped, "git@github.com:", "", allocator = context.temp_allocator)
-	// Trailing slash first, then .git (normalize_git_url's order):
-	// ".../tools.git/" must resolve to owner/tools, not owner/tools.git.
-	stripped = strings.trim_suffix(stripped, "/")
-	stripped = strings.trim_suffix(stripped, ".git")
-	return strings.clone(stripped, context.allocator)
+	return strings.clone(repo, context.allocator)
 }
 
 // tap_cache_path returns the local cache file path for a formula in a tap.

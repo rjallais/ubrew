@@ -655,6 +655,39 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 		testing.expect(t, bar[0].action == "uninstall" && bar[0].version == "0.9", "removal Uninstall recorded first")
 		testing.expect(t, bar[1].action == "install" && bar[1].version == "1.0", "Install recorded after Uninstall")
 	}
+
+	// Removal obligation published before deletion
+	// (removal_pending): while the keg still exists consume must
+	// not settle its Uninstall, and a retry finds the same
+	// record instead of queueing a second one. Once the keg is
+	// gone, absence proves completion and the Uninstall settles
+	// even though removal_pending was never cleared.
+	baz_keg := fmt.tprintf("%s/Cellar/baz/2.0", base)
+	_ = os.make_directory_all(baz_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", baz_keg), "{\"source\":\"ubrew\"}")
+	obligation_path, queued := queue_removal_history_obligation("baz", "2.0")
+	testing.expect(t, queued, "removal obligation queued before deletion")
+	defer if len(obligation_path) > 0 {
+		delete(obligation_path, context.allocator)
+	}
+	if existing, found := pending_removal_obligation("baz", "2.0"); found {
+		testing.expect_value(t, existing, obligation_path)
+		delete(existing, context.allocator)
+	} else {
+		testing.expect(t, false, "pending removal obligation found for retry")
+	}
+	testing.expect(t, !consume_deferred_recovery("baz"), "unfinished removal does not settle")
+	testing.expect(t, has_pending_deferred_recovery("baz"), "unfinished removal obligation retained")
+	_ = os.remove_all(fmt.tprintf("%s/Cellar/baz", base))
+	testing.expect(t, consume_deferred_recovery("baz"), "completed removal settles by keg absence")
+	testing.expect(t, !has_pending_deferred_recovery("baz"), "removal obligation consumed")
+	names3, entries3 := history.load(context.allocator)
+	defer history.destroy(&names3, &entries3)
+	baz := entries3["baz"]
+	testing.expect_value(t, len(baz), 1)
+	if len(baz) == 1 {
+		testing.expect(t, baz[0].action == "uninstall" && baz[0].version == "2.0", "queued removal Uninstall recorded once")
+	}
 }
 
 @(test)

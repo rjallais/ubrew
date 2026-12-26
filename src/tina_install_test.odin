@@ -17,6 +17,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import "formula"
@@ -2049,6 +2050,21 @@ test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T)
 	testing.expect(t, rec.committed_target && !rec.removed_target && !rec.incomplete, "committed fresh target preserved")
 	testing.expect(t, os.is_dir(bar_keg), "committed keg remains")
 	testing.expect(t, !os.exists(bar_marker), "owned target marker dropped")
+
+	// Marker removal failure retains recovery (incomplete) while
+	// the committed result stands, so the payload is not consumed
+	// with the owned marker stranded. Read-only cellar dir makes
+	// the unlink fail; root bypasses chmod, so skip there.
+	if posix.getuid() != 0 {
+		_ = os.write_entire_file_from_string(bar_marker, "4242\n")
+		_ = os.chmod(bar_cellar, os.perm(0o555))
+		rec = recover_marker_owned_kegs("bar", "1.0", "", "4242", false, true)
+		_ = os.chmod(bar_cellar, os.perm(0o755))
+		testing.expect(t, rec.committed_target && rec.incomplete, "marker removal failure retains recovery")
+		testing.expect(t, os.exists(bar_marker), "marker survives failed removal")
+		rec = recover_marker_owned_kegs("bar", "1.0", "", "4242", false, true)
+		testing.expect(t, rec.committed_target && !rec.incomplete && !os.exists(bar_marker), "retry drops marker once removable")
+	}
 
 	// The receipt check is kept: without it the evidence does not
 	// validate and the owned target is removed as incomplete.
