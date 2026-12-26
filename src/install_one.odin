@@ -107,6 +107,16 @@ Install_Kernel_Report :: struct {
 	// surface this separately instead of reporting plain success
 	// and silently losing the event, matching the batch path.
 	history_failed: bool,
+	// history_obligation_retained: the kernel left a durable
+	// pending-history payload for this attempt (see
+	// retire_standalone_recovery). The caller must settle it by
+	// consuming under the formula lock instead of submitting
+	// history directly after the lock was released, so a
+	// competing install/uninstall that takes the lock first
+	// drains this attempt's Uninstall/Install before recording
+	// its own event. False when no payload could be retained;
+	// the caller then falls back to direct submission.
+	history_obligation_retained: bool,
 }
 
 // submit_standalone_history records one history op, folding a
@@ -444,9 +454,25 @@ install_formula_one :: proc(
 	old_version = rep.prior_version
 	is_upgrade = len(old_version) > 0
 
+	// Settle the kernel's pending-history obligation under the
+	// formula lock before recording anything directly: submitting
+	// here, after the kernel released the lock, would let a
+	// competing install record its Install before this attempt's
+	// earlier Uninstall. Direct submission below is only the
+	// fallback for when no obligation could be retained.
+	history_handled := false
+	if record_history && outcome != .NoOp {
+		handled, settled := ack_kernel_history_obligation(f.name, rep)
+		history_handled = handled
+		if handled && !settled {
+			rep.history_failed = true
+			fmt.eprintf("Warning: history event not recorded for %s %s; the pending-history obligation is retained for the next install or uninstall to drain\n", f.name, f.version)
+		}
+	}
+
 	switch outcome {
 	case .Failed:
-		if record_history && force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
+		if record_history && !history_handled && force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
 			// Name the version actually removed: removed_existing may
 			// be an older keg while the prior version was retained.
 			uninstall_ver := rep.removed_version
@@ -466,7 +492,7 @@ install_formula_one :: proc(
 	// this version as the fallback report (see write_version_report).
 	_ = write_version_report(version_file, f.version)
 
-	if record_history {
+	if record_history && !history_handled {
 		writer: History_Writer
 		// A forced replacement records the completed removal, then records the
 		// newly installed formula as Install (not Upgrade from the removed keg).

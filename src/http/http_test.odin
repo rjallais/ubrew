@@ -228,6 +228,39 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, !cfg.has_proto && !cfg.has_proto_redir, "no proto options means no restriction forwarded")
 }
 
+// A libcurl build without the configured auth method rejects
+// HTTPAUTH/PROXYAUTH (CURLE_NOT_BUILT_IN) and keeps its default
+// Basic mask: applying the config must report failure so both
+// transfer paths refuse instead of sending the forwarded
+// credentials as Basic. A fake setopt rejects one option at a time.
+@(private)
+fake_rejected_option: option
+@(private)
+fake_reject_enabled: bool
+
+@(private)
+fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
+	if fake_reject_enabled && opt == fake_rejected_option {
+		return code(4) // CURLE_NOT_BUILT_IN
+	}
+	return .E_OK
+}
+
+@(test)
+test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("user = bob:secret\nntlm\nproxy-user = alice:secret\nproxy-ntlm\n", &cfg)
+	fake_reject_enabled = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted auth methods apply cleanly")
+	fake_reject_enabled = true
+	fake_rejected_option = .HTTPAUTH
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected HTTPAUTH must refuse the transfer")
+	fake_rejected_option = .PROXYAUTH
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXYAUTH must refuse the transfer")
+	fake_reject_enabled = false
+}
+
 @(test)
 test_curlrc_candidates_order :: proc(t: ^testing.T) {
 	// Curl's search order: CURL_HOME first, then the XDG file before

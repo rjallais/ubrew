@@ -694,9 +694,10 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		}
 
 		is_block_start := false
-		if strings.has_suffix(trimmed, " do") || strings.contains(trimmed, " do ") || strings.contains(trimmed, " do|") || strings.contains(trimmed, " do |") {
+		if ruby_has_do_token(trimmed) {
 			is_block_start = true
-		} else if strings.has_prefix(trimmed, "if ") || strings.has_prefix(trimmed, "unless ") {
+		} else if strings.has_prefix(trimmed, "if ") || strings.has_prefix(trimmed, "if\t") ||
+		   strings.has_prefix(trimmed, "unless ") || strings.has_prefix(trimmed, "unless\t") {
 			is_block_start = true
 		}
 
@@ -1061,7 +1062,8 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 	for kw in opener_keywords {
 		if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
 		   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
-		   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+		   strings.has_prefix(s, fmt.tprintf("%s(", kw)) ||
+		   (kw == "class" && strings.has_prefix(s, "class<<")) {
 			if kw == "def" {
 				if inner, endless := ruby_def_endless_expr(s); endless {
 					return ruby_endless_expr_delta(inner)
@@ -1136,9 +1138,14 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 		opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
 		anchored := ""
 		for kw in opener_keywords {
+			// `class<<self` is a compact singleton-class opener:
+			// ruby_line_opens_helper_scope already treats it as a
+			// helper scope, so depth must count it or its `end`
+			// closes the enclosing cask early.
 			if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
 			   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
-			   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+			   strings.has_prefix(s, fmt.tprintf("%s(", kw)) ||
+			   (kw == "class" && strings.has_prefix(s, "class<<")) {
 				anchored = kw
 				break
 			}
@@ -2280,20 +2287,41 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 	return string(bytes)
 }
 
+// ruby_has_do_token reports whether s carries a standalone `do`
+// keyword: bounded before by the start of the line or Ruby
+// whitespace (space or tab, so a tab-separated header such as
+// `cask "app"\tdo` counts) and after by the end of the line,
+// whitespace, a block-parameter `|`, or `;`. A longer identifier
+// merely containing the letters (`undo`, `dodo`) does not count.
+@(private)
+ruby_has_do_token :: proc(s: string) -> bool {
+	for i in 0 ..< len(s) - 1 {
+		if s[i] != 'd' || s[i + 1] != 'o' {
+			continue
+		}
+		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';'
+		after := i + 2
+		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
+			s[after] == '|' || s[after] == ';'
+		if before_ok && after_ok {
+			return true
+		}
+	}
+	return false
+}
+
 is_ruby_block_opener :: proc(unquoted: string) -> bool {
-	if unquoted == "do" || strings.has_suffix(unquoted, " do") ||
-	   strings.contains(unquoted, " do ") || strings.contains(unquoted, " do |") ||
-	   strings.contains(unquoted, " do|") {
+	if ruby_has_do_token(unquoted) {
 		return true
 	}
-	if strings.has_prefix(unquoted, "def ") ||
-	   strings.has_prefix(unquoted, "if ") || unquoted == "if" ||
-	   strings.has_prefix(unquoted, "unless ") || unquoted == "unless" ||
-	   strings.has_prefix(unquoted, "case ") || unquoted == "case" ||
-	   unquoted == "begin" || strings.has_prefix(unquoted, "begin ") ||
-	   strings.has_prefix(unquoted, "while ") ||
-	   strings.has_prefix(unquoted, "for ") ||
-	   strings.has_prefix(unquoted, "until ") {
+	if strings.has_prefix(unquoted, "def ") || strings.has_prefix(unquoted, "def\t") ||
+	   strings.has_prefix(unquoted, "if ") || strings.has_prefix(unquoted, "if\t") || unquoted == "if" ||
+	   strings.has_prefix(unquoted, "unless ") || strings.has_prefix(unquoted, "unless\t") || unquoted == "unless" ||
+	   strings.has_prefix(unquoted, "case ") || strings.has_prefix(unquoted, "case\t") || unquoted == "case" ||
+	   unquoted == "begin" || strings.has_prefix(unquoted, "begin ") || strings.has_prefix(unquoted, "begin\t") ||
+	   strings.has_prefix(unquoted, "while ") || strings.has_prefix(unquoted, "while\t") ||
+	   strings.has_prefix(unquoted, "for ") || strings.has_prefix(unquoted, "for\t") ||
+	   strings.has_prefix(unquoted, "until ") || strings.has_prefix(unquoted, "until\t") {
 		return true
 	}
 	return false
@@ -2821,13 +2849,7 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 				}
 			}
 			rest := strings.trim_space(s[len(name):])
-			if rest == "do" || strings.has_prefix(rest, "do ") || strings.has_prefix(rest, "do|") || strings.has_prefix(rest, "do |") {
-				return true
-			}
-			if strings.has_suffix(rest, " do") || strings.contains(rest, " do ") || strings.contains(rest, " do|") || strings.contains(rest, " do |") {
-				return true
-			}
-			return false
+			return ruby_has_do_token(rest)
 		}
 
 		if check_preflight_decl(unquoted, "preflight_steps") || check_preflight_decl(unquoted, "preflight") {

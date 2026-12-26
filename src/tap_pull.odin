@@ -917,6 +917,48 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 	return -1
 }
 
+// Tap_Shell_Raw_Edit is one replacement in a raw (still-quoted)
+// shell word: raw[start:end] is replaced by text, already encoded
+// for the quoting context at that span (see
+// tap_shell_encode_raw_edit). A zero-width span is an insertion.
+@(private)
+Tap_Shell_Raw_Edit :: struct {
+	start: int,
+	end:   int,
+	text:  string,
+}
+
+// tap_shell_encode_raw_edit encodes plain replacement text (a
+// BatchMode assignment or an inserted `-o BatchMode=yes `, neither
+// of which contains quotes, `$`, backticks, or backslashes) for
+// insertion into a raw shell word at a span whose first decoded
+// byte sat in start_ctx and whose last sat in end_ctx (0 =
+// unquoted, '\'' or '"' = inside that quote; for an insertion both
+// are the context at the insertion point). Inside quotes the text
+// is literal as-is; unquoted, text containing spaces is wrapped in
+// single quotes so it stays part of the same outer word. When the
+// span crossed a quote boundary, the start quote is closed and the
+// end quote reopened after the text, so the raw bytes following
+// the span keep the quoting context they originally had.
+@(private)
+tap_shell_encode_raw_edit :: proc(text: string, start_ctx, end_ctx: u8) -> string {
+	body := text
+	if start_ctx == 0 && strings.contains(text, " ") {
+		body = strings.concatenate({"'", text, "'"}, context.temp_allocator)
+	}
+	if start_ctx == end_ctx {
+		return body
+	}
+	suffix := make([dynamic]u8, context.temp_allocator)
+	if start_ctx != 0 {
+		append(&suffix, start_ctx) // close the start quote
+	}
+	if end_ctx != 0 {
+		append(&suffix, end_ctx) // reopen the end quote
+	}
+	return strings.concatenate({body, string(suffix[:])}, context.temp_allocator)
+}
+
 // tap_ssh_rewrite_embedded_batch_mode enforces BatchMode at the SSH
 // invocation inside a shell -c wrapper script (`sh -c 'exec ssh -o
 // BatchMode=no "$@"' --`): options inserted after the $0 placeholder
@@ -927,15 +969,64 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 // script now carries BatchMode=yes ahead of the forwarded arguments,
 // making an outer insertion unnecessary. The wrapper's positional
 // boundary ($0 placeholder and everything after it) is untouched.
+//
+// The rewrite edits the raw script word in place rather than
+// decoding it, joining the inner words, and single-quoting the
+// result: the script word's own quoting decides which expansions
+// the outer shell performs before the inner shell starts, and
+// requoting would move them. In `env KEY=/inner sh -c "exec ssh
+// -o BatchMode=no -i \"$KEY\" \"\$@\"" --` the outer shell expands
+// $KEY (to the parent's value) while \$@ stays for the inner
+// shell; a single-quoted replacement would expand both inside,
+// selecting the env-assigned /inner identity instead. Mapping each
+// decoded script byte back to its raw span and quoting context
+// (tap_shell_decode_mapped) lets the BatchMode edits land without
+// disturbing any other byte of the word.
 @(private)
 tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx: int) -> bool {
 	if script_idx < 0 || script_idx >= len(words) {
 		return false
 	}
-	script := tap_shell_decode(words[script_idx])
+	raw_script := words[script_idx]
+	script, raw_starts, raw_ends, raw_ctx := tap_shell_decode_mapped(raw_script)
 	inner := tap_shell_words(script)
 	if len(inner) == 0 {
 		return false
+	}
+	// Byte offset of each inner word within the decoded script:
+	// tap_shell_words splits on space/tab outside quotes, so the
+	// words appear in order separated by that whitespace.
+	inner_offsets := make([]int, len(inner), context.temp_allocator)
+	pos := 0
+	for word, idx in inner {
+		for pos < len(script) && (script[pos] == ' ' || script[pos] == '\t') {
+			pos += 1
+		}
+		if pos + len(word) > len(script) || script[pos:pos + len(word)] != word {
+			return false // cannot map the edit back to the raw word
+		}
+		inner_offsets[idx] = pos
+		pos += len(word)
+	}
+	// append_word_edit records the raw replacement of inner word
+	// idx's whole decoded span by plain text.
+	edits := make([dynamic]Tap_Shell_Raw_Edit, context.temp_allocator)
+	append_word_edit :: proc(
+		edits: ^[dynamic]Tap_Shell_Raw_Edit,
+		inner: [dynamic]string,
+		inner_offsets: []int,
+		raw_starts, raw_ends: []int,
+		raw_ctx: []u8,
+		idx: int,
+		text: string,
+	) {
+		start := inner_offsets[idx]
+		last := start + len(inner[idx]) - 1
+		append(edits, Tap_Shell_Raw_Edit{
+			start = raw_starts[start],
+			end   = raw_ends[last],
+			text  = tap_shell_encode_raw_edit(text, raw_ctx[start], raw_ctx[last]),
+		})
 	}
 	program_idx := tap_ssh_program_index(inner[:], true)
 	if program_idx < 0 {
@@ -987,12 +1078,13 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 				rest := word[j + 1:]
 				if len(rest) == 0 {
 					if i + 1 < len(inner) && tap_is_batch_mode_assignment(tap_shell_decode(inner[i + 1])) {
-						inner[i + 1] = "BatchMode=yes"
+						append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i + 1, "BatchMode=yes")
 						found = true
 						found_at = i
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
-					inner[i] = tap_shell_quote(strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
+					append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i,
+						strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
 					found = true
 					found_at = i
 				}
@@ -1004,11 +1096,35 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		}
 	}
 	if expandable_at >= 0 && !(found && found_at < expandable_at) {
-		inject_at(&inner, expandable_insert_at, "-o", "BatchMode=yes")
+		at := inner_offsets[expandable_insert_at]
+		append(&edits, Tap_Shell_Raw_Edit{
+			start = raw_starts[at],
+			end   = raw_starts[at],
+			text  = tap_shell_encode_raw_edit("-o BatchMode=yes ", raw_ctx[at], raw_ctx[at]),
+		})
 	} else if !found {
 		return false
 	}
-	words[script_idx] = tap_shell_quote(strings.join(inner[:], " ", context.temp_allocator))
+	// Apply rightmost first so earlier spans keep their offsets; at
+	// a shared start (insertion ahead of a rewritten word) the
+	// wider replacement goes first, leaving the insertion before it.
+	for i := 1; i < len(edits); i += 1 {
+		for j := i; j > 0; j -= 1 {
+			a, b := edits[j - 1], edits[j]
+			if a.start > b.start || (a.start == b.start && a.end >= b.end) {
+				break
+			}
+			edits[j - 1], edits[j] = b, a
+		}
+	}
+	result := raw_script
+	for edit in edits {
+		result = strings.concatenate(
+			{result[:edit.start], edit.text, result[edit.end:]},
+			context.temp_allocator,
+		)
+	}
+	words[script_idx] = result
 	return true
 }
 
@@ -1365,6 +1481,77 @@ tap_shell_decode :: proc(word: string) -> string {
 		}
 	}
 	return strings.to_string(builder)
+}
+
+// tap_shell_decode_mapped is tap_shell_decode plus, for every
+// decoded byte, the raw span it came from (starts/ends, ends
+// exclusive) and the quoting context it sat in (0 = unquoted, '\''
+// or '"' = inside that quote). Escaped bytes map to their two raw
+// bytes; quote characters themselves produce no decoded byte.
+// Callers use the map to edit a raw word in place without
+// disturbing its quoting or expansion context.
+@(private)
+tap_shell_decode_mapped :: proc(word: string) -> (string, []int, []int, []u8) {
+	bytes := make([dynamic]u8, context.temp_allocator)
+	start_list := make([dynamic]int, context.temp_allocator)
+	end_list := make([dynamic]int, context.temp_allocator)
+	ctx_list := make([dynamic]u8, context.temp_allocator)
+	push :: proc(
+		bytes: ^[dynamic]u8,
+		start_list, end_list: ^[dynamic]int,
+		ctx_list: ^[dynamic]u8,
+		b: u8,
+		start, end: int,
+		ctx: u8,
+	) {
+		append(bytes, b)
+		append(start_list, start)
+		append(end_list, end)
+		append(ctx_list, ctx)
+	}
+	i := 0
+	for i < len(word) {
+		c := word[i]
+		switch c {
+		case '\'':
+			i += 1
+			for i < len(word) && word[i] != '\'' {
+				push(&bytes, &start_list, &end_list, &ctx_list, word[i], i, i + 1, '\'')
+				i += 1
+			}
+			i += 1 // closing quote, or past the end if unterminated
+		case '"':
+			i += 1
+			for i < len(word) && word[i] != '"' {
+				if word[i] == '\\' && i + 1 < len(word) &&
+				   (word[i + 1] == '$' || word[i + 1] == '`' || word[i + 1] == '"' ||
+				    word[i + 1] == '\\' || word[i + 1] == '\n') {
+					if word[i + 1] != '\n' {
+						push(&bytes, &start_list, &end_list, &ctx_list, word[i + 1], i, i + 2, '"')
+					}
+					i += 2
+				} else {
+					push(&bytes, &start_list, &end_list, &ctx_list, word[i], i, i + 1, '"')
+					i += 1
+				}
+			}
+			i += 1
+		case '\\':
+			if i + 1 < len(word) {
+				if word[i + 1] != '\n' {
+					push(&bytes, &start_list, &end_list, &ctx_list, word[i + 1], i, i + 2, 0)
+				}
+				i += 2
+			} else {
+				push(&bytes, &start_list, &end_list, &ctx_list, c, i, i + 1, 0)
+				i += 1
+			}
+		case:
+			push(&bytes, &start_list, &end_list, &ctx_list, c, i, i + 1, 0)
+			i += 1
+		}
+	}
+	return string(bytes[:]), start_list[:], end_list[:], ctx_list[:]
 }
 
 // tap_shell_assignment_shaped reports whether s matches

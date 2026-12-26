@@ -1720,3 +1720,43 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 		testing.expect_value(t, c12.binaries[0], "app")
 	}
 }
+
+@(test)
+test_parse_ruby_cask_tab_do_and_compact_singleton_class :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// A tab between the cask token and `do` is ordinary Ruby
+	// whitespace: the header opens a block, so the body (url and
+	// sha256) belongs to the cask instead of the header reading
+	// as a one-line cask with no download fields.
+	testing.expect_value(t, ruby_block_depth_delta("cask      \tdo"), 1)
+	testing.expect(t, !ruby_has_do_token("undo"), "identifier containing do is not a block opener")
+	tabbed := "cask \"app\"\tdo\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(tabbed, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "tab-separated do cask parses")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, sha)
+
+	// `class<<self` (no spaces) opens a singleton-class helper
+	// scope: depth accounting must count it, or its `end` closes
+	// the cask and the sha256 after it is discarded, leaving an
+	// empty checksum that validation accepts.
+	testing.expect_value(t, ruby_block_depth_delta("class<<self"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("class << self"), 1)
+	singleton := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  class<<self\n" +
+		"    def helper; 1; end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(singleton, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "compact singleton-class cask parses")
+	testing.expect_value(t, c2.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c2.sha256, sha)
+}

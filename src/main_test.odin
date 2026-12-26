@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "installer"
+import "history"
 
 // test_cask_is_installed exercises the cask installation-state predicate
 // against a temporary Caskroom: empty dirs, .metadata-only shells, valid
@@ -487,4 +488,119 @@ test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
 	testing.expect(t, !remove_cask_installed("alice/tools/app", installed_name, "", true, false, fingerprint),
 		"removal aborts when the selected cask was replaced")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", dir)), "replacement left in place")
+}
+
+@(test)
+test_autoremove_pending_candidates_drops_failed :: proc(t: ^testing.T) {
+	// A candidate whose removal failed (e.g. deferred recovery
+	// unreadable) must not be reselected on the next pass, or
+	// autoremove loops forever on the still-installed formula.
+	candidates := []string{"aaa", "bbb", "ccc"}
+	failed := make(map[string]bool, context.temp_allocator)
+	failed["bbb"] = true
+	pending := autoremove_pending_candidates(candidates, failed)
+	testing.expect_value(t, len(pending), 2)
+	if len(pending) == 2 {
+		testing.expect_value(t, pending[0], "aaa")
+		testing.expect_value(t, pending[1], "ccc")
+	}
+	failed["aaa"] = true
+	failed["ccc"] = true
+	testing.expect_value(t, len(autoremove_pending_candidates(candidates, failed)), 0)
+}
+
+@(test)
+test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// A previous install's unsettled history must not keep the
+	// keg in service when history is unwritable: removal
+	// proceeds, and its Uninstall queues behind the pending
+	// Install so history stays in operation order. Also covers
+	// the in-process obligation ack: retire retains the
+	// obligation, ack drains it under the formula lock.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-history-only-remove-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o755))
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{\"source\":\"ubrew\"}")
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		old_version = "0.9",
+		force = true,
+		attempt_mutated = false,
+		snapshot_name = "foo",
+		target_committed = true,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		removed_version = "0.9",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "seed history-only obligation")
+	testing.expect(t, deferred_history_only("foo"), "seeded payload is history-only")
+
+	// History unwritable (db dir read-only; the deferred-recovery
+	// subdir stays writable for the queued Uninstall).
+	_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o555))
+	testing.expect(t, remove_formula("foo", false), "history-only failure does not block keg removal")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo", base)), "keg removed despite unwritable history")
+	_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o755))
+
+	testing.expect(t, consume_deferred_recovery("foo"), "obligations drain once history is writable")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo := entries["foo"]
+	testing.expect_value(t, len(foo), 3)
+	if len(foo) == 3 {
+		testing.expect(t, foo[0].action == "uninstall" && foo[0].version == "0.9", "forced-removal Uninstall first")
+		testing.expect(t, foo[1].action == "install" && foo[1].version == "1.0", "pending Install before removal Uninstall")
+		testing.expect(t, foo[2].action == "uninstall" && foo[2].version == "1.0", "queued removal Uninstall last")
+	}
+
+	// In-process obligation: retire retains it, ack settles it.
+	bar_keg := fmt.tprintf("%s/Cellar/bar/1.0", base)
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	rep := Install_Kernel_Report{removed_existing = true, removed_version = "0.9", removed_ubrew_owned = true}
+	retire_standalone_recovery("bar", "1.0", "0.9", true, Keg_Repair_Snapshots{name = "bar"}, &rep, true, true, true, true)
+	testing.expect(t, rep.history_obligation_retained, "retire retains in-process obligation")
+	handled, settled := ack_kernel_history_obligation("bar", &rep)
+	testing.expect(t, handled && settled, "ack drains obligation under the formula lock")
+	testing.expect(t, !has_pending_deferred_recovery("bar"), "obligation retired after ack")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	bar := entries2["bar"]
+	testing.expect_value(t, len(bar), 2)
+	if len(bar) == 2 {
+		testing.expect(t, bar[0].action == "uninstall" && bar[0].version == "0.9", "removal Uninstall recorded first")
+		testing.expect(t, bar[1].action == "install" && bar[1].version == "1.0", "Install recorded after Uninstall")
+	}
 }

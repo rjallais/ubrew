@@ -900,10 +900,13 @@ noproxy_with_loopback :: proc(existing: string, allocator := context.temp_alloca
 // Curlrc_Proxy). An empty cacert/capath is not forwarded: libcurl
 // treats an empty CAINFO as an error rather than a reset, so an
 // invalid empty config value must not break every download.
-// Returns false only when a configured protocol restriction cannot
-// be applied (empty allowed set, or libcurl rejects the list): the
-// caller must refuse the transfer rather than proceed without the
-// restriction the user configured.
+// Returns false when a configured protocol restriction cannot be
+// applied (empty allowed set, or libcurl rejects the list) or a
+// configured HTTP/proxy auth method is rejected by libcurl (e.g.
+// NTLM in a build without it): the caller must refuse the transfer
+// rather than proceed without the restriction the user configured,
+// or send the forwarded credentials under libcurl's default Basic
+// mask instead of the method the user chose.
 @(private)
 apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 	path := curlrc_path()
@@ -912,6 +915,15 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 	}
 	cfg: Curlrc_Proxy
 	load_curlrc_proxy_into(path, &cfg, 0)
+	return apply_curlrc_config(api, h, &cfg)
+}
+
+// apply_curlrc_config forwards one parsed .curlrc configuration to a
+// handle; split from apply_curlrc_proxy so tests can drive it with a
+// fake libcurl instead of the developer's real .curlrc. The false
+// cases are those documented on apply_curlrc_proxy.
+@(private)
+apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> bool {
 	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
 		value_c, err := strings.clone_to_cstring(value, context.allocator)
 		if err == nil {
@@ -942,7 +954,13 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 		set_string_option(api, h, .USERPWD, cfg.user)
 	}
 	if cfg.has_http_auth {
-		api.easy_setopt(h, .HTTPAUTH, cfg.http_auth)
+		// Fail closed: a rejected method (CURLE_NOT_BUILT_IN for
+		// e.g. NTLM in a build without it) leaves the default
+		// Basic mask, so proceeding would send USERPWD as Basic
+		// credentials the user never configured.
+		if api.easy_setopt(h, .HTTPAUTH, cfg.http_auth) != .E_OK {
+			return false
+		}
 	}
 	// Protocol restrictions fail closed: an empty allowed set
 	// (e.g. `proto = "-all"`) or a list libcurl rejects must not
@@ -994,7 +1012,11 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 		api.easy_setopt(h, .HTTPPROXYTUNNEL, c.long(1) if cfg.proxytunnel else c.long(0))
 	}
 	if cfg.has_proxy_auth {
-		api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth)
+		// As HTTPAUTH above: a rejected proxy method must not
+		// degrade to Basic proxy credentials.
+		if api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth) != .E_OK {
+			return false
+		}
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {
 		set_string_option(api, h, .CAINFO, cfg.cacert)
@@ -1513,9 +1535,9 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
 		if !apply_curlrc_proxy(api, h) {
-			// A configured protocol restriction could not be
-			// applied; refuse this transfer instead of running
-			// it unrestricted.
+			// A configured protocol restriction or auth method
+			// could not be applied; refuse this transfer instead
+			// of running it unrestricted or with Basic credentials.
 			api.easy_cleanup(h)
 			_ = os.close(f)
 			_ = os.remove(part_path)

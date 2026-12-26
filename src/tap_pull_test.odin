@@ -515,6 +515,43 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh $SSH_OPTS "$@"' --`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh -o BatchMode=yes $SSH_OPTS "$@"' --`,
 	)
+	// The script word's own quoting decides which expansions the
+	// outer shell performs: in a double-quoted script $KEY expands
+	// in the outer shell (before env's KEY=/inner applies to the
+	// inner shell) while \$@ is left for the inner shell. The
+	// BatchMode rewrite must edit the raw word in place; decoding
+	// and single-quoting the replacement would move $KEY's
+	// expansion inside, selecting the wrong identity.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`env KEY=/inner sh -c "exec ssh -o BatchMode=no -i \"$KEY\" \"\$@\"" --`, "", "ssh"),
+		`core.sshCommand=env KEY=/inner sh -c "exec ssh -o BatchMode=yes -i \"$KEY\" \"\$@\"" --`,
+	)
+	// Same for an enforced option inserted ahead of an expandable
+	// word in a double-quoted script: $SSH_OPTS stays an outer
+	// expansion, and the insertion lands inside the same quotes.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c "exec ssh $SSH_OPTS \"\$@\"" --`, "", "ssh"),
+		`core.sshCommand=sh -c "exec ssh -o BatchMode=yes $SSH_OPTS \"\$@\"" --`,
+	)
+	// Mixed quoting segments keep their boundaries: only the
+	// BatchMode value changes, $KEY stays double-quoted for the
+	// outer shell.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh -o BatchMode=no -i '"$KEY"' "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh -o BatchMode=yes -i '"$KEY"' "$@"' --`,
+	)
+	// An unquoted script word (escaped spaces) gets the inserted
+	// option as a single-quoted segment concatenated into the same
+	// outer word, so $SSH_OPTS keeps its unquoted outer expansion
+	// and the script stays one argument.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c exec\ ssh\ $SSH_OPTS\ "$@" --`, "", "ssh"),
+		`core.sshCommand=sh -c exec\ ssh\ '-o BatchMode=yes '$SSH_OPTS\ "$@" --`,
+	)
 	// -ce is the same flag cluster with the script in the next
 	// word, not -c with an attached script "e": options must land
 	// after the $0 placeholder or the shell forwards them as

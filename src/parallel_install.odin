@@ -182,12 +182,31 @@ dag_formula_task :: proc(t: thread.Task) {
 		did_install = true
 	}
 
-	// Record history through the single writer (dag_submit_history
-	// folds a submission failure into the batch result). A completed removal
-	// is recorded even when the replacement then fails (the kernel
-	// suppresses its own history write because a report was passed);
+	// Settle the kernel's pending-history obligation under the
+	// formula lock: the kernel suppresses its own removal-history
+	// write because a report was passed, and submitting here,
+	// after it released the lock, would let a competing install
+	// record its Install before this attempt's earlier Uninstall.
+	// Whoever takes the lock next drains the obligation first;
+	// this ack is that drain when nobody beat us to it. Direct
+	// submission below is only the fallback for when no
+	// obligation could be retained. A completed removal is
+	// recorded even when the replacement then fails;
 	// Install/Upgrade records stay conditional on success.
-	if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned && len(kernel_report.removed_version) > 0 {
+	history_handled := false
+	if result != .NoOp {
+		handled, settled := ack_kernel_history_obligation(f.name, &kernel_report)
+		history_handled = handled
+		if handled && !settled {
+			sync.guard(&ctx.error_mutex)
+			ctx.error_flag = true
+		}
+	}
+	if kernel_report.history_failed {
+		sync.guard(&ctx.error_mutex)
+		ctx.error_flag = true
+	}
+	if !history_handled && force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned && len(kernel_report.removed_version) > 0 {
 		// Name the version actually removed: removed_existing may be
 		// an older keg while the prior version was retained.
 		uninstall_ver := kernel_report.removed_version
@@ -195,7 +214,7 @@ dag_formula_task :: proc(t: thread.Task) {
 			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 		}
 	}
-	if did_install {
+	if !history_handled && did_install {
 		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && report_removed_prior(kernel_report, kernel_report.prior_version)) {
 			dag_submit_history(ctx, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
 		} else {

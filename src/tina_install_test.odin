@@ -277,6 +277,74 @@ test_install_report_failure_preserves_removal_for_history :: proc(t: ^testing.T)
 }
 
 @(test)
+test_install_parent_recovery_needed_report_failures :: proc(t: ^testing.T) {
+	// Failed report-write exits (3/4/8) do not prove kernel
+	// cleanup completed: parent recovery must run so an
+	// incomplete target is retried from its durable payload
+	// instead of the payload being acknowledged away.
+	failed_codes := []int{
+		INSTALL_ONE_FAIL,
+		INSTALL_ONE_REPORT_FAILED,
+		INSTALL_ONE_REPORT_FAILED_REMOVED,
+		INSTALL_ONE_REPORT_FAILED_REMOVED_OWNED,
+	}
+	for code in failed_codes {
+		outcome := install_outcome_of_status(i32(code) << 8)
+		testing.expect(t, install_parent_recovery_needed(outcome, 4242, "foo"),
+			"failed child needs parent recovery")
+	}
+	// Committed/no-op report failures (5/6/9, 7) and clean
+	// outcomes never enter recovery: no completed replacement
+	// is rolled back.
+	settled_codes := []int{
+		INSTALL_ONE_OK,
+		INSTALL_ONE_NOOP,
+		INSTALL_ONE_REPORT_FAILED_INSTALLED,
+		INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED,
+		INSTALL_ONE_REPORT_FAILED_INSTALLED_REMOVED_OWNED,
+		INSTALL_ONE_REPORT_FAILED_NOOP,
+	}
+	for code in settled_codes {
+		outcome := install_outcome_of_status(i32(code) << 8)
+		testing.expect(t, !install_parent_recovery_needed(outcome, 4242, "foo"),
+			"committed/no-op child needs no parent recovery")
+	}
+	// Never-started and tap-qualified jobs have no marker-owned
+	// recovery to run.
+	testing.expect(t, !install_parent_recovery_needed(.Failed, 0, "foo"), "no child, no recovery")
+	testing.expect(t, !install_parent_recovery_needed(.Failed, 4242, "user/repo/foo"), "qualified name skipped")
+	testing.expect(t, !install_parent_recovery_needed(.Skipped, 4242, "foo"), "skipped job needs no recovery")
+}
+
+@(test)
+test_exempt_retained_result_file_keeps_alias_alive :: proc(t: ^testing.T) {
+	// jobs[i].result_file aliases result_files[i]; exempting the
+	// retained report from batch-end temp cleanup must not free
+	// the allocation history processing still reads.
+	path := strings.clone("/tmp/ubrew_inst_result_123", context.allocator)
+	result_files := []string{path}
+	job := Install_Job{name = "foo", child_pid = 4242, result_file = result_files[0]}
+	retained := make([dynamic]string, context.allocator)
+	defer {
+		for rf in retained {
+			delete(rf, context.allocator)
+		}
+		delete(retained)
+	}
+	exempt_retained_result_file(result_files, 0, &retained)
+	testing.expect_value(t, result_files[0], "")
+	testing.expect_value(t, len(retained), 1)
+	testing.expect(t, raw_data(retained[0]) == raw_data(path), "ownership moved, not copied or freed")
+	testing.expect_value(t, job.result_file, "/tmp/ubrew_inst_result_123")
+	testing.expect_value(t,
+		deferred_history_event_id(job.name, job.child_pid, job.result_file),
+		"deferred:foo:4242:ubrew_inst_result_123")
+	// Exempting an already-exempt slot is a no-op.
+	exempt_retained_result_file(result_files, 0, &retained)
+	testing.expect_value(t, len(retained), 1)
+}
+
+@(test)
 test_install_note_completion_propagates :: proc(t: ^testing.T) {
 	// Diamond: 0 <- 1,2 <- 3. Fail the root; the transition must flag and
 	// drain exactly like the pool/simulator path.
@@ -1049,7 +1117,7 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 	event_base := deferred_history_event_id("bar", 4243, fmt.tprintf("%s/gone-report-bar", base))
 	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "bar", version = "0.9", event_id = fmt.tprintf("%s:uninstall", event_base)}), "parent Uninstall submits")
 	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Install, name = "bar", version = "1.0", event_id = fmt.tprintf("%s:install", event_base)}), "parent Install submits")
-	ack_deferred_history_payload("bar", 4243)
+	ack_deferred_history_payload("bar", 4243, fmt.tprintf("%s/gone-report-bar", base))
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "ack retires obligation payload")
 	testing.expect(t, consume_deferred_recovery("bar"), "consume after ack is a no-op")
 
@@ -1078,6 +1146,200 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 		testing.expect(t, baz[1].action == "install" && baz[1].version == "1.0", "Install before later Uninstall")
 		testing.expect(t, baz[2].action == "uninstall" && baz[2].version == "1.0", "uninstall of installed keg last")
 	}
+}
+
+@(test)
+test_ack_deferred_history_payload_binds_attempt_identity :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Retirement is bound to the attempt's report identity, not
+	// formula+PID alone: a newer attempt that reused the PID
+	// keeps its main payload and supplements when the older
+	// batch acknowledges, while the matching attempt's records
+	// are retired. Identity-less records are retained for their
+	// own consumer rather than deleted on a guess.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-ack-identity-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	seed :: proc(base, name, report: string, pid: i64) {
+		payload := Deferred_Recovery_Payload{
+			pid = pid,
+			name = name,
+			version = "1.0",
+			snapshot_name = name,
+			snapshot_failed_version = "1.0",
+			result_file = report,
+			history_install_pending = true,
+			history_uninstall_pending = true,
+		}
+		_ = persist_deferred_recovery(base, payload)
+		_ = persist_deferred_supplement(base, payload)
+	}
+	supplement_count :: proc(base, name: string) -> int {
+		paths, _, ok := deferred_supplement_paths(base, name)
+		return len(paths) if ok else -1
+	}
+
+	// Matching identity (same report basename, different
+	// directory spelling): main payload and supplement retire.
+	seed(base, "foo", fmt.tprintf("%s/ubrew_inst_result_old", base), 4242)
+	testing.expect_value(t, supplement_count(base, "foo"), 1)
+	ack_deferred_history_payload("foo", 4242, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "matching payload acked away")
+	testing.expect_value(t, supplement_count(base, "foo"), 0)
+
+	// Recycled PID: the records on disk belong to a newer
+	// attempt with a different report; the older batch's ack
+	// must leave both in place.
+	seed(base, "bar", fmt.tprintf("%s/ubrew_inst_result_new", base), 4243)
+	ack_deferred_history_payload("bar", 4243, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "bar", 4243)), "newer attempt payload retained")
+	testing.expect_value(t, supplement_count(base, "bar"), 1)
+	// The newer attempt's own ack still retires them.
+	ack_deferred_history_payload("bar", 4243, "/tmp/ubrew_inst_result_new")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "own payload acked away")
+	testing.expect_value(t, supplement_count(base, "bar"), 0)
+
+	// Identity-less payload (no recorded report) and an ack
+	// without a report both prove nothing: retain.
+	seed(base, "baz", "", 4244)
+	ack_deferred_history_payload("baz", 4244, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "baz", 4244)), "identity-less payload retained")
+	testing.expect_value(t, supplement_count(base, "baz"), 1)
+	seed(base, "qux", fmt.tprintf("%s/ubrew_inst_result_old", base), 4245)
+	ack_deferred_history_payload("qux", 4245, "")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "qux", 4245)), "ack without identity retains payload")
+	testing.expect_value(t, supplement_count(base, "qux"), 1)
+
+	// Identity helpers: basename comparison, empty never
+	// matches and is never a proven mismatch.
+	testing.expect(t, deferred_attempt_report_matches("/a/report-1", "/b/report-1"), "same basename matches")
+	testing.expect(t, !deferred_attempt_report_matches("/a/report-1", "/b/report-2"), "different basename does not match")
+	testing.expect(t, !deferred_attempt_report_matches("", "/b/report-1"), "empty payload report never matches")
+	testing.expect(t, deferred_attempt_report_mismatch("/a/report-1", "/b/report-2"), "different basename mismatches")
+	testing.expect(t, !deferred_attempt_report_mismatch("", "/b/report-1"), "empty payload report is unknown, not mismatch")
+	testing.expect(t, !deferred_attempt_report_mismatch("/a/report-1", ""), "empty expected report is unknown, not mismatch")
+}
+
+@(test)
+test_consume_history_barrier_standalone_removal_obligation :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// Strict ordering across records: an install obligation
+	// whose report is unreadable cannot settle, so a removal
+	// Uninstall queued behind it — same PID, as a standalone
+	// supplement record — must not settle around it in the same
+	// pass, merge into the install payload, or be retired with
+	// it. Once the report reads, the Install records first and
+	// the removal Uninstall second.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-history-barrier-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{\"source\":\"ubrew\"}")
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	report_path := fmt.tprintf("%s/report", blocker)
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		attempt_mutated = false,
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		target_committed = true,
+		result_file = report_path,
+		report_parent_pending = true,
+		history_install_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist install obligation")
+	// Removal obligation in the shape queue_removal_history_obligation
+	// writes: same PID as the install payload, no snapshot/report.
+	removal := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		history_uninstall_pending = true,
+		removed_version = "1.0",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, deferred_supplement_standalone_obligation(removal), "legacy removal shape recognized")
+	testing.expect(t, persist_deferred_supplement(base, removal), "persist removal obligation")
+
+	testing.expect(t, !consume_deferred_recovery("foo"), "unreadable report blocks consume")
+	testing.expect(t, !os.exists(history.HISTORY_FILE), "removal Uninstall does not leapfrog pending Install")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "foo", 4242)), "install obligation retained")
+	paths, _, scan_ok := deferred_supplement_paths(base, "foo")
+	testing.expect(t, scan_ok && len(paths) == 1, "removal obligation retained unmerged")
+
+	_ = os.remove(blocker)
+	_ = os.make_directory_all(blocker, os.perm(0o755))
+	_ = os.write_entire_file_from_string(report_path,
+		"removed_existing=0\nprior_version=\ncommitted_version=1.0\n")
+	testing.expect(t, consume_deferred_recovery("foo"), "consume settles both obligations in order")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "install obligation retired")
+	paths, _, scan_ok = deferred_supplement_paths(base, "foo")
+	testing.expect(t, scan_ok && len(paths) == 0, "removal obligation retired after Install")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 2)
+	if len(foo_entries) == 2 {
+		testing.expect(t, foo_entries[0].action == "install" && foo_entries[0].version == "1.0", "Install recorded first")
+		testing.expect(t, foo_entries[1].action == "uninstall" && foo_entries[1].version == "1.0", "removal Uninstall recorded second")
+	}
+	// A second pass records nothing more.
+	testing.expect(t, consume_deferred_recovery("foo"), "second consume is a no-op")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 2)
 }
 
 @(test)

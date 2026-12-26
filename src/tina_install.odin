@@ -307,6 +307,19 @@ Deferred_Recovery_Payload :: struct {
 	// temp file did not survive. Absent in older payloads.
 	removed_version:               string `json:"removed_version"`,
 	removed_ubrew_owned:           bool   `json:"removed_ubrew_owned"`,
+	// standalone_history_obligation: this supplement record is a
+	// distinct history obligation of its own (a removal's
+	// Uninstall queued behind an earlier attempt's unsettled
+	// Install), not evidence belonging to the main payload at
+	// the same PID. It must never merge into that payload —
+	// merging folds its Uninstall into the install attempt's
+	// flags/removed_version, submitting it before (or instead
+	// of) the Install — and settles as an orphan supplement
+	// only after the main payloads, in record order. Absent in
+	// older payloads (false); see
+	// deferred_supplement_standalone_obligation for the legacy
+	// shape such records were written with before this field.
+	standalone_history_obligation: bool   `json:"standalone_history_obligation"`,
 }
 
 @(private)
@@ -597,6 +610,41 @@ remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
 	_ = os.remove(deferred_recovery_path(root, name, pid))
 }
 
+// report_basename is the per-attempt identity component of a
+// result report path: the temp file is unique to one supervised
+// job, so its basename distinguishes attempts even when a later
+// child reuses the same PID (see deferred_history_event_id, which
+// derives the history identity from the same basename).
+@(private)
+report_basename :: proc(result_file: string) -> string {
+	base := result_file
+	if idx := strings.last_index_byte(base, '/'); idx >= 0 {
+		base = base[idx + 1:]
+	}
+	return base
+}
+
+// deferred_attempt_report_matches reports whether a payload's
+// recorded result report is the expected attempt's report. Both
+// sides must name a report: an empty recorded path (legacy or
+// standalone payload) proves nothing about which attempt the
+// payload belongs to, so it never matches.
+@(private)
+deferred_attempt_report_matches :: proc(payload_result_file, expected_result_file: string) -> bool {
+	return len(payload_result_file) > 0 && len(expected_result_file) > 0 &&
+		report_basename(payload_result_file) == report_basename(expected_result_file)
+}
+
+// deferred_attempt_report_mismatch reports whether a payload
+// provably belongs to a different attempt than the expected
+// report: both sides name a report and the basenames differ. An
+// empty recorded path is unknown identity, not a mismatch.
+@(private)
+deferred_attempt_report_mismatch :: proc(payload_result_file, expected_result_file: string) -> bool {
+	return len(payload_result_file) > 0 && len(expected_result_file) > 0 &&
+		report_basename(payload_result_file) != report_basename(expected_result_file)
+}
+
 // ack_deferred_history_payload retires a supervised attempt's
 // durable pending-history obligation after the parent submitted
 // (or proved not owed) both history events with the deferred
@@ -606,9 +654,22 @@ remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
 // the Install before its Uninstall — everything is left in
 // place; that consumer settles via event-ID deduplication and
 // retires the payload itself.
+//
+// Retirement is bound to the attempt identity, not formula+PID
+// alone: after this child was reaped, a competing install may
+// have settled this obligation and published a new one for the
+// same formula under a recycled PID, releasing the lock with its
+// obligation still pending. The lock serializes deletion but
+// does not prove ownership, so under the lock each record is
+// deleted only when its recorded result report matches this
+// attempt's report (the same identity the history event IDs
+// carry). A mismatched, unreadable, invalid, or identity-less
+// record is left for its own consumer, which settles it via
+// event-ID deduplication; retaining this attempt's own record
+// the same way is safe for the same reason.
 @(private)
-ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t) {
-	if pid <= 0 || len(name) == 0 || strings.contains(name, "/") {
+ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t, result_file: string) {
+	if pid <= 0 || len(name) == 0 || strings.contains(name, "/") || len(result_file) == 0 {
 		return
 	}
 	lock_fd, acquired, _ := try_acquire_formula_lock(name)
@@ -616,11 +677,29 @@ ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t) {
 		return
 	}
 	defer posix.close(lock_fd)
-	remove_deferred_recovery_file(installer.UBREW_ROOT, name, pid)
+	main_path := deferred_recovery_path(installer.UBREW_ROOT, name, pid)
+	if payload, ok, _ := load_deferred_recovery(main_path, name); ok {
+		if posix.pid_t(payload.pid) == pid &&
+		   deferred_attempt_report_matches(payload.result_file, result_file) {
+			_ = os.remove(main_path)
+		}
+		destroy_deferred_recovery_payload(&payload)
+	}
 	if paths, pids, scan_ok := deferred_supplement_paths(installer.UBREW_ROOT, name); scan_ok {
 		for path, i in paths {
-			if pids[i] == pid {
-				_ = os.remove(path)
+			if pids[i] != pid {
+				continue
+			}
+			if payload, ok, _ := load_deferred_recovery(path, name); ok {
+				// A standalone history obligation at this PID is
+				// a distinct later record, never this attempt's
+				// to retire.
+				if posix.pid_t(payload.pid) == pid &&
+				   !deferred_supplement_standalone_obligation(payload) &&
+				   deferred_attempt_report_matches(payload.result_file, result_file) {
+					_ = os.remove(path)
+				}
+				destroy_deferred_recovery_payload(&payload)
 			}
 		}
 	}
@@ -687,10 +766,19 @@ persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Pay
 }
 
 // deferred_supplement_paths lists supplement records for name with
-// their attempt PIDs. A missing directory yields an empty list; any
-// other enumeration failure returns ok=false.
+// their attempt PIDs, oldest first (like
+// deferred_recovery_candidate_paths): orphan supplements settle
+// in record order, so a removal obligation queued behind an
+// earlier record must not settle before it. A missing directory
+// yields an empty list; any other enumeration failure returns
+// ok=false.
 @(private)
 deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids: []posix.pid_t, ok: bool) {
+	Found :: struct {
+		path:  string,
+		pid:   posix.pid_t,
+		mtime: i64,
+	}
 	prefix := fmt.tprintf("%s-", deferred_supplement_key(name))
 	dir := deferred_recovery_dir(root)
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
@@ -701,8 +789,7 @@ deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids:
 		return nil, nil, false
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
-	found_paths := make([dynamic]string, context.temp_allocator)
-	found_pids := make([dynamic]posix.pid_t, context.temp_allocator)
+	found := make([dynamic]Found, context.temp_allocator)
 	for info in infos {
 		if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
 		   !strings.has_suffix(info.name, ".json") {
@@ -726,10 +813,25 @@ deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids:
 		if !digits || pid_value <= 0 {
 			continue
 		}
-		append(&found_paths, strings.clone(info.fullpath, context.temp_allocator))
-		append(&found_pids, posix.pid_t(pid_value))
+		append(&found, Found{
+			path = strings.clone(info.fullpath, context.temp_allocator),
+			pid = posix.pid_t(pid_value),
+			mtime = time.time_to_unix_nano(info.modification_time),
+		})
 	}
-	return found_paths[:], found_pids[:], true
+	slice.sort_by(found[:], proc(i, j: Found) -> bool {
+		if i.mtime != j.mtime {
+			return i.mtime < j.mtime
+		}
+		return i.path < j.path
+	})
+	paths = make([]string, len(found), context.temp_allocator)
+	pids = make([]posix.pid_t, len(found), context.temp_allocator)
+	for entry, i in found {
+		paths[i] = entry.path
+		pids[i] = entry.pid
+	}
+	return paths, pids, true
 }
 
 // load_deferred_supplements loads supplement records for one attempt
@@ -774,13 +876,39 @@ destroy_deferred_supplements :: proc(supplements: ^[dynamic]Deferred_Supplement)
 	}
 }
 
+// deferred_supplement_standalone_obligation reports whether a
+// supplement record is a distinct history obligation (see
+// Deferred_Recovery_Payload.standalone_history_obligation)
+// rather than evidence for the main payload at its PID. The
+// explicit field is authoritative; records written before it
+// existed are recognized by their shape — a removal obligation
+// carries no snapshot, no report, and no Install flag, only the
+// removed version as both version and removed_version — which
+// attempt supplements (always written with the attempt's
+// snapshot) never match.
+@(private)
+deferred_supplement_standalone_obligation :: proc(payload: Deferred_Recovery_Payload) -> bool {
+	if payload.standalone_history_obligation {
+		return true
+	}
+	return len(payload.snapshot_name) == 0 && len(payload.result_file) == 0 &&
+		!payload.attempt_mutated && !payload.target_retained &&
+		!payload.history_install_pending && payload.history_uninstall_pending &&
+		len(payload.version) > 0 && payload.removed_version == payload.version
+}
+
 // merge_deferred_supplement folds a supplement's evidence into dst
 // (the main payload or an entry-shaped payload): history flags merge
 // settlement-aware, retained/committed/mutation evidence ORs, and
 // the retained report path fills an empty one. dst's snapshot and
-// identity stay authoritative.
+// identity stay authoritative. A standalone history obligation
+// never merges: it is a later operation's record, and folding it
+// in would submit its Uninstall as part of this attempt.
 @(private)
 merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred_Recovery_Payload) {
+	if deferred_supplement_standalone_obligation(src) {
+		return
+	}
 	// A supplement is written by the supervising parent after it
 	// attempted to read the report: its existence acknowledges the
 	// report and transfers ownership to recovery, so the consumer
@@ -895,11 +1023,7 @@ destroy_retained_report :: proc(report: ^Install_Kernel_Report) {
 // file and therefore different events. Temp-allocated.
 @(private)
 deferred_history_event_id :: proc(name: string, pid: posix.pid_t, result_file: string) -> string {
-	base := result_file
-	if idx := strings.last_index_byte(base, '/'); idx >= 0 {
-		base = base[idx + 1:]
-	}
-	return fmt.tprintf("deferred:%s:%d:%s", name, pid, base)
+	return fmt.tprintf("deferred:%s:%d:%s", name, pid, report_basename(result_file))
 }
 
 // merge_history_flags merges one deferred-history flag pair:
@@ -1025,6 +1149,16 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		return true
 	}
 	complete := true
+	// history_barrier: strict operation ordering across records.
+	// Records settle oldest-first (main payloads, then orphan
+	// supplements); once an earlier record's history remains
+	// unsettled — submission failed, its report/payload is
+	// unreadable, or recovery retained it with flags pending —
+	// no later record in this pass may settle, or a queued
+	// removal Uninstall could leapfrog a still-pending Install
+	// if history recovers mid-pass. Later records are left
+	// untouched for the next pass, which retries in order.
+	history_barrier := false
 	if _, _, supplement_scan_ok := deferred_supplement_paths(installer.UBREW_ROOT, name); !supplement_scan_ok {
 		fmt.eprintf("Error: could not enumerate deferred recovery supplements for %s; refusing to install until recovery state can be inspected\n", name)
 		return false
@@ -1039,6 +1173,9 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		return false
 	}
 	for path in candidate_paths {
+		if history_barrier {
+			break
+		}
 		payload, ok, read_failed := load_deferred_recovery(path, name)
 		if !ok {
 			if read_failed {
@@ -1046,7 +1183,10 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				// it would let the already-installed check mistake the
 				// incomplete target for a completed keg. Retain and
 				// report incomplete so the caller does not proceed.
+				// Its history state is unknown, so later records
+				// must not settle around it either.
 				complete = false
+				history_barrier = true
 				fmt.eprintf("Warning: deferred recovery payload %s unreadable; retaining for retry\n", path)
 			} else {
 				fmt.eprintf("Warning: discarding unusable deferred recovery payload %s\n", path)
@@ -1064,24 +1204,41 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		supplements, supplement_read_failed := load_deferred_supplements(installer.UBREW_ROOT, name, posix.pid_t(payload.pid))
 		if supplement_read_failed {
 			complete = false
+			history_barrier = true
 			fmt.eprintf("Warning: deferred recovery supplement for %s unreadable; retaining for retry\n", name)
 			destroy_deferred_supplements(&supplements)
 			destroy_deferred_recovery_payload(&payload)
 			continue
 		}
-		if len(supplements) > 0 {
-			for supplement in supplements {
-				merge_deferred_supplement(&payload, supplement.payload)
+		// Standalone history obligations at this PID (a removal
+		// queued behind this attempt) are distinct later
+		// records: they neither merge into this payload nor
+		// retire with it, and settle in the orphan pass below
+		// once this payload is gone — or not at all this pass
+		// when the barrier trips.
+		merged_supplements := 0
+		for supplement in supplements {
+			if deferred_supplement_standalone_obligation(supplement.payload) {
+				continue
 			}
+			merge_deferred_supplement(&payload, supplement.payload)
+			merged_supplements += 1
+		}
+		if merged_supplements > 0 {
 			if !persist_payload_to_path(path, payload) {
 				complete = false
+				if payload.history_install_pending || payload.history_uninstall_pending {
+					history_barrier = true
+				}
 				fmt.eprintf("Warning: could not persist merged deferred recovery for %s; retaining supplements for retry\n", name)
 				destroy_deferred_supplements(&supplements)
 				destroy_deferred_recovery_payload(&payload)
 				continue
 			}
 			for supplement in supplements {
-				_ = os.remove(supplement.path)
+				if !deferred_supplement_standalone_obligation(supplement.payload) {
+					_ = os.remove(supplement.path)
+				}
 			}
 		}
 		destroy_deferred_supplements(&supplements)
@@ -1112,6 +1269,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			// rather than discarding the only history evidence.
 			if history_pending && report_failed {
 				complete = false
+				history_barrier = true
 				fmt.eprintf("Warning: retained install report %s for %s unreadable; retaining recovery for retry\n", payload.result_file, name)
 				destroy_retained_report(&report)
 				destroy_deferred_recovery_payload(&payload)
@@ -1135,6 +1293,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 					payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
 					_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 					complete = false
+					history_barrier = true
 					fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", name)
 					destroy_retained_report(&report)
 					destroy_deferred_recovery_payload(&payload)
@@ -1158,6 +1317,9 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			// resurrect target_committed over a recreated keg.
 			if report_failed && (!payload.target_committed || history_pending) {
 				complete = false
+				if history_pending {
+					history_barrier = true
+				}
 				fmt.eprintf("Warning: retained install report %s for %s unreadable; retaining recovery for retry\n", payload.result_file, name)
 				destroy_retained_report(&report)
 				destroy_deferred_recovery_payload(&payload)
@@ -1259,6 +1421,12 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			if !persist_deferred_recovery(installer.UBREW_ROOT, payload) {
 				fmt.eprintf("Warning: could not persist updated deferred recovery evidence for %s; retaining %s for retry\n", name, path)
 			}
+			if payload.history_install_pending || payload.history_uninstall_pending {
+				// This record's history is still owed (not
+				// submitted, or submission failed above): later
+				// records must not settle around it this pass.
+				history_barrier = true
+			}
 			fmt.eprintf("Warning: deferred recovery for %s incomplete; retaining %s for retry\n", name, path)
 		} else {
 			// Recovery complete: submit any history the parent
@@ -1286,6 +1454,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				// carry only the unsettled event) for retry.
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 				complete = false
+				history_barrier = true
 				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", name)
 			} else {
 				_ = os.remove(path)
@@ -1298,15 +1467,32 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 	// Orphan supplements: records whose main payload is gone
 	// (consumed by a competitor between the lock-blocked parent's
 	// existed check and its supplement write, or retired by the
-	// drain). Their owed history still settles here, exactly once
-	// via event-id deduplication; a supplement whose main payload
-	// still exists was retained above and is left for its merge.
+	// drain), plus standalone history obligations whose main
+	// payload settled and was retired above. Their owed history
+	// still settles here, oldest first, exactly once via
+	// event-id deduplication; a supplement whose main payload
+	// still exists was retained above and is left for its merge
+	// (or, for a standalone obligation, for the pass after that
+	// payload settles). The history barrier applies across the
+	// boundary: nothing here settles while an earlier record's
+	// history is still owed.
+	if history_barrier {
+		return complete
+	}
 	orphans, orphan_read_failed := load_deferred_supplements(installer.UBREW_ROOT, name, 0)
 	if orphan_read_failed {
+		// An unreadable record's position in the order is
+		// unknown; settling the readable ones around it could
+		// leapfrog its history, so settle none this pass.
 		complete = false
 		fmt.eprintf("Warning: deferred recovery supplement for %s unreadable; retaining for retry\n", name)
+		destroy_deferred_supplements(&orphans)
+		return complete
 	}
 	for &orphan in orphans {
+		if history_barrier {
+			break
+		}
 		payload := &orphan.payload
 		if os.exists(deferred_recovery_path(installer.UBREW_ROOT, name, posix.pid_t(payload.pid))) {
 			continue
@@ -1316,6 +1502,9 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			// settling history or discarding evidence now could
 			// record an install recovery later removes.
 			complete = false
+			if payload.history_install_pending || payload.history_uninstall_pending {
+				history_barrier = true
+			}
 			fmt.eprintf("Warning: deferred recovery supplement for %s retained while attempt markers remain\n", name)
 			continue
 		}
@@ -1331,14 +1520,24 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		}
 		if report_failed {
 			complete = false
+			history_barrier = true
 			fmt.eprintf("Warning: retained install report %s for %s unreadable; retaining supplement for retry\n", payload.result_file, name)
 			destroy_retained_report(&report)
 			continue
 		}
+		// A standalone obligation has no attempt report to derive
+		// its event identity from; its record filename carries a
+		// unique sequence, so two removals queued by the same
+		// process stay distinct events while a retry of this
+		// record deduplicates against itself.
+		event_id_base := deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file)
+		if deferred_supplement_standalone_obligation(payload^) {
+			event_id_base = deferred_history_event_id(name, posix.pid_t(payload.pid), orphan.path)
+		}
 		install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 			payload.history_install_pending, payload.history_uninstall_pending,
 			report, report_present, Marker_Recovery{},
-			deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
+			event_id_base, payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
 		destroy_retained_report(&report)
 		if payload.history_install_pending && install_settled {
 			payload.history_install_settled = true
@@ -1350,6 +1549,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		payload.history_uninstall_pending = payload.history_uninstall_pending && !uninstall_settled
 		if payload.history_install_pending || payload.history_uninstall_pending {
 			complete = false
+			history_barrier = true
 			if !persist_payload_to_path(orphan.path, payload^) {
 				fmt.eprintf("Warning: could not persist pending history supplement for %s; retaining for retry\n", name)
 			}
@@ -1573,6 +1773,13 @@ queue_deferred_recovery :: proc(
 	// facts for pending history when the report does not survive.
 	removed_version := "",
 	removed_ubrew_owned := false,
+	// attempt_result_file: this attempt's result report path,
+	// whether or not the report itself is retained. When the
+	// payload already on disk provably belongs to a different
+	// attempt (a competitor settled this obligation and a newer
+	// child reused the PID), queueing must not merge into,
+	// overwrite, or retire that newer attempt's records.
+	attempt_result_file := "",
 ) {
 	held := lock_held
 	if !held {
@@ -1615,13 +1822,29 @@ queue_deferred_recovery :: proc(
 		existing, existing_ok, existing_read_failed = load_deferred_recovery(
 			deferred_recovery_path(installer.UBREW_ROOT, name, pid), name,
 		)
+		if existing_ok && deferred_attempt_report_mismatch(existing.result_file, attempt_result_file) {
+			// The payload at this PID path is a newer attempt's
+			// (recycled PID): this attempt's obligation was
+			// already settled or superseded before it was
+			// published. Merging or overwriting it would retire
+			// the newer attempt's recovery, so queue nothing;
+			// the caller's history submission still stands, and
+			// the identity-bound ack leaves the record alone.
+			destroy_deferred_recovery_payload(&existing)
+			return
+		}
 		// Supplement records from an earlier lock-blocked parent
 		// carry evidence the child's payload lacks; merge them
 		// under the lock and delete them once the merged payload
-		// persists below.
+		// persists below. Standalone history obligations at this
+		// PID are distinct later records: never merged into or
+		// retired with this attempt's payload.
 		supplements, supplement_read_failed = load_deferred_supplements(installer.UBREW_ROOT, name, pid)
 		for supplement in supplements {
 			src := supplement.payload
+			if deferred_supplement_standalone_obligation(src) {
+				continue
+			}
 			effective_history_install_pending, effective_history_install_settled = merge_history_flags(
 				effective_history_install_pending, effective_history_install_settled,
 				src.history_install_pending, src.history_install_settled)
@@ -1664,7 +1887,9 @@ queue_deferred_recovery :: proc(
 							_ = os.remove(effective_result_file)
 						}
 						for supplement in supplements {
-							_ = os.remove(supplement.path)
+							if !deferred_supplement_standalone_obligation(supplement.payload) {
+								_ = os.remove(supplement.path)
+							}
 						}
 						return
 					}
@@ -1685,7 +1910,9 @@ queue_deferred_recovery :: proc(
 					_ = os.remove(effective_result_file)
 				}
 				for supplement in supplements {
-					_ = os.remove(supplement.path)
+					if !deferred_supplement_standalone_obligation(supplement.payload) {
+						_ = os.remove(supplement.path)
+					}
 				}
 				return
 			}
@@ -1819,9 +2046,12 @@ queue_deferred_recovery :: proc(
 		}
 		if persisted {
 			// Supplements are merged into the durable payload
-			// now; retire their records.
+			// now; retire their records. Standalone obligations
+			// were not merged and stay for their own settlement.
 			for supplement in supplements {
-				_ = os.remove(supplement.path)
+				if !deferred_supplement_standalone_obligation(supplement.payload) {
+					_ = os.remove(supplement.path)
+				}
 			}
 		} else {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
@@ -2825,6 +3055,12 @@ drain_deferred_install_reaps :: proc() {
 			}
 			for supplement in supplements {
 				src := supplement.payload
+				if deferred_supplement_standalone_obligation(src) {
+					// Distinct later obligation, not this
+					// entry's evidence; consume settles it
+					// after this attempt's payload.
+					continue
+				}
 				entry.has_recovery = true
 				entry.history_install_pending, entry.history_install_settled = merge_history_flags(
 					entry.history_install_pending, entry.history_install_settled,
@@ -3282,6 +3518,38 @@ install_outcome_failed :: proc(outcome: Install_Outcome, protocol_failed: bool) 
 	return outcome != .Installed && outcome != .NoOp
 }
 
+// install_parent_recovery_needed reports whether the batch parent
+// must run (or queue) marker-owned recovery for a finished child.
+// Every Failed child qualifies, including report-write failures
+// (exit 3/4/8): a failed result report does not establish that
+// kernel cleanup completed, and skipping recovery let the
+// batch-end history acknowledgement delete the durable payload
+// of an incomplete cleanup, after which a later install accepted
+// the retained target as installed. The outcome alone separates
+// those from committed/no-op report failures (exit 5/6/9 decode
+// Installed, 7 decodes NoOp), so a completed replacement is
+// never rolled back here; recovery additionally preserves any
+// target with validated committed evidence.
+@(private)
+install_parent_recovery_needed :: proc(outcome: Install_Outcome, child_pid: posix.pid_t, name: string) -> bool {
+	return outcome == .Failed && child_pid > 0 && !strings.contains(name, "/")
+}
+
+// exempt_retained_result_file removes result_files[i] from the
+// batch-end temp-file cleanup (the queued recovery owns the
+// retained report file now) without freeing the path allocation:
+// jobs[i].result_file aliases the same allocation, and history
+// processing still reads it (deferred event ID, ack identity)
+// after the exemption. Ownership moves to retained, whose
+// allocations the caller frees once the batch loop is done.
+@(private)
+exempt_retained_result_file :: proc(result_files: []string, i: int, retained: ^[dynamic]string) {
+	if len(result_files[i]) > 0 {
+		append(retained, result_files[i])
+		result_files[i] = ""
+	}
+}
+
 install_outcome_of_status :: proc(status: c.int) -> Install_Outcome {
 	if posix.WIFEXITED(status) {
 		switch posix.WEXITSTATUS(status) {
@@ -3718,6 +3986,19 @@ run_parallel_install_tina :: proc(
 			}
 		}
 	}
+	// Path allocations of reports retained by queued recovery:
+	// exempt from the temp-file cleanup above (the file must
+	// survive), but the allocation must stay alive while
+	// jobs[i].result_file aliases it through history processing
+	// (see exempt_retained_result_file). Freed here, after the
+	// batch loop, without removing the retained files.
+	retained_result_allocations := make([dynamic]string, context.allocator)
+	defer {
+		for rf in retained_result_allocations {
+			delete(rf, context.allocator)
+		}
+		delete(retained_result_allocations)
+	}
 	for i in 0 ..< n {
 		old_versions[i] = snapshot_old_version(formulas[i].name, context.allocator)
 		// The parent snapshot only feeds parent-side repair; the
@@ -3911,6 +4192,35 @@ run_parallel_install_tina :: proc(
 		// event(s); the batch outcome stays Failed either way.
 		history_install_pending, history_uninstall_pending := deferred_history_pending(
 			committed_replacement, report_read_failed, commit_reported)
+		// Removal facts a queued recovery may carry for this
+		// attempt. A final report names them authoritatively; a
+		// report-write failure leaves only the early report,
+		// whose removal pair counts solely when the exit status
+		// corroborates it exactly (validated_early_removed_version)
+		// — an uncorroborated early version must not overwrite
+		// the child payload's durable facts when queueing merges.
+		queue_removed_version := child_report.removed_version if child_report.removed_existing else ""
+		queue_removed_owned := child_report.removed_ubrew_owned
+		if protocol_failed {
+			queue_removed_version = validated_early_removed_version(
+				child_report, report_present, removed_completed, removed_owned)
+			queue_removed_owned = removed_owned && len(queue_removed_version) > 0
+			if outcomes[i] == .Failed && removed_completed && removed_owned &&
+			   len(queue_removed_version) == 0 {
+				// The exit status proves an owned removal the
+				// parent cannot name: the Uninstall is owed but
+				// unrecordable here. Carry it as pending with
+				// the retained report so the deferred consumer
+				// settles it from the payload/report facts
+				// instead of the acknowledgement retiring the
+				// only evidence. (The history section below
+				// likewise leaves it unsettled, so no ack runs.)
+				history_uninstall_pending = true
+				if len(retained_result_file) == 0 {
+					retained_result_file = jobs[i].result_file
+				}
+			}
+		}
 		history_install_settled := false
 		history_uninstall_settled := false
 		report_retained := false
@@ -3919,19 +4229,19 @@ run_parallel_install_tina :: proc(
 		// this attempt's payload/entry, so the batch-end history
 		// acknowledgement must not retire it.
 		recovery_queued := false
-		if outcomes[i] == .Failed && protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
-			// Stage dirs are scoped to this child's PID+version, so removing
-			// them can never undo a completed replacement; do it even when
-			// the report write failed and link/keg repair is skipped below.
-			installer.cleanup_bottle_stages(
-				fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name),
-				jobs[i].version,
-				fmt.tprintf("%d", jobs[i].child_pid),
-			)
-		}
-		// A report write failure happens after the kernel has finished its
-		// cleanup. Repairing here could undo links for a completed replacement.
-		if outcomes[i] == .Failed && !protocol_failed && jobs[i].child_pid > 0 && !strings.contains(jobs[i].name, "/") {
+		// Recovery runs for every failed child, report-write
+		// failures (exit 3/4/8) included: the failed report does
+		// not prove kernel cleanup completed, and the durable
+		// payload is the only evidence an incomplete target must
+		// be retried before a later install accepts it. Committed
+		// report failures decode Installed/NoOp and never enter
+		// here, and validated committed evidence is preserved by
+		// the recovery pass itself, so no completed replacement
+		// is rolled back. The early report a failed final write
+		// leaves behind is stale (repair_complete in particular),
+		// so the pass below keys cleanup completion off the
+		// child's durable payload instead of the report bytes.
+		if install_parent_recovery_needed(outcomes[i], jobs[i].child_pid, jobs[i].name) {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
 			installer.cleanup_bottle_stages(cellar_dir, jobs[i].version, expected_pid)
@@ -3954,21 +4264,36 @@ run_parallel_install_tina :: proc(
 				// Install decision and retain the report for the
 				// consumer's settlement gate (see
 				// deferred_history_pending).
+				uninstall_pending_before := history_uninstall_pending
 				history_install_pending, history_uninstall_pending = deferred_history_pending(
 					committed_replacement, report_read_failed, commit_reported, payload_uninspected = true)
+				// Preserve a pending Uninstall the classification
+				// above does not model (owned removal proven by
+				// exit status but unnamed after a report failure).
+				history_uninstall_pending = history_uninstall_pending || uninstall_pending_before
 				if history_install_pending && len(retained_result_file) == 0 {
 					retained_result_file = jobs[i].result_file
 				}
+				// A report-write failure leaves cleanup completion
+				// unproven (the early report's repair_complete is
+				// stale), so queue mutation evidence conservatively
+				// and let the consumer's payload merge and repair
+				// guards sort out a clean rollback.
+				queue_attempt_mutated := (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete
+				if protocol_failed {
+					queue_attempt_mutated = true
+				}
 				queue_deferred_recovery(
 					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
+					jobs[i].force, queue_attempt_mutated,
 					repair_snapshots[i],
 					target_committed = commit_reported,
 					result_file = retained_result_file,
 					history_install_pending = history_install_pending,
 					history_uninstall_pending = history_uninstall_pending,
-					removed_version = child_report.removed_version if child_report.removed_existing else "",
-					removed_ubrew_owned = child_report.removed_ubrew_owned,
+					removed_version = queue_removed_version,
+					removed_ubrew_owned = queue_removed_owned,
+					attempt_result_file = jobs[i].result_file,
 				)
 				recovery_queued = true
 				report_retained = len(retained_result_file) > 0
@@ -3989,7 +4314,17 @@ run_parallel_install_tina :: proc(
 					deferred_recovery_path(installer.UBREW_ROOT, jobs[i].name, jobs[i].child_pid),
 					jobs[i].name,
 				)
-				if existing_ok {
+				// A payload provably naming a different attempt's
+				// report is a newer attempt's record under a
+				// recycled PID (a competitor settled this
+				// obligation, then published its own): its
+				// evidence must not be merged, recovered, queued
+				// over, or acknowledged by this parent. Marker
+				// ownership is PID-scoped too, so recovery itself
+				// is skipped, not just the merge.
+				identity_mismatch := existing_ok &&
+					deferred_attempt_report_mismatch(existing.result_file, jobs[i].result_file)
+				if existing_ok && !identity_mismatch {
 					child_target_retained = existing.target_retained
 					child_target_committed = child_target_committed || existing.target_committed
 					// Preserve any history settlement already
@@ -4020,8 +4355,26 @@ run_parallel_install_tina :: proc(
 						}
 					}
 				}
+				// Cleanup completion for the repair gate below. A
+				// final report's repair_complete is authoritative;
+				// after a report-write failure the surviving early
+				// report predates cleanup, so completion is proven
+				// only by the child's durable payload having been
+				// retired to a history-only obligation
+				// (attempt_mutated=false, no retained target) —
+				// the clean-rollback retire. Anything else (an
+				// attempt_mutated payload, a retained target, or
+				// no payload at all) leaves cleanup unproven and
+				// recovery/repair must run.
+				repair_complete := child_report.repair_complete
+				if protocol_failed {
+					repair_complete = existing_ok && !identity_mismatch &&
+						!existing.attempt_mutated && !existing.target_retained
+				}
 				rec: Marker_Recovery
-				if (existing_read_failed || report_read_failed) && !child_target_committed {
+				if identity_mismatch {
+					fmt.eprintf("Warning: deferred recovery payload for %s belongs to a newer attempt; leaving it for its own consumer\n", jobs[i].name)
+				} else if (existing_read_failed || report_read_failed) && !child_target_committed {
 					// The payload may carry target_retained=true
 					// (and the child's complete snapshot), but it
 					// cannot be read right now. Running recovery
@@ -4057,8 +4410,40 @@ run_parallel_install_tina :: proc(
 				// identity below). A surviving child backup
 				// still takes the rollback Present branch.
 					child_old_version := jobs[i].old_version
-					if existing_ok {
+					if existing_ok && !identity_mismatch {
 						child_old_version = existing.old_version
+					}
+					// Removal facts for the evidence payload: the
+					// corroborated queue facts, else the child
+					// payload's durable copy — overwriting it with
+					// empty facts would lose the pending Uninstall
+					// naming when the report does not survive.
+					evidence_removed_version := queue_removed_version
+					evidence_removed_owned := queue_removed_owned
+					if len(evidence_removed_version) == 0 && existing_ok && !identity_mismatch {
+						evidence_removed_version = existing.removed_version
+						evidence_removed_owned = existing.removed_ubrew_owned
+					}
+					evidence_attempt_mutated := (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete
+					if protocol_failed {
+						// Early-report mutation facts are stale;
+						// the durable payload carries the truth.
+						evidence_attempt_mutated = existing_ok && !identity_mismatch && existing.attempt_mutated
+					}
+					// The evidence payload always names this
+					// attempt's report, even when the report file
+					// itself is not retained: the basename is the
+					// attempt identity the batch-end ack verifies
+					// under the lock, and an identity-less payload
+					// could not be retired safely under PID reuse.
+					// Identity-only references stay parent-pending
+					// so a consumer never deletes the parent's
+					// temp report; batch cleanup owns the file.
+					evidence_result_file := retained_result_file
+					evidence_report_parent_pending := false
+					if len(evidence_result_file) == 0 {
+						evidence_result_file = jobs[i].result_file
+						evidence_report_parent_pending = len(evidence_result_file) > 0
 					}
 				// Same pre-link-removal evidence gate as
 					// consume/drain: queueing below can fail to
@@ -4072,7 +4457,7 @@ run_parallel_install_tina :: proc(
 						version = jobs[i].version,
 						old_version = child_old_version,
 						force = jobs[i].force,
-						attempt_mutated = (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
+						attempt_mutated = evidence_attempt_mutated,
 						snapshot_name = effective_snapshot.name,
 						snapshot_failed_version = effective_snapshot.failed_version,
 						snapshot_old_linked_version = effective_snapshot.old_linked_version,
@@ -4083,11 +4468,14 @@ run_parallel_install_tina :: proc(
 						target_committed = child_target_committed,
 						snapshot_inspection_failed = effective_snapshot.inspection_failed,
 						snapshot_selection_generation = effective_snapshot.selection_generation,
-						result_file = retained_result_file,
+						result_file = evidence_result_file,
+						report_parent_pending = evidence_report_parent_pending,
 						history_install_pending = history_install_pending,
 						history_uninstall_pending = history_uninstall_pending,
 						history_install_settled = history_install_settled,
 						history_uninstall_settled = history_uninstall_settled,
+						removed_version = evidence_removed_version,
+						removed_ubrew_owned = evidence_removed_owned,
 					}
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, child_old_version,
@@ -4117,13 +4505,17 @@ run_parallel_install_tina :: proc(
 				// external selection. Markers, removal/rollback report
 				// facts, and recovery actions all prove this attempt
 				// touched the rack.
+				// Report mutation facts count only from a final
+				// report: after a report-write failure the early
+				// report predates cleanup, so the durable
+				// payload's attempt_mutated stands in for it.
 				attempt_mutated :=
 					rec.removed_target ||
 					rec.restored_backup ||
 					rec.target_marker_owned ||
 					rec.parked_marker_owned ||
-					child_report.removed_existing ||
-					child_report.rollback
+					(!protocol_failed && (child_report.removed_existing || child_report.rollback)) ||
+					(protocol_failed && existing_ok && !identity_mismatch && existing.attempt_mutated)
 				// Removal evidence alone does not prove the replacement
 				// incomplete: a kill after kernel success must not let
 				// repair delete the committed replacement's record.
@@ -4135,7 +4527,7 @@ run_parallel_install_tina :: proc(
 				// unlink) that landed before the child took the
 				// lock. Parent repair remains for killed or
 				// incomplete children, which never report it.
-				if attempt_mutated && !child_report.repair_complete && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
+				if attempt_mutated && !repair_complete && !identity_mismatch && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
 					if effective_snapshot.inspection_failed {
 						// Never replay an incomplete snapshot: it
 						// could discard the uninspected selection.
@@ -4149,7 +4541,7 @@ run_parallel_install_tina :: proc(
 						repair_pending = !repair_prefix_links_after_failure(effective_snapshot)
 					}
 				}
-				if rec.incomplete || repair_pending {
+				if !identity_mismatch && (rec.incomplete || repair_pending) {
 					// Owned incomplete target not removable, or link/record
 					// repair still pending: persist recovery so the next
 					// install retries it under the lock before its
@@ -4158,7 +4550,7 @@ run_parallel_install_tina :: proc(
 					// this attempt's markers are gone.
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-						jobs[i].force, (attempt_mutated || repair_pending) && !child_report.repair_complete, effective_snapshot,
+						jobs[i].force, (attempt_mutated || repair_pending) && !repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained, true,
 						(child_target_committed || rec.committed_target) && !rec.removed_target,
 						// Retain the report for pending Uninstall
@@ -4169,8 +4561,9 @@ run_parallel_install_tina :: proc(
 						result_file = retained_result_file if !rec.removed_target || history_uninstall_pending else "",
 						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
-						removed_version = child_report.removed_version if child_report.removed_existing else "",
-						removed_ubrew_owned = child_report.removed_ubrew_owned,
+						removed_version = queue_removed_version,
+						removed_ubrew_owned = queue_removed_owned,
+						attempt_result_file = jobs[i].result_file,
 					)
 					recovery_queued = true
 					report_retained = len(retained_result_file) > 0 && (!rec.removed_target || history_uninstall_pending)
@@ -4179,25 +4572,27 @@ run_parallel_install_tina :: proc(
 					} else {
 						fmt.eprintf("Warning: recovery for %s incomplete; incomplete keg left in %s for deferred recovery by a later install\n", jobs[i].name, cellar_dir)
 					}
-				} else if history_uninstall_pending {
-					// Recovery completed (commitment was validated
-					// without the report), but the unreadable
-					// report still hides the removal facts: queue
-					// pending-history recovery so the deferred
-					// pass submits the missing Uninstall (and
-					// Install/Upgrade, if not recorded below)
-					// once the report reads, instead of discarding
-					// it with the batch temp files.
+				} else if !identity_mismatch && history_uninstall_pending {
+					// Recovery completed, but the removal facts
+					// are still not recordable here — an unreadable
+					// report hides them, or a report-write failure
+					// proved an owned removal without naming it:
+					// queue pending-history recovery so the
+					// deferred pass submits the missing Uninstall
+					// (and Install/Upgrade, if not recorded below)
+					// from the payload/report facts, instead of
+					// discarding them with the batch temp files.
 					queue_deferred_recovery(
 						jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
-						jobs[i].force, attempt_mutated && !child_report.repair_complete, effective_snapshot,
+						jobs[i].force, attempt_mutated && !repair_complete, effective_snapshot,
 						rec.retained_target || child_target_retained, true,
 						(child_target_committed || rec.committed_target) && !rec.removed_target,
 						result_file = retained_result_file,
 						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
-						removed_version = child_report.removed_version if child_report.removed_existing else "",
-						removed_ubrew_owned = child_report.removed_ubrew_owned,
+						removed_version = queue_removed_version,
+						removed_ubrew_owned = queue_removed_owned,
+						attempt_result_file = jobs[i].result_file,
 					)
 					recovery_queued = true
 					report_retained = len(retained_result_file) > 0
@@ -4232,6 +4627,7 @@ run_parallel_install_tina :: proc(
 				history_uninstall_pending = true,
 				removed_version = child_report.removed_version if child_report.removed_existing else "",
 				removed_ubrew_owned = child_report.removed_ubrew_owned,
+				attempt_result_file = jobs[i].result_file,
 			)
 			recovery_queued = true
 			report_retained = len(retained_result_file) > 0
@@ -4251,9 +4647,12 @@ run_parallel_install_tina :: proc(
 		if report_retained {
 			// The queued recovery owns the retained report now;
 			// exempt it from the batch-end temp-file cleanup. The
-			// consume/drain pass that completes recovery removes it.
-			delete(result_files[i], context.allocator)
-			result_files[i] = ""
+			// consume/drain pass that completes recovery removes
+			// it. The path allocation itself stays alive in
+			// retained_result_allocations: jobs[i].result_file
+			// aliases it and history processing below still
+			// reads it for the deferred event ID and ack identity.
+			exempt_retained_result_file(result_files, i, &retained_result_allocations)
 		}
 
 		// After a report write failure with completed removal, an existing
@@ -4413,13 +4812,18 @@ run_parallel_install_tina :: proc(
 			if install_settled && uninstall_settled {
 				// Acknowledge the child's durable obligation:
 				// both events are recorded or proven not owed.
-				ack_deferred_history_payload(jobs[i].name, jobs[i].child_pid)
+				// Retirement is bound to this attempt's report
+				// identity, verified under the formula lock, so
+				// a newer attempt's record under a recycled PID
+				// is never deleted here.
+				ack_deferred_history_payload(jobs[i].name, jobs[i].child_pid, jobs[i].result_file)
 			} else if len(result_files[i]) > 0 {
 				// Unsettled: exempt the report from batch-end
 				// temp cleanup; the retained payload references
-				// it for the deferred consumer's replay.
-				delete(result_files[i], context.allocator)
-				result_files[i] = ""
+				// it for the deferred consumer's replay. Keep
+				// the path allocation alive like the retained
+				// case above: jobs[i].result_file aliases it.
+				exempt_retained_result_file(result_files, i, &retained_result_allocations)
 			}
 		}
 		if install_outcome_failed(outcomes[i], protocol_failed) {
