@@ -197,8 +197,8 @@ tap_ssh_variant_for :: proc(dest: string, timeout: time.Duration) -> (string, bo
 	if len(variant) == 0 {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
 		buf := make([]u8, 256, context.temp_allocator)
-		out, truncated, completed := platform.exec_cmd_capture_bounded("git", variant_argv[:], buf, timeout)
-		if truncated || !completed {
+		out, truncated, completed, exec_failed := platform.exec_cmd_capture_bounded_exec("git", variant_argv[:], buf, timeout)
+		if truncated || !completed || exec_failed {
 			return "", false
 		}
 		variant = strings.trim_space(out)
@@ -241,8 +241,8 @@ tap_ssh_command :: proc(dest: string, budget: time.Duration) -> (override: strin
 		// Raw capture: whitespace in the value is significant (e.g. an
 		// escaped trailing space in a -F path). Strip only the single
 		// newline record delimiter `git config --get` appends.
-		out, truncated, completed := platform.exec_cmd_capture_bounded("git", argv[:], buf, tap_config_remaining(prep_start, budget), true, false)
-		if !completed {
+		out, truncated, completed, exec_failed := platform.exec_cmd_capture_bounded_exec("git", argv[:], buf, tap_config_remaining(prep_start, budget), true, false)
+		if !completed || exec_failed {
 			return "", nil, false
 		}
 		if !truncated {

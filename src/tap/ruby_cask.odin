@@ -355,7 +355,6 @@ selected_cask_source :: proc(src: string) -> string {
 	pending := make([dynamic]string, context.temp_allocator)
 	defer delete(pending)
 	for line in lines {
-		literal_before := noncode.literal
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
 			if in_selected && excluded_from < 0 {
@@ -369,22 +368,11 @@ selected_cask_source :: proc(src: string) -> string {
 			code = code[:comment_idx]
 		}
 		trimmed := strings.trim_space(code)
+		// ruby_effective_code_line already excludes a multiline
+		// literal's closing delimiter: the suffix is real code
+		// (`}` closes a hash, `; end` closes a block), so it must
+		// not have another delimiter stripped here.
 		delta_code := code
-		if literal_before.active && !noncode.literal.active {
-			// code_line is the suffix after a multiline literal
-			// closed: its leading delimiter closes the literal,
-			// not a block (`}; end` ends one block, not two).
-			for i in 0 ..< len(delta_code) {
-				if delta_code[i] == ' ' || delta_code[i] == '\t' {
-					continue
-				}
-				if delta_code[i] == literal_before.close {
-					delta_code = strings.concatenate(
-						{delta_code[:i], delta_code[i + 1:]}, context.temp_allocator)
-				}
-				break
-			}
-		}
 		masked := strings.trim_space(strip_quoted_literals(delta_code))
 		delta := ruby_block_depth_delta(masked)
 		if header_pending {
@@ -848,6 +836,23 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			delta -= 1
 			s = strings.trim_space(s[len("end"):])
 			if len(s) == 0 {
+				continue
+			}
+			// `end while/until/if/unless ...` is a postfix
+			// condition on the closed block (begin/end while),
+			// not a new opener cancelling the close. Standalone
+			// openers in later segments still count.
+			postfix := false
+			postfix_keywords := []string{"while", "until", "if", "unless"}
+			for kw in postfix_keywords {
+				if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
+				   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
+				   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+					postfix = true
+					break
+				}
+			}
+			if postfix {
 				continue
 			}
 		} else if strings.has_suffix(s, " end") {

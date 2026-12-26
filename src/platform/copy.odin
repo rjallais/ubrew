@@ -1061,6 +1061,13 @@ drain_deferred_capture_reaps :: proc() {
 	}
 }
 
+// exec_cmd_capture_bounded_exec is exec_cmd_capture_bounded plus
+// exec_failed: true when the child could not exec at all (reported
+// over a cloexec error pipe), distinct from a command that executed
+// and returned nonzero. Configuration callers must reject exec
+// failure instead of reading its empty output as an absent key,
+// while a missing-key nonzero exit still completes.
+//
 // exec_cmd_capture_bounded is exec_cmd_capture with a hard bound:
 // the read polls instead of blocking, so a command that hangs (e.g.
 // `git config` following an include.path to a FIFO or to
@@ -1081,13 +1088,13 @@ drain_deferred_capture_reaps :: proc() {
 // whose callers read a missing git config key as empty output.
 // timeout <= 0 or an already-captured cancellation completes
 // nothing and spawns nothing.
-exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool) {
+exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool, exec_failed: bool) {
 	drain_deferred_capture_reaps()
 	if timeout <= 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 	if _, cancelled := cancellation_requested(); cancelled {
-		return "", false, false
+		return "", false, false, false
 	}
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0 ..< len(args) {
@@ -1102,7 +1109,16 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	// the write end and hold this capture's pipe open past the
 	// child's exit. dup2 clears it on the child's stdout.
 	if !pipe_cloexec(&pipe_fds) {
-		return "", false, false
+		return "", false, false, false
+	}
+	// Exec-error pipe: cloexec write end closes on successful
+	// exec (parent sees EOF); on exec failure the child writes a
+	// byte first. Background helpers cannot inherit it.
+	err_fds: [2]posix.FD
+	if !pipe_cloexec(&err_fds) {
+		posix.close(pipe_fds[0])
+		posix.close(pipe_fds[1])
+		return "", false, false, false
 	}
 	// Block cancellation signals around fork, as exec_cmd_async
 	// does: a signal forwarded into the fork/exec window stays
@@ -1123,7 +1139,9 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 		// /dev/null can likewise land on 0 (see
 		// move_fd_above_stdio).
 		pipe_write := move_fd_above_stdio(pipe_fds[1])
+		err_write := move_fd_above_stdio(err_fds[1])
 		posix.close(pipe_fds[0])
+		posix.close(err_fds[0])
 		posix.dup2(pipe_write, posix.FD(1))
 		posix.close(pipe_write)
 		if null_handle, open_err := os.open("/dev/null", os.O_RDWR); open_err == nil {
@@ -1136,20 +1154,29 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 		}
 		reset_child_signals()
 		posix.execvp(bin_cstr, &argv[0])
+		failed: u8 = 1
+		_ = posix.write(err_write, &failed, 1)
 		posix._exit(1)
 	}
 	posix.pthread_sigmask(.SETMASK, &old_mask, nil)
 	if pid < 0 {
 		posix.close(pipe_fds[0])
 		posix.close(pipe_fds[1])
-		return "", false, false
+		posix.close(err_fds[0])
+		posix.close(err_fds[1])
+		return "", false, false, true
 	}
 	posix.close(pipe_fds[1])
+	posix.close(err_fds[1])
 	_ = posix.setpgid(pid, pid)
 	register_active_child_pid(pid)
 	flags := posix.fcntl(pipe_fds[0], .GETFL)
 	if flags >= 0 {
 		_ = posix.fcntl(pipe_fds[0], .SETFL, flags | posix.O_NONBLOCK)
+	}
+	err_flags := posix.fcntl(err_fds[0], .GETFL)
+	if err_flags >= 0 {
+		_ = posix.fcntl(err_fds[0], .SETFL, err_flags | posix.O_NONBLOCK)
 	}
 
 	start := time.tick_now()
@@ -1161,7 +1188,14 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 	// already belong to an unrelated process and must never be
 	// signalled, however the deadline expires.
 	lost := false
+	exec_failed = false
 	for {
+		if !exec_failed {
+			err_byte: u8
+			if posix.read(err_fds[0], &err_byte, 1) > 0 {
+				exec_failed = true
+			}
+		}
 		if _, cancelled := cancellation_requested(); cancelled || time.tick_since(start) >= timeout {
 			// Kill the whole group (git may have spawned helpers
 			// holding the pipe), then reap within a short grace so
@@ -1204,7 +1238,8 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 				defer_capture_reap_pid(pid)
 			}
 			posix.close(pipe_fds[0])
-			return "", truncated, false
+			posix.close(err_fds[0])
+			return "", truncated, false, exec_failed
 		}
 		if !eof {
 			if total < len(buf) - 1 {
@@ -1291,11 +1326,26 @@ exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout
 		}
 		time.sleep(2 * time.Millisecond)
 	}
-	posix.close(pipe_fds[0])
-	if trim_output {
-		return strings.trim_space(string(buf[:total])), truncated, true
+	if !exec_failed {
+		err_byte: u8
+		if posix.read(err_fds[0], &err_byte, 1) > 0 {
+			exec_failed = true
+		}
 	}
-	return string(buf[:total]), truncated, true
+	posix.close(pipe_fds[0])
+	posix.close(err_fds[0])
+	if exec_failed {
+		return "", truncated, false, true
+	}
+	if trim_output {
+		return strings.trim_space(string(buf[:total])), truncated, true, false
+	}
+	return string(buf[:total]), truncated, true, false
+}
+
+exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool) {
+	output, truncated, completed, _ = exec_cmd_capture_bounded_exec(bin, args, buf, timeout, suppress_stderr, trim_output)
+	return output, truncated, completed
 }
 
 exec_cmd_in_dir :: proc(dir, bin: string, args: []string) -> bool {

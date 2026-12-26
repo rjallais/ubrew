@@ -281,6 +281,15 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 	out, _, completed = exec_cmd_capture_bounded("false", []string{"false"}, buf[:], 5 * time.Second)
 	testing.expect(t, completed, "nonzero exit completes")
 	testing.expect_value(t, out, "")
+	// Exec failure is distinct: it must not read as absent
+	// configuration (empty completed output), while the nonzero
+	// exit above still completes.
+	_, _, completed3, exec_failed := exec_cmd_capture_bounded_exec(
+		"ubrew-nonexistent-binary-xyz", []string{"ubrew-nonexistent-binary-xyz"}, buf[:], 5 * time.Second)
+	testing.expect(t, exec_failed, "nonexistent binary reports exec failure")
+	testing.expect(t, !completed3, "exec failure does not complete")
+	_, _, completed3, exec_failed = exec_cmd_capture_bounded_exec("false", []string{"false"}, buf[:], 5 * time.Second)
+	testing.expect(t, completed3 && !exec_failed, "executed nonzero exit is not exec failure")
 	// A hanging command is killed at the bound instead of blocking.
 	start := time.tick_now()
 	_, _, completed = exec_cmd_capture_bounded(

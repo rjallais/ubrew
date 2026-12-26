@@ -3956,7 +3956,12 @@ run_parallel_install_tina :: proc(
 				restored_backup = rec.restored_backup
 				restored_old_version = rec.restored_old_version
 				old_keg_preserved = rec.old_keg_preserved
-				preserved_version = rec.preserved_version
+				// rec.preserved_version may borrow the child
+				// payload's old_version, freed below via
+				// destroy_deferred_recovery_payload before
+				// history processing compares it: clone into
+				// iteration-lived storage.
+				preserved_version = strings.clone(rec.preserved_version, context.temp_allocator)
 				old_keg_corrupted = rec.old_keg_corrupted
 
 				// Repair prefix links only with attempt-owned mutation

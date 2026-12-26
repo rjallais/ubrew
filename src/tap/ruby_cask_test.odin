@@ -1508,4 +1508,42 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	testing.expect(t, ok5, "platform cask with trailing helper parses")
 	testing.expect_value(t, c5.url, "https://example.com/linux.tar.gz")
 	testing.expect_value(t, c5.sha256, real_sha)
+
+	// A multiline literal closing inside a hash: the suffix after
+	// the literal delimiter is the hash-closing `}`, which must
+	// count (stripping it left the helper exclusion open and
+	// discarded the sha256 after the helper).
+	hash_literal := "cask \"app\" do\n" +
+		"  url \"https://example.com/app-linux.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    {\n" +
+		"      note: %q{\n" +
+		"text\n" +
+		"}}\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c6, ok6 := parse_ruby_cask(hash_literal, "app")
+	defer destroy_ruby_cask(c6)
+	testing.expect(t, ok6, "hash-literal helper cask parses")
+	testing.expect_value(t, c6.sha256, real_sha)
+
+	// `end while false` closes the begin block; the postfix
+	// condition is not a new opener cancelling the close (which
+	// likewise discarded the sha256 after the helper).
+	postfix := "cask \"app\" do\n" +
+		"  url \"https://example.com/app-linux.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    begin\n" +
+		"      1\n" +
+		"    end while false\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c7, ok7 := parse_ruby_cask(postfix, "app")
+	defer destroy_ruby_cask(c7)
+	testing.expect(t, ok7, "postfix-while helper cask parses")
+	testing.expect_value(t, c7.sha256, real_sha)
 }
