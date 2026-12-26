@@ -594,6 +594,66 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_deferred_recovery_long_formula_name :: proc(t: ^testing.T) {
+	// A formula name near NAME_MAX must still persist: the final
+	// basename `<name>-<pid>.json` and especially the temp
+	// basename overflowed 255 bytes, so the child aborted before
+	// mutation. Keys are bounded (hash-suffixed), temp names are
+	// fixed-length, and both scanners derive the writer's key.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-long-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	long_a := strings.repeat("a", 300, context.temp_allocator)
+	long_b := strings.concatenate({strings.repeat("a", 299, context.temp_allocator), "b"}, context.temp_allocator)
+	testing.expect(t, deferred_recovery_main_key(long_a) != deferred_recovery_main_key(long_b), "distinct long names key distinct payloads")
+	testing.expect(t, len(deferred_recovery_main_key(long_a)) <= 239, "main key bounded")
+	testing.expect(t, len(deferred_supplement_key(long_a)) <= 197, "supplement key bounded")
+	testing.expect_value(t, deferred_recovery_main_key("foo"), "foo")
+	testing.expect_value(t, deferred_recovery_main_key("org/repo/foo"), "org_repo_foo")
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = long_a,
+		version = "2.0",
+		old_version = "1.0",
+		snapshot_name = long_a,
+		history_install_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist long-name payload")
+	testing.expect(t, persist_deferred_recovery_no_replace(base, payload), "no-replace long-name payload durable")
+	candidates, scan_ok := deferred_recovery_candidate_paths(base, long_a)
+	testing.expect(t, scan_ok, "long-name candidate scan succeeds")
+	testing.expect_value(t, len(candidates), 1)
+	if len(candidates) == 1 {
+		testing.expect(t, len(os.base(candidates[0])) <= 255, "payload basename within NAME_MAX")
+		loaded, ok, _ := load_deferred_recovery(candidates[0], long_a)
+		testing.expect(t, ok, "load long-name payload")
+		if ok {
+			defer destroy_deferred_recovery_payload(&loaded)
+			testing.expect_value(t, loaded.name, long_a)
+		}
+	}
+	other_candidates, other_ok := deferred_recovery_candidate_paths(base, long_b)
+	testing.expect(t, other_ok && len(other_candidates) == 0, "other long name scans empty")
+
+	testing.expect(t, persist_deferred_supplement(base, payload), "persist long-name supplement")
+	supplement_paths, supplement_pids, supplement_ok := deferred_supplement_paths(base, long_a)
+	testing.expect(t, supplement_ok, "long-name supplement scan succeeds")
+	testing.expect_value(t, len(supplement_paths), 1)
+	if len(supplement_paths) == 1 {
+		testing.expect(t, len(os.base(supplement_paths[0])) <= 255, "supplement basename within NAME_MAX")
+		testing.expect_value(t, int(supplement_pids[0]), 4242)
+	}
+}
+
+@(test)
 test_version_report_matches :: proc(t: ^testing.T) {
 	tmp, tmp_err := os.create_temp_file("", "ubrew-version-report-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
@@ -2181,14 +2241,25 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 		}
 	}
 	// Block evidence writes root-proof (chmod does not stop root):
-	// a directory at persist_deferred_recovery's temp path makes its
-	// write fail. The failed persist removes the empty directory, so
-	// the retry writes normally.
-	block_evidence_write :: proc(base, name: string, pid: int) {
+	// directories at persist_deferred_recovery's fixed-length temp
+	// paths (`.ubrew-rec-<pid>-<seq>.tmp`, seq from the atomic
+	// counter) make its write fail. Block only the next sequence
+	// value, as the old deterministic temp path did: the first
+	// evidence persist fails (and removes the empty directory),
+	// consume's internal retry then persists the retained
+	// evidence, and the outer retry writes normally.
+	block_evidence_write :: proc(base: string) -> i64 {
+		// atomic_add returns the previous value, so the next
+		// temp sequence is the counter itself.
+		seq := deferred_recovery_tmp_counter
 		_ = os.make_directory_all(
-			fmt.tprintf("%s/db/deferred-recovery/%s-%d.json.tmp-%d", base, name, pid, os.get_pid()),
+			fmt.tprintf("%s/db/deferred-recovery/.ubrew-rec-%d-%d.tmp", base, os.get_pid(), seq),
 			os.perm(0o755),
 		)
+		return seq
+	}
+	unblock_evidence_write :: proc(base: string, seq: i64) {
+		_ = os.remove(fmt.tprintf("%s/db/deferred-recovery/.ubrew-rec-%d-%d.tmp", base, os.get_pid(), seq))
 	}
 
 	// Consume path.
@@ -2207,11 +2278,12 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 		snapshot_old_version = "1.0",
 	}
 	testing.expect(t, persist_deferred_recovery(base, payload), "persist foo payload")
-	block_evidence_write(base, "foo", 4242)
+	blocked_from := block_evidence_write(base)
 	testing.expect(t, !consume_deferred_recovery("foo"), "evidence write failure retains consume")
 	_, bin_err := os.read_link(fmt.tprintf("%s/prefix/bin/foo", base), context.temp_allocator)
 	testing.expect(t, bin_err == nil, "staging link unchanged when evidence write fails")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "failed keg retained")
+	unblock_evidence_write(base, blocked_from)
 	restore_opt(base, "foo")
 	testing.expect(t, consume_deferred_recovery("foo"), "retry consume completes once evidence persists")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/2.0", base)), "retained keg removed on retry")
@@ -2226,11 +2298,12 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 		4243, "bar", "2.0", "1.0", false, true,
 		snapshot_for("bar"),
 	)
-	block_evidence_write(base, "bar", 4243)
+	blocked_from = block_evidence_write(base)
 	drain_deferred_install_reaps()
 	_, bin_err = os.read_link(fmt.tprintf("%s/prefix/bin/bar", base), context.temp_allocator)
 	testing.expect(t, bin_err == nil, "drain staging link unchanged when evidence write fails")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retains failed keg")
+	unblock_evidence_write(base, blocked_from)
 	restore_opt(base, "bar")
 	drain_deferred_install_reaps()
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retry removes retained keg")

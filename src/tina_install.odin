@@ -301,10 +301,56 @@ deferred_recovery_dir :: proc(root: string) -> string {
 	return fmt.tprintf("%s/db/deferred-recovery", root)
 }
 
+// deferred_recovery_key bounds the formula component of a recovery
+// filename to max_len bytes. Short names keep the historical
+// `/` -> `_` spelling, so existing payload files and the
+// `<key>-<digits>.json` scanner shape are unchanged. A name too
+// long for the bound (or carrying `~`, which the bounded encoding
+// reserves as its hash marker) uses installer.lock_key_encode:
+// truncated with a `~h` + SHA-256 suffix, so distinct long names
+// sharing a prefix still key distinct files, and a truncated key
+// cannot collide with any short name's plain spelling.
+@(private)
+deferred_recovery_key :: proc(name: string, max_len: int) -> string {
+	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	if len(safe) <= max_len && !strings.contains(safe, "~") {
+		return safe
+	}
+	return installer.lock_key_encode(name, max_len)
+}
+
+// Key bounds reserve worst-case digit counts so the full basename
+// stays within NAME_MAX (255) for any PID/sequence: main payload
+// `<key>-<pid>.json` reserves 10 PID digits (239 = 255-1-10-5);
+// supplement `<key>-<pid>.supplement-<pid>-<seq>.json` also
+// reserves a 19-digit sequence (197 = 255-1-10-12-10-1-19-5).
+// Each scanner derives the same key as its writer.
+@(private)
+deferred_recovery_main_key :: proc(name: string) -> string {
+	return deferred_recovery_key(name, 239)
+}
+
+@(private)
+deferred_supplement_key :: proc(name: string) -> string {
+	return deferred_recovery_key(name, 197)
+}
+
 @(private)
 deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
-	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
-	return fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), safe, pid)
+	return fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
+}
+
+// deferred_recovery_tmp_path is the atomic-write temp file for a
+// payload in dir: a fixed-length basename, never the final
+// basename plus a suffix (a near-NAME_MAX final name plus
+// `.tmp-<pid>` overflowed NAME_MAX and the write failed before
+// any mutation). PID + atomic sequence keep concurrent writers
+// in the same directory apart; the `.tmp` suffix and `.ubrew-`
+// prefix keep it out of both payload scanners.
+@(private)
+deferred_recovery_tmp_path :: proc(dir: string) -> string {
+	seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
+	return fmt.tprintf("%s/.ubrew-rec-%d-%d.tmp", dir, os.get_pid(), seq)
 }
 
 // deferred_recovery_component_safe reports whether s may be joined into
@@ -369,7 +415,7 @@ persist_payload_to_path :: proc(final_path: string, payload: Deferred_Recovery_P
 		return false
 	}
 	defer delete(data)
-	tmp_path := fmt.tprintf("%s.tmp-%d", final_path, os.get_pid())
+	tmp_path := deferred_recovery_tmp_path(dir)
 	if werr := os.write_entire_file(tmp_path, data); werr != nil {
 		_ = os.remove(tmp_path)
 		return false
@@ -424,8 +470,7 @@ persist_payload_no_replace_to_path :: proc(final_path: string, payload: Deferred
 		return false, false
 	}
 	defer delete(data)
-	seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
-	tmp_path := fmt.tprintf("%s.tmp-%d-%d", final_path, os.get_pid(), seq)
+	tmp_path := deferred_recovery_tmp_path(dir)
 	if werr := os.write_entire_file(tmp_path, data); werr != nil {
 		_ = os.remove(tmp_path)
 		return false, false
@@ -484,8 +529,7 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> (paths: []strin
 		path:  string,
 		mtime: i64,
 	}
-	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
-	prefix := fmt.tprintf("%s-", safe)
+	prefix := fmt.tprintf("%s-", deferred_recovery_main_key(name))
 	candidates := make([dynamic]Candidate, context.temp_allocator)
 	dir := deferred_recovery_dir(root)
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
@@ -582,11 +626,11 @@ persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Pay
 	if !deferred_recovery_payload_valid(payload, payload.name) {
 		return false
 	}
-	safe, _ := strings.replace_all(payload.name, "/", "_", context.temp_allocator)
+	key := deferred_supplement_key(payload.name)
 	for _ in 0 ..< 16 {
 		seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
 		path := fmt.tprintf("%s/%s-%d.supplement-%d-%d.json",
-			deferred_recovery_dir(root), safe, payload.pid, os.get_pid(), seq)
+			deferred_recovery_dir(root), key, payload.pid, os.get_pid(), seq)
 		persisted, existed := persist_payload_no_replace_to_path(path, payload)
 		if persisted && !existed {
 			return true
@@ -603,8 +647,7 @@ persist_deferred_supplement :: proc(root: string, payload: Deferred_Recovery_Pay
 // other enumeration failure returns ok=false.
 @(private)
 deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids: []posix.pid_t, ok: bool) {
-	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
-	prefix := fmt.tprintf("%s-", safe)
+	prefix := fmt.tprintf("%s-", deferred_supplement_key(name))
 	dir := deferred_recovery_dir(root)
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
 	if err != nil {

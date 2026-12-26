@@ -74,6 +74,18 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "curlrc proxy-user parsed")
 	testing.expect(t, cfg.has_proxytunnel && cfg.proxytunnel, "curlrc proxytunnel parsed")
 	testing.expect(t, len(cfg.proxy_headers) == 1 && cfg.proxy_headers[0] == "X-Proxy-Auth: token", "curlrc proxy-header parsed")
+	// Origin credentials (`user`/`-u`) parse separately from
+	// proxy-user for CURLOPT_USERPWD (5) forwarding: dropping
+	// them makes an authenticated origin return 401 where the
+	// curl subprocess sent them. Later options win.
+	testing.expect_value(t, int(option.USERPWD), 10005)
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:first\nproxy-user = alice:secret\n-u carol:second\n", &cfg)
+	testing.expect(t, cfg.has_user && cfg.user == "carol:second", "curlrc user/-u parsed, later wins")
+	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "proxy-user stays separate from user")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_user, "no user option means no USERPWD forwarding")
 
 	// Short forms, SOCKS spellings, later options winning, and an
 	// explicit empty proxy (disables proxying, overriding env vars).

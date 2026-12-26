@@ -127,15 +127,21 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 		c.token = name
 	}
 
-	// 2. Walk the source line-by-line, tracking block depth and skipping
-	//    lines that belong to platform-mismatched blocks or to
-	//    side-effect blocks we don't care about.
+	// 2. Metadata, artifacts, and download fields come only from
+	//    the selected cask's body (selected_cask_source): a helper
+	//    method's version/binary/etc. is never called when the
+	//    file loads and must not supply or overwrite them.
+	//    Local variables are the exception: a legitimate top-level
+	//    variable the cask references is in scope, so they are read
+	//    from ruby_variable_scope_source (whole file minus helper
+	//    and other-cask bodies).
+	selected_src := selected_cask_source(src)
 	//    State for picking the right sha256 when the cask uses an
 	//    arch/os-keyed hash:
-	arch_keys, arch_values := parse_arch_hash(src)
+	arch_keys, arch_values := parse_arch_hash(selected_src)
 	defer delete_dynamic_string_array(arch_keys)
 	defer delete_dynamic_string_array(arch_values)
-	os_keys, os_values := parse_os_hash(src)
+	os_keys, os_values := parse_os_hash(selected_src)
 	defer delete_dynamic_string_array(os_keys)
 	defer delete_dynamic_string_array(os_values)
 
@@ -144,11 +150,11 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if c.version == "" {
 		// extract_cask_string_field returns a heap-allocated string;
 		// assign directly to avoid leaking the original.
-		c.version = extract_cask_string_field(src, "version")
+		c.version = extract_cask_string_field(selected_src, "version")
 	}
-	c.name = extract_cask_string_field(src, "name")
-	c.desc = extract_cask_string_field(src, "desc")
-	c.homepage = extract_cask_string_field(src, "homepage")
+	c.name = extract_cask_string_field(selected_src, "name")
+	c.desc = extract_cask_string_field(selected_src, "desc")
+	c.homepage = extract_cask_string_field(selected_src, "homepage")
 
 	// Extract local Ruby variables.
 	variables := make([dynamic]Ruby_Variable, context.temp_allocator)
@@ -159,7 +165,8 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 		}
 	}
 
-	lines := strings.split(src, "\n", context.temp_allocator)
+	variable_src := ruby_variable_scope_source(src)
+	lines := strings.split(variable_src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	for line in lines {
@@ -203,7 +210,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	// a helper method's url/sha256 (inside or outside the cask
 	// block) is never called when the file loads and must not
 	// supply or overwrite them, in the fallbacks either.
-	download_src := selected_cask_source(src)
+	download_src := selected_src
 	url_line, sha256_line := extract_active_cask_fields(download_src)
 	defer delete(url_line)
 	defer delete(sha256_line)
@@ -228,7 +235,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	}
 
 	// 6. binary and artifact directives.
-	extract_binary_and_artifact_directives(src, &c.binaries, &c.binary_targets, &c.artifact_sources, &c.artifact_targets)
+	extract_binary_and_artifact_directives(selected_src, &c.binaries, &c.binary_targets, &c.artifact_sources, &c.artifact_targets)
 
 	// Interpolate variables in extracted binaries and artifacts.
 	for b, i in c.binaries {
@@ -257,7 +264,10 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	}
 
 	// 7. preflight file generation (File.write and write_file).
-	extract_preflight_file_writes(src, &c.preflight_files, host.os)
+	// Scoped like variables (helper/other-cask bodies removed)
+	// rather than to selected_src alone: the preflight scanner
+	// tracks its own scope stack over the whole cask body.
+	extract_preflight_file_writes(variable_src, &c.preflight_files, host.os)
 	for pf, i in c.preflight_files {
 		if !pf.raw_path {
 			interp_path := interpolate_cask_string(pf.path, c.version, arch_val, variables[:])
@@ -525,6 +535,111 @@ selected_cask_source :: proc(src: string) -> string {
 	return strings.to_string(builder)
 }
 
+// ruby_variable_scope_source returns src with helper def/class/
+// module bodies and other casks' bodies removed, for local-variable
+// extraction: a top-level variable the selected cask references
+// (`base = "..."` before the cask block) is legitimate scope and
+// stays, in source order, while a variable assigned inside a
+// helper (never called at load) or another cask must not supply
+// interpolation values. With no top-level cask header the source
+// is returned unchanged (legacy headerless files). Temp-allocated.
+@(private)
+ruby_variable_scope_source :: proc(src: string) -> string {
+	selected, found := top_level_cask_token(src)
+	if !found {
+		return src
+	}
+	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	builder := strings.builder_make(context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	depth := 0
+	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
+	exclude_pending := false // split other-cask header, block not yet opened
+	for line in lines {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			if excluded_from < 0 {
+				strings.write_string(&builder, line)
+				strings.write_byte(&builder, '\n')
+			}
+			continue
+		}
+		code := code_line
+		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+			code = code[:comment_idx]
+		}
+		trimmed := strings.trim_space(code)
+		masked := strings.trim_space(strip_quoted_literals(code))
+		delta := ruby_block_depth_delta(masked)
+		if excluded_from >= 0 {
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			if exclude_pending {
+				if delta > 0 {
+					exclude_pending = false
+				} else if !strings.has_suffix(trimmed, "\\") {
+					// Continuation ended without a block
+					// opener: not a header after all.
+					excluded_from = -1
+				}
+			} else if depth <= excluded_from {
+				excluded_from = -1
+			}
+			continue
+		}
+		// Another cask's body at top level is out of scope,
+		// including a header split over backslash continuations
+		// (token on the first line, `do` on a later one).
+		if depth == 0 {
+			if token, ok := parse_cask_header_line(trimmed); ok && token != selected {
+				if delta > 0 {
+					excluded_from = depth
+				}
+				depth += delta
+				continue
+			}
+			if strings.has_suffix(trimmed, "\\") &&
+			   (strings.has_prefix(trimmed, "cask ") || strings.has_prefix(trimmed, "cask(") ||
+			    strings.has_prefix(trimmed, "cask\t")) {
+				for i in 0 ..< len(trimmed) {
+					if trimmed[i] == '"' || trimmed[i] == '\'' {
+						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 &&
+						   trimmed[i + 1:i + 1 + end] != selected {
+							excluded_from = depth
+							exclude_pending = true
+						}
+						break
+					}
+				}
+				if excluded_from >= 0 {
+					depth += delta
+					continue
+				}
+			}
+		}
+		if ruby_line_opens_helper_scope(masked) {
+			if delta > 0 {
+				excluded_from = depth
+			}
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+		depth += delta
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return strings.to_string(builder)
+}
+
 extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
 	// Only the selected cask's body supplies download fields;
 	// helper-method bodies are excluded (see selected_cask_source).
@@ -780,7 +895,76 @@ parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
 // an endless method definition (`def foo = expr`, `def foo(x) = x`),
 // which has no matching `end`. A setter (`def foo=(v)`, `def foo= v`) and operator
 // methods (`def ==(other)`) still open a block. The endless `=` sits
-// at paren depth 0; a default argument's `=` is inside the parens.
+// at paren depth 0; a parenthesized default argument's `=` is inside
+// the parens, and an unparenthesized default (`def foo value = 1`)
+// is told apart by the bare parameter name before its `=`: endless
+// definitions with parameters require parentheses, so a second bare
+// word between `def` and the `=` makes it a regular definition.
+// ruby_def_has_bare_params reports whether the text before a
+// candidate endless `=` carries an unparenthesized parameter: a
+// second bare word after `def` at paren depth 0 (`def foo value`,
+// `def foo value, other`). A receiver-qualified name is one word
+// (`def self.foo`, `def Foo::Bar.foo`: dot/colon-joined words do
+// not count separately), and parenthesized parameters are inside
+// the parens. Operator/setter names carry no second word.
+@(private)
+ruby_def_has_bare_params :: proc(prefix: string) -> bool {
+	// Start after the `def` keyword (a visibility modifier may
+	// precede it: `private def foo value = 1`).
+	start := -1
+	for i in 0 ..< len(prefix) {
+		if i + 3 <= len(prefix) && prefix[i:i + 3] == "def" {
+			before_ok := i == 0 || prefix[i - 1] == ' ' || prefix[i - 1] == '\t'
+			after_ok := i + 3 == len(prefix) || prefix[i + 3] == ' ' || prefix[i + 3] == '\t'
+			if before_ok && after_ok {
+				start = i + 3
+				break
+			}
+		}
+	}
+	if start < 0 {
+		return false
+	}
+	words := 0
+	depth := 0
+	prev_nonspace := byte(0)
+	i := start
+	for i < len(prefix) {
+		b := prefix[i]
+		switch {
+		case b == '(' || b == '[':
+			depth += 1
+		case b == ')' || b == ']':
+			depth -= 1
+		case depth == 0 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'):
+			// A word joined to the previous one by `.`/`::`
+			// is part of the receiver-qualified method name.
+			if prev_nonspace != '.' && prev_nonspace != ':' {
+				words += 1
+				if words > 1 {
+					return true
+				}
+			}
+			for i < len(prefix) {
+				c := prefix[i]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				   (c >= '0' && c <= '9') || c == '_' || c == '?' || c == '!' {
+					i += 1
+				} else {
+					break
+				}
+			}
+			prev_nonspace = prefix[i - 1]
+			continue
+		}
+		if b != ' ' && b != '\t' {
+			prev_nonspace = b
+		}
+		i += 1
+	}
+	return false
+}
+
 @(private)
 ruby_def_is_endless :: proc(seg: string) -> bool {
 	depth := 0
@@ -809,6 +993,12 @@ ruby_def_is_endless :: proc(seg: string) -> bool {
 				// (`def foo = 1`, `def foo(x) = x`,
 				// `def foo(x)= x`).
 				continue
+			}
+			if prev != ')' && ruby_def_has_bare_params(seg[:i]) {
+				// `def foo value = 1`: the '=' assigns a
+				// default to an unparenthesized parameter,
+				// so the definition still requires `end`.
+				return false
 			}
 			return true
 		}
@@ -865,7 +1055,9 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			}
 		}
 		if s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
-		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") {
+		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") ||
+		   strings.has_prefix(s, "end,") || strings.has_prefix(s, "end]") ||
+		   strings.has_prefix(s, "end}") {
 			delta -= 1
 			s = strings.trim_space(s[len("end"):])
 			if len(s) == 0 {

@@ -251,6 +251,36 @@ test_link_keg_files_repair_claims_destinations :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_link_selection_committable_distinguishes_conflicts :: proc(t: ^testing.T) {
+	// Deliberate foreign conflicts are warnings: the selection may
+	// still commit. A non-conflict failure (replacement claim,
+	// uninspectable destination, failed symlink) must not: the
+	// shared-prefix links may still target the old version.
+	testing.expect(t, link_selection_committable(0, 0), "clean pass commits")
+	testing.expect(t, link_selection_committable(2, 2), "conflict-only pass commits")
+	testing.expect(t, !link_selection_committable(1, 0), "claim failure blocks selection")
+	testing.expect(t, !link_selection_committable(3, 2), "mixed failure blocks selection")
+
+	// Integration: a foreign regular file at the destination is a
+	// deliberate conflict (failed == conflicts), not a claim
+	// failure, so link_formula_keg's gate stays open for it.
+	base := test_cellar(t, "link-selection-conflict")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	keg := fmt.tprintf("%s/Cellar/app/2.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", keg), "new tool")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", prefix), "foreign")
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 1)
+	testing.expect(t, link_selection_committable(failed, conflicts), "foreign conflict does not block selection")
+}
+
+@(test)
 test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: ^testing.T) {
 	base := test_cellar(t, "unlink-dir-symlink")
 	defer os.remove_all(base)

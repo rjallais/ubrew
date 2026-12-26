@@ -86,6 +86,7 @@ option :: enum c.int {
 	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
 	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
 	PROXY            = OPTTYPE_OBJECTPOINT   + 4,
+	USERPWD          = OPTTYPE_OBJECTPOINT   + 5,
 	PROXYUSERPWD     = OPTTYPE_OBJECTPOINT   + 6,
 	HTTPPROXYTUNNEL  = OPTTYPE_LONG          + 61,
 	PROXYTYPE        = OPTTYPE_LONG          + 101,
@@ -351,6 +352,10 @@ Curlrc_Proxy :: struct {
 	has_noproxy:     bool,
 	proxy_user:      string,
 	has_proxy_user:  bool,
+	// Origin credentials (`user`/`-u`), forwarded as
+	// CURLOPT_USERPWD, separate from proxy_user above.
+	user:            string,
+	has_user:        bool,
 	preproxy:        string,
 	has_preproxy:    bool,
 	proxytunnel:     bool,
@@ -437,7 +442,7 @@ curlrc_unquote :: proc(value: string) -> string {
 }
 
 // curlrc_option splits one config line into option name and raw
-// value. Accepts long names with or without `--`, short `-x`/`-U`/`-p`
+// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`
 // forms, and whitespace/`=`/`:` separators. ok=false for blank,
 // comment, and unparseable lines.
 @(private)
@@ -456,6 +461,8 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "proxy"
 		case 'U':
 			name = "proxy-user"
+		case 'u':
+			name = "user"
 		case 'p':
 			name = "proxytunnel"
 		case 'K':
@@ -542,6 +549,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-user":
 			cfg.proxy_user = value
 			cfg.has_proxy_user = true
+		case "user":
+			cfg.user = value
+			cfg.has_user = true
 		case "preproxy":
 			cfg.preproxy = value
 			cfg.has_preproxy = true
@@ -795,6 +805,12 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 	if cfg.has_proxy_user {
 		set_string_option(api, h, .PROXYUSERPWD, cfg.proxy_user)
+	}
+	// Origin credentials: an empty value is not forwarded
+	// (libcurl treats it as an error, not a reset), matching
+	// the CA/client-cert settings below.
+	if cfg.has_user && len(cfg.user) > 0 {
+		set_string_option(api, h, .USERPWD, cfg.user)
 	}
 	if cfg.has_preproxy {
 		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)

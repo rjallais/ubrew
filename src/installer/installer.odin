@@ -1956,6 +1956,19 @@ write_opt_links :: proc(name, version: string) -> bool {
 	return true
 }
 
+// link_selection_committable reports whether a link_keg_files pass
+// may commit the new selection (linked-keg record + opt links):
+// deliberate foreign conflicts (counted in both failed and
+// conflicts) are warnings, but any other failure — a replacement
+// claim that could not complete, an uninspectable destination, a
+// failed symlink — means shared-prefix links may still target the
+// old version, so writing the new selection would report a switch
+// that did not happen.
+@(private)
+link_selection_committable :: proc(failed, conflicts: int) -> bool {
+	return failed <= conflicts
+}
+
 // link_formula_keg is the single post-install link step for a formula keg:
 // ubrew's own staging bin, then brew-parity file linking into the shared
 // prefix plus the linked-keg record and opt links. Called by every install
@@ -1980,12 +1993,20 @@ link_formula_keg :: proc(name, version: string, keg_only: bool = false) -> bool 
 		return write_opt_links(name, version)
 	}
 
-	// brew-parity file pass into the shared prefix; conflicts are
-	// warnings, not failures — the install itself succeeded.
-	linked, deleted, failed := 0, 0, 0
-	link_keg_files(keg_root, HOMEBREW_PREFIX, formula_dir, false, false, &linked, &deleted, &failed)
+	// brew-parity file pass into the shared prefix; deliberate
+	// foreign conflicts are warnings, not failures — the install
+	// itself succeeded. Any other failure (e.g. a replacement
+	// claim the filesystem could not perform) aborts before the
+	// linked-keg record and opt links commit a selection the
+	// shared-prefix links do not reflect.
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(keg_root, HOMEBREW_PREFIX, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
 	if failed > 0 {
 		fmt.printf("==> Warning: %d file(s) could not be linked into %s\n", failed, HOMEBREW_PREFIX)
+	}
+	if !link_selection_committable(failed, conflicts) {
+		fmt.printf("Error: %d file(s) could not be relinked into %s; not recording %s %s as linked\n", failed - conflicts, HOMEBREW_PREFIX, name, version)
+		return false
 	}
 	if deleted > 0 {
 		fmt.printf("==> Removed %d stale link(s) from %s\n", deleted, HOMEBREW_PREFIX)

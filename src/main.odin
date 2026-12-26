@@ -4573,6 +4573,19 @@ cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_
     return .Replace
 }
 
+// cask_replacement_needs_host_check reports whether this install
+// will remove the installed cask before installing the requested
+// one (a cross-tap replacement, or a forced reinstall of the same
+// cask). Those branches must check host compatibility first:
+// install_cask rejects an incompatible format only after the
+// working installation would already be removed. An
+// already-installed cask that is left in place, and an
+// unverifiable conflict that is refused, remove nothing and need
+// no check.
+cask_replacement_needs_host_check :: proc(conflict: Cask_Install_Conflict, force: bool) -> bool {
+    return conflict == .Replace || (conflict == .None && force)
+}
+
 install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
     fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
     c, err := api.fetch_cask(cask_token)
@@ -4596,6 +4609,13 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
         // alice/tools (token alice-app) is not alice/app or
         // alice/tools/app even though its tap matches both.
         conflict := cask_install_conflict(cask_token, flat, flat_dir, recorded_tap, recorded_token)
+        if cask_replacement_needs_host_check(conflict, force) && !installer.cask_host_supported(c) {
+            // Reject before either removal branch below: the
+            // installed cask stays in place when the requested
+            // replacement cannot install on this host.
+            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", cask_token, flat)
+            return false
+        }
         if conflict == .Unverifiable {
             fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", cask_token, flat, recorded_token)
             return false
@@ -5445,7 +5465,14 @@ run_reinstall :: proc(args: []string) {
             restore_preserved_tool(&preserved_tool)
             if cloned { delete(resolved_name) }
         } else if c, cerr := api.fetch_cask(name); cerr == nil {
-            if !installer.remove_cask(c) {
+            if !installer.cask_host_supported(c) {
+                // Reject before removal, as in
+                // install_cask_by_token: reinstalling an
+                // incompatible cask must not delete the working
+                // installation first.
+                fmt.printf("Error: Cask %s is not supported on this host; leaving it in place\n", name)
+                failed = true
+            } else if !installer.remove_cask(c) {
                 // Removal preserved the installed cask; do not
                 // install over it (see install_cask_by_token).
                 fmt.printf("Error: could not remove installed cask %s; not replacing it\n", name)

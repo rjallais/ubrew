@@ -1583,4 +1583,79 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	defer destroy_ruby_cask(c9)
 	testing.expect(t, ok9, "assigned-loop cask parses")
 	testing.expect_value(t, c9.sha256, real_sha)
+
+	// An unparenthesized default argument (`def helper value = 1`)
+	// is a regular definition requiring `end`, not an endless one:
+	// treating it as endless made the helper's `end` close the
+	// cask and discarded the sha256 after it. A genuine endless
+	// definition (`def answer = 1`, above) still has no end.
+	testing.expect(t, !ruby_def_is_endless("def helper value = 1"), "unparenthesized default is not endless")
+	testing.expect(t, !ruby_def_is_endless("def helper value, other = 1"), "later unparenthesized default is not endless")
+	testing.expect(t, !ruby_def_is_endless("private def helper value = 1"), "modified default def is not endless")
+	testing.expect(t, ruby_def_is_endless("def helper = 1"), "genuine endless def")
+	testing.expect(t, ruby_def_is_endless("def self.helper = 1"), "receiver endless def")
+	testing.expect(t, ruby_def_is_endless("def helper(value = 1) = value"), "parenthesized default endless def")
+	default_arg := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper value = 1\n" +
+		"    value\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c10, ok10 := parse_ruby_cask(default_arg, "app")
+	defer destroy_ruby_cask(c10)
+	testing.expect(t, ok10, "default-arg helper cask parses")
+	testing.expect_value(t, c10.sha256, real_sha)
+
+	// `end` before an expression delimiter (`end, 2`, `end]`)
+	// closes its block; a longer identifier (`ending`) does not.
+	// Missing the delimiter form left helper exclusion open and
+	// discarded the sha256 after the helper.
+	testing.expect_value(t, ruby_block_depth_delta("end, 2"), -1)
+	testing.expect_value(t, ruby_block_depth_delta("end]"), -1)
+	testing.expect_value(t, ruby_block_depth_delta("ending = 1"), 0)
+	end_delim := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    [\n" +
+		"      begin\n" +
+		"        1\n" +
+		"      end, 2\n" +
+		"    ]\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c11, ok11 := parse_ruby_cask(end_delim, "app")
+	defer destroy_ruby_cask(c11)
+	testing.expect(t, ok11, "end-delimiter helper cask parses")
+	testing.expect_value(t, c11.sha256, real_sha)
+
+	// Metadata and artifacts are scoped to the selected cask too:
+	// a helper's version/name/binary must not supply them, while a
+	// legitimate top-level variable the cask references stays in
+	// scope for interpolation. A variable assigned only inside
+	// the helper is not in scope.
+	scoped := "def documentation_example\n" +
+		"  version \"0.0\"\n" +
+		"  name \"Example Only\"\n" +
+		"  binary \"example-only\"\n" +
+		"  channel = \"helper\"\n" +
+		"end\n" +
+		"channel = \"stable\"\n" +
+		"cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  name \"App\"\n" +
+		"  url \"https://example.com/#{channel}/app-#{version}.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"end\n"
+	c12, ok12 := parse_ruby_cask(scoped, "app")
+	defer destroy_ruby_cask(c12)
+	testing.expect(t, ok12, "scoped metadata cask parses")
+	testing.expect_value(t, c12.version, "1.0")
+	testing.expect_value(t, c12.name, "App")
+	testing.expect_value(t, c12.url, "https://example.com/stable/app-1.0.tar.gz")
+	testing.expect_value(t, len(c12.binaries), 1)
+	if len(c12.binaries) == 1 {
+		testing.expect_value(t, c12.binaries[0], "app")
+	}
 }

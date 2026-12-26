@@ -227,6 +227,21 @@ test_cask_install_conflict_recorded_name_without_tap :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cask_replacement_needs_host_check :: proc(t: ^testing.T) {
+	// Branches that remove the installed cask before installing
+	// (cross-tap replacement, forced reinstall) must check host
+	// compatibility first, or an incompatible replacement deletes
+	// the working installation and then fails. Branches that
+	// remove nothing need no check.
+	testing.expect(t, cask_replacement_needs_host_check(.Replace, false), "replacement removal checks host first")
+	testing.expect(t, cask_replacement_needs_host_check(.Replace, true), "forced replacement checks host first")
+	testing.expect(t, cask_replacement_needs_host_check(.None, true), "forced reinstall checks host first")
+	testing.expect(t, !cask_replacement_needs_host_check(.None, false), "already installed removes nothing")
+	testing.expect(t, !cask_replacement_needs_host_check(.Unverifiable, false), "unverifiable conflict removes nothing")
+	testing.expect(t, !cask_replacement_needs_host_check(.Unverifiable, true), "unverifiable conflict removes nothing even forced")
+}
+
+@(test)
 test_cask_upgrade_lookup_token_resolved_identity :: proc(t: ^testing.T) {
 	// alice/tools/app satisfied by the registry install alice-app
 	// (tap alice, token alice/app): metadata lookup must carry
