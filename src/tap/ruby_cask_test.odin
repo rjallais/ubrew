@@ -1948,3 +1948,100 @@ test_ruby_cask_scope_tracking_regressions :: proc(t: ^testing.T) {
 		destroy_ruby_cask(c4)
 	}
 }
+
+@(test)
+test_ruby_cask_trigger8_regressions :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// Predicate/bang method names that spell a keyword
+	// (`begin?`, `begin!`) call a method; they do not open a
+	// `begin` block. Counting one left helper exclusion open
+	// and discarded the sha256 after the helper. A real
+	// assigned/returned `begin` still opens its scope.
+	testing.expect_value(t, ruby_block_depth_delta("result = begin?"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("result = begin!"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("return begin?"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("result = begin"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("return begin"), 1)
+	predicate := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    check = begin?\n" +
+		"    other = begin!\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(predicate, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "begin?/begin! helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+
+	// Character literals whose byte is a literal delimiter
+	// (`?/`, `?'`, `?%`, `?#`) open no multiline
+	// regexp/quote/percent state: `?/` taken as a regexp
+	// opener swallowed the helper's `end` and the sha256
+	// after it as regexp content.
+	char_literals := []string{"?/", "?'", "?%", "?#", "?\\u{2f}"}
+	for literal in char_literals {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n",
+			"    marker = ", literal, "\n",
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c2, ok2 := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok2, "delimiter character-literal helper cask parses")
+		testing.expect_value(t, c2.sha256, sha)
+		destroy_ruby_cask(c2)
+	}
+
+	// A real regexp after a ternary `?` still scans as a
+	// regexp (its `#` is content, not a comment), and the
+	// sha256 after the helper survives.
+	ternary_regexp := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    pattern = cond ? /a#b/ : /c/\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(ternary_regexp, "app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "ternary-regexp helper cask parses")
+	testing.expect_value(t, c3.sha256, sha)
+
+	// The resumable comment scanner agrees with the
+	// whole-line scan on character literals: the delimiter
+	// byte opens no regexp/quote/percent/comment state.
+	samples := []string{
+		"marker = ?/ # comment",
+		"marker = ?# # comment",
+		"marker = ?' # comment",
+		"marker = ?% # comment",
+		"marker = ?\\u{23} # comment",
+		"marker = ?\\x23 # comment",
+		"marker = ?\\043 # comment",
+		"marker = ?\\C-a # comment",
+		"marker = ?\\M-\\C-a # comment",
+		"x = cond ? /re#x/ : y # comment",
+		"x = foo? # comment",
+		"x = items.any?{ |v| v } # comment",
+	}
+	for sample in samples {
+		state: Ruby_Comment_Scan_State
+		comment_idx := -1
+		for i in 0 ..< len(sample) {
+			if ruby_comment_scan_byte(&state, sample[i]) {
+				comment_idx = i
+				break
+			}
+		}
+		testing.expect_value(t, comment_idx, find_unquoted_comment_index(sample))
+	}
+}

@@ -1107,6 +1107,12 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
 			i += 1
 		}
+		// A trailing predicate/bang suffix belongs to the
+		// method name: `begin?`/`begin!` call a method, they
+		// do not open a `begin` block.
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+			i += 1
+		}
 		word := s[start:i]
 		if start == exclude_start {
 			continue
@@ -1202,6 +1208,11 @@ ruby_word_token_start :: proc(s, word: string) -> int {
 		}
 		start := i
 		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		// Predicate/bang suffixes belong to the method name
+		// (`def?` is not the `def` keyword).
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
 			i += 1
 		}
 		if s[start:i] == word {
@@ -1486,7 +1497,12 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 // '%' or '%q' and the joining space becomes the would-be delimiter
 // (not a literal opener). Likewise a '#' inside a regexp is held
 // pending until the next byte shows whether it opens #{...}
-// interpolation. The zero value is the state at a line start.
+// interpolation, and a '?' that may open a character literal
+// (`?/`, `?#`, `?'`, `?\u{...}`) is Char_Pending until the next
+// byte decides, mirroring ruby_char_literal_end: without it the
+// literal's delimiter byte would open regexp/quote/percent state
+// (or a comment) the whole-line scan never enters. The zero value
+// is the state at a line start.
 @(private)
 Ruby_Comment_Scan_Kind :: enum {
 	Normal,
@@ -1494,6 +1510,14 @@ Ruby_Comment_Scan_Kind :: enum {
 	Percent,
 	Percent_Pending,
 	Regexp,
+	Char_Pending, // '?' seen where a character literal may open
+	Char_Escape, // '?\' (or a control/meta prefix's '\') seen
+	Char_Escape_Prefix, // '?\C'/'?\M'/'?\c' seen, '-' would make it a prefix
+	Char_Prefix_Body, // control/meta prefix dash seen, final byte next
+	Char_Unicode_Pending, // '?\u' seen, '{' or hex digits next
+	Char_Unicode_Brace, // '?\u{' seen, consuming through '}'
+	Char_Hex, // consuming bounded hex digits ('\xHH', '\uHHHH')
+	Char_Octal, // consuming bounded octal digits ('\ooo')
 }
 
 @(private)
@@ -1510,10 +1534,12 @@ Ruby_Comment_Scan_State :: struct {
 	regexp_class_first:     bool,
 	regexp_interp_depth:    int,
 	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
+	char_remaining:         int,  // Char_Hex/Char_Octal: digits still allowed
 	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
 	prev_word_len:          int,  // word ending at prev_nonspace, capped at 7
 	prev_word:              [6]byte,
 	last_byte:              byte,
+	last_byte_2:            byte, // byte before last_byte (bang-method check)
 }
 
 // Ruby_Comment_Snapshot is the scan state just after the byte at
@@ -1579,6 +1605,9 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 // the lookbehind, as it is not part of the code).
 @(private)
 ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool {
+	is_hex := proc(c: byte) -> bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
 	for {
 		reprocess := false
 		switch state.kind {
@@ -1600,6 +1629,103 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.regexp_class_first = false
 				state.regexp_interp_depth = 0
 				state.regexp_pending_hash = false
+			} else if c == '?' {
+				// A character literal may open here, judged
+				// by the immediately preceding byte as in
+				// ruby_char_literal_end: glued to an operand
+				// end the '?' is a ternary/predicate suffix,
+				// and `foo!?{` is a bang method's block brace.
+				prev := state.last_byte
+				operand_end := is_ident_start(prev) || (prev >= '0' && prev <= '9') ||
+					prev == ')' || prev == ']' || prev == '}' ||
+					prev == '"' || prev == '\'' || prev == '`' || prev == '?'
+				bang_method := prev == '!' &&
+					(is_ident_start(state.last_byte_2) ||
+					 (state.last_byte_2 >= '0' && state.last_byte_2 <= '9') ||
+					 state.last_byte_2 == '?' || state.last_byte_2 == '!')
+				if !operand_end && !bang_method {
+					state.kind = .Char_Pending
+				}
+			}
+		case .Char_Pending:
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+			   is_ident_start(c) || (c >= '0' && c <= '9') {
+				// Ternary `?` or an alphanumeric branch:
+				// ruby_char_literal_end leaves `?a` alone,
+				// so c is ordinary code.
+				state.kind = .Normal
+				reprocess = true
+			} else if c == '\\' {
+				state.kind = .Char_Escape
+			} else {
+				state.kind = .Normal // single-byte literal consumed
+			}
+		case .Char_Escape:
+			switch {
+			case c == 'C' || c == 'M' || c == 'c':
+				state.kind = .Char_Escape_Prefix
+			case c == 'u':
+				state.kind = .Char_Unicode_Pending
+			case c == 'x':
+				state.kind = .Char_Hex
+				state.char_remaining = 2
+			case c >= '0' && c <= '7':
+				state.kind = .Char_Octal
+				state.char_remaining = 2
+			case:
+				state.kind = .Normal // single escaped byte consumed
+			}
+		case .Char_Escape_Prefix:
+			if c == '-' {
+				state.kind = .Char_Prefix_Body
+			} else {
+				// `?\C` alone was the whole literal; c is code.
+				state.kind = .Normal
+				reprocess = true
+			}
+		case .Char_Prefix_Body:
+			if c == '\\' {
+				state.kind = .Char_Escape
+			} else {
+				// Final byte, judged as an escape body
+				// (`?\C-a`, `?\C-M-a`, `?\c-a`), as
+				// ruby_char_literal_end's prefix loop does.
+				state.kind = .Char_Escape
+				reprocess = true
+			}
+		case .Char_Unicode_Pending:
+			if c == '{' {
+				state.kind = .Char_Unicode_Brace
+			} else if is_hex(c) {
+				state.kind = .Char_Hex
+				state.char_remaining = 3
+			} else {
+				state.kind = .Normal
+				reprocess = true
+			}
+		case .Char_Unicode_Brace:
+			if c == '}' {
+				state.kind = .Normal
+			}
+		case .Char_Hex:
+			if is_hex(c) && state.char_remaining > 0 {
+				state.char_remaining -= 1
+				if state.char_remaining == 0 {
+					state.kind = .Normal
+				}
+			} else {
+				state.kind = .Normal
+				reprocess = true
+			}
+		case .Char_Octal:
+			if c >= '0' && c <= '7' && state.char_remaining > 0 {
+				state.char_remaining -= 1
+				if state.char_remaining == 0 {
+					state.kind = .Normal
+				}
+			} else {
+				state.kind = .Normal
+				reprocess = true
 			}
 		case .Quote:
 			if state.escaped {
@@ -1749,6 +1875,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 		state.prev_nonspace = c
 		state.prev_word_len = 0
 	}
+	state.last_byte_2 = state.last_byte
 	state.last_byte = c
 	return false
 }
@@ -2860,6 +2987,20 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 		c := code[i]
 		if c == '#' {
 			return // comment text cannot open a literal
+		}
+		if c == '?' {
+			// Skip a complete character literal (`?/`, `?'`,
+			// `?%`, `?\u{...}`) so its delimiter byte is not
+			// taken as a regexp/quote/percent opener: `?/`
+			// opening multiline regexp state would swallow
+			// the closing `end` and sha256 after it. A
+			// ternary/predicate `?` is not a literal and
+			// falls through (`cond ? /re/ : x` still scans
+			// the regexp).
+			if end := ruby_char_literal_end(code, i); end > i {
+				i = end - 1 // loop adds one more
+				continue
+			}
 		}
 		if c == '"' || c == '\'' || c == '`' {
 			// Skip a closed quoted string so a % inside it is not

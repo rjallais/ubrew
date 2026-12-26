@@ -676,23 +676,26 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "user":
 			cfg.user = value
 			cfg.has_user = true
+		// Auth methods accumulate into the mask, as in the
+		// curl tool: `digest` then `basic` enables both,
+		// rather than the later option replacing the earlier.
 		case "basic":
-			cfg.http_auth = CURLAUTH_BASIC
+			cfg.http_auth |= CURLAUTH_BASIC
 			cfg.has_http_auth = true
 		case "digest":
-			cfg.http_auth = CURLAUTH_DIGEST
+			cfg.http_auth |= CURLAUTH_DIGEST
 			cfg.has_http_auth = true
 		case "negotiate":
-			cfg.http_auth = CURLAUTH_NEGOTIATE
+			cfg.http_auth |= CURLAUTH_NEGOTIATE
 			cfg.has_http_auth = true
 		case "ntlm":
-			cfg.http_auth = CURLAUTH_NTLM
+			cfg.http_auth |= CURLAUTH_NTLM
 			cfg.has_http_auth = true
 		case "ntlm-wb":
-			cfg.http_auth = CURLAUTH_NTLM_WB
+			cfg.http_auth |= CURLAUTH_NTLM_WB
 			cfg.has_http_auth = true
 		case "anyauth":
-			cfg.http_auth = CURLAUTH_ANY
+			cfg.http_auth |= CURLAUTH_ANY
 			cfg.has_http_auth = true
 		case "proto":
 			cfg.proto = curlrc_expand_protocols(value, false)
@@ -709,20 +712,21 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "no-proxytunnel":
 			cfg.proxytunnel = false
 			cfg.has_proxytunnel = true
+		// Proxy auth methods accumulate likewise.
 		case "proxy-anyauth":
-			cfg.proxy_auth = CURLAUTH_ANY
+			cfg.proxy_auth |= CURLAUTH_ANY
 			cfg.has_proxy_auth = true
 		case "proxy-basic":
-			cfg.proxy_auth = CURLAUTH_BASIC
+			cfg.proxy_auth |= CURLAUTH_BASIC
 			cfg.has_proxy_auth = true
 		case "proxy-digest":
-			cfg.proxy_auth = CURLAUTH_DIGEST
+			cfg.proxy_auth |= CURLAUTH_DIGEST
 			cfg.has_proxy_auth = true
 		case "proxy-negotiate":
-			cfg.proxy_auth = CURLAUTH_NEGOTIATE
+			cfg.proxy_auth |= CURLAUTH_NEGOTIATE
 			cfg.has_proxy_auth = true
 		case "proxy-ntlm":
-			cfg.proxy_auth = CURLAUTH_NTLM
+			cfg.proxy_auth |= CURLAUTH_NTLM
 			cfg.has_proxy_auth = true
 		case "cacert":
 			cfg.cacert = value

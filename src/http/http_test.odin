@@ -171,24 +171,32 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	if include, is_include := curlrc_include_path("config = /etc/extra.curlrc # comment"); true {
 		testing.expect(t, is_include && include == "/etc/extra.curlrc", "unquoted include path stops at whitespace")
 	}
-	// Origin auth method must reach CURLOPT_HTTPAUTH (107):
+	// Origin auth methods must reach CURLOPT_HTTPAUTH (107):
 	// USERPWD alone defaults to Basic, so a Digest-only origin
 	// configured with `digest` in .curlrc would reject the
-	// transfer. Later options win; none configured keeps the
-	// libcurl Basic default (nothing forwarded).
+	// transfer. Methods accumulate into the mask, as in the
+	// curl tool; none configured keeps the libcurl Basic
+	// default (nothing forwarded).
 	testing.expect_value(t, int(option.HTTPAUTH), 107)
 	cfg = {}
 	parse_curlrc_proxy_into("user = bob:secret\ndigest\n", &cfg)
 	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_DIGEST, "curlrc digest parsed")
 	cfg = {}
 	parse_curlrc_proxy_into("digest\nbasic\n", &cfg)
-	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_BASIC, "later basic wins over digest")
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == (CURLAUTH_DIGEST | CURLAUTH_BASIC), "digest and basic accumulate")
 	cfg = {}
 	parse_curlrc_proxy_into("anyauth\n", &cfg)
 	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_ANY, "curlrc anyauth parsed")
 	cfg = {}
 	parse_curlrc_proxy_into("negotiate\nntlm\n", &cfg)
-	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_NTLM, "later ntlm wins over negotiate")
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == (CURLAUTH_NEGOTIATE | CURLAUTH_NTLM), "negotiate and ntlm accumulate")
+	// Proxy auth methods accumulate into their mask likewise.
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-digest\nproxy-basic\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == (CURLAUTH_DIGEST | CURLAUTH_BASIC), "proxy digest and basic accumulate")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-negotiate\nproxy-ntlm\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == (CURLAUTH_NEGOTIATE | CURLAUTH_NTLM), "proxy negotiate and ntlm accumulate")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_http_auth, "no auth method means Basic default stands")

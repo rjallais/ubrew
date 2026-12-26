@@ -304,16 +304,34 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 	_, _, _, exec_failed6, exit_code6 := exec_cmd_capture_bounded_status("ubrew-nonexistent-binary-xyz", []string{"ubrew-nonexistent-binary-xyz"}, buf[:], 5 * time.Second)
 	testing.expect(t, exec_failed6, "exec failure reported with status variant")
 	testing.expect_value(t, exit_code6, -1)
-	// A hanging command is killed at the bound instead of blocking.
-	start := time.tick_now()
-	_, _, completed = exec_cmd_capture_bounded(
-		"sleep",
-		[]string{"sleep", "30"},
-		buf[:],
-		200 * time.Millisecond,
-	)
-	testing.expect(t, !completed, "hanging command does not complete")
-	testing.expect(t, time.tick_since(start) < 5 * time.Second, "timeout returns promptly")
+	// A hanging command is killed at the bound instead of
+	// blocking: the live leader and its descendant must both
+	// terminate, not merely return incomplete after the reap
+	// grace (which a missing group kill would also satisfy).
+	// The bound is generous so the leader records both PIDs
+	// even under parallel-test load.
+	dir, derr := os.make_directory_temp("", "ubrew-capture-timeout-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr == nil {
+		pid_file := fmt.tprintf("%s/pids", dir)
+		start := time.tick_now()
+		_, _, completed = exec_cmd_capture_bounded(
+			"sh",
+			[]string{"sh", "-c", `sleep 30 & printf '%s %s' "$$" "$!" > "$1"; wait`, "sh", pid_file},
+			buf[:],
+			1 * time.Second,
+		)
+		testing.expect(t, !completed, "hanging command does not complete")
+		testing.expect(t, time.tick_since(start) < 5 * time.Second, "timeout returns promptly")
+		leader_pid, descendant_pid := capture_test_read_pids(pid_file)
+		testing.expectf(t, leader_pid > 0 && descendant_pid > 0 && leader_pid != descendant_pid, "leader/descendant pids recorded, got %d/%d", leader_pid, descendant_pid)
+		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		testing.expect(t, leader_terminated, "timeout must kill the live leader")
+		testing.expect(t, descendant_terminated, "timeout must kill the leader's descendant")
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
 	// Raw capture preserves significant whitespace, as git config
 	// values require.
 	out, _, completed = exec_cmd_capture_bounded("printf", []string{"printf", "value \n"}, buf[:], 5 * time.Second, true, false)
@@ -368,9 +386,16 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 	// test process would install a process-wide handler.
 	register_active_child_pid(posix.getpid())
 	unregister_active_child_pid(posix.getpid())
+	dir, derr := os.make_directory_temp("", "ubrew-capture-cancel-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	pid_file := fmt.tprintf("%s/pids", dir)
+	pid_file_cstr := strings.clone_to_cstring(pid_file, context.temp_allocator)
 	pid := posix.fork()
 	if pid < 0 {
 		testing.expect(t, false, "fork failed")
+		_ = os.remove_all(dir)
+		delete(dir)
 		return
 	}
 	if pid == 0 {
@@ -380,8 +405,18 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 		guard := install_cancellation_handler()
 		signaler := posix.fork()
 		if signaler == 0 {
-			// Async-signal-safe calls only post-fork.
-			ts := posix.timespec{tv_sec = 0, tv_nsec = 200_000_000}
+			// Async-signal-safe calls only post-fork. Wait
+			// until the leader has recorded its PIDs so the
+			// cancellation cannot land before the descendant
+			// exists, however loaded the parallel tests are.
+			ts := posix.timespec{tv_sec = 0, tv_nsec = 1_000_000}
+			for _ in 0 ..< 5000 {
+				if posix.access(pid_file_cstr) == .OK {
+					break
+				}
+				_ = posix.nanosleep(&ts, nil)
+			}
+			ts = posix.timespec{tv_sec = 0, tv_nsec = 100_000_000}
 			_ = posix.nanosleep(&ts, nil)
 			posix.kill(posix.getppid(), .SIGTERM)
 			posix._exit(0)
@@ -391,25 +426,48 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 		}
 		buf: [256]u8
 		start := time.tick_now()
-		_, _, completed := exec_cmd_capture_bounded("sleep", []string{"sleep", "30"}, buf[:], 30 * time.Second)
+		_, _, completed := exec_cmd_capture_bounded(
+			"sh",
+			[]string{"sh", "-c", `sleep 30 & printf '%s %s' "$$" "$!" > "$1"; wait`, "sh", pid_file},
+			buf[:],
+			30 * time.Second,
+		)
 		elapsed := time.tick_since(start)
 		status: c.int
 		_ = posix.waitpid(signaler, &status, nil)
+		failure := 0
 		if completed {
-			posix._exit(3)
+			failure = 3
+		} else if elapsed >= 10 * time.Second {
+			failure = 4 // blocked past the cancellation
+		} else if _, cancelled := cancellation_requested(); !cancelled {
+			failure = 5
 		}
-		if elapsed >= 10 * time.Second {
-			posix._exit(4) // blocked past the cancellation
+		// Cancellation must kill the live leader's whole
+		// group, not just return incomplete; clean up either
+		// way so a failure cannot leak the sleepers.
+		leader_pid, descendant_pid := capture_test_read_pids(pid_file)
+		if failure == 0 && (leader_pid <= 0 || descendant_pid <= 0 || leader_pid == descendant_pid) {
+			failure = 6
 		}
-		if _, cancelled := cancellation_requested(); !cancelled {
-			posix._exit(5)
+		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		if failure == 0 && !leader_terminated {
+			failure = 7
+		}
+		if failure == 0 && !descendant_terminated {
+			failure = 8
 		}
 		_, _ = restore_cancellation_handler(guard)
-		posix._exit(0)
+		posix._exit(i32(failure))
 	}
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
-	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation (status %d)", status)
+	leader_pid, descendant_pid := capture_test_read_pids(pid_file)
+	capture_test_cleanup_pids(leader_pid, descendant_pid)
+	_ = os.remove_all(dir)
+	delete(dir)
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation and killed leader group (status %d)", status)
 }
 
 @(test)
@@ -420,9 +478,15 @@ test_exec_cmd_capture_bounded_sigchld_ignored :: proc(t: ^testing.T) {
 	// PID/group (which may have been reused), while a leader still
 	// running at the deadline is killed as usual. Forked because
 	// the disposition is process-wide and tests run in parallel.
+	dir, derr := os.make_directory_temp("", "ubrew-capture-sigchld-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	pid_file := fmt.tprintf("%s/pids", dir)
 	pid := posix.fork()
 	if pid < 0 {
 		testing.expect(t, false, "fork failed")
+		_ = os.remove_all(dir)
+		delete(dir)
 		return
 	}
 	if pid == 0 {
@@ -447,20 +511,44 @@ test_exec_cmd_capture_bounded_sigchld_ignored :: proc(t: ^testing.T) {
 		}
 		// Leader still running at the deadline: ownership is
 		// established by the peek, so the group kill proceeds and
-		// the capture returns promptly instead of waiting out sleep.
+		// the capture returns promptly instead of waiting out
+		// sleep. Verify the leader and its descendant actually
+		// terminated, not just the incomplete return; the bound
+		// is generous so both PIDs are recorded under load.
 		start = time.tick_now()
-		_, _, completed = exec_cmd_capture_bounded("sleep", []string{"sleep", "30"}, buf[:], 200 * time.Millisecond)
+		_, _, completed = exec_cmd_capture_bounded(
+			"sh",
+			[]string{"sh", "-c", `sleep 30 & printf '%s %s' "$$" "$!" > "$1"; wait`, "sh", pid_file},
+			buf[:],
+			1 * time.Second,
+		)
+		failure := 0
 		if completed {
-			posix._exit(5)
+			failure = 5
+		} else if time.tick_since(start) >= 5 * time.Second {
+			failure = 6
 		}
-		if time.tick_since(start) >= 5 * time.Second {
-			posix._exit(6)
+		leader_pid, descendant_pid := capture_test_read_pids(pid_file)
+		if failure == 0 && (leader_pid <= 0 || descendant_pid <= 0 || leader_pid == descendant_pid) {
+			failure = 7
 		}
-		posix._exit(0)
+		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		if failure == 0 && !leader_terminated {
+			failure = 8
+		}
+		if failure == 0 && !descendant_terminated {
+			failure = 9
+		}
+		posix._exit(i32(failure))
 	}
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
-	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "SIG_IGN bounded capture retired lost leader and killed running leader (status %d)", status)
+	leader_pid, descendant_pid := capture_test_read_pids(pid_file)
+	capture_test_cleanup_pids(leader_pid, descendant_pid)
+	_ = os.remove_all(dir)
+	delete(dir)
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "SIG_IGN bounded capture retired lost leader and killed running leader group (status %d)", status)
 }
 
 @(private)
@@ -486,6 +574,74 @@ capture_test_pid_running :: proc(pid: int) -> bool {
 		}
 	}
 	return true
+}
+
+// capture_test_read_pids reads one or two space-separated PIDs
+// recorded by a capture leader (`printf '%s %s' "$$" "$!"`);
+// missing/unparseable entries come back 0.
+@(private)
+capture_test_read_pids :: proc(path: string) -> (int, int) {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		return 0, 0
+	}
+	defer delete(data, context.allocator)
+	pids: [2]int
+	parts := strings.split(strings.trim_space(string(data)), " ", context.temp_allocator)
+	for part, i in parts {
+		if i >= len(pids) {
+			break
+		}
+		if parsed, ok := strconv.parse_int(part); ok {
+			pids[i] = int(parsed)
+		}
+	}
+	return pids[0], pids[1]
+}
+
+// capture_test_wait_terminated polls until both PIDs have
+// terminated (a 0 PID counts as terminated), up to ~2s so an
+// orphaned descendant's reparenting reap can land. Each result
+// is reported separately so a live leader and a surviving
+// descendant fail distinctly.
+@(private)
+capture_test_wait_terminated :: proc(leader_pid, descendant_pid: int) -> (bool, bool) {
+	for _ in 0 ..< 2000 {
+		leader_done := !capture_test_pid_running(leader_pid)
+		descendant_done := !capture_test_pid_running(descendant_pid)
+		if leader_done && descendant_done {
+			return true, true
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	return !capture_test_pid_running(leader_pid), !capture_test_pid_running(descendant_pid)
+}
+
+// capture_test_cleanup_pids kills any of the recorded PIDs
+// still running, so a failed termination assertion cannot leak
+// sleepers into the parallel tests. With reap_leader the leader
+// is this process's child and is reaped here (on macOS a zombie
+// still answers kill(pid, 0), so reaping is also what lets the
+// termination poll observe it gone); without it the leader is
+// a grandchild and only direct kills are safe.
+@(private)
+capture_test_cleanup_pids :: proc(leader_pid, descendant_pid: int, reap_leader := false) {
+	if capture_test_pid_running(descendant_pid) {
+		_ = posix.kill(posix.pid_t(descendant_pid), .SIGKILL)
+	}
+	if capture_test_pid_running(leader_pid) {
+		_ = posix.kill(posix.pid_t(leader_pid), .SIGKILL)
+	}
+	for _ in 0 ..< 2000 {
+		if reap_leader && leader_pid > 0 {
+			status: c.int
+			_ = posix.waitpid(posix.pid_t(leader_pid), &status, {.NOHANG})
+		}
+		if !capture_test_pid_running(leader_pid) && !capture_test_pid_running(descendant_pid) {
+			return
+		}
+		time.sleep(1 * time.Millisecond)
+	}
 }
 
 @(test)
@@ -530,26 +686,11 @@ test_exec_cmd_capture_bounded_deadline_kills_orphaned_helper :: proc(t: ^testing
 	)
 	testing.expect(t, !completed, "helper past deadline does not complete")
 	testing.expect(t, time.tick_since(start) < 5 * time.Second, "deadline returns promptly")
-	helper_pid := 0
-	if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil {
-		if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok {
-			helper_pid = int(parsed)
-		}
-		delete(data, context.allocator)
-	}
+	helper_pid, _ := capture_test_read_pids(pid_file)
 	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
 	if helper_pid <= 0 do return
-	terminated := false
-	for _ in 0 ..< 2000 {
-		if !capture_test_pid_running(helper_pid) {
-			terminated = true
-			break
-		}
-		time.sleep(1 * time.Millisecond)
-	}
-	if !terminated {
-		_ = posix.kill(posix.pid_t(helper_pid), .SIGKILL)
-	}
+	terminated, _ := capture_test_wait_terminated(helper_pid, 0)
+	capture_test_cleanup_pids(helper_pid, 0)
 	testing.expect(t, terminated, "orphaned helper must be killed at the deadline")
 }
 
@@ -577,26 +718,11 @@ test_exec_cmd_capture_bounded_deadline_bounds_continuous_helper :: proc(t: ^test
 	)
 	testing.expect(t, !completed, "continuous helper past deadline does not complete")
 	testing.expect(t, time.tick_since(start) < 5 * time.Second, "deadline bounds the post-exit drain")
-	helper_pid := 0
-	if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil {
-		if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok {
-			helper_pid = int(parsed)
-		}
-		delete(data, context.allocator)
-	}
+	helper_pid, _ := capture_test_read_pids(pid_file)
 	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
 	if helper_pid <= 0 do return
-	terminated := false
-	for _ in 0 ..< 2000 {
-		if !capture_test_pid_running(helper_pid) {
-			terminated = true
-			break
-		}
-		time.sleep(1 * time.Millisecond)
-	}
-	if !terminated {
-		_ = posix.kill(posix.pid_t(helper_pid), .SIGKILL)
-	}
+	terminated, _ := capture_test_wait_terminated(helper_pid, 0)
+	capture_test_cleanup_pids(helper_pid, 0)
 	testing.expect(t, terminated, "continuous helper must be killed at the deadline")
 }
 
