@@ -598,6 +598,63 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh "\$0" "$@"'`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh "\$0" "$@"' -- -o BatchMode=yes`,
 	)
+	// Redirections after the script belong to the shell command,
+	// not to its positional parameters: the $0 placeholder is the
+	// first non-redirection word after them. Mistaking the
+	// redirection for $0 would insert the options before the real
+	// placeholder and forward them as SSH's destination. Attached
+	// and separate-target forms alike, and a forwarded BatchMode=no
+	// after the placeholder is still found and rewritten.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' 2>/dev/null --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' 2>/dev/null -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' 2> /dev/null --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' 2> /dev/null -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' >out.log 2>&1 wrapper -o BatchMode=no`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' >out.log 2>&1 wrapper -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c -- 'exec ssh "$@"' 2>/dev/null --`, "", "ssh"),
+		`core.sshCommand=sh -c -- 'exec ssh "$@"' 2>/dev/null -- -o BatchMode=yes`,
+	)
+	// Only redirections after the script: no $0 yet, so a
+	// placeholder is injected after the complete redirections —
+	// never between a bare operator and its target, which would
+	// make the placeholder the redirection's filename.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' 2>/dev/null`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' 2>/dev/null -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' 2> /dev/null`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' 2> /dev/null -- -o BatchMode=yes`,
+	)
+	// A $0-forwarding script with only redirections after it needs
+	// no placeholder: the inserted option becomes $0, after the
+	// redirections.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$0" "$@"' 2>/dev/null`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$0" "$@"' 2>/dev/null -o BatchMode=yes`,
+	)
+	// A quoted redirection lookalike is a literal word: it is the
+	// $0 placeholder, and the options go after it with no injected
+	// placeholder of their own.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$@"' '2>/dev/null'`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$@"' '2>/dev/null' -o BatchMode=yes`,
+	)
 	// SSH's own terminator after the placeholder still bounds the
 	// insert.
 	testing.expect_value(

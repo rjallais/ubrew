@@ -1012,6 +1012,92 @@ test_multiline_literal_closing_suffix_keeps_scope :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_top_level_cask_token_continuations :: proc(t: ^testing.T) {
+	// A header split over several continuations is still the
+	// header, token and `do` arriving on later physical lines.
+	multi := "cask \\\n" +
+		"  \"multi-app\" \\\n" +
+		"  do\n" +
+		"end\n"
+	token, found := top_level_cask_token(multi)
+	testing.expect(t, found, "multi-continuation header found")
+	testing.expect_value(t, token, "multi-app")
+
+	// A long continued statement before the header is joined
+	// segment by segment (not rescanned per continuation) and
+	// does not shadow or swallow the header after it.
+	long_b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&long_b, "note = \"start\" \\\n")
+	for _ in 0 ..< 200 {
+		strings.write_string(&long_b, "  + \"a fairly long continued segment\" \\\n")
+	}
+	strings.write_string(&long_b, "  + \"end\"\n")
+	strings.write_string(&long_b, "cask \"after-long\" do\nend\n")
+	token, found = top_level_cask_token(strings.to_string(long_b))
+	testing.expect(t, found, "header after long continued statement found")
+	testing.expect_value(t, token, "after-long")
+
+	// A backslash before a trailing comment still continues: the
+	// comment ends the code segment, leaving the backslash last.
+	commented := "cask \"comment-app\" \\ # trailing comment\n" +
+		"  do\n" +
+		"end\n"
+	token, found = top_level_cask_token(commented)
+	testing.expect(t, found, "header continued past trailing comment found")
+	testing.expect_value(t, token, "comment-app")
+
+	// A backslash inside a comment does not continue, so the
+	// `do` on the next line is its own block opener, not this
+	// header's: the real header after its `end` wins.
+	comment_backslash := "cask \"nope\" # comment \\\n" +
+		"do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(comment_backslash)
+	testing.expect(t, found, "header after comment-backslash line found")
+	testing.expect_value(t, token, "real-app")
+
+	// A comment-only continuation line ends the logical line:
+	// its own trailing backslash is comment text, so the `do`
+	// after it does not complete the header above.
+	comment_only := "cask \"nope\" \\\n" +
+		"# comment \\\n" +
+		"do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(comment_only)
+	testing.expect(t, found, "header after comment-only continuation found")
+	testing.expect_value(t, token, "real-app")
+
+	// A '#' inside a quoted string that spans a continuation is
+	// string content, not a comment: the string, and the logical
+	// line, run on through the next continuation, so the fake
+	// header it absorbs is not a declaration.
+	quoted := "note = \"a \\\n" +
+		"# b\" \\\n" +
+		"cask \"fake\" do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(quoted)
+	testing.expect(t, found, "header after continued quoted string found")
+	testing.expect_value(t, token, "real-app")
+
+	// Same for a regexp literal spanning a continuation.
+	regexp := "pattern = /a \\\n" +
+		"# b/ \\\n" +
+		"cask \"fake\" do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(regexp)
+	testing.expect(t, found, "header after continued regexp found")
+	testing.expect_value(t, token, "real-app")
+}
+
+@(test)
 test_percent_literal_not_heredoc :: proc(t: ^testing.T) {
 	// Percent-literal content is string text: <<EOS inside %q{...}
 	// must not queue a heredoc that swallows the url line.

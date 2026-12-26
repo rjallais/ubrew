@@ -713,19 +713,56 @@ tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
 	return false
 }
 
-// tap_shell_c_boundary detects a shell `-c` wrapper in executable
-// position (`sh -c 'exec "$MY_SSH" "$@"' --`): the word after the
-// script is the wrapper's $0 placeholder and only the words after it
-// are forwarded to SSH, so the wrapper's `--` is a positional
-// boundary, not SSH's option terminator. Inserting options before it
-// would assign them to $0/$1 and corrupt the forwarded arguments.
-// Returns the index of the $0 word (scans and insertion start after
-// it); when the command ends at the script there is no $0 yet, so
-// needs_placeholder asks the caller to inject a `--` placeholder
-// ahead of the inserted options or they would become $0 themselves
-// — unless the script forwards $0 to the transport, in which case
+// tap_shell_c_script_boundary locates the $0 placeholder for a
+// wrapper whose script is at script_idx: the first non-redirection
+// word after the script. Redirections after the script
+// (`sh -c 'exec ssh "$@"' 2>/dev/null --`) belong to the shell
+// command itself, wherever they sit, and are not positional:
+// mistaking `2>/dev/null` for $0 would insert the SSH options
+// before the real placeholder, forwarding them as the destination.
+// Both attached (`2>/dev/null`) and separate-target (`2>
+// /dev/null`) forms are skipped, operator and target together; a
+// quoted `'2>/dev/null'` is a literal word and stays the
+// placeholder. When only redirections follow the script there is
+// no $0 yet: the boundary is the last redirection word, so the
+// caller's scan and insertion start after the complete
+// redirections — never between a bare operator and its target —
+// and needs_placeholder asks it to inject a `--` placeholder ahead
+// of the inserted options or they would become $0 themselves,
+// unless the script forwards $0 to the transport, in which case
 // becoming $0 is exactly how the first option reaches SSH and an
 // injected `--` would be forwarded ahead of it as a bogus argument.
+@(private)
+tap_shell_c_script_boundary :: proc(words: [dynamic]string, script_idx: int) -> (boundary_idx: int, needs_placeholder, is_wrapper: bool, found_script_idx: int) {
+	j := script_idx + 1
+	for j < len(words) {
+		is_redirection, attached := tap_shell_redirection(words[j])
+		if !is_redirection {
+			break
+		}
+		j += 1 if attached else 2
+	}
+	if j < len(words) {
+		return j, false, true, script_idx
+	}
+	boundary_idx = script_idx
+	if len(words) > script_idx + 1 {
+		boundary_idx = len(words) - 1
+	}
+	return boundary_idx, !tap_shell_script_forwards_zero(words[script_idx]), true, script_idx
+}
+
+// tap_shell_c_boundary detects a shell `-c` wrapper in executable
+// position (`sh -c 'exec "$MY_SSH" "$@"' --`): the first
+// non-redirection word after the script is the wrapper's $0
+// placeholder and only the words after it are forwarded to SSH, so
+// the wrapper's `--` is a positional boundary, not SSH's option
+// terminator. Inserting options before it would assign them to
+// $0/$1 and corrupt the forwarded arguments. Returns the index of
+// the $0 word (scans and insertion start after it); when the
+// command ends at the script, or only redirections follow it,
+// there is no $0 yet and needs_placeholder is set as described on
+// tap_shell_c_script_boundary.
 @(private)
 tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (boundary_idx: int, needs_placeholder, is_wrapper: bool, script_idx: int) {
 	program := strings.to_lower(tap_shell_decode(words[program_idx]), context.temp_allocator)
@@ -763,11 +800,7 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 			if !pending_c || i + 1 >= len(words) {
 				return program_idx, false, false, -1
 			}
-			script_idx := i + 1
-			if script_idx + 1 < len(words) {
-				return script_idx + 1, false, true, script_idx
-			}
-			return script_idx, !tap_shell_script_forwards_zero(words[script_idx]), true, script_idx
+			return tap_shell_c_script_boundary(words, i + 1)
 		}
 		if len(word) < 2 || (word[0] != '-' && word[0] != '+') {
 			if !pending_c {
@@ -775,10 +808,7 @@ tap_shell_c_boundary :: proc(words: [dynamic]string, program_idx: int) -> (bound
 				// whose arguments we can model.
 				return program_idx, false, false, -1
 			}
-			if i + 1 < len(words) {
-				return i + 1, false, true, i
-			}
-			return i, !tap_shell_script_forwards_zero(words[i]), true, i
+			return tap_shell_c_script_boundary(words, i)
 		}
 		if word[1] == '-' {
 			// Long shell option, e.g. --login. Most are flag-only,

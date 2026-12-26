@@ -243,14 +243,41 @@ test_history_writer_distinct_instances_no_lost_updates :: proc(t: ^testing.T) {
 test_history_writer_submit_reports_save_failure :: proc(t: ^testing.T) {
 	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("save-failure")
+	dir := os.dir(history.HISTORY_FILE)
 	defer {
 		history.HISTORY_FILE = old_hist
+		// Restore writability before cleanup: the fixture makes
+		// the containing directory read-only below.
+		_ = os.chmod(dir, os.perm(0o755))
 		os.remove_all(root)
 	}
-	// history.json as a directory: readable state, unwritable file.
-	_ = os.make_directory_all(history.HISTORY_FILE, os.perm(0o755))
+	if posix.getuid() == 0 {
+		return // root ignores directory write permission
+	}
+	// A valid, loadable history.json plus a pre-created lock file,
+	// then a read-only containing directory: locking (opening the
+	// existing lock file) and load_checked both succeed, but
+	// history.save cannot create its temp sibling or rename it
+	// over history.json. The submit must report that save failure
+	// — a fixture that fails at load instead would never reach
+	// save and could not pin its reporting.
+	testing.expect(t, os.make_directory_all(dir, os.perm(0o755)) == nil, "history dir created")
+	valid := "{\"packages\":{\"tree\":[{\"version\":\"9.1.0\",\"revision\":0,\"action\":\"install\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"event_id\":\"evt-1\"}]}}\n"
+	testing.expect(t, os.write_entire_file_from_string(history.HISTORY_FILE, valid) == nil, "valid history written")
+	lock_path := fmt.tprintf("%s.lock", history.HISTORY_FILE)
+	testing.expect(t, os.write_entire_file_from_string(lock_path, "") == nil, "lock file pre-created")
+	names, entries, load_ok := history.load_checked(context.allocator)
+	testing.expect(t, load_ok && len(names) == 1, "fixture history loads cleanly before save")
+	history.destroy(&names, &entries)
+	testing.expect(t, os.chmod(dir, os.perm(0o555)) == nil, "history dir made read-only")
 	writer: History_Writer
-	testing.expect(t, !history_writer_submit(&writer, History_Op{kind = .Install, name = "tree", version = "9.1.0"}), "save failure must be reported, not discarded")
+	testing.expect(t, !history_writer_submit(&writer, History_Op{kind = .Install, name = "jq", version = "1.7.1"}), "save failure must be reported, not discarded")
+	if data, rerr := os.read_entire_file(history.HISTORY_FILE, context.allocator); rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), valid)
+	} else {
+		testing.expect(t, false, "original history file must survive the failed save")
+	}
 }
 
 @(test)

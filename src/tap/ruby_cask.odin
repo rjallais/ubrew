@@ -641,6 +641,292 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 	return delta
 }
 
+// Ruby_Comment_Scan_State is the resumable equivalent of
+// find_unquoted_comment_index: feeding it the bytes of a logical
+// line in order reports the first unquoted '#' exactly where that
+// whole-line scan would, but the state can be carried across the
+// physical lines of a backslash continuation (and restored to an
+// earlier position, see Ruby_Comment_Snapshot) instead of rescanning
+// the accumulated prefix for every continuation, which made joining
+// a long continued statement quadratic. Quote, percent-literal, and
+// regexp-literal contents are tracked with the same rules as
+// percent_literal_end/regexp_literal_end, including the lookbehind
+// that decides whether '%' or '/' opens a literal at all: the
+// previous non-space byte and, when it ends an identifier/number,
+// that word (capped past the longest expression keyword, since
+// longer words are never keywords). A '%' whose delimiter has not
+// been seen yet is Percent_Pending: the next byte decides, which
+// matters when a continuation backslash is stripped right after
+// '%' or '%q' and the joining space becomes the would-be delimiter
+// (not a literal opener). Likewise a '#' inside a regexp is held
+// pending until the next byte shows whether it opens #{...}
+// interpolation. The zero value is the state at a line start.
+@(private)
+Ruby_Comment_Scan_Kind :: enum {
+	Normal,
+	Quote,
+	Percent,
+	Percent_Pending,
+	Regexp,
+}
+
+@(private)
+Ruby_Comment_Scan_State :: struct {
+	kind:                   Ruby_Comment_Scan_Kind,
+	quote:                  byte, // Quote: the opening quote byte
+	escaped:                bool, // Quote/Percent/Regexp: previous byte was '\'
+	percent_open:           byte,
+	percent_close:          byte,
+	percent_depth:          int,
+	percent_pending_letter: bool, // Percent_Pending: '%q' seen, delimiter next
+	percent_pending_prev:   byte, // prev_nonspace before the pending '%'
+	regexp_in_class:        bool,
+	regexp_class_first:     bool,
+	regexp_interp_depth:    int,
+	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
+	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
+	prev_word_len:          int,  // word ending at prev_nonspace, capped at 7
+	prev_word:              [6]byte,
+	last_byte:              byte,
+}
+
+// Ruby_Comment_Snapshot is the scan state just after the byte at
+// pos in the assembled logical line. Only positions that a
+// continuation truncation can land on are recorded: truncation
+// removes a trailing backslash and the whitespace before it, so it
+// lands after the last non-whitespace byte before that backslash,
+// and repeated truncations (comment-only continuation lines)
+// walk back only over the trailing whitespace/backslash
+// run. The snapshot stack therefore holds the state after the last
+// ordinary byte plus one entry per backslash in the trailing run;
+// any other byte resets it, since truncation can never cross such
+// a byte.
+@(private)
+Ruby_Comment_Snapshot :: struct {
+	pos:   int,
+	state: Ruby_Comment_Scan_State,
+}
+
+@(private)
+ruby_comment_snapshot_record :: proc(stack: ^[dynamic]Ruby_Comment_Snapshot, pos: int, c: byte, state: Ruby_Comment_Scan_State) {
+	switch c {
+	case ' ', '\t', '\r', '\v', '\f':
+		return // whitespace: the trailing run, and its snapshots, continue
+	}
+	if c != '\\' {
+		clear(stack)
+	}
+	append(stack, Ruby_Comment_Snapshot{pos = pos, state = state})
+}
+
+// ruby_comment_scan_regexp_opener reports whether a '/' at the
+// current scan position opens a regexp literal, mirroring
+// regexp_literal_end's lookbehind: after an operand end it is
+// division, after an expression keyword it is a regexp.
+@(private)
+ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool {
+	prev := state.prev_nonspace
+	if prev == 0 {
+		return true
+	}
+	if is_ident_start(prev) || (prev >= '0' && prev <= '9') {
+		if state.prev_word_len > 6 {
+			return false
+		}
+		switch string(state.prev_word[:state.prev_word_len]) {
+		case "return", "if", "elsif", "unless", "while", "until",
+		     "when", "case", "and", "or", "not":
+			return true
+		}
+		return false
+	}
+	switch prev {
+	case ')', ']', '}', '"', '\'', '`', '.':
+		return false
+	}
+	return true
+}
+
+// ruby_comment_scan_byte feeds one byte of a logical line to the
+// comment scanner, returning true when the byte is the '#' that
+// starts an unquoted comment (the byte itself is not consumed into
+// the lookbehind, as it is not part of the code).
+@(private)
+ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool {
+	for {
+		reprocess := false
+		switch state.kind {
+		case .Normal:
+			if c == '#' {
+				return true
+			} else if c == '"' || c == '\'' || c == '`' {
+				state.kind = .Quote
+				state.quote = c
+				state.escaped = false
+			} else if c == '%' {
+				state.kind = .Percent_Pending
+				state.percent_pending_letter = false
+				state.percent_pending_prev = state.prev_nonspace
+			} else if c == '/' && ruby_comment_scan_regexp_opener(state) {
+				state.kind = .Regexp
+				state.escaped = false
+				state.regexp_in_class = false
+				state.regexp_class_first = false
+				state.regexp_interp_depth = 0
+				state.regexp_pending_hash = false
+			}
+		case .Quote:
+			if state.escaped {
+				state.escaped = false
+			} else if c == '\\' {
+				state.escaped = true
+			} else if c == state.quote {
+				state.kind = .Normal
+			}
+		case .Percent:
+			if state.escaped {
+				state.escaped = false
+			} else if c == '\\' {
+				state.escaped = true
+			} else if state.percent_close != state.percent_open && c == state.percent_open {
+				state.percent_depth += 1
+			} else if c == state.percent_close {
+				state.percent_depth -= 1
+				if state.percent_depth <= 0 {
+					state.kind = .Normal
+				}
+			}
+		case .Percent_Pending:
+			letter := false
+			switch c {
+			case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+				letter = true
+			}
+			if letter && !state.percent_pending_letter {
+				state.percent_pending_letter = true
+			} else {
+				// c is the delimiter candidate, judged as in
+				// percent_literal_end: a non-alphanumeric,
+				// non-space delimiter, paired for the bare
+				// form, and not after an operand end (where
+				// '%' is modulo/format). A rejected '%'
+				// leaves c to be scanned as ordinary code:
+				// it may open a quote or start the comment.
+				open := c
+				close := open
+				paired := true
+				switch open {
+				case '(':
+					close = ')'
+				case '[':
+					close = ']'
+				case '{':
+					close = '}'
+				case '<':
+					close = '>'
+				case:
+					paired = false
+				}
+				invalid_open := (open >= 'a' && open <= 'z') ||
+					(open >= 'A' && open <= 'Z') ||
+					(open >= '0' && open <= '9') ||
+					open == ' ' || open == '\t' || open == '_'
+				prev := state.percent_pending_prev
+				operand_end := (prev >= '0' && prev <= '9') ||
+					prev == '"' || prev == '\'' || prev == '`' ||
+					prev == ')' || prev == ']' || prev == '}'
+				if !invalid_open && (paired || state.percent_pending_letter) && !operand_end {
+					state.kind = .Percent
+					state.percent_open = open
+					state.percent_close = close
+					state.percent_depth = 1
+					state.escaped = false
+					state.percent_pending_letter = false
+				} else {
+					state.kind = .Normal
+					state.percent_pending_letter = false
+					reprocess = true
+				}
+			}
+		case .Regexp:
+			interp_open := false
+			if state.regexp_pending_hash {
+				state.regexp_pending_hash = false
+				if c == '{' {
+					state.regexp_interp_depth = 1
+					interp_open = true
+				}
+				// Otherwise not interpolation: scan c as
+				// regexp content below.
+			}
+			if interp_open {
+				// '{' consumed as the interpolation opener.
+			} else if state.escaped {
+				state.escaped = false
+				state.regexp_class_first = false
+			} else if c == '\\' {
+				state.escaped = true
+				state.regexp_class_first = false
+			} else if state.regexp_interp_depth > 0 {
+				if c == '{' {
+					state.regexp_interp_depth += 1
+				} else if c == '}' {
+					state.regexp_interp_depth -= 1
+				}
+			} else if c == '#' {
+				// Interpolation only if '{' follows; either
+				// way the '#' is content, and as a class
+				// member it would clear class_first.
+				state.regexp_pending_hash = true
+				state.regexp_class_first = false
+			} else if state.regexp_in_class {
+				if c == ']' && !state.regexp_class_first {
+					state.regexp_in_class = false
+				} else if !(state.regexp_class_first && c == '^') {
+					state.regexp_class_first = false
+				}
+			} else if c == '[' {
+				state.regexp_in_class = true
+				state.regexp_class_first = true
+			} else if c == '/' {
+				// Trailing option letters need no state:
+				// scanned as ordinary code they are inert
+				// identifier bytes, exactly where
+				// regexp_literal_end's skip would leave
+				// the whole-line scan.
+				state.kind = .Normal
+			}
+		}
+		if !reprocess {
+			break
+		}
+	}
+	// Lookbehind for the next byte: spaces/tabs are skipped by the
+	// literal-opener checks, so they leave prev_nonspace and its
+	// word untouched (but break word adjacency via last_byte).
+	if c == ' ' || c == '\t' {
+		// prev_nonspace/prev_word unchanged
+	} else if is_ident_start(c) || (c >= '0' && c <= '9') {
+		if is_ident_start(state.last_byte) || (state.last_byte >= '0' && state.last_byte <= '9') {
+			if state.prev_word_len < len(state.prev_word) {
+				state.prev_word[state.prev_word_len] = c
+			}
+			if state.prev_word_len < len(state.prev_word) + 1 {
+				state.prev_word_len += 1
+			}
+		} else {
+			state.prev_word[0] = c
+			state.prev_word_len = 1
+		}
+		state.prev_nonspace = c
+	} else {
+		state.prev_nonspace = c
+		state.prev_word_len = 0
+	}
+	state.last_byte = c
+	return false
+}
+
 // top_level_cask_token returns the token of the first cask header
 // declared at Ruby top level, if any. Explicit backslash
 // continuations are joined before validating, so
@@ -652,12 +938,32 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 // loading such a file declares no cask, so a root-level helper must
 // not shadow the real Casks/<name>.rb. The token slices a
 // temp-allocated logical line; clone it to keep it.
+//
+// Continuations are assembled incrementally: each physical line's
+// code segment is comment-scanned once with the carried
+// Ruby_Comment_Scan_State and appended to a builder, instead of
+// rescanning and recopying the accumulated prefix per continuation.
+// The semantics are the joined-line ones: a comment ends the code
+// segment (so a backslash before a comment still continues, and a
+// backslash inside a comment does not), a continuation whose next
+// line is non-code ends the logical line with its trailing
+// backslash kept, and stripping the continuation backslash also
+// strips the whitespace before it, with the scan state restored to
+// that truncated position before the next segment is scanned. The
+// joining space itself is preserved where the joined line would
+// carry it at an edge (an empty left side leaves a leading space,
+// which the header parser rejects; an empty right segment leaves a
+// trailing space, which ends the logical line instead of
+// continuing it), tracked as flags rather than builder bytes so
+// snapshot positions stay in builder coordinates.
 top_level_cask_token :: proc(src: string) -> (string, bool) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	noncode: Ruby_Noncode_Tracker
 	depth := 0
 	i := 0
+	builder := strings.builder_make(context.temp_allocator)
+	snapshots := make([dynamic]Ruby_Comment_Snapshot, 0, 8, context.temp_allocator)
 	for i < len(lines) {
 		line := lines[i]
 		i += 1
@@ -665,25 +971,96 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 		if !is_code {
 			continue
 		}
-		logical := strings.trim_space(code_line)
+		strings.builder_reset(&builder)
+		clear(&snapshots)
+		append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
+		state: Ruby_Comment_Scan_State
+		segment := strings.trim_space(code_line)
+		joined := false
+		leading_space := false
+		trailing_space := false
 		for {
-			code := logical
-			if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
-				code = strings.trim_space(code[:comment_idx])
+			prefix_len := strings.builder_len(builder)
+			// Scan the joining space and this segment once,
+			// stopping at an unquoted comment. Segment bytes
+			// before the comment are the code segment; the
+			// comment and anything after it never join.
+			comment_idx := -1
+			if prefix_len > 0 {
+				_ = ruby_comment_scan_byte(&state, ' ')
 			}
-			if strings.has_suffix(code, "\\") && i < len(lines) {
-				next := lines[i]
-				i += 1
-				next_code, next_is_code := ruby_effective_code_line(&noncode, next)
-				if !next_is_code {
-					logical = code
+			for idx in 0 ..< len(segment) {
+				c := segment[idx]
+				if ruby_comment_scan_byte(&state, c) {
+					comment_idx = idx
 					break
 				}
-				logical = fmt.tprintf("%s %s", strings.trim_space(code[:len(code) - 1]), strings.trim_space(next_code))
-				continue
+				pos := idx + 1
+				if prefix_len > 0 {
+					pos = prefix_len + 1 + idx + 1
+				}
+				ruby_comment_snapshot_record(&snapshots, pos, c, state)
 			}
-			logical = code
-			break
+			code_part := segment
+			if comment_idx >= 0 {
+				code_part = strings.trim_space(segment[:comment_idx])
+			}
+			if len(code_part) > 0 {
+				if prefix_len > 0 {
+					strings.write_string(&builder, " ")
+				}
+				strings.write_string(&builder, code_part)
+			}
+			leading_space = joined && prefix_len == 0 && len(code_part) > 0 && comment_idx < 0
+			trailing_space = joined && len(code_part) == 0 && comment_idx < 0
+			logical := strings.to_string(builder)
+			if trailing_space || !strings.has_suffix(logical, "\\") || i >= len(lines) {
+				break
+			}
+			next := lines[i]
+			i += 1
+			next_code, next_is_code := ruby_effective_code_line(&noncode, next)
+			if !next_is_code {
+				break
+			}
+			// Join the next segment: drop the continuation
+			// backslash and the whitespace before it, and
+			// restore the scan state at the truncated
+			// position so the next segment is judged as
+			// part of the joined line (a quote, percent, or
+			// regexp literal opened earlier still governs
+			// whether its '#' bytes are comments).
+			trimmed_len := len(strings.trim_space(logical[:len(logical) - 1]))
+			for len(snapshots) > 0 && snapshots[len(snapshots) - 1].pos > trimmed_len {
+				resize(&snapshots, len(snapshots) - 1)
+			}
+			if len(snapshots) > 0 && snapshots[len(snapshots) - 1].pos == trimmed_len {
+				state = snapshots[len(snapshots) - 1].state
+			} else {
+				// trim_space also strips non-ASCII
+				// whitespace, which the snapshot stack
+				// (keyed on ASCII whitespace) cannot
+				// land on: rebuild the state and stack
+				// by rescanning the truncated prefix.
+				state = {}
+				clear(&snapshots)
+				append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
+				prefix := logical[:trimmed_len]
+				for idx in 0 ..< len(prefix) {
+					c := prefix[idx]
+					_ = ruby_comment_scan_byte(&state, c)
+					ruby_comment_snapshot_record(&snapshots, idx + 1, c, state)
+				}
+			}
+			resize(&builder.buf, trimmed_len)
+			segment = strings.trim_space(next_code)
+			joined = true
+		}
+		logical := strings.to_string(builder)
+		if leading_space || trailing_space {
+			logical = fmt.tprintf("%s%s%s",
+				" " if leading_space else "", logical,
+				" " if trailing_space else "")
 		}
 		if len(logical) == 0 {
 			continue
