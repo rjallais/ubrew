@@ -668,7 +668,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	// A url/sha256 directive sharing its line with a trailing block
 	// closure (`url "..."; end`) is extracted under the current scope
 	// first; the closure itself is applied before the next line.
-	pending_block_close := false
+	pending_block_close := 0
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -678,9 +678,9 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
-		if pending_block_close {
-			pending_block_close = false
-			nesting -= 1
+		if pending_block_close > 0 {
+			nesting -= pending_block_close
+			pending_block_close = 0
 			if nesting < 2 {
 				in_macos = false
 				in_livecheck = false
@@ -693,11 +693,21 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			}
 		}
 
+		// Judge block openers on the masked line, as closers are
+		// judged below: a `do` inside a string (a URL carrying
+		// `;do;`) or a trailing comment is not a block opener and
+		// must not add a nesting level that then misattributes
+		// the following platform blocks.
+		masked := trimmed
+		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
+			masked = strings.trim_space(masked[:comment_idx])
+		}
+		unquoted_masked := strip_quoted_literals(masked)
 		is_block_start := false
-		if ruby_has_do_token(trimmed) {
+		if ruby_has_do_token(unquoted_masked) {
 			is_block_start = true
-		} else if strings.has_prefix(trimmed, "if ") || strings.has_prefix(trimmed, "if\t") ||
-		   strings.has_prefix(trimmed, "unless ") || strings.has_prefix(trimmed, "unless\t") {
+		} else if strings.has_prefix(masked, "if ") || strings.has_prefix(masked, "if\t") ||
+		   strings.has_prefix(masked, "unless ") || strings.has_prefix(masked, "unless\t") {
 			is_block_start = true
 		}
 
@@ -716,13 +726,9 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		}
 
 		// A closer may share the line with preceding code, e.g. the
-		// `; end` suffix after a multiline literal closes; judge it
-		// on the masked line so a quoted " end" cannot close a block.
-		masked := trimmed
-		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
-			masked = strings.trim_space(masked[:comment_idx])
-		}
-		unquoted_masked := strip_quoted_literals(masked)
+		// `; end` suffix after a multiline literal closes; it is
+		// judged on the masked line above so a quoted " end"
+		// cannot close a block.
 		if is_ruby_block_closer(strings.trim_space(unquoted_masked)) {
 			// Directive before the trailing closure: keep the
 			// directive (under the scope the closure ends) and
@@ -730,12 +736,12 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			// is length-preserving, so its `; end` index cuts the
 			// original directive text at the same place.
 			if strings.has_prefix(trimmed, "url ") || strings.has_prefix(trimmed, "sha256 ") {
-				if semi := strings.last_index(unquoted_masked, ";"); semi >= 0 &&
-				   strings.trim_space(unquoted_masked[semi + 1:]) == "end" {
+				if semi := strings.index(unquoted_masked, ";"); semi >= 0 &&
+				   ruby_end_token_count(unquoted_masked[semi + 1:]) > 0 {
+					pending_block_close = ruby_end_token_count(unquoted_masked[semi + 1:])
 					trimmed = strings.trim_space(trimmed[:semi])
-					pending_block_close = true
 				} else {
-					nesting -= 1
+					nesting -= max(1, ruby_end_token_count(unquoted_masked))
 					if nesting < 2 {
 						in_macos = false
 						in_livecheck = false
@@ -749,7 +755,8 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 					continue
 				}
 			} else {
-				nesting -= 1
+				// `end end` closes two blocks, not one.
+				nesting -= max(1, ruby_end_token_count(unquoted_masked))
 			if nesting < 2 {
 				in_macos = false
 				in_livecheck = false
@@ -1106,19 +1113,21 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 				delta -= 1
 			}
 		}
-		if s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
+		// Consume every consecutive leading `end` token: `end end`
+		// closes two blocks. A postfix keyword after a closer
+		// (`end while false`, `end end while false`) belongs to
+		// the closed block, not a new opener cancelling the close.
+		segment_done := false
+		for s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
 		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") ||
 		   strings.has_prefix(s, "end,") || strings.has_prefix(s, "end]") ||
 		   strings.has_prefix(s, "end}") {
 			delta -= 1
 			s = strings.trim_space(s[len("end"):])
 			if len(s) == 0 {
-				continue
+				segment_done = true
+				break
 			}
-			// `end while/until/if/unless ...` is a postfix
-			// condition on the closed block (begin/end while),
-			// not a new opener cancelling the close. Standalone
-			// openers in later segments still count.
 			postfix := false
 			postfix_keywords := []string{"while", "until", "if", "unless"}
 			for kw in postfix_keywords {
@@ -1130,10 +1139,18 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 				}
 			}
 			if postfix {
-				continue
+				segment_done = true
+				break
 			}
-		} else if strings.has_suffix(s, " end") {
-			delta -= 1 // one-line block: opener below cancels this
+		}
+		if segment_done {
+			continue
+		}
+		// Trailing closers likewise: `begin end end` nets -1, the
+		// opener below cancelling only the first `end`.
+		for strings.has_suffix(s, " end") || strings.has_suffix(s, "\tend") {
+			delta -= 1
+			s = strings.trim_space(s[:len(s) - len("end")])
 		}
 		opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
 		anchored := ""
@@ -2340,6 +2357,29 @@ is_ruby_block_closer :: proc(unquoted: string) -> bool {
 	return false
 }
 
+// ruby_end_token_count returns how many closing `end` tokens s
+// consists of, when s is nothing but `end` tokens separated by
+// whitespace or semicolons (`end`, `end end`, `end; end`); 0 for
+// anything else (`end while false` is one closer with a postfix
+// condition, not a run of closers, and counts 0 here).
+@(private)
+ruby_end_token_count :: proc(s: string) -> int {
+	rest := strings.trim_space(s)
+	count := 0
+	for len(rest) > 0 {
+		if rest != "end" && !strings.has_prefix(rest, "end ") &&
+		   !strings.has_prefix(rest, "end\t") && !strings.has_prefix(rest, "end;") {
+			return 0
+		}
+		count += 1
+		rest = strings.trim_space(rest[len("end"):])
+		if strings.has_prefix(rest, ";") {
+			rest = strings.trim_space(rest[1:])
+		}
+	}
+	return count
+}
+
 is_active_os_for_target :: proc(os_scope: string, target_os: string) -> bool {
 	if len(os_scope) == 0 {
 		return true
@@ -2366,6 +2406,15 @@ Ruby_Literal_State :: struct {
 	open:   byte,
 	close:  byte,
 	depth:  int,
+	// regexp: an unterminated /.../ literal. Its closing slash is
+	// governed by character-class and #{...} interpolation state,
+	// not delimiter nesting, so those carry across lines too: a
+	// fake cask header inside a multiline regexp must not validate
+	// as a real header.
+	regexp:       bool,
+	in_class:     bool,
+	class_first:  bool,
+	interp_depth: int,
 }
 
 // ruby_literal_continuation scans s as the continuation of the
@@ -2373,6 +2422,59 @@ Ruby_Literal_State :: struct {
 // rest just past the closing delimiter when the literal closes in
 // s, or (len(s), false) when it is still open at end of line.
 ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
+	if state.regexp {
+		// Mirror regexp_literal_end's body scan, carrying its
+		// character-class / interpolation state in the state
+		// struct so it survives the line break.
+		for i := 0; i < len(s); i += 1 {
+			c := s[i]
+			if c == '\\' {
+				i += 1 // escaped byte cannot delimit
+				state.class_first = false
+				continue
+			}
+			if state.interp_depth > 0 {
+				if c == '{' {
+					state.interp_depth += 1
+				} else if c == '}' {
+					state.interp_depth -= 1
+				}
+				continue
+			}
+			if c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
+				state.interp_depth = 1
+				i += 1
+				state.class_first = false
+				continue
+			}
+			if state.in_class {
+				if c == ']' && !state.class_first {
+					state.in_class = false
+				} else if !(state.class_first && c == '^') {
+					state.class_first = false
+				}
+				continue
+			}
+			if c == '[' {
+				state.in_class = true
+				state.class_first = true
+				continue
+			}
+			if c == '/' {
+				end := i + 1
+				for end < len(s) {
+					o := s[end]
+					if o == 'i' || o == 'm' || o == 'x' || o == 'o' || o == 'u' || o == 'n' || o == 's' || o == 'e' {
+						end += 1
+					} else {
+						break
+					}
+				}
+				return end, true
+			}
+		}
+		return len(s), false
+	}
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if c == '\\' {
@@ -2399,6 +2501,10 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 // validity is the same test the masking helpers use, so modulo and
 // format percent never open a literal.
 ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_quotes := false) {
+	// End index of the last closed regexp on this line: a slash
+	// directly after it is division (`/a/ / 2`), which the
+	// lookbehind in regexp_literal_end cannot tell from an opener.
+	last_regexp_end := -1
 	for i := 0; i < len(code); i += 1 {
 		c := code[i]
 		if c == '#' {
@@ -2440,12 +2546,30 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 		}
 		if c == '/' {
 			// Skip a regexp literal so a % inside it is not taken
-			// as a percent opener; division is not a regexp.
+			// as a percent opener; division is not a regexp. An
+			// unterminated regexp carries its state across lines
+			// (like a percent literal): the next physical line is
+			// regexp content, not code, so a cask header embedded
+			// in it must not validate. regexp_literal_end alone
+			// cannot distinguish that from a regexp closing
+			// exactly at end of line, so the continuation scan
+			// decides.
+			prev := i - 1
+			for prev >= 0 && (code[prev] == ' ' || code[prev] == '\t') {
+				prev -= 1
+			}
+			if prev >= 0 && prev < last_regexp_end {
+				continue // division after a regexp operand
+			}
 			if end := regexp_literal_end(code, i); end > i {
-				if end >= len(code) {
+				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true}
+				rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
+				if !closed {
+					state^ = candidate
 					return
 				}
-				i = end - 1
+				last_regexp_end = i + 1 + rest
+				i = last_regexp_end - 1 // loop adds one more
 			}
 			continue
 		}
@@ -2637,6 +2761,8 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 // operator. A spaced method name (`caveats <<EOS`, `print <<EOF`)
 // and argument positions (`x = <<EOS`, `foo(<<EOS)`) stay heredocs.
 // The <<~/<<- forms are always heredocs and never reach this check.
+// A singleton-class declaration (`class <<self`) is likewise not a
+// heredoc: `self` must never be queued as a terminator.
 ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
 	j := pos - 1
 	for j >= 0 && (code[j] == ' ' || code[j] == '\t') {
@@ -2644,6 +2770,21 @@ ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
 	}
 	if j < 0 {
 		return false
+	}
+	// Singleton-class declaration (`class <<self`, `class << self`):
+	// the `<<` opens the singleton class, it is not a heredoc, and
+	// queuing `self` as a terminator would swallow the following
+	// lines (including the closing `end` and any sha256) as heredoc
+	// body. The keyword must stand alone: `foo.class <<EOS` and
+	// `Class <<EOS` keep their heredoc/shovel reading.
+	if j >= len("class") - 1 && code[j - len("class") + 1:j + 1] == "class" {
+		before := j - len("class")
+		if before < 0 || !(is_ident_start(code[before]) ||
+		   (code[before] >= '0' && code[before] <= '9') ||
+		   code[before] == '.' || code[before] == '@' || code[before] == '$' ||
+		   code[before] == ':' || code[before] == '?' || code[before] == '!') {
+			return true
+		}
 	}
 	c := code[j]
 	if (c >= '0' && c <= '9') || c == ')' || c == ']' || c == '}' ||

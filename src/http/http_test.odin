@@ -237,11 +237,20 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 fake_rejected_option: option
 @(private)
 fake_reject_enabled: bool
+@(private)
+fake_netrc_seen: bool
+@(private)
+fake_netrc_file_seen: bool
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
 	if fake_reject_enabled && opt == fake_rejected_option {
 		return code(4) // CURLE_NOT_BUILT_IN
+	}
+	if opt == .NETRC {
+		fake_netrc_seen = true
+	} else if opt == .NETRC_FILE {
+		fake_netrc_file_seen = true
 	}
 	return .E_OK
 }
@@ -259,6 +268,53 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_rejected_option = .PROXYAUTH
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXYAUTH must refuse the transfer")
 	fake_reject_enabled = false
+}
+
+@(test)
+test_curlrc_origin_headers_and_netrc :: proc(t: ^testing.T) {
+	// Origin headers configured in .curlrc merge ahead of the
+	// caller-supplied headers on both transfer paths; dropping
+	// them breaks authenticated endpoints the curl tool reached.
+	testing.expect_value(t, int(option.NETRC), 51)
+	testing.expect_value(t, int(option.NETRC_FILE), 10118)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into(
+		"header = \"Authorization: Bearer token\"\n" +
+		"-H \"X-Custom: value\"\n" +
+		"proxy-header = \"X-Proxy-Auth: token\"\n",
+		&cfg,
+	)
+	testing.expect_value(t, len(cfg.headers), 2)
+	testing.expect_value(t, cfg.headers[0], "Authorization: Bearer token")
+	testing.expect_value(t, cfg.headers[1], "X-Custom: value")
+	merged := merge_curlrc_headers(cfg.headers[:], []string{"Accept: application/json"})
+	testing.expect_value(t, len(merged), 3)
+	testing.expect_value(t, merged[0], "Authorization: Bearer token")
+	testing.expect_value(t, merged[2], "Accept: application/json")
+	// Netrc mode and file forward to libcurl, required vs
+	// optional preserved; a netrc-file alone implies required.
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("netrc-optional\nnetrc-file = /etc/custom.netrc\n", &cfg)
+	testing.expect(t, cfg.has_netrc && cfg.netrc == CURL_NETRC_OPTIONAL, "netrc-optional parsed")
+	testing.expect(t, cfg.has_netrc_file && cfg.netrc_file == "/etc/custom.netrc", "netrc-file parsed")
+	fake_netrc_seen = false
+	fake_netrc_file_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "netrc config applies")
+	testing.expect(t, fake_netrc_seen && fake_netrc_file_seen, "netrc mode and file forwarded")
+	cfg = {}
+	parse_curlrc_proxy_into("netrc-file = /etc/custom.netrc\n", &cfg)
+	fake_netrc_seen = false
+	fake_netrc_file_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "netrc-file config applies")
+	testing.expect(t, fake_netrc_seen && fake_netrc_file_seen, "netrc-file alone forwards mode and file")
+	cfg = {}
+	parse_curlrc_proxy_into("-n\n", &cfg)
+	testing.expect(t, cfg.has_netrc && cfg.netrc == CURL_NETRC_REQUIRED, "-n parses as required netrc")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_netrc && !cfg.has_netrc_file && len(cfg.headers) == 0, "no header/netrc options means nothing forwarded")
 }
 
 @(test)

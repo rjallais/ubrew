@@ -359,7 +359,7 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 		return program
 	}
 	i := 0
-	for i < len(words) {
+	prefix_loop: for i < len(words) {
 		word := tap_shell_decode(words[i])
 		if is_assignment(word) {
 			// An assignment value may expand; it cannot change
@@ -436,18 +436,17 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 			}
 		case "exec":
 			i += 1
-			for i < len(words) {
+			exec_loop: for i < len(words) {
 				w := tap_shell_decode(words[i])
 				switch {
 				case w == "-c" || w == "-l" || w == "-cl" || w == "-lc":
 					i += 1
 				case w == "--":
 					i += 1
-					// program follows
-					if i < len(words) && (syntactic || !tap_shell_word_expandable(words[i])) {
-						return i
-					}
-					return -1
+					// The program follows, but it may itself be a
+					// transparent prefix (`exec -- env ... ssh`):
+					// keep unwrapping instead of selecting it.
+					break exec_loop
 				case w == "-a":
 					i += 2
 				case strings.has_prefix(w, "-a") && len(w) > 2:
@@ -455,10 +454,18 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 				case strings.has_prefix(w, "-"):
 					return -1
 				case:
-					return i
+					// As above: `exec env FOO=bar ssh` must unwrap
+					// env, not select it as the transport (the
+					// inserted -o would land on env, which rejects
+					// it). Plain `exec ssh` and an expandable
+					// program word are settled by the outer loop.
+					break exec_loop
 				}
 			}
-			return -1
+			if i >= len(words) {
+				return -1
+			}
+			continue prefix_loop
 		case:
 			return i
 		}

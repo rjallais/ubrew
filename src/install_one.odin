@@ -117,6 +117,16 @@ Install_Kernel_Report :: struct {
 	// its own event. False when no payload could be retained;
 	// the caller then falls back to direct submission.
 	history_obligation_retained: bool,
+	// history_event_id: unique identity base for this attempt's
+	// history events when it has no result report to derive one
+	// from (standalone / legacy-pool in-process attempts). The
+	// kernel mints it per attempt and persists it on the
+	// pending-history payload, so retries deduplicate under the
+	// same identity while a second attempt for the same formula
+	// in the same process (`reinstall foo foo`) records its own
+	// events instead of being suppressed as a duplicate of the
+	// first. Temp-allocated; empty for supervised attempts.
+	history_event_id: string,
 }
 
 // submit_standalone_history records one history op, folding a
@@ -478,7 +488,7 @@ install_formula_one :: proc(
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
 				writer: History_Writer
-				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
 			}
 		}
 		return .Failed
@@ -499,13 +509,13 @@ install_formula_one :: proc(
 		if force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
-				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
 			}
 		}
 		if is_upgrade && old_version != "" && old_version != f.version && !(force && report_removed_prior(rep^, old_version)) {
-			submit_standalone_history(rep, &writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
+			submit_standalone_history(rep, &writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version, event_id = fmt.tprintf("%s:install", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
 		} else {
-			submit_standalone_history(rep, &writer, History_Op{kind = .Install, name = f.name, version = f.version})
+			submit_standalone_history(rep, &writer, History_Op{kind = .Install, name = f.name, version = f.version, event_id = fmt.tprintf("%s:install", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
 		}
 	}
 

@@ -1760,3 +1760,89 @@ test_parse_ruby_cask_tab_do_and_compact_singleton_class :: proc(t: ^testing.T) {
 	testing.expect_value(t, c2.url, "https://example.com/app.tar.gz")
 	testing.expect_value(t, c2.sha256, sha)
 }
+
+@(test)
+test_ruby_cask_trigger6_regressions :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// A `do` inside a URL string is not a block opener: counting
+	// `;do;` added a nesting level, kept in_macos set through the
+	// Linux block, and the fallback returned the macOS archive.
+	platforms := "cask \"app\" do\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/mac;do;archive.tar.gz\"\n" +
+		"  end\n" +
+		"  on_linux do\n" +
+		"    url \"https://example.com/linux.tar.gz\" # do\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(platforms, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "platform cask with ;do; in URL parses")
+	testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c.sha256, sha)
+
+	// Consecutive closing `end` tokens each close a block, while
+	// a postfix condition still belongs to the closed block.
+	testing.expect_value(t, ruby_block_depth_delta("end end"), -2)
+	testing.expect_value(t, ruby_block_depth_delta("end while false"), -1)
+	testing.expect_value(t, ruby_block_depth_delta("end end while false"), -2)
+	testing.expect_value(t, ruby_block_depth_delta("begin end end"), -1)
+	helper := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    begin\n" +
+		"      1\n" +
+		"    end end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(helper, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "helper closed by end end parses")
+	testing.expect_value(t, c2.sha256, sha)
+
+	// `class <<self` is a singleton-class declaration, not a
+	// heredoc: queuing `self` as a terminator swallowed the
+	// closing `end` and the sha256 after it. A real heredoc
+	// after a method name still queues.
+	_, _, singleton_heredoc := find_heredoc_terminator("class <<self")
+	testing.expect(t, !singleton_heredoc, "class <<self is not a heredoc")
+	term, _, caveats_heredoc := find_heredoc_terminator("caveats <<EOS")
+	testing.expect(t, caveats_heredoc && term == "EOS", "caveats <<EOS is still a heredoc")
+	decls := []string{"class <<self", "class << self"}
+	for decl in decls {
+		singleton := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  ", decl, "\n",
+			"    def helper; 1; end\n",
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c3, ok3 := parse_ruby_cask(singleton, "app")
+		testing.expect(t, ok3, "singleton-class cask parses")
+		testing.expect_value(t, c3.sha256, sha)
+		destroy_ruby_cask(c3)
+	}
+
+	// A multiline regexp is one literal: a cask header inside it
+	// is not a declaration, and the real header after the closing
+	// slash still validates. Division opens no such state.
+	embedded :: "PATTERN = /\n" +
+		"cask \"app\" do\n" +
+		"  url \"example.tar.gz\"\n" +
+		"end\n" +
+		"/\n"
+	_, embedded_found := top_level_cask_token(embedded)
+	testing.expect(t, !embedded_found, "header inside multiline regexp does not validate")
+	real := embedded +
+		"cask \"real\" do\n" +
+		"  url \"https://example.com/real.tar.gz\"\n" +
+		"end\n"
+	token, real_found := top_level_cask_token(real)
+	testing.expect(t, real_found && token == "real", "header after multiline regexp validates")
+	division := strings.concatenate([]string{"ratio = total / count\n", real[len(embedded):]}, context.temp_allocator)
+	token, real_found = top_level_cask_token(division)
+	testing.expect(t, real_found && token == "real", "division does not swallow the header")
+}

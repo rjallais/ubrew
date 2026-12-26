@@ -1583,6 +1583,46 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 }
 
 @(test)
+test_in_process_attempt_history_identity_unique :: proc(t: ^testing.T) {
+	// Standalone / legacy-pool attempts have no result report, so
+	// name+PID identity collided across attempts: the second
+	// `reinstall foo foo` Install was suppressed as a duplicate
+	// of the first, leaving Uninstall as the latest event. Each
+	// attempt mints a distinct identity, persisted on its
+	// payload so a retry of that attempt reuses it unchanged.
+	first := new_history_event_id("foo")
+	second := new_history_event_id("foo")
+	testing.expect(t, first != second, "each in-process attempt gets a unique history identity")
+	payload := Deferred_Recovery_Payload{name = "foo", pid = 4242, history_event_id = first}
+	testing.expect_value(t, payload_history_event_id(payload), first)
+	legacy := Deferred_Recovery_Payload{name = "foo", pid = 4242, result_file = "/tmp/report-abc"}
+	testing.expect_value(t, payload_history_event_id(legacy), "deferred:foo:4242:report-abc")
+
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-attempt-identity")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "1.0",
+		prior_version = "1.0",
+		committed_version = "1.0",
+	}
+	submit_pending_deferred_history("foo", "1.0", "1.0", true, true, report, true, Marker_Recovery{}, first, true)
+	submit_pending_deferred_history("foo", "1.0", "1.0", true, true, report, true, Marker_Recovery{}, second, true)
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo := entries["foo"]
+	testing.expect_value(t, len(foo), 4)
+	if len(foo) == 4 {
+		testing.expect(t, foo[3].action == "install", "second attempt Install is not suppressed")
+	}
+}
+
+@(test)
 test_merge_history_flags_settlement_wins :: proc(t: ^testing.T) {
 	// Another consumer settled Uninstall; a stale pending copy
 	// must not resurrect it.

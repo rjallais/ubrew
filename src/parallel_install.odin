@@ -211,14 +211,14 @@ dag_formula_task :: proc(t: thread.Task) {
 		// an older keg while the prior version was retained.
 		uninstall_ver := kernel_report.removed_version
 		if len(uninstall_ver) > 0 {
-			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", kernel_report.history_event_id) if len(kernel_report.history_event_id) > 0 else ""})
 		}
 	}
 	if !history_handled && did_install {
 		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && report_removed_prior(kernel_report, kernel_report.prior_version)) {
-			dag_submit_history(ctx, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
+			dag_submit_history(ctx, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version, event_id = fmt.tprintf("%s:install", kernel_report.history_event_id) if len(kernel_report.history_event_id) > 0 else ""})
 		} else {
-			dag_submit_history(ctx, History_Op{kind = .Install, name = f.name, version = f.version})
+			dag_submit_history(ctx, History_Op{kind = .Install, name = f.name, version = f.version, event_id = fmt.tprintf("%s:install", kernel_report.history_event_id) if len(kernel_report.history_event_id) > 0 else ""})
 		}
 	}
 

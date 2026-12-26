@@ -3577,6 +3577,7 @@ queue_removal_history_obligation :: proc(name, version: string) -> bool {
         removed_version = version,
         removed_ubrew_owned = true,
         standalone_history_obligation = true,
+        history_event_id = new_history_event_id(name),
     })
 }
 
@@ -3806,7 +3807,7 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // is set only by the successful-commit update below; pre-mutation
 // and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false) -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false, history_event_id := "") -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
@@ -3829,6 +3830,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         history_uninstall_pending = history_uninstall_pending,
         removed_version = removed_version,
         removed_ubrew_owned = removed_ubrew_owned,
+        history_event_id = history_event_id,
         // The report temp file belongs to the supervising parent,
         // which has not read it yet when this payload is written:
         // a competing recovery consumer must not delete it.
@@ -3879,7 +3881,7 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
     }
     removed_version := rep.removed_version if rep.removed_existing else ""
     if persist_standalone_recovery(name, version, old_version, force, snap,
-        target_committed = target_committed, result_file = rep.result_file,
+        target_committed = target_committed, result_file = rep.result_file, history_event_id = rep.history_event_id,
         history_install_pending = install_pending, history_uninstall_pending = true,
         attempt_mutated = false, removed_version = removed_version,
         removed_ubrew_owned = rep.removed_ubrew_owned) {
@@ -4187,6 +4189,14 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // competing install taking the lock next records its Install
     // before this attempt's earlier Uninstall is submitted.
     history_obligation := !record_history || caller_report != nil
+    // An in-process attempt has no result report to derive its
+    // history identity from; mint a unique one for this attempt
+    // and persist it on every payload write below, so the ack
+    // (and any later retry) settles under it while the next
+    // attempt for the same formula records distinct events.
+    if history_obligation && len(rep.result_file) == 0 {
+        rep.history_event_id = new_history_event_id(f.name)
+    }
 
     has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0
 
@@ -4262,7 +4272,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // otherwise leaves no payload for the next install to
                 // repair links/record from. Abort before mutating if
                 // the evidence cannot be persisted.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
@@ -4304,7 +4314,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     // update leaves that payload in place; surface
                     // the possible lost event to an in-process
                     // recorder instead of letting it vanish.
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version, removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version, removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Warning: could not persist removal history obligation for %s; retaining recovery payload for replay\n", f.name)
                         if record_history {
                             rep.history_failed = true
@@ -4440,7 +4450,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     }
                 }
                 if parkable {
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
                         return .Failed
                     }
@@ -4479,7 +4489,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     if restored {
                         rep.rollback = true
                     }
-                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                     }
                     return .Failed
@@ -4546,7 +4556,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
@@ -4565,7 +4575,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // this child already observed superseded under the
                 // lock. Abort before mutating if it cannot persist.
                 // Removed again on success / clean rollback below.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
                     restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
                     if restored {
@@ -4588,7 +4598,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 } else if incomplete {
                     if history_obligation {
@@ -4650,7 +4660,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // the surviving payload retry cleanup on the next install.
         retained_evidence_persisted := false
         if target_retained {
-            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = true, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
+            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = true, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
             if !retained_evidence_persisted {
                 fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving link selection unrestored for recovery\n", f.name)
                 cleanup_complete = false
@@ -4679,7 +4689,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // not land.
             retain_target_marker = target_retained && len(target_marker) > 0
             persisted := retained_evidence_persisted ||
-                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = target_retained, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
+                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = target_retained, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
                 retain_target_marker = len(target_marker) > 0
@@ -4796,7 +4806,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // removal, recovery's signal-based committed branch
         // (receipt + linked record + opt links at the target, no
         // old_version required) still preserves the completed keg.
-        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
         }
     }

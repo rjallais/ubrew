@@ -944,6 +944,17 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform("FOO=bar ssh -o BatchMode=no", ""), "FOO=bar ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("command ssh", ""), "command ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("exec ssh -o BatchMode=no", ""), "exec ssh -o BatchMode=yes")
+	// exec does not end prefix unwrapping: a transparent prefix
+	// behind it (`exec env FOO=bar ssh`, also after `exec --`) is
+	// still a wrapper, so the option lands on ssh, never on env
+	// (which rejects -o). An expandable program behind exec keeps
+	// the explicit-variant handling.
+	testing.expect_value(t, tap_ssh_command_transform(`exec env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh`, "ssh"), `exec env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`exec env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh -o BatchMode=no`, ""), `exec env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform("exec -- env FOO=bar ssh", "ssh"), "exec -- env FOO=bar ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("exec -a myssh env ssh", ""), "exec -a myssh env ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform(`exec "$MY_SSH"`, "ssh"), `exec "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`exec -- "$MY_SSH"`, "ssh"), `exec -- "$MY_SSH" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform("env plink -i key.ppk", ""), "env plink -i key.ppk -batch")
 	// An unknown program behind env stays unknown: Git probes it
 	// and may classify it simple, so its contract is preserved.

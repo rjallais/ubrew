@@ -102,6 +102,8 @@ option :: enum c.int {
 	SSLKEY           = OPTTYPE_OBJECTPOINT   + 87,
 	SSLKEYTYPE       = OPTTYPE_OBJECTPOINT   + 88,
 	HTTPAUTH         = OPTTYPE_LONG          + 107,
+	NETRC            = OPTTYPE_LONG          + 51,
+	NETRC_FILE       = OPTTYPE_OBJECTPOINT   + 118,
 	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
 	REDIR_PROTOCOLS_STR = OPTTYPE_OBJECTPOINT + 319,
 }
@@ -383,6 +385,19 @@ Curlrc_Proxy :: struct {
 	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
 	has_proxy_auth:  bool,
 	proxy_headers:   [dynamic]string,
+	// Origin headers (`header`/`-H`), merged ahead of the
+	// caller-supplied headers on both transfer paths: the curl
+	// tool sent them on every download, so dropping them breaks
+	// authenticated archive endpoints (401) that relied on them.
+	headers:         [dynamic]string,
+	// Netrc credentials (`netrc`/`netrc-optional`/`netrc-file`):
+	// libcurl ignores netrc by default, so the mode (required vs
+	// optional) and any configured credential-file path must be
+	// forwarded or origins requiring those credentials fail.
+	netrc:           c.long, // CURLOPT_NETRC mode, when has_netrc
+	has_netrc:       bool,
+	netrc_file:      string,
+	has_netrc_file:  bool,
 	cacert:           string,
 	has_cacert:       bool,
 	capath:           string,
@@ -416,6 +431,10 @@ CURLAUTH_NTLM      :: c.long(1 << 3)
 CURLAUTH_NTLM_WB   :: c.long(1 << 5)
 CURLAUTH_ANY       :: c.long(~u32(0))
 CURLPROXY_HTTP_1_0 :: c.long(1)
+// CURL_NETRC_* values from curl.h.
+CURL_NETRC_IGNORED  :: c.long(0)
+CURL_NETRC_OPTIONAL :: c.long(1)
+CURL_NETRC_REQUIRED :: c.long(2)
 
 // curlrc_unquote decodes a config value: double-quoted values process
 // backslash escapes, single-quoted are literal, unquoted values stop
@@ -490,6 +509,10 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "config"
 		case 'E':
 			name = "cert"
+		case 'H':
+			name = "header"
+		case 'n':
+			name = "netrc"
 		case:
 			return "", "", false
 		}
@@ -742,6 +765,23 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
 			}
 			append(&cfg.proxy_headers, value)
+		case "header":
+			if cfg.headers.allocator.procedure == nil {
+				cfg.headers = make([dynamic]string, context.temp_allocator)
+			}
+			append(&cfg.headers, value)
+		case "netrc":
+			cfg.netrc = CURL_NETRC_REQUIRED if curlrc_bool_value(raw_value, true) else CURL_NETRC_IGNORED
+			cfg.has_netrc = true
+		case "no-netrc":
+			cfg.netrc = CURL_NETRC_IGNORED
+			cfg.has_netrc = true
+		case "netrc-optional":
+			cfg.netrc = CURL_NETRC_OPTIONAL if curlrc_bool_value(raw_value, true) else CURL_NETRC_IGNORED
+			cfg.has_netrc = true
+		case "netrc-file":
+			cfg.netrc_file = value
+			cfg.has_netrc_file = true
 		}
 	}
 }
@@ -893,6 +933,30 @@ noproxy_with_loopback :: proc(existing: string, allocator := context.temp_alloca
 	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
 }
 
+// load_curlrc reads the .curlrc the curl tool would read, if any.
+// String fields slice into the temp allocator.
+@(private)
+load_curlrc :: proc() -> Curlrc_Proxy {
+	cfg: Curlrc_Proxy
+	if path := curlrc_path(); len(path) > 0 {
+		load_curlrc_proxy_into(path, &cfg, 0)
+	}
+	return cfg
+}
+
+// merge_curlrc_headers folds the configured origin headers ahead
+// of the caller-supplied ones, matching the curl tool (config
+// options are applied before command-line ones). The merged list
+// is what both transfer paths hand to libcurl as HTTPHEADER, in a
+// slist that lives until transfer cleanup. Temp-allocated.
+@(private)
+merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynamic]string {
+	merged := make([dynamic]string, 0, len(curlrc_headers) + len(caller_headers), context.temp_allocator)
+	append(&merged, ..curlrc_headers)
+	append(&merged, ..caller_headers)
+	return merged
+}
+
 // apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
 // handle. Called for every download path (configure_common and the
 // parallel spawn_slot) after apply_ca_bundle, so an explicit curlrc
@@ -907,15 +971,15 @@ noproxy_with_loopback :: proc(existing: string, allocator := context.temp_alloca
 // rather than proceed without the restriction the user configured,
 // or send the forwarded credentials under libcurl's default Basic
 // mask instead of the method the user chose.
+// apply_curlrc_proxy also returns the configured origin headers:
+// HTTPHEADER is owned by the caller (configure_common's returned
+// slist, the parallel path's shared slist), so the headers are
+// merged there rather than set here, where the caller's own
+// HTTPHEADER would overwrite them.
 @(private)
-apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
-	path := curlrc_path()
-	if len(path) == 0 {
-		return true
-	}
-	cfg: Curlrc_Proxy
-	load_curlrc_proxy_into(path, &cfg, 0)
-	return apply_curlrc_config(api, h, &cfg)
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> (bool, [dynamic]string) {
+	cfg := load_curlrc()
+	return apply_curlrc_config(api, h, &cfg), cfg.headers
 }
 
 // apply_curlrc_config forwards one parsed .curlrc configuration to a
@@ -961,6 +1025,21 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 		if api.easy_setopt(h, .HTTPAUTH, cfg.http_auth) != .E_OK {
 			return false
 		}
+	}
+	// Netrc credentials: forward the configured mode and file.
+	// A netrc-file alone implies required netrc (as in the curl
+	// tool); an explicit netrc/netrc-optional mode wins over that
+	// implication in either order, preserving the required vs
+	// optional distinction. An empty file path is not forwarded
+	// (libcurl treats it as an error, not a reset). The existing
+	// `user` handling above is unchanged.
+	if cfg.has_netrc_file && len(cfg.netrc_file) > 0 {
+		set_string_option(api, h, .NETRC_FILE, cfg.netrc_file)
+	}
+	if cfg.has_netrc {
+		api.easy_setopt(h, .NETRC, cfg.netrc)
+	} else if cfg.has_netrc_file && len(cfg.netrc_file) > 0 {
+		api.easy_setopt(h, .NETRC, CURL_NETRC_REQUIRED)
 	}
 	// Protocol restrictions fail closed: an empty allowed set
 	// (e.g. `proto = "-all"`) or a list libcurl rejects must not
@@ -1076,7 +1155,8 @@ configure_common :: proc(
 	delete(url_c, context.allocator)
 
 	apply_ca_bundle(api, h)
-	if !apply_curlrc_proxy(api, h) {
+	curlrc_applied, curlrc_headers := apply_curlrc_proxy(api, h)
+	if !curlrc_applied {
 		return nil, false
 	}
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
@@ -1096,7 +1176,10 @@ configure_common :: proc(
 	}
 
 	hdr_ok: bool
-	list, hdr_ok = build_headers_slist(api, headers)
+	// The returned slist carries the merged .curlrc + caller
+	// headers and is freed by the caller after the transfer, so
+	// the configured headers outlive the perform.
+	list, hdr_ok = build_headers_slist(api, merge_curlrc_headers(curlrc_headers[:], headers)[:])
 	if !hdr_ok {
 		return nil, false
 	}
@@ -1440,7 +1523,11 @@ fetch_parallel_outcomes :: proc(
 	}
 	defer api.multi_cleanup(multi)
 
-	shared_headers, hdr_ok := build_headers_slist(api, headers)
+	// Merge the configured .curlrc origin headers ahead of the
+	// caller-supplied ones, as configure_common does; the shared
+	// slist is freed only after every transfer completes.
+	curlrc_cfg := load_curlrc()
+	shared_headers, hdr_ok := build_headers_slist(api, merge_curlrc_headers(curlrc_cfg.headers[:], headers)[:])
 	if !hdr_ok {
 		return false
 	}
@@ -1534,7 +1621,7 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
-		if !apply_curlrc_proxy(api, h) {
+		if applied, _ := apply_curlrc_proxy(api, h); !applied {
 			// A configured protocol restriction or auth method
 			// could not be applied; refuse this transfer instead
 			// of running it unrestricted or with Basic credentials.

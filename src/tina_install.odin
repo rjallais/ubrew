@@ -155,6 +155,9 @@ Deferred_Install_Reap :: struct {
 	// file) is gone. Owned clone.
 	removed_version:     string,
 	removed_ubrew_owned: bool,
+	// history_event_id mirrors the payload's per-attempt identity
+	// (see Deferred_Recovery_Payload.history_event_id). Owned clone.
+	history_event_id: string,
 	snapshot:         Keg_Repair_Snapshots, // all strings owned clones
 	attempts:        int,
 }
@@ -209,6 +212,7 @@ clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Sna
 destroy_deferred_entry :: proc(entry: ^Deferred_Install_Reap) {
 	delete(entry.result_file, context.allocator)
 	delete(entry.removed_version, context.allocator)
+	delete(entry.history_event_id, context.allocator)
 	delete(entry.name, context.allocator)
 	delete(entry.version, context.allocator)
 	delete(entry.old_version, context.allocator)
@@ -320,6 +324,16 @@ Deferred_Recovery_Payload :: struct {
 	// deferred_supplement_standalone_obligation for the legacy
 	// shape such records were written with before this field.
 	standalone_history_obligation: bool   `json:"standalone_history_obligation"`,
+	// history_event_id: unique identity base for this attempt's
+	// deferred history events, persisted with the payload so a
+	// retry settles under the same identity while a distinct
+	// attempt never collides. In-process attempts (standalone,
+	// legacy pool) have no result report to derive identity from:
+	// deriving it from name+PID alone made `reinstall foo foo`
+	// reuse the first Install's event ID and silently suppress
+	// the second. Absent in older payloads and in supervised
+	// payloads, whose identity derives from result_file instead.
+	history_event_id:              string `json:"history_event_id"`,
 }
 
 @(private)
@@ -416,6 +430,7 @@ destroy_deferred_recovery_payload :: proc(payload: ^Deferred_Recovery_Payload) {
 	delete(payload.snapshot_old_version, context.allocator)
 	delete(payload.result_file, context.allocator)
 	delete(payload.removed_version, context.allocator)
+	delete(payload.history_event_id, context.allocator)
 	payload^ = {}
 }
 
@@ -944,6 +959,10 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 		delete(dst.result_file, context.allocator)
 		dst.result_file = strings.clone(src.result_file, context.allocator)
 	}
+	if len(dst.history_event_id) == 0 && len(src.history_event_id) > 0 {
+		delete(dst.history_event_id, context.allocator)
+		dst.history_event_id = strings.clone(src.history_event_id, context.allocator)
+	}
 	if len(dst.version) == 0 && len(src.version) > 0 {
 		delete(dst.version, context.allocator)
 		dst.version = strings.clone(src.version, context.allocator)
@@ -1026,6 +1045,31 @@ deferred_history_event_id :: proc(name: string, pid: posix.pid_t, result_file: s
 	return fmt.tprintf("deferred:%s:%d:%s", name, pid, report_basename(result_file))
 }
 
+// new_history_event_id mints a unique history identity base for
+// one in-process installation attempt. The atomic sequence makes
+// attempts within a process distinct (`reinstall foo foo`, legacy
+// pool tasks for the same formula); the nanosecond timestamp
+// makes a later process that reuses the PID distinct from the
+// attempt whose payload it consumed. Temp-allocated; the payload
+// persists it (history_event_id) so retries reuse it unchanged.
+@(private)
+new_history_event_id :: proc(name: string) -> string {
+	seq := intrinsics.atomic_add(&deferred_recovery_tmp_counter, i64(1))
+	return fmt.tprintf("deferred:%s:%d:attempt-%d-%d", name, os.get_pid(), time.time_to_unix_nano(time.now()), seq)
+}
+
+// payload_history_event_id is the identity base a payload's
+// deferred history settles under: its persisted per-attempt
+// identity when present, else the result-report derivation
+// (supervised and legacy payloads).
+@(private)
+payload_history_event_id :: proc(payload: Deferred_Recovery_Payload) -> string {
+	if len(payload.history_event_id) > 0 {
+		return payload.history_event_id
+	}
+	return deferred_history_event_id(payload.name, posix.pid_t(payload.pid), payload.result_file)
+}
+
 // merge_history_flags merges one deferred-history flag pair:
 // settlement by any consumer wins over a stale pending flag from
 // another copy of the same attempt, while newly pending work (no
@@ -1102,7 +1146,12 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 			uninstall_settled = true
 		}
 	}
-	if install_pending {
+	// Gate on the Uninstall settling first: history_writer_submit
+	// keeps no state between calls, so submitting Install/Upgrade
+	// after a failed Uninstall would let it persist ahead of the
+	// retried Uninstall. install_settled stays false meanwhile,
+	// keeping the payload and report pending for the retry.
+	if install_pending && uninstall_settled {
 		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
 			prior_version := report.prior_version if present else old_version
 			removed_prior := removed_existing && len(prior_version) > 0 &&
@@ -1279,7 +1328,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, Marker_Recovery{},
-					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
+					payload_history_event_id(payload), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
 				if !install_settled || !uninstall_settled {
 					// History write failed: retain payload and
 					// report with only the unsettled flags.
@@ -1393,7 +1442,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 						payload.history_install_pending, payload.history_uninstall_pending,
 						report, report_present, rec,
-						deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
+						payload_history_event_id(payload), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
 					if payload.history_install_pending && install_settled {
 						payload.history_install_settled = true
 					}
@@ -1437,7 +1486,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, rec,
-					deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
+					payload_history_event_id(payload), payload.target_committed, payload.removed_version, payload.removed_ubrew_owned)
 				if payload.history_install_pending && install_settled {
 					payload.history_install_settled = true
 				}
@@ -1530,8 +1579,8 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		// unique sequence, so two removals queued by the same
 		// process stay distinct events while a retry of this
 		// record deduplicates against itself.
-		event_id_base := deferred_history_event_id(name, posix.pid_t(payload.pid), payload.result_file)
-		if deferred_supplement_standalone_obligation(payload^) {
+		event_id_base := payload_history_event_id(payload^)
+		if deferred_supplement_standalone_obligation(payload^) && len(payload.history_event_id) == 0 {
 			event_id_base = deferred_history_event_id(name, posix.pid_t(payload.pid), orphan.path)
 		}
 		install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
@@ -1812,6 +1861,7 @@ queue_deferred_recovery :: proc(
 	effective_history_uninstall_settled := false
 	effective_removed_version := removed_version
 	effective_removed_owned := removed_ubrew_owned
+	effective_history_event_id := ""
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
 	existing_read_failed := false
@@ -1832,6 +1882,9 @@ queue_deferred_recovery :: proc(
 			// the identity-bound ack leaves the record alone.
 			destroy_deferred_recovery_payload(&existing)
 			return
+		}
+		if existing_ok && len(effective_history_event_id) == 0 {
+			effective_history_event_id = existing.history_event_id
 		}
 		// Supplement records from an earlier lock-blocked parent
 		// carry evidence the child's payload lacks; merge them
@@ -1861,6 +1914,9 @@ queue_deferred_recovery :: proc(
 			if len(effective_result_file) == 0 {
 				effective_result_file = src.result_file
 			}
+			if len(effective_history_event_id) == 0 {
+				effective_history_event_id = src.history_event_id
+			}
 		}
 		if !lock_held && !existing_ok && !existing_read_failed &&
 		   deferred_recovery_superseded(name, version, pid) {
@@ -1880,7 +1936,7 @@ queue_deferred_recovery :: proc(
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
 						effective_history_install_pending, effective_history_uninstall_pending,
 						report, present, Marker_Recovery{},
-						deferred_history_event_id(name, pid, effective_result_file), effective_committed, effective_removed_version, effective_removed_owned)
+						effective_history_event_id if len(effective_history_event_id) > 0 else deferred_history_event_id(name, pid, effective_result_file), effective_committed, effective_removed_version, effective_removed_owned)
 					destroy_retained_report(&report)
 					if install_settled && uninstall_settled {
 						if len(effective_result_file) > 0 {
@@ -1939,6 +1995,9 @@ queue_deferred_recovery :: proc(
 		if len(effective_result_file) == 0 {
 			effective_result_file = existing.result_file
 		}
+		if len(effective_history_event_id) == 0 {
+			effective_history_event_id = existing.history_event_id
+		}
 		if prefer_existing_snapshot(snapshot.inspection_failed, snapshot.selection_generation,
 		   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
 			// The child's snapshot is the lock-time view (see
@@ -1980,6 +2039,7 @@ queue_deferred_recovery :: proc(
 		history_uninstall_settled = effective_history_uninstall_settled,
 		removed_version = effective_removed_version,
 		removed_ubrew_owned = effective_removed_owned,
+		history_event_id = effective_history_event_id,
 	}
 	persisted := false
 	if !held {
@@ -2087,6 +2147,10 @@ queue_deferred_recovery :: proc(
 				delete(entry.result_file, context.allocator)
 				entry.result_file = strings.clone(effective_result_file, context.allocator)
 			}
+			if len(effective_history_event_id) > 0 && entry.history_event_id != effective_history_event_id {
+				delete(entry.history_event_id, context.allocator)
+				entry.history_event_id = strings.clone(effective_history_event_id, context.allocator)
+			}
 			if len(effective_removed_version) > 0 && entry.removed_version != effective_removed_version {
 				delete(entry.removed_version, context.allocator)
 				entry.removed_version = strings.clone(effective_removed_version, context.allocator)
@@ -2118,6 +2182,7 @@ queue_deferred_recovery :: proc(
 		history_uninstall_settled = effective_history_uninstall_settled,
 		removed_version = strings.clone(effective_removed_version, context.allocator),
 		removed_ubrew_owned = effective_removed_owned,
+		history_event_id = strings.clone(effective_history_event_id, context.allocator),
 		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
 	if existing_ok {
@@ -2181,6 +2246,7 @@ deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recover
 		history_uninstall_settled = entry.history_uninstall_settled,
 		removed_version = entry.removed_version,
 		removed_ubrew_owned = entry.removed_ubrew_owned,
+		history_event_id = entry.history_event_id,
 	}
 }
 
@@ -3000,6 +3066,9 @@ drain_deferred_install_reaps :: proc() {
 					if len(entry.result_file) == 0 && len(existing.result_file) > 0 {
 						entry.result_file = strings.clone(existing.result_file, context.allocator)
 					}
+					if len(entry.history_event_id) == 0 && len(existing.history_event_id) > 0 {
+						entry.history_event_id = strings.clone(existing.history_event_id, context.allocator)
+					}
 					if len(entry.removed_version) == 0 && len(existing.removed_version) > 0 {
 						entry.removed_version = strings.clone(existing.removed_version, context.allocator)
 						entry.removed_ubrew_owned = existing.removed_ubrew_owned
@@ -3073,6 +3142,9 @@ drain_deferred_install_reaps :: proc() {
 				entry.attempt_mutated = entry.attempt_mutated || src.attempt_mutated
 				if len(entry.result_file) == 0 && len(src.result_file) > 0 {
 					entry.result_file = strings.clone(src.result_file, context.allocator)
+				}
+				if len(entry.history_event_id) == 0 && len(src.history_event_id) > 0 {
+					entry.history_event_id = strings.clone(src.history_event_id, context.allocator)
 				}
 				if len(entry.removed_version) == 0 && len(src.removed_version) > 0 {
 					entry.removed_version = strings.clone(src.removed_version, context.allocator)
@@ -3153,7 +3225,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{},
-						deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 					if !install_settled || !uninstall_settled {
 						if entry.history_install_pending && install_settled {
 							entry.history_install_settled = true
@@ -3241,7 +3313,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, rec,
-						deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 					if entry.history_install_pending && install_settled {
 						entry.history_install_settled = true
 					}
@@ -3329,7 +3401,7 @@ drain_deferred_install_reaps :: proc() {
 				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
 					report, report_present, rec,
-					deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+					entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 				if entry.history_install_pending && install_settled {
 					entry.history_install_settled = true
 				}
@@ -4476,6 +4548,7 @@ run_parallel_install_tina :: proc(
 						history_uninstall_settled = history_uninstall_settled,
 						removed_version = evidence_removed_version,
 						removed_ubrew_owned = evidence_removed_owned,
+						history_event_id = existing.history_event_id if existing_ok && !identity_mismatch else "",
 					}
 					rec = recover_marker_owned_kegs(
 						jobs[i].name, jobs[i].version, child_old_version,
@@ -4798,7 +4871,11 @@ run_parallel_install_tina :: proc(
 			}
 		}
 		install_settled := !ops.record
-		if ops.record && have_version {
+		// As in submit_pending_deferred_history: never submit
+		// Install/Upgrade ahead of an unsettled Uninstall, or it
+		// persists before the retried Uninstall. install_settled
+		// stays false, retaining payload and report for replay.
+		if ops.record && have_version && uninstall_settled {
 			if ops.upgrade {
 				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base) if len(event_id_base) > 0 else ""})
 			} else {
