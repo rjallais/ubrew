@@ -380,13 +380,51 @@ test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^t
 
 	// An unsafe recorded tap cannot be resolved to metadata; the
 	// installed directory must survive the refusal.
-	testing.expect(t, !remove_conflicting_cask("app", "app", "../evil"), "unsafe recorded tap refused")
+	testing.expect(t, !remove_conflicting_cask("app", "app", "../evil", "app"), "unsafe recorded tap refused")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/app/1.0", base)), "installed dir left in place")
 	// A selected directory that is not an installed cask is not
 	// deleted either (no offline-fallback removal in this path).
 	_ = os.make_directory_all(fmt.tprintf("%s/shell", base), os.perm(0o755))
-	testing.expect(t, !remove_conflicting_cask("shell", "shell", "bob/tools"), "non-installed dir refused")
+	testing.expect(t, !remove_conflicting_cask("shell", "shell", "bob/tools", "shell"), "non-installed dir refused")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/shell", base)), "non-installed dir left in place")
+	// The caller recorded bob/tools/app, then a concurrent process
+	// replaced the directory with charlie/tools/app before removal
+	// captured its fingerprint baseline. Removal must revalidate
+	// the caller's provenance and leave the replacement in place,
+	// not fetch bob's artifact list and delete charlie's entry.
+	_ = os.make_directory_all(fmt.tprintf("%s/app/.metadata", base), os.perm(0o755))
+	receipt := fmt.tprintf("%s/app/.metadata/INSTALL_RECEIPT.json", base)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"charlie/tools","token":"app"}}`)
+	testing.expect(t, !remove_conflicting_cask("app", "app", "bob/tools", "app"), "replaced provenance refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/app/1.0", base)), "replacement left in place")
+	// Same tap, different recorded token: also a different cask
+	// than the one the caller's metadata plan was made for.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"other-app"}}`)
+	testing.expect(t, !remove_conflicting_cask("app", "app", "bob/tools", "app"), "different token refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/app/1.0", base)), "different-token install left in place")
+}
+
+@(test)
+test_cask_expected_provenance_matches :: proc(t: ^testing.T) {
+	// Exact recorded provenance matches, case-insensitively.
+	testing.expect(t, cask_expected_provenance_matches("bob/tools", "app", "app", "bob/tools", "app"), "exact provenance")
+	testing.expect(t, cask_expected_provenance_matches("bob/tools", "app", "app", "Bob/Tools", "App"), "case-insensitive")
+	// A replacement from another tap, or with another token, or
+	// with provenance erased, is not the recorded cask.
+	testing.expect(t, !cask_expected_provenance_matches("bob/tools", "app", "app", "charlie/tools", "app"), "other tap rejected")
+	testing.expect(t, !cask_expected_provenance_matches("bob/tools", "app", "app", "bob/tools", "other-app"), "other token rejected")
+	testing.expect(t, !cask_expected_provenance_matches("bob/tools", "app", "app", "", ""), "erased provenance rejected")
+	testing.expect(t, !cask_expected_provenance_matches("bob/tools", "bob/app", "app", "bob/tools", "app"), "token form change rejected")
+	// Tap-only provenance: the plan assumes the basename token, so
+	// an absent token or that basename (bare or qualified) matches,
+	// but a token naming a different basename does not.
+	testing.expect(t, cask_expected_provenance_matches("bob/tools", "", "app", "bob/tools", ""), "tap-only, token still absent")
+	testing.expect(t, cask_expected_provenance_matches("bob/tools", "", "app", "bob/tools", "app"), "tap-only, assumed token")
+	testing.expect(t, cask_expected_provenance_matches("bob/tools", "", "app", "bob/tools", "bob/app"), "tap-only, qualified assumed token")
+	testing.expect(t, !cask_expected_provenance_matches("bob/tools", "", "app", "bob/tools", "other-app"), "tap-only, different token rejected")
+	// No expectation always matches (by-token removal derives its
+	// provenance from the directory itself).
+	testing.expect(t, cask_expected_provenance_matches("", "", "app", "charlie/tools", "app"), "no expectation")
 }
 
 @(test)
@@ -617,4 +655,90 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 		testing.expect(t, bar[0].action == "uninstall" && bar[0].version == "0.9", "removal Uninstall recorded first")
 		testing.expect(t, bar[1].action == "install" && bar[1].version == "1.0", "Install recorded after Uninstall")
 	}
+}
+
+@(test)
+test_upgrade_selection_version_allowed :: proc(t: ^testing.T) {
+	// Absent, old (skipped relinking), and new (normal linked
+	// result) selections may be finalized over; a third version
+	// selected after the install released the formula lock may not.
+	testing.expect(t, upgrade_selection_version_allowed("", "1.0", "2.0"), "absent selection")
+	testing.expect(t, upgrade_selection_version_allowed("1.0", "1.0", "2.0"), "old selection")
+	testing.expect(t, upgrade_selection_version_allowed("2.0", "1.0", "2.0"), "new selection")
+	testing.expect(t, !upgrade_selection_version_allowed("3.0", "1.0", "2.0"), "third selection rejected")
+}
+
+// Upgrade finalization runs after the install kernel released the
+// formula lock: a concurrent forced install may have removed the
+// new keg or selected a third version in between. Finalize must
+// revalidate under the lock and write nothing in either case,
+// while the normal old-selection state still finalizes.
+@(test)
+test_finalize_formula_upgrade_revalidates_under_lock :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-upgrade-finalize-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	versions := []string{"1.0", "2.0", "3.0"}
+	for version in versions {
+		_ = os.make_directory_all(fmt.tprintf("%s/Cellar/foo/%s", base, version), os.perm(0o755))
+	}
+
+	// Target keg removed by a concurrent forced install: no
+	// dangling linked record/opt links, old keg retained.
+	testing.expect(t, !finalize_formula_upgrade("foo", "1.0", "9.9"), "missing target refused")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg retained on missing target")
+
+	// A third version selected after our install: finalize must
+	// not overwrite that selection or delete the old keg.
+	testing.expect(t, installer.write_linked_keg_record("foo", "3.0"), "seed third-version record")
+	testing.expect(t, installer.write_opt_links("foo", "3.0"), "seed third-version opt links")
+	testing.expect(t, !finalize_formula_upgrade("foo", "1.0", "2.0"), "third-version selection refused")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "3.0")
+	if target, err := os.read_link(fmt.tprintf("%s/prefix/opt/foo", base), context.temp_allocator); err == nil {
+		testing.expect_value(t, target, fmt.tprintf("%s/Cellar/foo/3.0", base))
+	} else {
+		testing.expect(t, false, "opt link readable after refused finalize")
+	}
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg retained on third-version selection")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "new keg retained on third-version selection")
+
+	// Normal state (selection still at the old version, as when
+	// relinking was skipped): records repoint at the new keg and
+	// the old keg is deleted.
+	testing.expect(t, installer.write_linked_keg_record("foo", "1.0"), "seed old-version record")
+	testing.expect(t, installer.write_opt_links("foo", "1.0"), "seed old-version opt links")
+	testing.expect(t, finalize_formula_upgrade("foo", "1.0", "2.0"), "old-selection finalize succeeds")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "2.0")
+	if target, err := os.read_link(fmt.tprintf("%s/prefix/opt/foo", base), context.temp_allocator); err == nil {
+		testing.expect_value(t, target, fmt.tprintf("%s/Cellar/foo/2.0", base))
+	} else {
+		testing.expect(t, false, "opt link readable after finalize")
+	}
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg deleted")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "new keg retained")
 }

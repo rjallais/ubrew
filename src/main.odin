@@ -3312,19 +3312,69 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 	return remove_cask_installed(cask_token, "", "", force, false)
 }
 
+// cask_expected_provenance_matches reports whether a directory's
+// current receipt provenance is still the provenance the caller
+// recorded when it selected the directory (and from which removal
+// metadata is fetched). The caller reads that provenance before
+// remove_cask_installed captures its fingerprint baseline, so a
+// replacement landing in between would otherwise make the baseline
+// describe the new install while the fetched artifact list belongs
+// to the old one. A recorded token must match exactly; with only a
+// recorded tap, the metadata plan assumes the basename token, so a
+// current token naming a different basename is a different cask,
+// while an absent token (the state the caller saw) or the assumed
+// basename in qualified form still matches. No expectation (both
+// empty) always matches.
+cask_expected_provenance_matches :: proc(expected_tap, expected_token, metadata_basename, current_tap, current_token: string) -> bool {
+	if expected_tap == "" && expected_token == "" {
+		return true
+	}
+	if expected_tap != "" && !strings.equal_fold(current_tap, expected_tap) {
+		return false
+	}
+	if expected_token != "" {
+		return strings.equal_fold(current_token, expected_token)
+	}
+	if current_token == "" {
+		return true
+	}
+	current_basename := current_token
+	if idx := strings.last_index_byte(current_basename, '/'); idx >= 0 {
+		current_basename = current_basename[idx + 1:]
+	}
+	return strings.equal_fold(current_basename, metadata_basename)
+}
+
+// cask_dir_expected_provenance_matches is
+// cask_expected_provenance_matches against the receipt currently in
+// cask_dir.
+cask_dir_expected_provenance_matches :: proc(cask_dir, expected_tap, expected_token, metadata_basename: string) -> bool {
+	if expected_tap == "" && expected_token == "" {
+		return true
+	}
+	current_tap, current_token := cask_receipt_source(cask_dir)
+	return cask_expected_provenance_matches(expected_tap, expected_token, metadata_basename, current_tap, current_token)
+}
+
 // remove_conflicting_cask removes the installed cask occupying
 // installed_name (the exact Caskroom directory the caller selected)
 // so a same-named cask from another tap can replace it. Metadata is
 // resolved from recorded_tap, the receipt provenance of that
 // directory, and cleanup targets installed_name itself: re-deriving
 // either from the bare token could fetch another cask's artifacts or
-// select a different (flattened) directory. When the installed
-// cask's artifact cleanup cannot be established — metadata
-// unresolvable or resolving to a different source — it removes
-// nothing and returns false, stopping the replacement instead of
-// deleting the Caskroom directory and orphaning the old artifacts.
-remove_conflicting_cask :: proc(installed_name, basename, recorded_tap: string) -> bool {
-	return remove_cask_installed(basename, installed_name, recorded_tap, true, true)
+// select a different (flattened) directory. recorded_tap and
+// recorded_token are also the expected provenance: removal
+// revalidates them against the directory's current receipt before
+// fetching metadata and again under the removal lock, so a
+// concurrent replacement of the directory is left in place instead
+// of being deleted with the previous cask's artifact list. When the
+// installed cask's artifact cleanup cannot be established —
+// metadata unresolvable or resolving to a different source — it
+// removes nothing and returns false, stopping the replacement
+// instead of deleting the Caskroom directory and orphaning the old
+// artifacts.
+remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded_token: string) -> bool {
+	return remove_cask_installed(basename, installed_name, recorded_tap, true, true, "", recorded_tap, recorded_token)
 }
 
 // remove_cask_installed is remove_cask_by_token's core. With
@@ -3336,8 +3386,15 @@ remove_conflicting_cask :: proc(installed_name, basename, recorded_tap: string) 
 // fingerprint from selection time (cask_upgrade_selection): the
 // removal aborts if the directory's receipt provenance or entries
 // no longer match it, checked before metadata resolution and
-// again under the removal lock.
-remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "") -> bool {
+// again under the removal lock. expected_recorded_tap/token, when
+// given, are the receipt provenance the caller recorded before
+// this call (remove_conflicting_cask): the fingerprint baseline
+// below is captured after that read, so it cannot by itself prove
+// the directory still holds the cask the metadata plan was made
+// for; the current receipt is compared against the expected
+// provenance before metadata resolution and again under the
+// removal lock.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "", expected_recorded_tap := "", expected_recorded_token := "") -> bool {
 	if !installer.cask_token_safe(cask_token) ||
 	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
@@ -3382,6 +3439,16 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
 	if expected_fingerprint != "" && installed_fingerprint != expected_fingerprint {
 		fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
+		return false
+	}
+	// The caller's recorded provenance predates the fingerprint
+	// baseline above: a replacement that landed between the
+	// caller's receipt read and this baseline is invisible to the
+	// fingerprint comparison under the lock, so compare the
+	// current receipt against the provenance the metadata plan
+	// below is made from before fetching anything.
+	if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
+		fmt.printf("ubrew: installed cask %s changed since its provenance was recorded; leaving it in place\n", cask_token)
 		return false
 	}
 
@@ -3450,6 +3517,10 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 			return false
 		}
 		defer posix.close(lock_fd)
+		if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
+			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+			return false
+		}
 		current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
 		if current_fingerprint != installed_fingerprint ||
 		   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
@@ -3486,6 +3557,14 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		return false
 	}
 	defer posix.close(lock_fd)
+	// Revalidate the caller's recorded provenance under the lock
+	// as well as the fingerprint: the artifact list was fetched
+	// for that provenance, so a directory whose receipt no longer
+	// matches it must not be removed with that list.
+	if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
+		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+		return false
+	}
 	current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
 	if current_fingerprint != installed_fingerprint ||
 	   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
@@ -4923,7 +5002,7 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
             if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
                 basename = basename[idx + 1:]
             }
-            if !remove_conflicting_cask(flat, basename, recorded_tap) {
+            if !remove_conflicting_cask(flat, basename, recorded_tap, recorded_token) {
                 fmt.printf("Error: could not remove conflicting cask %s from %s\n", flat, recorded_tap)
                 return false
             }
@@ -8881,6 +8960,131 @@ run_update :: proc(args: []string) -> bool {
 
 // ── run_upgrade (Phase 1: warm cache) ──
 
+// upgrade_selection_version_allowed reports whether a linked/opt
+// selection version is one this upgrade may finalize over: absent,
+// the old version (an install path that skipped relinking, leaving
+// the shared records at old_version), or the new version (the
+// normal linked result, and the keg-only result for opt links).
+// Any third version is a selection made after this upgrade's
+// install released the formula lock and must not be overwritten.
+upgrade_selection_version_allowed :: proc(version, old_version, new_version: string) -> bool {
+	return version == "" || version == old_version || version == new_version
+}
+
+// finalize_formula_upgrade completes a formula upgrade after
+// install_formula_by_name returns: repoint brew's shared records
+// (linked-keg record, opt links) at new_version, then unlink and
+// delete the old keg. The install kernel released the formula lock
+// before returning, so a concurrent forced install could have
+// removed new_version (or selected a third version) in between;
+// writing the records unlocked would point them at an absent keg
+// or overwrite that selection and still report success. The whole
+// finalize therefore runs under the formula lock, revalidating
+// that the target keg is still installed and the current
+// selection is still one this upgrade owns before writing
+// anything, and holding the lock through the old keg's removal so
+// no competing install can remove the target mid-write. The
+// caller must not already hold the formula lock.
+finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool {
+	if old_version == "" || new_version == "" || old_version == new_version ||
+	   !keg_selection_candidate(old_version) || !keg_selection_candidate(new_version) ||
+	   strings.contains(old_version, "/") || strings.contains(new_version, "/") {
+		fmt.printf("Error: cannot finalize upgrade of %s from %s to %s\n", name, old_version, new_version)
+		return false
+	}
+	lock_name := exec_formula_name(name)
+	lock_fd, lock_ok := acquire_formula_lock(lock_name)
+	if !lock_ok {
+		fmt.eprintf("Error: could not acquire install lock for %s; not finalizing upgrade to %s\n", name, new_version)
+		return false
+	}
+	defer posix.close(lock_fd)
+
+	// A competing install that ran after ours may have left
+	// deferred recovery that would restore an older selection or
+	// remove the target keg; settle it under the lock (as link
+	// and remove do) before judging the current state.
+	if !consume_deferred_recovery(lock_name) {
+		fmt.eprintf("Error: deferred recovery for %s is incomplete; not finalizing upgrade to %s\n", name, new_version)
+		return false
+	}
+	new_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, new_version)
+	if !os.is_dir(new_keg_dir) {
+		fmt.printf("Error: %s %s is no longer installed; not pointing link records at it\n", name, new_version)
+		return false
+	}
+	linked_version, linked_state := installer.linked_keg_record_state(name)
+	switch linked_state {
+	case .Absent:
+		// Keg-only installs and skipped relinking leave no
+		// record; the write below establishes it.
+	case .Symlink:
+		if linked_version == "" ||
+		   !upgrade_selection_version_allowed(linked_version, old_version, new_version) {
+			fmt.printf("Error: %s selection changed to %s during upgrade; leaving it in place\n", name, linked_version)
+			return false
+		}
+	case .External, .Unknown:
+		fmt.printf("Error: could not verify %s link selection during upgrade; leaving it in place\n", name)
+		return false
+	}
+	opt_prefixes := [2]string{installer.PREFIX, installer.HOMEBREW_PREFIX}
+	for prefix, i in opt_prefixes {
+		if i == 1 && prefix == opt_prefixes[0] {
+			continue
+		}
+		opt_link := fmt.tprintf("%s/opt/%s", prefix, name)
+		fi, lerr := os.lstat(opt_link, context.temp_allocator)
+		if lerr != nil {
+			if lerr == .Not_Exist {
+				continue
+			}
+			fmt.printf("Error: could not verify %s opt selection during upgrade; leaving it in place\n", name)
+			return false
+		}
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_symlink {
+			fmt.printf("Error: %s opt entry is not a link; leaving it in place\n", name)
+			return false
+		}
+		target, terr := os.read_link(opt_link, context.temp_allocator)
+		if terr != nil {
+			fmt.printf("Error: could not verify %s opt selection during upgrade; leaving it in place\n", name)
+			return false
+		}
+		opt_version := raw_target_version(target)
+		if opt_version == "" ||
+		   !upgrade_selection_version_allowed(opt_version, old_version, new_version) {
+			fmt.printf("Error: %s opt selection changed to %s during upgrade; leaving it in place\n", name, opt_version)
+			return false
+		}
+	}
+
+	// Repoint brew's shared records at the new keg BEFORE the old
+	// one disappears: if any install path skipped relinking, they
+	// still reference old_version, and deleting its keg would
+	// leave them dangling — making every later `brew upgrade`
+	// abort with "Cellar/<name>/<old> is not a directory".
+	if !installer.write_linked_keg_record(name, new_version) || !installer.write_opt_links(name, new_version) {
+		fmt.printf("Error: failed to repoint %s link records at %s\n", name, new_version)
+		return false
+	}
+	old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, old_version)
+	// Clean up old-only prefix links before deleting the keg,
+	// scoped to the exact old keg so new-version links survive.
+	{
+		old_root := fmt.tprintf("%s/", old_keg_dir)
+		unlinked, unlinked_failed := 0, 0
+		installer.unlink_keg_files(old_keg_dir, installer.HOMEBREW_PREFIX, old_root, false, &unlinked, &unlinked_failed)
+		if installer.PREFIX != installer.HOMEBREW_PREFIX {
+			installer.unlink_keg_files(old_keg_dir, installer.PREFIX, old_root, false, &unlinked, &unlinked_failed)
+		}
+	}
+	_ = os.remove_all(old_keg_dir)
+	return true
+}
+
 print_upgrade_usage :: proc() {
 	fmt.println("Usage: ubrew upgrade [options] [installed_formula|installed_cask ...]")
 	fmt.println()
@@ -9366,30 +9570,16 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 				continue
 			}
 			if pkg.old_version != "" && pkg.old_version != pkg.new_version {
-				// Repoint brew's shared records at the new keg BEFORE the
-				// old one disappears: if any install path skipped relinking,
-				// they still reference old_version, and deleting its keg
-				// would leave them dangling — making every later `brew
-				// upgrade` abort with "Cellar/<name>/<old> is not a
-				// directory".
-				if !installer.write_linked_keg_record(pkg.name, pkg.new_version) || !installer.write_opt_links(pkg.name, pkg.new_version) {
-					fmt.printf("Error: failed to repoint %s link records at %s\n", pkg.name, pkg.new_version)
+				// Finalize under the formula lock: the install
+				// above released it, so the target keg and the
+				// current selection are revalidated there
+				// before the shared records are repointed and
+				// the old keg is deleted (see
+				// finalize_formula_upgrade).
+				if !finalize_formula_upgrade(pkg.name, pkg.old_version, pkg.new_version) {
 					failed = true
 					continue
 				}
-				old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, pkg.name, pkg.old_version)
-				// Clean up old-only prefix links before deleting the keg,
-				// scoped to the exact old keg so new-version links survive.
-				{
-					old_root := fmt.tprintf("%s/", old_keg_dir)
-					_, _ = old_root, pkg
-					unlinked, _unlinked_failed := 0, 0
-					installer.unlink_keg_files(old_keg_dir, installer.HOMEBREW_PREFIX, old_root, false, &unlinked, &_unlinked_failed)
-					if installer.PREFIX != installer.HOMEBREW_PREFIX {
-						installer.unlink_keg_files(old_keg_dir, installer.PREFIX, old_root, false, &unlinked, &_unlinked_failed)
-					}
-				}
-				_ = os.remove_all(old_keg_dir)
 			}
 		}
 		fmt.printf("==> Successfully upgraded %s!\n", pkg.name)

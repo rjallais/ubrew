@@ -131,6 +131,14 @@ Deferred_Install_Reap :: struct {
 	// Owned clone; the file itself is removed once recovery
 	// completes or is discarded.
 	result_file:      string,
+	// attempt_result_file: this attempt's result report path,
+	// whether or not the report itself is retained above. The
+	// basename is the attempt identity (see report_basename):
+	// an entry without a retained report still needs it to tell
+	// its own payload/supplements/markers from a newer attempt
+	// that reused the child PID, exactly as the immediate and
+	// queue paths compare attempt_result_file. Owned clone.
+	attempt_result_file: string,
 	// history_install_pending / history_uninstall_pending: the
 	// parent could not record this attempt's Install/Upgrade and/or
 	// Uninstall history because the result report was unreadable
@@ -182,12 +190,13 @@ append_deferred_install_reap :: proc(entry: Deferred_Install_Reap) {
 }
 
 @(private)
-defer_install_reap_pid :: proc(pid: posix.pid_t, name, version: string) {
+defer_install_reap_pid :: proc(pid: posix.pid_t, name, version: string, attempt_result_file := "") {
 	if pid <= 0 do return
 	entry := Deferred_Install_Reap{
-		pid     = pid,
-		name    = strings.clone(name, context.allocator),
-		version = strings.clone(version, context.allocator),
+		pid                 = pid,
+		name                = strings.clone(name, context.allocator),
+		version             = strings.clone(version, context.allocator),
+		attempt_result_file = strings.clone(attempt_result_file, context.allocator),
 	}
 	sync.mutex_lock(&deferred_install_reap_mu)
 	defer sync.mutex_unlock(&deferred_install_reap_mu)
@@ -211,6 +220,7 @@ clone_keg_repair_snapshots :: proc(snap: Keg_Repair_Snapshots) -> Keg_Repair_Sna
 @(private)
 destroy_deferred_entry :: proc(entry: ^Deferred_Install_Reap) {
 	delete(entry.result_file, context.allocator)
+	delete(entry.attempt_result_file, context.allocator)
 	delete(entry.removed_version, context.allocator)
 	delete(entry.history_event_id, context.allocator)
 	delete(entry.name, context.allocator)
@@ -658,6 +668,84 @@ deferred_attempt_report_matches :: proc(payload_result_file, expected_result_fil
 deferred_attempt_report_mismatch :: proc(payload_result_file, expected_result_file: string) -> bool {
 	return len(payload_result_file) > 0 && len(expected_result_file) > 0 &&
 		report_basename(payload_result_file) != report_basename(expected_result_file)
+}
+
+// deferred_entry_attempt_result_file is an entry's attempt identity
+// report: the attempt report recorded at queue/defer time, falling
+// back to the retained report (same file) for entries queued
+// before the identity was recorded separately.
+@(private)
+deferred_entry_attempt_result_file :: proc(entry: Deferred_Install_Reap) -> string {
+	if len(entry.attempt_result_file) > 0 {
+		return entry.attempt_result_file
+	}
+	return entry.result_file
+}
+
+// deferred_payload_identity_mismatch reports whether a deferred
+// record provably belongs to a different attempt than entry: the
+// recorded result reports differ, or both sides carry a persisted
+// per-attempt history identity and they differ. A record or entry
+// with no identity on one side is unknown, not a mismatch (legacy
+// payloads and entries queued without an attempt report); callers
+// that would delete state use
+// remove_deferred_recovery_file_if_owned, which also refuses the
+// payload-identified/entry-unidentified case.
+@(private)
+deferred_payload_identity_mismatch :: proc(payload: Deferred_Recovery_Payload, entry: Deferred_Install_Reap) -> bool {
+	if deferred_attempt_report_mismatch(payload.result_file, deferred_entry_attempt_result_file(entry)) {
+		return true
+	}
+	return len(payload.history_event_id) > 0 && len(entry.history_event_id) > 0 &&
+		payload.history_event_id != entry.history_event_id
+}
+
+// deferred_supplement_identity_mismatch is the record-vs-record
+// form: a supplement provably belongs to a different attempt than
+// the main payload it would merge into.
+@(private)
+deferred_supplement_identity_mismatch :: proc(supplement, main: Deferred_Recovery_Payload) -> bool {
+	if deferred_attempt_report_mismatch(supplement.result_file, main.result_file) {
+		return true
+	}
+	return len(supplement.history_event_id) > 0 && len(main.history_event_id) > 0 &&
+		supplement.history_event_id != main.history_event_id
+}
+
+// remove_deferred_recovery_file_if_owned deletes the main payload
+// at entry's formula+PID path only when it is not provably a newer
+// attempt's record under a recycled PID: identity mismatch, an
+// unreadable payload, or an identified payload facing an
+// unidentified entry all retain it for its own consumer (consume
+// settles it under its own identity). An absent payload is already
+// retired; an identity-less payload facing an identified (or
+// equally identity-less) entry is the legacy same-attempt shape
+// the drain just applied recovery for, so it is deleted rather
+// than replayed with stale pending-history flags. Caller must
+// hold the formula lock.
+@(private)
+remove_deferred_recovery_file_if_owned :: proc(root: string, entry: Deferred_Install_Reap) {
+	path := deferred_recovery_path(root, entry.name, posix.pid_t(entry.pid))
+	payload, ok, _ := load_deferred_recovery(path, entry.name)
+	if !ok {
+		// Absent (already retired), unreadable, or unusable
+		// (consume's to discard): nothing this entry may delete.
+		return
+	}
+	defer destroy_deferred_recovery_payload(&payload)
+	if posix.pid_t(payload.pid) != entry.pid {
+		return
+	}
+	if deferred_payload_identity_mismatch(payload, entry) {
+		return
+	}
+	payload_identified := len(payload.result_file) > 0 || len(payload.history_event_id) > 0
+	entry_identified := len(deferred_entry_attempt_result_file(entry)) > 0 ||
+		len(entry.history_event_id) > 0
+	if payload_identified && !entry_identified {
+		return
+	}
+	_ = os.remove(path)
 }
 
 // ack_deferred_history_payload retires a supervised attempt's
@@ -1270,6 +1358,13 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			if deferred_supplement_standalone_obligation(supplement.payload) {
 				continue
 			}
+			if deferred_supplement_identity_mismatch(supplement.payload, payload) {
+				// A different attempt's supplement at this PID
+				// (recycled PID): never merge or retire it with
+				// this payload; the orphan pass settles it once
+				// this main payload is gone.
+				continue
+			}
 			merge_deferred_supplement(&payload, supplement.payload)
 			merged_supplements += 1
 		}
@@ -1285,7 +1380,8 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				continue
 			}
 			for supplement in supplements {
-				if !deferred_supplement_standalone_obligation(supplement.payload) {
+				if !deferred_supplement_standalone_obligation(supplement.payload) &&
+				   !deferred_supplement_identity_mismatch(supplement.payload, payload) {
 					_ = os.remove(supplement.path)
 				}
 			}
@@ -1325,6 +1421,13 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				continue
 			}
 			if history_pending {
+				// Fold report-proven commitment into the payload
+				// before submitting/persisting, so a history
+				// failure retains it durably instead of relying
+				// on the report surviving to the retry.
+				if report_committed && !(payload.history_uninstall_pending && !payload.history_install_pending) {
+					payload.target_committed = true
+				}
 				install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 					payload.history_install_pending, payload.history_uninstall_pending,
 					report, report_present, Marker_Recovery{},
@@ -1500,7 +1603,15 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			if !history_settled {
 				// Recovery applied but its history event did not
 				// persist: retain payload and report (flags above
-				// carry only the unsettled event) for retry.
+				// carry only the unsettled event) for retry. Carry
+				// recovery-proven commitment into the retained
+				// payload: the marker that proved it is already
+				// gone, so the retry's superseded branch must not
+				// settle the Install as not owed.
+				if rec.committed_target && !rec.removed_target {
+					payload.target_committed = true
+					payload.target_retained = false
+				}
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 				complete = false
 				history_barrier = true
@@ -1563,9 +1674,12 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			continue
 		}
 		report: Install_Kernel_Report
-		report_present, _, report_failed := false, false, false
+		report_present, report_committed, report_failed := false, false, false
 		if len(payload.result_file) > 0 {
-			report, report_present, _, report_failed = retained_report_evidence(payload.result_file, payload.version)
+			report, report_present, report_committed, report_failed = retained_report_evidence(payload.result_file, payload.version)
+		}
+		if report_committed && !(payload.history_uninstall_pending && !payload.history_install_pending) {
+			payload.target_committed = true
 		}
 		if report_failed {
 			complete = false
@@ -1855,6 +1969,10 @@ queue_deferred_recovery :: proc(
 	effective_retained := target_retained
 	effective_committed := target_committed
 	effective_result_file := result_file
+	// Attempt identity for every record merged/retired below and
+	// for the queued entry: the attempt report even when the
+	// report itself is not retained.
+	expected_attempt_file := attempt_result_file if len(attempt_result_file) > 0 else result_file
 	effective_history_install_pending := history_install_pending
 	effective_history_uninstall_pending := history_uninstall_pending
 	effective_history_install_settled := false
@@ -1898,6 +2016,11 @@ queue_deferred_recovery :: proc(
 			if deferred_supplement_standalone_obligation(src) {
 				continue
 			}
+			if deferred_attempt_report_mismatch(src.result_file, expected_attempt_file) {
+				// Another attempt's supplement at this recycled
+				// PID: leave it for its own consumer.
+				continue
+			}
 			effective_history_install_pending, effective_history_install_settled = merge_history_flags(
 				effective_history_install_pending, effective_history_install_settled,
 				src.history_install_pending, src.history_install_settled)
@@ -1936,14 +2059,15 @@ queue_deferred_recovery :: proc(
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
 						effective_history_install_pending, effective_history_uninstall_pending,
 						report, present, Marker_Recovery{},
-						effective_history_event_id if len(effective_history_event_id) > 0 else deferred_history_event_id(name, pid, effective_result_file), effective_committed, effective_removed_version, effective_removed_owned)
+						effective_history_event_id if len(effective_history_event_id) > 0 else deferred_history_event_id(name, pid, effective_result_file if len(effective_result_file) > 0 else expected_attempt_file), effective_committed, effective_removed_version, effective_removed_owned)
 					destroy_retained_report(&report)
 					if install_settled && uninstall_settled {
 						if len(effective_result_file) > 0 {
 							_ = os.remove(effective_result_file)
 						}
 						for supplement in supplements {
-							if !deferred_supplement_standalone_obligation(supplement.payload) {
+							if !deferred_supplement_standalone_obligation(supplement.payload) &&
+						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
 								_ = os.remove(supplement.path)
 							}
 						}
@@ -1966,7 +2090,8 @@ queue_deferred_recovery :: proc(
 					_ = os.remove(effective_result_file)
 				}
 				for supplement in supplements {
-					if !deferred_supplement_standalone_obligation(supplement.payload) {
+					if !deferred_supplement_standalone_obligation(supplement.payload) &&
+						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
 						_ = os.remove(supplement.path)
 					}
 				}
@@ -2015,6 +2140,22 @@ queue_deferred_recovery :: proc(
 			}
 		}
 	}
+	// The payload always names this attempt's report, even when
+	// the report itself is not retained: the basename is the
+	// attempt identity drain/consume verify before merging or
+	// deleting records at this PID, and an identity-less payload
+	// cannot be told from a newer attempt's under PID reuse.
+	// Identity-only references stay parent-pending so a consumer
+	// never deletes the parent's temp report.
+	payload_result_file := effective_result_file
+	payload_report_parent_pending := false
+	if len(payload_result_file) == 0 && len(expected_attempt_file) > 0 {
+		payload_result_file = expected_attempt_file
+		payload_report_parent_pending = true
+	} else if len(result_file) == 0 && len(payload_result_file) > 0 &&
+	   deferred_attempt_report_matches(payload_result_file, expected_attempt_file) {
+		payload_report_parent_pending = true
+	}
 	effective_payload := Deferred_Recovery_Payload{
 		pid = i64(pid),
 		name = name,
@@ -2032,7 +2173,8 @@ queue_deferred_recovery :: proc(
 		target_committed = effective_committed,
 		snapshot_inspection_failed = effective_snapshot.inspection_failed,
 		snapshot_selection_generation = effective_snapshot.selection_generation,
-		result_file = effective_result_file,
+		result_file = payload_result_file,
+		report_parent_pending = payload_report_parent_pending,
 		history_install_pending = effective_history_install_pending,
 		history_uninstall_pending = effective_history_uninstall_pending,
 		history_install_settled = effective_history_install_settled,
@@ -2109,7 +2251,8 @@ queue_deferred_recovery :: proc(
 			// now; retire their records. Standalone obligations
 			// were not merged and stay for their own settlement.
 			for supplement in supplements {
-				if !deferred_supplement_standalone_obligation(supplement.payload) {
+				if !deferred_supplement_standalone_obligation(supplement.payload) &&
+						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
 					_ = os.remove(supplement.path)
 				}
 			}
@@ -2120,7 +2263,11 @@ queue_deferred_recovery :: proc(
 	sync.mutex_lock(&deferred_install_reap_mu)
 	defer sync.mutex_unlock(&deferred_install_reap_mu)
 	for &entry in deferred_install_reaps {
-		if entry.pid == pid && entry.name == name {
+		// Never merge into a queued entry provably belonging to a
+		// different attempt at this recycled PID: it keeps its own
+		// version/identity and this attempt queues separately.
+		if entry.pid == pid && entry.name == name &&
+		   !deferred_attempt_report_mismatch(deferred_entry_attempt_result_file(entry), expected_attempt_file) {
 			if entry.has_recovery {
 				delete(entry.old_version, context.allocator)
 				delete(entry.snapshot.name, context.allocator)
@@ -2146,6 +2293,10 @@ queue_deferred_recovery :: proc(
 			if len(effective_result_file) > 0 && entry.result_file != effective_result_file {
 				delete(entry.result_file, context.allocator)
 				entry.result_file = strings.clone(effective_result_file, context.allocator)
+			}
+			if len(expected_attempt_file) > 0 && entry.attempt_result_file != expected_attempt_file {
+				delete(entry.attempt_result_file, context.allocator)
+				entry.attempt_result_file = strings.clone(expected_attempt_file, context.allocator)
 			}
 			if len(effective_history_event_id) > 0 && entry.history_event_id != effective_history_event_id {
 				delete(entry.history_event_id, context.allocator)
@@ -2176,6 +2327,7 @@ queue_deferred_recovery :: proc(
 		target_retained = effective_retained,
 		target_committed = effective_committed,
 		result_file = strings.clone(effective_result_file, context.allocator),
+		attempt_result_file = strings.clone(expected_attempt_file, context.allocator),
 		history_install_pending = effective_history_install_pending,
 		history_uninstall_pending = effective_history_uninstall_pending,
 		history_install_settled = effective_history_install_settled,
@@ -2220,8 +2372,17 @@ persist_deferred_entry_recovery_no_replace :: proc(entry: Deferred_Install_Reap)
 }
 
 // deferred_entry_payload is the on-disk form of an in-memory entry.
+// Without a retained report it still names the attempt report
+// (parent-pending) so the persisted record carries the attempt
+// identity drain/consume verify under PID reuse.
 @(private)
 deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recovery_Payload {
+	result_file := entry.result_file
+	report_parent_pending := false
+	if len(result_file) == 0 && len(entry.attempt_result_file) > 0 {
+		result_file = entry.attempt_result_file
+		report_parent_pending = true
+	}
 	return Deferred_Recovery_Payload{
 		pid = i64(entry.pid),
 		name = entry.name,
@@ -2239,7 +2400,8 @@ deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recover
 		target_committed = entry.target_committed,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 		snapshot_selection_generation = entry.snapshot.selection_generation,
-		result_file = entry.result_file,
+		result_file = result_file,
+		report_parent_pending = report_parent_pending,
 		history_install_pending = entry.history_install_pending,
 		history_uninstall_pending = entry.history_uninstall_pending,
 		history_install_settled = entry.history_install_settled,
@@ -2342,6 +2504,11 @@ Marker_Recovery :: struct {
 	// cannot leave target_retained=false on disk over a partially
 	// unlinked target.
 	retained_evidence_persisted: bool,
+	// committed_evidence_persisted: target_committed=true was
+	// durably persisted through the evidence payload before the
+	// owned target marker was dropped, so the commitment proof
+	// survives the marker (see recover_marker_owned_kegs).
+	committed_evidence_persisted: bool,
 }
 
 // opt_links_point_to_keg_in reports whether opt/<name> under every given
@@ -2501,7 +2668,16 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // failing to persist would leave target_retained=false on disk, and
 // the retry — access restored, receipt/record/opt links surviving —
 // would take the committed branch, skip repair, and consume the
-// payload with the removed links still absent.
+// payload with the removed links still absent. Symmetrically,
+// commitment proven here (validated evidence, or inferred from
+// receipt/record/opt signals while the owned marker survives) is
+// persisted through it as target_committed=true before the marker
+// is dropped: the marker is what lets this pass prove commitment,
+// so dropping it while the payload still says
+// target_committed=false leaves a healthy target with no marker
+// that the retry's superseded branch settles with the Install
+// history not owed. A failed commitment persist retains marker
+// and recovery (incomplete) for retry.
 @(private)
 recover_marker_owned_kegs :: proc(
 	name, version, old_version, expected_pid: string,
@@ -2712,14 +2888,41 @@ recover_marker_owned_kegs :: proc(
 						fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving links unchanged for retry\n", name)
 					}
 				}
-				if committed_evidence {
-					// Kernel committed this keg (evidence above):
-					// keep it, drop only this attempt's marker.
-					// Parked backups are still restored below.
-					_ = os.remove(target_marker)
-				} else if signal_committed {
+				if committed_evidence || signal_committed {
+					// Kernel committed this keg (validated
+					// evidence, or receipt/record/opt signals
+					// above): keep it, drop only this attempt's
+					// marker. Parked backups are still restored
+					// below. Persist the commitment through the
+					// evidence payload first (see the function
+					// comment): once the marker is gone nothing
+					// on disk proves this attempt committed the
+					// healthy target, and a history failure
+					// retaining the payload would otherwise
+					// retry into the superseded branch with
+					// target_committed=false and settle the
+					// Install as not owed. Updating the payload
+					// in place carries the commitment into every
+					// subsequent payload write by the caller.
 					rec.committed_target = true
-					_ = os.remove(target_marker)
+					committed_persisted := evidence_payload == nil
+					if evidence_payload != nil {
+						committed := evidence_payload^
+						committed.target_committed = true
+						committed.target_retained = false
+						if persist_deferred_recovery(installer.UBREW_ROOT, committed) {
+							committed_persisted = true
+							rec.committed_evidence_persisted = true
+							evidence_payload.target_committed = true
+							evidence_payload.target_retained = false
+						}
+					}
+					if committed_persisted {
+						_ = os.remove(target_marker)
+					} else {
+						rec.incomplete = true
+						fmt.eprintf("Warning: could not persist committed-target evidence for %s; retaining marker and recovery for retry\n", name)
+					}
 				} else if evidence_blocked {
 					// Retained evidence could not be persisted:
 					// keg, marker, and links all stay for retry.
@@ -3018,7 +3221,8 @@ drain_deferred_install_reaps :: proc() {
 				continue
 			}
 			child_payload_merged := false
-			if entry.has_recovery {
+			identity_mismatch := false
+			{
 				// The persisted payload may carry evidence this
 				// entry could not see when it was queued (it was
 				// unreadable then): merge it now, and never run
@@ -3045,7 +3249,22 @@ drain_deferred_install_reaps :: proc() {
 					}
 					continue
 				}
-				if existing_ok {
+				if existing_ok && deferred_payload_identity_mismatch(existing, entry) {
+					// The payload at this PID path provably belongs
+					// to a newer attempt (recycled PID): merging it
+					// would adopt its snapshot/flags under this
+					// entry's old target version, recovery keyed
+					// by PID would touch its markers, and the
+					// payload deletion below would retire its
+					// recovery. Leave every record untouched; the
+					// mismatch branch below settles only this
+					// entry's own pending history. The entry's
+					// attempt identity is recorded even without a
+					// retained report, so this check is valid
+					// across PID reuse.
+					identity_mismatch = true
+					destroy_deferred_recovery_payload(&existing)
+				} else if existing_ok && entry.has_recovery {
 					child_payload_merged = true
 					// Lock-time prior version from the child's
 					// payload, even when empty (fresh): the
@@ -3094,6 +3313,8 @@ drain_deferred_install_reaps :: proc() {
 						entry.snapshot = merged
 					}
 					destroy_deferred_recovery_payload(&existing)
+				} else if existing_ok {
+					destroy_deferred_recovery_payload(&existing)
 				}
 			}
 			// Supplement records from a lock-blocked parent carry
@@ -3128,6 +3349,12 @@ drain_deferred_install_reaps :: proc() {
 					// Distinct later obligation, not this
 					// entry's evidence; consume settles it
 					// after this attempt's payload.
+					continue
+				}
+				if deferred_payload_identity_mismatch(src, entry) {
+					// Another attempt's supplement at this
+					// recycled PID: leave it for its own
+					// consumer, never merge its flags/snapshot.
 					continue
 				}
 				entry.has_recovery = true
@@ -3185,6 +3412,72 @@ drain_deferred_install_reaps :: proc() {
 				report, report_present, report_committed, report_failed =
 					retained_report_evidence(entry.result_file, entry.version)
 			}
+			if identity_mismatch {
+				// Newer attempt's payload at this recycled PID
+				// (see the merge guard above): its payload,
+				// supplements, and markers are left untouched
+				// for its own consumer. Marker recovery here is
+				// PID-scoped, so running it could remove the
+				// newer incomplete target or restore its parked
+				// backups under this entry's old version, and
+				// persisting/deleting the payload path would
+				// retire its recovery. Only this entry's own
+				// pending history settles, from its own report
+				// and flags; a failure retains the entry
+				// in memory (never overwriting the newer
+				// payload), and at the attempt bound its
+				// obligation is preserved as an identity-bound
+				// supplement the orphan pass settles once the
+				// newer main payload is gone.
+				fmt.eprintf("Warning: deferred recovery payload for %s belongs to a newer attempt; leaving it for its own consumer\n", entry.name)
+				history_pending := entry.history_install_pending || entry.history_uninstall_pending
+				history_settled := true
+				if history_pending && report_failed {
+					history_settled = false
+				} else if history_pending {
+					if report_committed && !(entry.history_uninstall_pending && !entry.history_install_pending) {
+						entry.target_committed = true
+					}
+					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
+						entry.history_install_pending, entry.history_uninstall_pending,
+						report, report_present, Marker_Recovery{},
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+					if entry.history_install_pending && install_settled {
+						entry.history_install_settled = true
+					}
+					if entry.history_uninstall_pending && uninstall_settled {
+						entry.history_uninstall_settled = true
+					}
+					entry.history_install_pending = entry.history_install_pending && !install_settled
+					entry.history_uninstall_pending = entry.history_uninstall_pending && !uninstall_settled
+					history_settled = install_settled && uninstall_settled
+				}
+				if !history_settled {
+					entry.attempts += 1
+					posix.close(lock_fd)
+					destroy_retained_report(&report)
+					if entry.attempts >= 32 {
+						entry.has_recovery = true
+						_ = persist_deferred_supplement(installer.UBREW_ROOT, deferred_entry_payload(entry))
+						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
+						destroy_deferred_entry(&entry)
+					} else {
+						entry.child_reaped = true
+						entry.has_recovery = true
+						sync.mutex_lock(&deferred_install_reap_mu)
+						append_deferred_install_reap(entry)
+						sync.mutex_unlock(&deferred_install_reap_mu)
+					}
+					continue
+				}
+				if len(entry.result_file) > 0 {
+					_ = os.remove(entry.result_file)
+				}
+				posix.close(lock_fd)
+				destroy_retained_report(&report)
+				destroy_deferred_entry(&entry)
+				continue
+			}
 			if entry.has_recovery &&
 			   (deferred_recovery_superseded(entry.name, entry.version, entry.pid) ||
 			    deferred_recovery_third_selection(deferred_entry_payload(entry))) {
@@ -3222,10 +3515,13 @@ drain_deferred_install_reaps :: proc() {
 					continue
 				}
 				if entry.history_install_pending || entry.history_uninstall_pending {
+					if report_committed && !(entry.history_uninstall_pending && !entry.history_install_pending) {
+						entry.target_committed = true
+					}
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{},
-						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 					if !install_settled || !uninstall_settled {
 						if entry.history_install_pending && install_settled {
 							entry.history_install_settled = true
@@ -3244,7 +3540,7 @@ drain_deferred_install_reaps :: proc() {
 						continue
 					}
 				}
-				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
+				remove_deferred_recovery_file_if_owned(installer.UBREW_ROOT, entry)
 				if len(entry.result_file) > 0 {
 					_ = os.remove(entry.result_file)
 				}
@@ -3303,6 +3599,12 @@ drain_deferred_install_reaps :: proc() {
 				entry.target_retained = entry.target_retained || evidence_payload.target_retained
 				entry.attempt_mutated = entry.attempt_mutated || evidence_payload.attempt_mutated
 			}
+			if rec.committed_evidence_persisted {
+				entry.has_recovery = true
+				entry.recovery_persisted = true
+				entry.target_committed = true
+				entry.target_retained = false
+			}
 			if rec.removed_target {
 				// Settle pending history before discarding the
 				// report (no Install for a removed target, only a
@@ -3313,7 +3615,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, rec,
-						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 					if entry.history_install_pending && install_settled {
 						entry.history_install_settled = true
 					}
@@ -3401,7 +3703,7 @@ drain_deferred_install_reaps :: proc() {
 				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
 					report, report_present, rec,
-					entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, entry.result_file), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+					entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
 				if entry.history_install_pending && install_settled {
 					entry.history_install_settled = true
 				}
@@ -3413,6 +3715,14 @@ drain_deferred_install_reaps :: proc() {
 				history_settled = install_settled && uninstall_settled
 			}
 			if !history_settled {
+				// Carry recovery-proven commitment into the
+				// retained payload (marker already dropped):
+				// the retry must not settle the Install as
+				// not owed from a healthy, marker-less target.
+				if rec.committed_target && !rec.removed_target {
+					entry.target_committed = true
+					entry.target_retained = false
+				}
 				entry.has_recovery = true
 				entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)
@@ -3424,7 +3734,7 @@ drain_deferred_install_reaps :: proc() {
 			if entry.has_recovery {
 				// Recovery applied: the persisted payload for this
 				// attempt must not be replayed by a later install.
-				remove_deferred_recovery_file(installer.UBREW_ROOT, entry.name, entry.pid)
+				remove_deferred_recovery_file_if_owned(installer.UBREW_ROOT, entry)
 			}
 			if len(entry.result_file) > 0 {
 				_ = os.remove(entry.result_file)
@@ -4172,7 +4482,7 @@ run_parallel_install_tina :: proc(
 		install_reap_grace(&sup, &batch, 2 * time.Second)
 		for &slot in sup.slots {
 			if !slot.active do continue
-			defer_install_reap_pid(slot.pid, batch.jobs[slot.job].name, batch.jobs[slot.job].version)
+			defer_install_reap_pid(slot.pid, batch.jobs[slot.job].name, batch.jobs[slot.job].version, batch.jobs[slot.job].result_file)
 			install_note_completion(&batch, slot.job, .Failed, true)
 			sup.done_count += 1
 			slot.active = false

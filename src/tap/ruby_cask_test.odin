@@ -1846,3 +1846,105 @@ test_ruby_cask_trigger6_regressions :: proc(t: ^testing.T) {
 	token, real_found = top_level_cask_token(division)
 	testing.expect(t, real_found && token == "real", "division does not swallow the header")
 }
+
+@(test)
+test_ruby_cask_scope_tracking_regressions :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// A multiline quoted string before the cask is literal text:
+	// a `def` inside it must not open a helper scope in the
+	// variable-scope filter and exclude the assignment and cask
+	// after it, leaving the interpolation unresolved.
+	example := "EXAMPLE = '\n" +
+		"def helper\n" +
+		"'\n" +
+		"channel=\"stable\"\n" +
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/#{channel}/app.tar.gz\"\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(example, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "cask after multiline string example parses")
+	testing.expect_value(t, c.url, "https://example.com/stable/app.tar.gz")
+	testing.expect_value(t, c.sha256, sha)
+
+	// Nested block expressions on a declaration line each open a
+	// scope: a default argument's `begin` and a `then begin`
+	// need their own `end`, beyond the def/if opener. Postfix
+	// conditions and endless definitions keep their distinctions.
+	testing.expect_value(t, ruby_block_depth_delta("def helper(value = begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("if true then begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("result = if true then begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("def helper = if true then begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("x = compute while false"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("x = compute if true"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("def helper = 1"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("return if true"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("return begin"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("while true do"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("if true then items.each do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("result = def foo"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("private def helper(value = begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("caveats <<begin"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("arr << begin"), 1)
+
+	default_begin := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper(value = begin\n" +
+		"    1\n" +
+		"  end)\n" +
+		"    value\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(default_begin, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "default-begin helper cask parses")
+	testing.expect_value(t, c2.sha256, sha)
+
+	then_begin := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    if true then begin\n" +
+		"      1\n" +
+		"    end\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(then_begin, "app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "then-begin helper cask parses")
+	testing.expect_value(t, c3.sha256, sha)
+
+	// Character literals are not brace scopes: `?{` and `?\{`
+	// inside a helper must not add a depth level that its `end`
+	// then leaves open, discarding the sha256. Real hash/block
+	// braces (ternary branches, predicate-method blocks) stay.
+	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?{")), "")
+	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?\\{")), "")
+	testing.expect(t, strings.contains(strip_quoted_literals("x = cond ? {a: 1} : {}"), "{"), "ternary hash braces preserved")
+	testing.expect(t, strings.contains(strip_quoted_literals("items.any?{ |x| x }"), "{"), "predicate block brace preserved")
+	testing.expect(t, strings.contains(strip_quoted_literals("x = {a: 1}"), "{"), "hash brace preserved")
+
+	char_literals := []string{"?{", "?\\{"}
+	for literal in char_literals {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n",
+			"    ", literal, "\n",
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c4, ok4 := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok4, "character-literal helper cask parses")
+		testing.expect_value(t, c4.sha256, sha)
+		destroy_ruby_cask(c4)
+	}
+}

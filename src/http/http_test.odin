@@ -6,6 +6,7 @@ import "core:net"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -233,6 +234,14 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 // Basic mask: applying the config must report failure so both
 // transfer paths refuse instead of sending the forwarded
 // credentials as Basic. A fake setopt rejects one option at a time.
+// The fake's state is process-global and `odin test src/http` runs
+// tests in parallel (no ODIN_TEST_THREADS=1 for this package), so
+// every test touching the fake_* globals below must hold this mutex
+// for its full body; otherwise one test clearing fake_reject_enabled
+// can land between another setting it and its apply call, silently
+// un-rejecting the option under test.
+@(private)
+fake_setopt_mutex: sync.Mutex
 @(private)
 fake_rejected_option: option
 @(private)
@@ -257,6 +266,8 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 
 @(test)
 test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
 	api := Curl_API{easy_setopt = fake_easy_setopt}
 	cfg: Curlrc_Proxy
 	parse_curlrc_proxy_into("user = bob:secret\nntlm\nproxy-user = alice:secret\nproxy-ntlm\n", &cfg)
@@ -272,6 +283,8 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 
 @(test)
 test_curlrc_origin_headers_and_netrc :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
 	// Origin headers configured in .curlrc merge ahead of the
 	// caller-supplied headers on both transfer paths; dropping
 	// them breaks authenticated endpoints the curl tool reached.

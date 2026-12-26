@@ -543,6 +543,12 @@ selected_cask_source :: proc(src: string) -> string {
 // helper (never called at load) or another cask must not supply
 // interpolation values. With no top-level cask header the source
 // is returned unchanged (legacy headerless files). Temp-allocated.
+// Quote state is tracked across lines here, as in
+// selected_cask_source: this is a structural scope filter, so a
+// `def` inside a multiline string (EXAMPLE = '...') must not open
+// a helper exclusion that swallows the assignment and cask after
+// it. The downstream extraction scanners keep their permissive
+// line-scoped quote recovery unchanged.
 @(private)
 ruby_variable_scope_source :: proc(src: string) -> string {
 	selected, found := top_level_cask_token(src)
@@ -552,7 +558,7 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	builder := strings.builder_make(context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
 	exclude_pending := false // split other-cask header, block not yet opened
@@ -986,6 +992,17 @@ ruby_def_is_endless :: proc(seg: string) -> bool {
 // still opens a block whose `end` must not close the cask.
 @(private)
 ruby_def_endless_expr :: proc(seg: string) -> (string, bool) {
+	_, expr, ok := ruby_def_endless_parts(seg)
+	return expr, ok
+}
+
+// ruby_def_endless_parts is ruby_def_endless_expr plus the
+// declaration prefix before the endless `=`, so block expressions
+// in a parameter default (`def helper(value = begin) = value`)
+// can be counted separately from the body expression's own
+// opener, which the prefix scan would otherwise double-count.
+@(private)
+ruby_def_endless_parts :: proc(seg: string) -> (string, string, bool) {
 	depth := 0
 	for i in 0 ..< len(seg) {
 		switch seg[i] {
@@ -1017,12 +1034,12 @@ ruby_def_endless_expr :: proc(seg: string) -> (string, bool) {
 				// `def foo value = 1`: the '=' assigns a
 				// default to an unparenthesized parameter,
 				// so the definition still requires `end`.
-				return "", false
+				return "", "", false
 			}
-			return strings.trim_space(seg[i + 1:]), true
+			return seg[:i], strings.trim_space(seg[i + 1:]), true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // ruby_assigned_opener reports whether masked segment s contains
@@ -1051,14 +1068,205 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 	return false
 }
 
+// ruby_nested_expr_opener_count counts block-expression openers
+// in masked segment s that sit in expression position after
+// another token: `= begin` (a parameter default or assignment),
+// `(begin`, `, if`, `then begin`, `do begin`, `else begin`,
+// `&& begin`, `return begin`, a condition keyword's expression
+// (`if begin`, `for x in begin`), and the like. The
+// segment-anchored opener itself is not counted (no token
+// precedes it), nor are postfix/modifier keywords (`compute
+// while false`, `compute if true`: the keyword follows a value,
+// not an expression opener), labels or symbols (`begin:`,
+// `:begin`), or method names after `.`. The keyword must sit
+// within two whitespace bytes of the preceding token: a masked
+// literal is blanked to spaces, so a wider gap is a literal
+// between the token and a modifier keyword (`x = "a" if true`),
+// not an expression opener.
+@(private)
+ruby_nested_expr_opener_count :: proc(s: string) -> int {
+	return ruby_nested_expr_opener_count_excluding(s, -1)
+}
+
+// ruby_nested_expr_opener_count_excluding is
+// ruby_nested_expr_opener_count with the keyword token at
+// exclude_start left out, for a caller that already counts that
+// token as its primary opener (`private def` versus `= def`,
+// where the nested scan counts the def itself).
+@(private)
+ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -> int {
+	keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
+	count := 0
+	i := 0
+	for i < len(s) {
+		if !is_ident_start(s[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		word := s[start:i]
+		if start == exclude_start {
+			continue
+		}
+		is_keyword := false
+		for kw in keywords {
+			if word == kw {
+				is_keyword = true
+				break
+			}
+		}
+		if !is_keyword {
+			continue
+		}
+		// A label (`begin: 1`) names a key, it opens nothing;
+		// `::` after the word is a constant path, not a label.
+		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
+			continue
+		}
+		j := start - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+			j -= 1
+		}
+		if j < 0 || start - j > 3 {
+			continue // anchored opener, or a masked literal intervenes
+		}
+		prev := s[j]
+		// A keyword glued to a heredoc opener (`<<begin`,
+		// `<<~begin`) is the terminator name, not an opener;
+		// a spaced shovel (`arr << begin`) is an expression.
+		if start - j == 1 &&
+		   ((prev == '<' && j > 0 && s[j - 1] == '<') ||
+		    ((prev == '~' || prev == '-') && j > 1 &&
+		     s[j - 1] == '<' && s[j - 2] == '<')) {
+			continue
+		}
+		switch {
+		case prev == '=' || prev == '(' || prev == ',' || prev == '[' ||
+		     prev == '{' || prev == '|' || prev == '&' || prev == '*' ||
+		     prev == '~' || prev == '^' || prev == '<' || prev == '>' ||
+		     prev == '+' || prev == '-' || prev == '/' || prev == '%' ||
+		     prev == '?':
+			count += 1
+		case prev == ':':
+			// Ternary/hash value (`cond ? a : begin`,
+			// `key: begin`); a glued `:begin` is a symbol.
+			if j + 1 < start {
+				count += 1
+			}
+		case prev == '!':
+			// Negation (`!begin`); a `!` glued to a method
+			// name (`foo! begin`) takes the keyword as an
+			// argument position this scan cannot judge.
+			if j == 0 || !(is_ident_start(s[j - 1]) ||
+			   (s[j - 1] >= '0' && s[j - 1] <= '9') ||
+			   s[j - 1] == '?' || s[j - 1] == '!') {
+				count += 1
+			}
+		case is_ident_start(prev) || (prev >= '0' && prev <= '9'):
+			k := j
+			for k >= 0 && (is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+				k -= 1
+			}
+			prev_word := s[k + 1:j + 1]
+			// `return if true` / `yield while true` are
+			// modifier guards, not block expressions;
+			// `return begin` and friends are expressions.
+			modifier_guard := (prev_word == "return" || prev_word == "yield") &&
+				(word == "if" || word == "unless" ||
+				 word == "while" || word == "until")
+			if !modifier_guard {
+				switch prev_word {
+				case "then", "do", "else", "return", "yield", "and", "or",
+				     "not", "if", "unless", "while", "until", "when",
+				     "elsif", "case", "rescue", "in":
+					count += 1
+				}
+			}
+		}
+	}
+	return count
+}
+
+// ruby_word_token_start returns the start index of the first
+// whole-word occurrence of word in s, or -1.
+@(private)
+ruby_word_token_start :: proc(s, word: string) -> int {
+	i := 0
+	for i < len(s) {
+		if !is_ident_start(s[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		if s[start:i] == word {
+			return start
+		}
+	}
+	return -1
+}
+
+// ruby_do_token_counts returns how many standalone `do` tokens s
+// carries (same boundaries as ruby_has_do_token) and whether any
+// of them is not followed by block parameters: a `do` without
+// parameters after while/until/for is that loop's separator, not
+// a block, while `do |x|` always opens a block.
+@(private)
+ruby_do_token_counts :: proc(s: string) -> (int, bool) {
+	count := 0
+	separator_candidate := false
+	for i in 0 ..< len(s) - 1 {
+		if s[i] != 'd' || s[i + 1] != 'o' {
+			continue
+		}
+		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';'
+		after := i + 2
+		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
+			s[after] == '|' || s[after] == ';'
+		if !before_ok || !after_ok {
+			continue
+		}
+		count += 1
+		j := after
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j += 1
+		}
+		if j >= len(s) || s[j] != '|' {
+			separator_candidate = true
+		}
+	}
+	return count, separator_candidate
+}
+
+// ruby_nested_do_delta returns the `do` block scopes in s beyond
+// a primary opener primary_kw already counted: every `do` is a
+// block except a while/until/for separator (`while true do`,
+// `x = while true do`), which the primary already accounts for.
+@(private)
+ruby_nested_do_delta :: proc(s, primary_kw: string) -> int {
+	count, separator_candidate := ruby_do_token_counts(s)
+	if separator_candidate &&
+	   (primary_kw == "while" || primary_kw == "until" || primary_kw == "for") {
+		count -= 1
+	}
+	return max(0, count)
+}
+
 // ruby_endless_expr_delta returns the block scopes an endless
 // method's body expression opens on its declaration line: the
 // method needs no `end`, but `def helper = begin`, `= if ...`,
 // or a trailing `do` block each open a scope whose `end` must
-// balance here rather than close the enclosing cask. Brace
-// scopes are not counted: ruby_block_depth_delta already nets
-// the whole segment's braces. A same-line closing `end` is
-// likewise already netted by the caller.
+// balance here rather than close the enclosing cask. Nested
+// block expressions inside the body (`= if true then begin`)
+// each open their own scope too. Brace scopes are not counted:
+// ruby_block_depth_delta already nets the whole segment's
+// braces. A same-line closing `end` is likewise already netted
+// by the caller.
 @(private)
 ruby_endless_expr_delta :: proc(expr: string) -> int {
 	s := strings.trim_space(expr)
@@ -1072,32 +1280,40 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 		   strings.has_prefix(s, fmt.tprintf("%s(", kw)) ||
 		   (kw == "class" && strings.has_prefix(s, "class<<")) {
 			if kw == "def" {
-				if inner, endless := ruby_def_endless_expr(s); endless {
-					return ruby_endless_expr_delta(inner)
+				if prefix, inner, endless := ruby_def_endless_parts(s); endless {
+					return ruby_nested_expr_opener_count(prefix) +
+						ruby_nested_do_delta(prefix, kw) +
+						ruby_endless_expr_delta(inner)
 				}
 			}
-			return 1
+			return 1 + ruby_nested_expr_opener_count(s) + ruby_nested_do_delta(s, kw)
 		}
 	}
 	assigned_keywords := []string{"if", "unless", "case", "begin", "while", "until", "for"}
 	for kw in assigned_keywords {
 		if ruby_assigned_opener(s, kw) {
-			return 1
+			// The nested count includes the assigned opener
+			// itself and any further nested expressions.
+			return max(1, ruby_nested_expr_opener_count(s)) + ruby_nested_do_delta(s, kw)
 		}
 	}
 	if is_ruby_block_opener(s) {
-		return 1
+		do_count, _ := ruby_do_token_counts(s)
+		return 1 + ruby_nested_expr_opener_count(s) + max(0, do_count - 1)
 	}
-	return 0
+	return ruby_nested_expr_opener_count(s)
 }
 
 // ruby_block_depth_delta returns the net block-scope change of one
 // masked (literals blanked, comment stripped) logical line: anchored
 // class/module/def/if/unless/case/begin/while/until/for and `do`
 // blocks open, `end` closes, and net `{`/`}` covers brace blocks.
-// Modifier conditionals (`x if y`) are not anchored and do not open.
-// Semicolon-separated segments are judged independently so one-line
-// `def foo; end` nets to zero.
+// Nested block expressions on the same segment (`def
+// helper(value = begin`, `if true then begin`) each open their
+// own scope before the segment is left. Modifier conditionals
+// (`x if y`) are not anchored and do not open. Semicolon-separated
+// segments are judged independently so one-line `def foo; end`
+// nets to zero.
 @(private)
 ruby_block_depth_delta :: proc(masked: string) -> int {
 	delta := 0
@@ -1139,6 +1355,10 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 				}
 			}
 			if postfix {
+				// The postfix keyword itself opens nothing,
+				// but a block expression in its condition
+				// (`end while begin`) still does.
+				delta += ruby_nested_expr_opener_count(s)
 				segment_done = true
 				break
 			}
@@ -1169,26 +1389,42 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 		}
 		if len(anchored) > 0 {
 			if anchored == "def" {
-				if expr, endless := ruby_def_endless_expr(s); endless {
+				if prefix, expr, endless := ruby_def_endless_parts(s); endless {
 					// No method-closing `end`, but blocks
-					// inside the body expression
-					// (`def helper = begin`) still open
-					// scopes their `end` must balance.
-					delta += ruby_endless_expr_delta(expr)
+					// in a parameter default and inside
+					// the body expression (`def helper =
+					// begin`) still open scopes their
+					// `end` must balance.
+					delta += ruby_nested_expr_opener_count(prefix) +
+						ruby_nested_do_delta(prefix, anchored) +
+						ruby_endless_expr_delta(expr)
 				} else {
-					delta += 1
+					// The definition plus any nested
+					// block expression in a parameter
+					// default (`def helper(value =
+					// begin` needs two `end`s).
+					delta += 1 + ruby_nested_expr_opener_count(s) +
+						ruby_nested_do_delta(s, anchored)
 				}
 			} else {
-				delta += 1
+				delta += 1 + ruby_nested_expr_opener_count(s) +
+					ruby_nested_do_delta(s, anchored)
 			}
 			continue
 		}
 		if strings.contains(s, " def ") || strings.contains(s, "\tdef ") {
-			// `private def foo` and friends.
-			if expr, endless := ruby_def_endless_expr(s); endless {
-				delta += ruby_endless_expr_delta(expr)
+			// `private def foo` and friends. The def is the
+			// primary opener here, so the nested scan must
+			// not count it again when it sits in expression
+			// position (`result = def foo`).
+			def_start := ruby_word_token_start(s, "def")
+			if prefix, expr, endless := ruby_def_endless_parts(s); endless {
+				delta += ruby_nested_expr_opener_count_excluding(prefix, def_start) +
+					ruby_nested_do_delta(prefix, "def") +
+					ruby_endless_expr_delta(expr)
 			} else {
-				delta += 1
+				delta += 1 + ruby_nested_expr_opener_count_excluding(s, def_start) +
+					ruby_nested_do_delta(s, "def")
 			}
 			continue
 		}
@@ -1204,7 +1440,12 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 		assigned_keywords := []string{"if", "unless", "case", "begin", "while", "until", "for"}
 		for kw in assigned_keywords {
 			if ruby_assigned_opener(s, kw) {
-				delta += 1
+				// The nested count includes the assigned
+				// opener itself and any further nested
+				// block expressions (`result = if true
+				// then begin` opens two scopes).
+				delta += max(1, ruby_nested_expr_opener_count(s)) +
+					ruby_nested_do_delta(s, kw)
 				opened = true
 				break
 			}
@@ -1213,7 +1454,14 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			continue
 		}
 		if is_ruby_block_opener(s) {
-			delta += 1
+			do_count, _ := ruby_do_token_counts(s)
+			delta += 1 + ruby_nested_expr_opener_count(s) + max(0, do_count - 1)
+		} else {
+			// A block expression with no anchored, assigned,
+			// or `do` primary (`when 1 then begin`,
+			// `return begin`, `end, begin` after the closer
+			// above) still opens its scope.
+			delta += ruby_nested_expr_opener_count(s)
 		}
 	}
 	return delta
@@ -2213,9 +2461,96 @@ regexp_literal_end :: proc(s: string, i: int) -> int {
 	return len(s)
 }
 
+// ruby_char_literal_end returns the index just past a Ruby
+// character literal starting at s[i] == '?' (`?{`, `?\{`, `?'`,
+// `?\u{...}`), or -1 when the '?' is not a character-literal
+// opener. A '?' glued to an operand end is the ternary operator
+// or a predicate-method suffix, so its following brace is a real
+// hash/block brace (`cond?{a: 1}: b`, `items.any?{ |x| x }`),
+// as is a '?' followed by whitespace (`cond ? {a: 1} : {}`).
+// Unescaped alphanumeric literals (`?a`) are left alone: they
+// carry no delimiter to mask, and masking one would eat the
+// first letter of a ternary branch keyword (`cond ?begin : x`).
+@(private)
+ruby_char_literal_end :: proc(s: string, i: int) -> int {
+	if i + 1 >= len(s) {
+		return -1
+	}
+	if i > 0 {
+		prev := s[i - 1]
+		if is_ident_start(prev) || (prev >= '0' && prev <= '9') ||
+		   prev == ')' || prev == ']' || prev == '}' ||
+		   prev == '"' || prev == '\'' || prev == '`' || prev == '?' {
+			return -1 // ternary operator / predicate suffix
+		}
+		if prev == '!' && i > 1 &&
+		   (is_ident_start(s[i - 2]) || (s[i - 2] >= '0' && s[i - 2] <= '9') ||
+		    s[i - 2] == '?' || s[i - 2] == '!') {
+			return -1 // `foo!?{`: bang method, not negation
+		}
+	}
+	next := s[i + 1]
+	if next == ' ' || next == '\t' || next == '\r' || next == '\n' {
+		return -1
+	}
+	if next != '\\' {
+		if is_ident_start(next) || (next >= '0' && next <= '9') {
+			return -1
+		}
+		return i + 2
+	}
+	// Escaped form: `?\{`, `?\n`, `?\\`, control/meta prefixes
+	// (`?\C-a`, `?\M-\C-a`), and unicode/hex/octal escapes whose
+	// braces or digits must not be read as code (`?\u{1F600}`).
+	j := i + 2
+	if j >= len(s) {
+		return -1
+	}
+	for j + 1 < len(s) && (s[j] == 'C' || s[j] == 'M' || s[j] == 'c') && s[j + 1] == '-' {
+		j += 2
+		if j < len(s) && s[j] == '\\' {
+			j += 1 // `?\C-\M-a`: the second prefix carries its own '\'
+		}
+	}
+	if j >= len(s) {
+		return len(s)
+	}
+	is_hex := proc(c: byte) -> bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
+	switch s[j] {
+	case 'u':
+		if j + 1 < len(s) && s[j + 1] == '{' {
+			if end := strings.index_byte(s[j + 2:], '}'); end >= 0 {
+				return j + 2 + end + 1
+			}
+			return len(s)
+		}
+		k := j + 1
+		for k < len(s) && k < j + 5 && is_hex(s[k]) {
+			k += 1
+		}
+		return k
+	case 'x':
+		k := j + 1
+		for k < len(s) && k < j + 3 && is_hex(s[k]) {
+			k += 1
+		}
+		return k
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		k := j
+		for k < len(s) && k < j + 3 && s[k] >= '0' && s[k] <= '7' {
+			k += 1
+		}
+		return k
+	}
+	return j + 1
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
 // that is not enclosed within single/double/backtick quotes, a percent
-// literal, or a regexp literal, or -1 if none exists.
+// literal, a regexp literal, or a character literal (`?#`, `?'`),
+// or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
 	escaped := false
@@ -2228,6 +2563,10 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 				escaped = true
 			} else if c == in_quote {
 				in_quote = 0
+			}
+		} else if c == '?' {
+			if end := ruby_char_literal_end(s, i); end > i {
+				i = end - 1
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
@@ -2247,15 +2586,18 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 }
 
 // strip_quoted_literals replaces characters inside single/double/
-// backtick quotes, percent literals (%q{...} etc.), and regexp
-// literals with spaces, preserving string length and token
-// boundaries for outer parsing. Percent, regexp, and backtick
-// literals must be masked too: `caveats %q{Use <<EOS}`,
-// `pattern = /<<EOS/`, and a backtick command holding <<EOS are
-// literal content, and an unmasked <<EOS would queue a phantom
-// heredoc that swallows the cask's real url line. A heredoc
-// delimiter itself (<<`EOS`) still leaves << visible, and the
-// heredoc scanners read the delimiter from the original text.
+// backtick quotes, percent literals (%q{...} etc.), regexp
+// literals, and character literals (`?{`, `?\{`) with spaces,
+// preserving string length and token boundaries for outer
+// parsing. Percent, regexp, and backtick literals must be
+// masked too: `caveats %q{Use <<EOS}`, `pattern = /<<EOS/`, and
+// a backtick command holding <<EOS are literal content, and an
+// unmasked <<EOS would queue a phantom heredoc that swallows the
+// cask's real url line. A character literal's brace likewise
+// opens no scope, while a real hash/block brace after a ternary
+// or predicate `?` stays visible. A heredoc delimiter itself
+// (<<`EOS`) still leaves << visible, and the heredoc scanners
+// read the delimiter from the original text.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
 	bytes := make([]byte, len(s), allocator)
 	in_quote: byte = 0
@@ -2275,6 +2617,15 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 				bytes[i] = ' '
 			} else {
 				bytes[i] = ' '
+			}
+		} else if c == '?' {
+			if end := ruby_char_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				i = end - 1
+			} else {
+				bytes[i] = c
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
@@ -2633,9 +2984,11 @@ Ruby_Noncode_Tracker :: struct {
 	// track_quotes: carry ordinary single/double/backtick quote
 	// state across lines, so a header or field inside a multiline
 	// string is not treated as code. Set by header validation and
-	// selected-cask scoping; left off where permissive recovery
-	// from a malformed unterminated quote matters more (preflight
-	// and variable extraction keep quotes line-scoped there).
+	// the structural scope filters (selected-cask and
+	// variable-scope); left off where permissive recovery from a
+	// malformed unterminated quote matters more (the downstream
+	// preflight and variable extraction scanners keep quotes
+	// line-scoped there).
 	track_quotes:     bool,
 	// in_data_section: a column-zero __END__ marker outside tracked
 	// non-code content ended the program; every later line is DATA
