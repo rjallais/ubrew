@@ -569,7 +569,21 @@ exec_error_continues_search :: proc(err: posix.Errno) -> bool {
 // (unset). The parent's environment is never mutated, so concurrent
 // children can carry different values. With no overrides the child
 // simply inherits the parent environment via execvp.
-exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string) -> (posix.pid_t, bool) {
+//
+// detach_from_terminal instead starts the child in a new session
+// (setsid: its own process group, no controlling terminal) with
+// stdin from /dev/null. A descendant that tries to prompt on
+// /dev/tty then fails fast instead of SIGTTIN-stopping its
+// background process group with nobody able to answer — this covers
+// prompt paths no command-line option reaches, such as an SSH
+// jump-host/proxy process (BatchMode on the destination ssh does not
+// propagate to the ProxyJump child, and a ProxyJump/ProxyCommand in
+// ~/.ssh/config is invisible to the command transformation).
+// The session leader's PID is still its process-group ID, so
+// group cleanup reaches the whole tree once setsid has run;
+// before that, cleanup falls back to the direct child PID (which
+// has not exec'd yet, so it has no descendants to orphan).
+exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string, detach_from_terminal := false) -> (posix.pid_t, bool) {
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0..<len(args) {
 		argv[i] = strings.clone_to_cstring(args[i], context.temp_allocator)
@@ -680,7 +694,21 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 	if pid == 0 {
 		// Give every supervised child its own process group so cleanup can
 		// terminate the whole job tree (git helpers, tar/make descendants).
-		_ = posix.setpgid(0, 0)
+		// A detached child gets a whole new session instead (see
+		// detach_from_terminal above); setsid also makes it a group
+		// leader, so no setpgid follows it.
+		if detach_from_terminal {
+			if posix.setsid() < 0 {
+				_ = posix.setpgid(0, 0)
+			}
+			if null_handle, open_err := os.open("/dev/null", os.O_RDONLY); open_err == nil {
+				null_fd := move_fd_above_stdio(posix.FD(os.fd(null_handle)))
+				_ = posix.dup2(null_fd, posix.FD(0))
+				posix.close(null_fd)
+			}
+		} else {
+			_ = posix.setpgid(0, 0)
+		}
 		reset_child_signals()
 		if envp != nil {
 			for candidate in candidates {
@@ -717,8 +745,14 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string)
 		// Also set it from the parent to close the race where cleanup fires
 		// before the child reaches setpgid. If both calls fail, the live-child
 		// cleanup path falls back to signaling the direct child PID.
-		pgid_ok := posix.setpgid(pid, pid) == .OK
-		_ = pgid_ok // Recorded for potential future diagnostics
+		// A detached child must NOT be made a group leader from here:
+		// that would make its setsid fail and keep the controlling
+		// terminal. Its own setsid establishes the group; cleanup
+		// before it runs falls back to the direct PID as above.
+		if !detach_from_terminal {
+			pgid_ok := posix.setpgid(pid, pid) == .OK
+			_ = pgid_ok // Recorded for potential future diagnostics
+		}
 		register_active_child_pid(pid)
 		return pid, true
 	}

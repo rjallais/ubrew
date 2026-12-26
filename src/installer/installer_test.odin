@@ -667,6 +667,33 @@ test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_bottle_stage_prefix_bounded_for_long_versions :: proc(t: ^testing.T) {
+	// A 228-byte version fits its keg directory but the stage
+	// basename (prefix + 10-digit timestamp) must stay within
+	// NAME_MAX=255 in both normal and fallback forms, or
+	// extraction fails with ENAMETOOLONG before tar runs.
+	long_version := strings.repeat("1", 228, context.temp_allocator)
+	other_version := strings.concatenate({long_version[:227], "2"}, context.temp_allocator)
+	for fallback in ([2]bool{false, true}) {
+		prefix := bottle_stage_prefix(long_version, "12345", fallback)
+		testing.expectf(t, len(prefix) + 10 <= 255,
+			"stage basename within NAME_MAX (fallback=%v, prefix %d bytes)", fallback, len(prefix))
+		testing.expect(t, prefix != bottle_stage_prefix(other_version, "12345", fallback),
+			"long versions differing only at the tail stage distinctly")
+	}
+	// Short versions keep the readable form cleanup already knows.
+	testing.expect_value(t, bottle_stage_prefix("1.2", "42", false), ".ubrew_stage_1.2_42_")
+	testing.expect_value(t, bottle_stage_prefix("1.2", "42", true), ".ubrew_stage_1.2_fallback_42_")
+	// Cleanup derives the same bounded prefix and removes the stage.
+	base := test_cellar(t, "stage-long-version")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/%s1234567890", base, bottle_stage_prefix(long_version, "12345", true))
+	mkdir_p(t, stage)
+	cleanup_bottle_stages(base, long_version, "12345")
+	testing.expect(t, !os.exists(stage), "long-version stage cleaned up under bounded name")
+}
+
+@(test)
 test_cask_token_safe_rejects_path_only_tokens :: proc(t: ^testing.T) {
 	// Path-only / root-resolving tokens must never reach a Caskroom
 	// join: "/" would select the Caskroom root itself.

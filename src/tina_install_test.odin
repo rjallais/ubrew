@@ -1082,6 +1082,18 @@ test_submit_pending_deferred_history_retained_commitment :: proc(t: ^testing.T) 
 	if len(qux) == 1 {
 		testing.expect(t, qux[0].action == "uninstall", "removed target records only Uninstall despite retained commitment")
 	}
+	// Absent report: retained commitment alone proves a plain
+	// Install; without it, nothing is recorded and both settle.
+	install_settled, uninstall_settled = submit_pending_deferred_history("zed", "1.0", "", true, true, Install_Kernel_Report{}, false, Marker_Recovery{}, "deferred:zed:7:report", true)
+	testing.expect(t, install_settled && uninstall_settled, "absent report flags settle")
+	submit_pending_deferred_history("yeti", "1.0", "", true, true, Install_Kernel_Report{}, false, Marker_Recovery{}, "deferred:yeti:7:report", false)
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["zed"]), 1)
+	if len(entries2["zed"]) == 1 {
+		testing.expect(t, entries2["zed"][0].action == "install" && entries2["zed"][0].version == "1.0", "absent report + retained commitment records Install")
+	}
+	testing.expect_value(t, len(entries2["yeti"]), 0)
 }
 
 @(test)
@@ -1151,6 +1163,15 @@ test_deferred_history_classification_unreadable_committed_report :: proc(t: ^tes
 	testing.expect(t, queue_history_install_pending(true, false, false, false), "uncommitted queues pending install")
 	testing.expect(t, !queue_history_install_pending(true, true, true, true), "removed target queues no install")
 	testing.expect(t, !queue_history_install_pending(false, true, false, false), "nothing pending queues nothing")
+	// Lock-blocked parent, readable report with no committed
+	// version: the uninspected child payload may carry
+	// target_committed=true, so Install defers to the consumer's
+	// settlement gate. A validated committed replacement records
+	// at batch end instead — no duplicate pending Install.
+	install_pending, uninstall_pending = deferred_history_pending(false, false, false, payload_uninspected = true)
+	testing.expect(t, install_pending && !uninstall_pending, "lock-blocked uninspected payload defers install only")
+	install_pending, uninstall_pending = deferred_history_pending(true, false, false, payload_uninspected = true)
+	testing.expect(t, !install_pending && !uninstall_pending, "validated commitment records at batch end, no pending duplicate")
 }
 
 @(test)
@@ -1242,6 +1263,80 @@ test_deferred_supplement_preserves_lock_busy_history :: proc(t: ^testing.T) {
 	names3, entries3 := history.load(context.allocator)
 	defer history.destroy(&names3, &entries3)
 	testing.expect_value(t, len(entries3["foo"]), 4)
+}
+
+@(test)
+test_queue_unreadable_payload_publishes_supplement :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Existing payload unreadable (a directory at its path: read
+	// fails with neither Not_Exist nor a parse error): queueing
+	// retains it untouched but must publish the parent's pending
+	// history + retained report path as a supplement, or command
+	// exit loses them and the later consumer reads only the
+	// child's original flags.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-unreadable-payload-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	// Reset the global queue (see drain superseded test).
+	sync.mutex_lock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		destroy_deferred_entry(&entry)
+	}
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	defer {
+		sync.mutex_lock(&deferred_install_reap_mu)
+		for &entry in deferred_install_reaps {
+			destroy_deferred_entry(&entry)
+		}
+		deferred_install_reaps = nil
+		sync.mutex_unlock(&deferred_install_reap_mu)
+	}
+
+	payload_path := deferred_recovery_path(base, "foo", 4242)
+	_ = os.make_directory_all(payload_path, os.perm(0o755))
+	report_path := fmt.tprintf("%s/report", base)
+	_ = os.write_entire_file_from_string(report_path, "committed_version=1.0\n")
+	queue_deferred_recovery(
+		4242, "foo", "1.0", "0.9", false, true,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "1.0"},
+		result_file = report_path,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+	)
+	testing.expect(t, os.is_dir(payload_path), "unreadable payload retained untouched")
+	supplements, supplement_read_failed := load_deferred_supplements(base, "foo", 4242)
+	defer destroy_deferred_supplements(&supplements)
+	testing.expect(t, !supplement_read_failed, "supplement readable")
+	testing.expect_value(t, len(supplements), 1)
+	if len(supplements) == 1 {
+		payload := supplements[0].payload
+		testing.expect(t, payload.history_install_pending && payload.history_uninstall_pending,
+			"supplement carries parent pending history")
+		testing.expect_value(t, payload.result_file, report_path)
+	}
 }
 
 @(test)

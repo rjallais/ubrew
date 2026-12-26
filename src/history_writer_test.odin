@@ -285,8 +285,11 @@ test_history_writer_does_not_clobber_unreadable_or_corrupt_history :: proc(t: ^t
 	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("no-clobber")
 	defer {
-		history.HISTORY_FILE = old_hist
+		// Restore the fixture's permissions while HISTORY_FILE
+		// still names it: restoring old_hist first would chmod
+		// the original history file instead.
 		_ = os.chmod(history.HISTORY_FILE, os.perm(0o644))
+		history.HISTORY_FILE = old_hist
 		os.remove_all(root)
 	}
 	_ = os.make_directory_all(os.dir(history.HISTORY_FILE), os.perm(0o755))
@@ -334,6 +337,41 @@ test_history_writer_does_not_clobber_unreadable_or_corrupt_history :: proc(t: ^t
 	defer history.destroy(&names2, &entries2)
 	testing.expect(t, len(entries2["tree"]) == 1 && len(entries2["jq"]) == 1,
 		"earlier entry preserved alongside the new one")
+}
+
+@(test)
+test_dag_submit_history_failure_fails_batch :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	// Corrupt history: the single/legacy DAG paths must fold the
+	// submission failure into the batch result (error_flag), like
+	// the supervised backend, without marking the installed node
+	// skipped (dependents may still use the completed install).
+	root, old_hist := setup_temp_history("dag-submit-failure")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+	_ = os.make_directory_all(os.dir(history.HISTORY_FILE), os.perm(0o755))
+	corrupt := "{\"packages\":{\"tree\":[{\"version\":\"9.1.0\""
+	_ = os.write_entire_file_from_string(history.HISTORY_FILE, corrupt)
+	writer: History_Writer
+	nodes := [1]Formula_DAG_Node{}
+	ctx := DAG_State{history_writer = &writer, nodes = nodes[:]}
+	dag_submit_history(&ctx, History_Op{kind = .Install, name = "jq", version = "1.7.1"})
+	testing.expect(t, ctx.error_flag, "history submission failure fails the batch")
+	testing.expect_value(t, nodes[0].skipped, i32(0))
+	// The corrupt file is preserved, not clobbered.
+	if data, rerr := os.read_entire_file(history.HISTORY_FILE, context.allocator); rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), corrupt)
+	} else {
+		testing.expect(t, false, "corrupt history file must survive")
+	}
+	// A successful submission leaves the batch result alone.
+	_ = os.remove(history.HISTORY_FILE)
+	ctx.error_flag = false
+	dag_submit_history(&ctx, History_Op{kind = .Install, name = "jq", version = "1.7.1"})
+	testing.expect(t, !ctx.error_flag, "successful submission does not fail the batch")
 }
 
 @(test)

@@ -1978,9 +1978,35 @@ link_formula_keg :: proc(name, version: string, keg_only: bool = false) -> bool 
 	return write_opt_links(name, version)
 }
 
+// bottle_stage_prefix names an extraction stage directory inside the
+// formula rack. The full basename adds a 10-digit timestamp after this
+// prefix and must stay within NAME_MAX (255) even for a version that
+// nearly fills it on its own: a long version is keyed by a truncated
+// head plus a hash of the whole version, so distinct long versions
+// still stage (and clean up) under distinct names. Short versions keep
+// their readable form. cleanup_bottle_stages derives the same prefix,
+// so attempt stages match either way.
 @(private)
 bottle_stage_prefix :: proc(version, pid: string, fallback: bool) -> string {
-	return fmt.tprintf(".ubrew_stage_%s_%s%s_", version, "fallback_" if fallback else "", pid)
+	// Fixed overhead: ".ubrew_stage_" + "_" + "fallback_" (worst
+	// case) + pid + "_" + 10-digit timestamp.
+	overhead := len(".ubrew_stage_") + 1 + len("fallback_") + len(pid) + 1 + 10
+	max_key := 255 - overhead
+	key := version
+	if len(key) > max_key {
+		digest := hash.hash_bytes(hash.Algorithm.SHA256, transmute([]u8)version, context.temp_allocator)
+		encoded, _ := hex.encode(digest[:8], context.temp_allocator)
+		suffix := strings.concatenate({"-", string(encoded)}, context.temp_allocator)
+		head := max_key - len(suffix)
+		if head < 0 {
+			head = 0
+		}
+		if head > len(version) {
+			head = len(version)
+		}
+		key = strings.concatenate({version[:head], suffix}, context.temp_allocator)
+	}
+	return fmt.tprintf(".ubrew_stage_%s_%s%s_", key, "fallback_" if fallback else "", pid)
 }
 
 // Remove extraction stages left by this attempt, including a partially

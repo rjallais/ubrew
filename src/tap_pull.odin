@@ -1425,7 +1425,14 @@ tap_pull_spawn :: proc(dest: string, batch_start: time.Tick = {}, has_deadline :
 	if has_deadline && time.tick_since(batch_start) >= PULL_DEADLINE {
 		return -1, false
 	}
-	return platform.exec_cmd_async_env("git", argv, env_overrides)
+	// Detached from the controlling terminal: BatchMode covers the
+	// destination ssh, but not a jump-host/proxy ssh it spawns
+	// (-J / ProxyJump / ProxyCommand, on the command line or in
+	// ~/.ssh/config) — that process would prompt on /dev/tty and
+	// SIGTTIN-stop this background group until the deadline (or
+	// forever on the legacy backend). With no controlling terminal
+	// the prompt fails fast, preserving the configured transport.
+	return platform.exec_cmd_async_env("git", argv, env_overrides, detach_from_terminal = true)
 }
 
 // pull_spawn_wave forks pulls for queued jobs while slots are free.

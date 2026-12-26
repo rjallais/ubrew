@@ -182,7 +182,8 @@ dag_formula_task :: proc(t: thread.Task) {
 		did_install = true
 	}
 
-	// Record history through the single writer. A completed removal
+	// Record history through the single writer (dag_submit_history
+	// folds a submission failure into the batch result). A completed removal
 	// is recorded even when the replacement then fails (the kernel
 	// suppresses its own history write because a report was passed);
 	// Install/Upgrade records stay conditional on success.
@@ -191,19 +192,32 @@ dag_formula_task :: proc(t: thread.Task) {
 		// an older keg while the prior version was retained.
 		uninstall_ver := kernel_report.removed_version
 		if len(uninstall_ver) > 0 {
-			history_writer_submit(ctx.history_writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 		}
 	}
 	if did_install {
 		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && report_removed_prior(kernel_report, kernel_report.prior_version)) {
-			history_writer_submit(ctx.history_writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
+			dag_submit_history(ctx, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
 		} else {
-			history_writer_submit(ctx.history_writer, History_Op{kind = .Install, name = f.name, version = f.version})
+			dag_submit_history(ctx, History_Op{kind = .Install, name = f.name, version = f.version})
 		}
 	}
 
 	// Notify dependents: decrement dep_remaining; submit if zero.
 	dag_notify_dependents(ctx, idx)
+}
+
+// dag_submit_history records one history event for a DAG task. A
+// submission failure (corrupt/unreadable history.json, save failure)
+// must fail the batch instead of vanishing behind a successful
+// install, matching the supervised backend. The installed node is
+// NOT marked skipped: the installation completed, so dependents may
+// still use it; only the batch result reports the lost event.
+dag_submit_history :: proc(ctx: ^DAG_State, op: History_Op) {
+	if !history_writer_submit(ctx.history_writer, op) {
+		sync.guard(&ctx.error_mutex)
+		ctx.error_flag = true
+	}
 }
 
 // dag_notify_dependents marks dependents skipped when idx failed and

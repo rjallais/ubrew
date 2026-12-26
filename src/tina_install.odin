@@ -857,14 +857,13 @@ merge_history_flags :: proc(dst_pending, dst_settled, src_pending, src_settled: 
 submit_pending_deferred_history :: proc(name, version, old_version: string, install_pending, uninstall_pending: bool, report: Install_Kernel_Report, present: bool, rec: Marker_Recovery, event_id_base: string, target_committed: bool) -> (install_settled, uninstall_settled: bool) {
 	install_settled = !install_pending
 	uninstall_settled = !uninstall_pending
-	if !present {
-		// Conclusively absent report: no event can be proven;
-		// settle both, as before.
-		return true, true
-	}
+	// A conclusively absent report proves no removal, so the
+	// Uninstall settles as not owed below; retained commitment
+	// evidence (target_committed) can still prove the Install on
+	// its own, as a plain Install with no prior version known.
 	writer: History_Writer
 	if uninstall_pending {
-		if report.removed_existing && report.removed_ubrew_owned &&
+		if present && report.removed_existing && report.removed_ubrew_owned &&
 		   len(report.removed_version) > 0 &&
 		   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, report.removed_version) {
 			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = report.removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base)})
@@ -1659,7 +1658,28 @@ queue_deferred_recovery :: proc(
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
 		}
 	} else if existing_read_failed {
+		// The unreadable payload stays untouched, but this
+		// parent's additional evidence (pending history, retained
+		// report path, retained/committed/mutation facts merged
+		// above) exists only in the in-memory entry: if the
+		// command exits before another drain, a later consumer
+		// reads the child's original flags and the owed history
+		// is lost. Publish it as a supplement, exactly as the
+		// lock-blocked path does when the child's payload already
+		// exists; the consumer merges it under the lock once the
+		// main payload reads again.
 		fmt.eprintf("Warning: existing deferred recovery payload for %s unreadable; retaining it untouched\n", name)
+		if deferred_supplement_worthy(effective_payload) {
+			if persist_deferred_supplement(installer.UBREW_ROOT, effective_payload) {
+				persisted = true
+			} else {
+				fmt.eprintf("Warning: could not persist deferred recovery supplement for %s; pending history will only be retried by this process\n", name)
+			}
+		} else {
+			// Nothing beyond the retained payload itself to
+			// preserve; it is already durable on disk.
+			persisted = true
+		}
 	} else {
 		persisted = persist_deferred_recovery(installer.UBREW_ROOT, effective_payload)
 		if supplement_read_failed {
@@ -3038,9 +3058,22 @@ successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read
 // from the parent's prior version now would be a guess the deferred
 // Uninstall cannot later correct. A readable commit report whose
 // keg could not yet be validated defers only Install/Upgrade.
+//
+// payload_uninspected is the lock-blocked case: the parent could
+// not take the formula lock, so it never read the child's own
+// payload. A child can persist target_committed=true there and die
+// before writing its committed report or version file; with a
+// readable report showing no committed_version, nothing above
+// defers the Install, and consumption would keep the committed keg
+// with no Install ever recorded. Mark Install pending and retain
+// the readable report: submit_pending_deferred_history remains the
+// gate — it records only when the merged payload proves
+// target_committed (or the report proves committed_version) and
+// recovery did not remove the target, and settles as not owed
+// otherwise, so no uncommitted installation is recorded.
 @(private)
-deferred_history_pending :: proc(committed_replacement, report_read_failed, commit_reported: bool) -> (install_pending, uninstall_pending: bool) {
-	install_pending = report_read_failed || (!committed_replacement && commit_reported)
+deferred_history_pending :: proc(committed_replacement, report_read_failed, commit_reported: bool, payload_uninspected := false) -> (install_pending, uninstall_pending: bool) {
+	install_pending = report_read_failed || (!committed_replacement && (commit_reported || payload_uninspected))
 	uninstall_pending = report_read_failed
 	return install_pending, uninstall_pending
 }
@@ -3754,7 +3787,18 @@ run_parallel_install_tina :: proc(
 			if !lock_acquired {
 				// Retain recovery for the next batch's drain instead of
 				// dropping it: the holder may be a competitor, and an
-				// already-reaped child has no other retry path.
+				// already-reaped child has no other retry path. The
+				// child's payload was never inspected (no lock), so
+				// it may carry target_committed=true from a child
+				// that died before its committed report: defer the
+				// Install decision and retain the report for the
+				// consumer's settlement gate (see
+				// deferred_history_pending).
+				history_install_pending, history_uninstall_pending = deferred_history_pending(
+					committed_replacement, report_read_failed, commit_reported, payload_uninspected = true)
+				if history_install_pending && len(retained_result_file) == 0 {
+					retained_result_file = jobs[i].result_file
+				}
 				queue_deferred_recovery(
 					jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 					jobs[i].force, (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,

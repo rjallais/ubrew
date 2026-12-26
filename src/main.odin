@@ -1138,6 +1138,26 @@ cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []str
 	return get_all_versions_cask(base, caskroom_dir)
 }
 
+// cask_upgrade_lookup_token resolves the metadata identity of the
+// cask actually installed for entry_name, from its receipt
+// provenance. A supported installed form need not be fetchable under
+// the requested name: alice/tools/app can be satisfied by
+// Caskroom/alice-app with receipt tap alice, token alice/app, and
+// when the alice/tools tap is unavailable only alice/app resolves
+// in the registry (qualified tokens match exactly). The requested
+// name stays the display name; this token is for metadata lookup
+// and reinstall. Unknown provenance keeps the requested name.
+// Temp-allocated.
+cask_upgrade_lookup_token :: proc(caskroom_dir, entry_name: string) -> string {
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return entry_name
+	}
+	recorded_tap, recorded_name := cask_receipt_source(dir)
+	metadata_name, _, _ := cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
+	return metadata_name
+}
+
 // cask_entry_latest_installed_version returns the newest installed
 // version for a Brewfile cask entry ("" when not installed), resolving
 // metadata-only installs through cask_entry_installed_versions so the
@@ -4483,6 +4503,35 @@ install_formula_by_name :: proc(formula_name: string, build_from_source: bool, f
     return install_formula_one(formula_name, build_from_source, force, on_request) != .Failed
 }
 
+// Cask_Install_Conflict classifies an installed Caskroom directory
+// occupying the requested cask's flattened name. Replace: known
+// receipt provenance identifies a different cask and names its tap,
+// so verified removal can replace it. Unverifiable: the recorded
+// token alone identifies a different cask but no tap is recorded, so
+// artifact cleanup cannot be established — claiming "already
+// installed" would leave the requested cask permanently
+// unsatisfied, and deleting without cleanup would orphan the old
+// cask's artifacts. None: provenance matches, or both fields are
+// unknown (legacy install, compatibility preserved).
+Cask_Install_Conflict :: enum {
+    None,
+    Replace,
+    Unverifiable,
+}
+
+cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_name: string) -> Cask_Install_Conflict {
+    if !strings.contains(requested, "/") ||
+       cask_installed_form_provenance_matches(requested, flat, flat_dir) {
+        return .None
+    }
+    if recorded_tap == "" {
+        // A known recorded name with no tap (both unknown matches
+        // above): conflict proven, removal unverifiable.
+        return .Unverifiable if recorded_name != "" else .None
+    }
+    return .Replace
+}
+
 install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
     fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
     c, err := api.fetch_cask(cask_token)
@@ -4505,8 +4554,11 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
         // Provenance includes the recorded token: alice-app from
         // alice/tools (token alice-app) is not alice/app or
         // alice/tools/app even though its tap matches both.
-        if strings.contains(cask_token, "/") && recorded_tap != "" &&
-           !cask_installed_form_provenance_matches(cask_token, flat, flat_dir) {
+        conflict := cask_install_conflict(cask_token, flat, flat_dir, recorded_tap, recorded_token)
+        if conflict == .Unverifiable {
+            fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", cask_token, flat, recorded_token)
+            return false
+        } else if conflict == .Replace {
             fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
             // Remove the old cask by its recorded provenance, not
             // the requested token: bare-token metadata (or the
@@ -6815,7 +6867,8 @@ print_formula :: proc(f: formula.Formula) {
 // ── upgrade helpers ──
 
 Upgrade_Item :: struct {
- 	name: string,
+ 	name: string, // requested/display name
+ 	lookup_name: string, // resolved metadata identity (casks: see cask_upgrade_lookup_token)
  	old_version: string,
  	new_version: string,
  	is_cask: bool,
@@ -8580,7 +8633,8 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	greedy_auto_updates := opt_greedy || opt_greedy_auto_updates || greedy_default
 
 	Upgrade_Target :: struct {
-		name: string,
+		name: string, // requested/display name
+		lookup_name: string, // resolved metadata identity (casks)
 		is_cask: bool,
 		current_version: string,
 	}
@@ -8648,10 +8702,10 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			}
 
 			if found_formula {
-				append(&targets, Upgrade_Target{name = name, is_cask = false, current_version = formula_ver})
+				append(&targets, Upgrade_Target{name = name, lookup_name = name, is_cask = false, current_version = formula_ver})
 			}
 			if found_cask {
-				append(&targets, Upgrade_Target{name = name, is_cask = true, current_version = cask_ver})
+				append(&targets, Upgrade_Target{name = name, lookup_name = cask_upgrade_lookup_token(installer.CASKROOM_DIR, name), is_cask = true, current_version = cask_ver})
 			}
 		}
 	} else {
@@ -8665,7 +8719,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					fmt.printf("==> Skipping pinned formula %s\n", f.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = f.name, is_cask = false, current_version = f.version})
+				append(&targets, Upgrade_Target{name = f.name, lookup_name = f.name, is_cask = false, current_version = f.version})
 			}
 		}
 		if !formula_only {
@@ -8675,7 +8729,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					fmt.printf("==> Skipping pinned cask %s\n", c.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = c.name, is_cask = true, current_version = c.version})
+				append(&targets, Upgrade_Target{name = c.name, lookup_name = cask_upgrade_lookup_token(installer.CASKROOM_DIR, c.name), is_cask = true, current_version = c.version})
 			}
 		}
 	}
@@ -8685,7 +8739,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	cask_tokens_to_query := make([dynamic]string, context.temp_allocator)
 	for t in targets {
 		if t.is_cask {
-			append(&cask_tokens_to_query, t.name)
+			append(&cask_tokens_to_query, t.lookup_name)
 		} else {
 			if !strings.contains(t.name, "/") {
 				append(&formula_names_to_query, t.name)
@@ -8708,7 +8762,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	for t in targets {
 		if !force && min_version == "" {
 			if t.is_cask {
-				if latest_ver, found := cat_cask_versions[t.name]; found {
+				if latest_ver, found := cat_cask_versions[t.lookup_name]; found {
 					if latest_ver != "latest" && !is_update_available(t.current_version, latest_ver) {
 						continue // Already up to date! Skip network and metadata fetch completely.
 					}
@@ -8724,7 +8778,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 
 		append(&filtered_targets, t)
 		if t.is_cask {
-			append(&casks_to_warm, t.name)
+			append(&casks_to_warm, t.lookup_name)
 		} else if !strings.contains(t.name, "/") {
 			append(&formulae_to_warm, t.name)
 		}
@@ -8746,15 +8800,24 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	defer {
 		for pkg in upgrades {
 			delete(pkg.name)
+			delete(pkg.lookup_name)
 			delete(pkg.old_version)
 			delete(pkg.new_version)
 		}
 	}
 
+	// Unresolved metadata is not proof an installation is current:
+	// a target whose metadata cannot be fetched is reported and
+	// fails the run instead of silently reading as up to date.
+	metadata_unresolved := false
 	for t in filtered_targets {
 		if t.is_cask {
-			c, err := api.fetch_cask(t.name)
-			if err != nil { continue }
+			c, err := api.fetch_cask(t.lookup_name)
+			if err != nil {
+				fmt.printf("Error: could not resolve metadata for %s; cannot tell whether it is up to date\n", t.name)
+				metadata_unresolved = true
+				continue
+			}
 
 			is_outdated := false
 			latest_ver := c.version
@@ -8779,6 +8842,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			if is_outdated {
 				append(&upgrades, Upgrade_Item{
 					name = strings.clone(t.name, context.allocator),
+					lookup_name = strings.clone(t.lookup_name, context.allocator),
 					old_version = strings.clone(t.current_version, context.allocator),
 					new_version = strings.clone(latest_ver, context.allocator),
 					is_cask = true,
@@ -8787,7 +8851,11 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			api.destroy_cask(c)
 		} else {
 			f, err := api.fetch_formula(t.name)
-			if err != nil { continue }
+			if err != nil {
+				fmt.printf("Error: could not resolve metadata for %s; cannot tell whether it is up to date\n", t.name)
+				metadata_unresolved = true
+				continue
+			}
 
 			is_outdated := false
 			latest_ver := f.version
@@ -8804,6 +8872,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			if is_outdated {
 				append(&upgrades, Upgrade_Item{
 					name = strings.clone(t.name, context.allocator),
+					lookup_name = strings.clone(t.lookup_name, context.allocator),
 					old_version = strings.clone(t.current_version, context.allocator),
 					new_version = strings.clone(latest_ver, context.allocator),
 					is_cask = false,
@@ -8814,6 +8883,9 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	}
 
 	if len(upgrades) == 0 {
+		if metadata_unresolved {
+			os.exit(1)
+		}
 		fmt.println("==> All packages are up to date.")
 		return
 	}
@@ -8832,6 +8904,9 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	}
 
 	if dry_run {
+		if metadata_unresolved {
+			os.exit(1)
+		}
 		return
 	}
 
@@ -8845,7 +8920,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 		}
 	}
 
-	failed := false
+	failed := metadata_unresolved
 	for pkg in upgrades {
 		fmt.printf("==> Upgrading %s to version %s\n", pkg.name, pkg.new_version)
 		if pkg.is_cask {
@@ -8854,7 +8929,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 				failed = true
 				continue
 			}
-			if !install_cask_by_token(pkg.name) {
+			if !install_cask_by_token(pkg.lookup_name) {
 				fmt.printf("Error: Failed to install new version of cask %s\n", pkg.name)
 				failed = true
 				continue

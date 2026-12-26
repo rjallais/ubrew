@@ -534,17 +534,83 @@ test_exec_cmd_capture_bounded_deadline_kills_orphaned_helper :: proc(t: ^testing
 test_exec_cmd_capture_bounded_deadline_bounds_continuous_helper :: proc(t: ^testing.T) {
 	// Leader exits at once; a background helper writes continuously,
 	// so the post-exit drain never sees EAGAIN/EOF. The deadline must
-	// still bound the capture (and kill the helper's group).
+	// still bound the capture and kill the helper's group — verified
+	// by the helper's recorded PID, not just the prompt return.
+	dir, derr := os.make_directory_temp("", "ubrew-capture-continuous-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	pid_file := fmt.tprintf("%s/helper.pid", dir)
 	buf: [256]u8
 	start := time.tick_now()
 	_, _, completed := exec_cmd_capture_bounded(
 		"sh",
-		[]string{"sh", "-c", `(while :; do printf x; done) & printf early`},
+		[]string{"sh", "-c", `(while :; do printf x; done) & printf %s $! > "$1"; printf early`, "sh", pid_file},
 		buf[:],
 		300 * time.Millisecond,
 	)
 	testing.expect(t, !completed, "continuous helper past deadline does not complete")
 	testing.expect(t, time.tick_since(start) < 5 * time.Second, "deadline bounds the post-exit drain")
+	helper_pid := 0
+	if data, rerr := os.read_entire_file(pid_file, context.allocator); rerr == nil {
+		if parsed, ok := strconv.parse_int(strings.trim_space(string(data))); ok {
+			helper_pid = int(parsed)
+		}
+		delete(data, context.allocator)
+	}
+	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
+	if helper_pid <= 0 do return
+	terminated := false
+	for _ in 0 ..< 2000 {
+		if !capture_test_pid_running(helper_pid) {
+			terminated = true
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	if !terminated {
+		_ = posix.kill(posix.pid_t(helper_pid), .SIGKILL)
+	}
+	testing.expect(t, terminated, "continuous helper must be killed at the deadline")
+}
+
+@(test)
+test_exec_cmd_async_detached_has_no_controlling_terminal :: proc(t: ^testing.T) {
+	// A detached child (tap pulls) runs in its own session with no
+	// controlling terminal, so a descendant prompt on /dev/tty —
+	// e.g. an SSH jump-host process BatchMode does not reach —
+	// fails fast instead of SIGTTIN-stopping the background group.
+	dir, derr := os.make_directory_temp("", "ubrew-detached-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	result_file := fmt.tprintf("%s/result", dir)
+	script := `if (: < /dev/tty) 2>/dev/null; then printf tty > "$1"; else printf notty > "$1"; fi; sleep 30`
+	pid, fork_ok := exec_cmd_async_env("sh", []string{"sh", "-c", script, "sh", result_file}, nil, detach_from_terminal = true)
+	testing.expect(t, fork_ok, "detached fork must succeed")
+	if !fork_ok do return
+	defer {
+		_ = kill_live_process_group(pid, .SIGKILL)
+		_ = wait_pid_ok(pid)
+	}
+	result := ""
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(result_file, context.allocator); rerr == nil && len(data) > 0 {
+			result = strings.clone(string(data), context.temp_allocator)
+			delete(data, context.allocator)
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	testing.expect_value(t, result, "notty")
+	testing.expect_value(t, posix.getsid(pid), pid)
+	testing.expect_value(t, posix.getpgid(pid), pid)
 }
 
 @(test)

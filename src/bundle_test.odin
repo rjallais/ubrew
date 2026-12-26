@@ -195,6 +195,67 @@ test_cask_entry_installed_versions :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cask_install_conflict_recorded_name_without_tap :: proc(t: ^testing.T) {
+	// alice-app with a recorded token naming a different cask and
+	// no recorded tap: the conflict is proven but verified removal
+	// is impossible, so install must refuse rather than claim
+	// "already installed". Both fields unknown keeps legacy
+	// compatibility; a known tap makes it replaceable.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-caskconflict-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	flat_dir := strings.concatenate({base, "/alice-app"}, context.temp_allocator)
+	_ = os.make_directory_all(strings.concatenate({flat_dir, "/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({flat_dir, "/.metadata"}, context.temp_allocator), os.perm(0o755))
+	receipt := strings.concatenate({flat_dir, "/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator)
+
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"token":"alice-app","version":"1.0"}}`)
+	testing.expect_value(t, cask_install_conflict("alice/app", "alice-app", flat_dir, "", "alice-app"), Cask_Install_Conflict.Unverifiable)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"version":"1.0"}}`)
+	testing.expect_value(t, cask_install_conflict("alice/app", "alice-app", flat_dir, "", ""), Cask_Install_Conflict.None)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app","version":"1.0"}}`)
+	testing.expect_value(t, cask_install_conflict("alice/app", "alice-app", flat_dir, "bob/tools", "app"), Cask_Install_Conflict.Replace)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice","token":"alice/app","version":"1.0"}}`)
+	testing.expect_value(t, cask_install_conflict("alice/app", "alice-app", flat_dir, "alice", "alice/app"), Cask_Install_Conflict.None)
+	// Bare requests never conflict with their exact directory.
+	testing.expect_value(t, cask_install_conflict("alice-app", "alice-app", flat_dir, "bob/tools", "alice-app"), Cask_Install_Conflict.None)
+}
+
+@(test)
+test_cask_upgrade_lookup_token_resolved_identity :: proc(t: ^testing.T) {
+	// alice/tools/app satisfied by the registry install alice-app
+	// (tap alice, token alice/app): metadata lookup must carry
+	// alice/app, the identity the registry resolves exactly, not
+	// the requested three-part name.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-casklookup-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-app/1.0"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/alice-app/.metadata"}, context.temp_allocator), os.perm(0o755))
+	receipt := strings.concatenate({base, "/alice-app/.metadata/INSTALL_RECEIPT.json"}, context.temp_allocator)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice","token":"alice/app","version":"1.0"}}`)
+	testing.expect_value(t, cask_upgrade_lookup_token(base, "alice/tools/app"), "alice/app")
+	testing.expect_value(t, cask_upgrade_lookup_token(base, "alice-app"), "alice/app")
+	// Own-tap install: bare recorded token qualified by its tap.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app","version":"1.0"}}`)
+	testing.expect_value(t, cask_upgrade_lookup_token(base, "alice/tools/app"), "alice/tools/app")
+	// Unknown provenance keeps the requested name; not installed too.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"version":"1.0"}}`)
+	testing.expect_value(t, cask_upgrade_lookup_token(base, "alice/tools/app"), "alice/tools/app")
+	testing.expect_value(t, cask_upgrade_lookup_token(base, "bob/tools/app"), "bob/tools/app")
+}
+
+@(test)
 test_add_cask_keep_forms :: proc(t: ^testing.T) {
 	// Cleanup must keep every installed form the matcher accepts,
 	// including the user-name form of a three-part entry.
