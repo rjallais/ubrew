@@ -290,6 +290,20 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 	testing.expect(t, !completed3, "exec failure does not complete")
 	_, _, completed3, exec_failed = exec_cmd_capture_bounded_exec("false", []string{"false"}, buf[:], 5 * time.Second)
 	testing.expect(t, completed3 && !exec_failed, "executed nonzero exit is not exec failure")
+	// Exit status is exposed separately from completion, so git
+	// config readers can tell an absent key (1) from a fatal
+	// configuration error (128) instead of treating both as empty.
+	_, _, completed4, exec_failed4, exit_code := exec_cmd_capture_bounded_status("sh", []string{"sh", "-c", "exit 128"}, buf[:], 5 * time.Second)
+	testing.expect(t, completed4 && !exec_failed4, "fatal exit still completes")
+	testing.expect_value(t, exit_code, 128)
+	_, _, _, _, exit_code = exec_cmd_capture_bounded_status("sh", []string{"sh", "-c", "exit 1"}, buf[:], 5 * time.Second)
+	testing.expect_value(t, exit_code, 1)
+	out5, _, _, _, exit_code5 := exec_cmd_capture_bounded_status("printf", []string{"printf", "value"}, buf[:], 5 * time.Second)
+	testing.expect_value(t, out5, "value")
+	testing.expect_value(t, exit_code5, 0)
+	_, _, _, exec_failed6, exit_code6 := exec_cmd_capture_bounded_status("ubrew-nonexistent-binary-xyz", []string{"ubrew-nonexistent-binary-xyz"}, buf[:], 5 * time.Second)
+	testing.expect(t, exec_failed6, "exec failure reported with status variant")
+	testing.expect_value(t, exit_code6, -1)
 	// A hanging command is killed at the bound instead of blocking.
 	start := time.tick_now()
 	_, _, completed = exec_cmd_capture_bounded(

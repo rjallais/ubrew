@@ -225,21 +225,34 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 		}
 	}
 	_ = os.set_env("GIT_SSH_VARIANT", "ssh")
-	check_suffix :: proc(t: ^testing.T, argv: []string) {
+	// The dest must be a readable repository: git config against a
+	// missing/non-repo dest exits 128, which the config readers now
+	// reject as fatal instead of reading as an absent key. A bare
+	// .git/config is enough for `git config --get` (exit 1, absent).
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	tap_dest := fmt.tprintf("%s/ubrew-tapargv-%d", tmp_dir, os.get_pid())
+	_ = os.remove_all(tap_dest)
+	defer os.remove_all(tap_dest)
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", tap_dest), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.git/config", tap_dest), "")
+	check_suffix :: proc(t: ^testing.T, argv: []string, tap_dest: string) {
 		testing.expect(t, len(argv) >= 5, "pull argv must carry the pull suffix")
 		if len(argv) < 5 do return
 		suffix := argv[len(argv) - 5:]
 		testing.expect_value(t, suffix[0], "-C")
-		testing.expect_value(t, suffix[1], "/tmp/tap")
+		testing.expect_value(t, suffix[1], tap_dest)
 		testing.expect_value(t, suffix[2], "pull")
 		testing.expect_value(t, suffix[3], "--ff-only")
 		testing.expect_value(t, suffix[4], "--quiet")
 	}
 
 	_ = os.unset_env("GIT_SSH_COMMAND")
-	argv, env_overrides := tap_pull_argv("/tmp/tap")
+	argv, env_overrides := tap_pull_argv(tap_dest)
 	testing.expect_value(t, argv[0], "git")
-	check_suffix(t, argv)
+	check_suffix(t, argv, tap_dest)
 	// ssh must fail fast instead of prompting on /dev/tty: supervised
 	// children are in a background process group and would SIGTTIN-stop.
 	// The argv carries a core.sshCommand override; its exact value
@@ -258,9 +271,9 @@ test_tap_pull_argv_non_interactive :: proc(t: ^testing.T) {
 	// child environment (it outranks core.sshCommand in Git) and no
 	// core override is added to argv.
 	_ = os.set_env("GIT_SSH_COMMAND", "ssh -o BatchMode=no")
-	argv, env_overrides = tap_pull_argv("/tmp/tap")
+	argv, env_overrides = tap_pull_argv(tap_dest)
 	testing.expect_value(t, argv[0], "git")
-	check_suffix(t, argv)
+	check_suffix(t, argv, tap_dest)
 	for i in 0 ..< len(argv) - 1 {
 		testing.expect(t, !strings.has_prefix(argv[i], "core.sshCommand="), "env-command pull must not add a core override")
 	}
@@ -358,6 +371,26 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("ssh -i ~/.ssh/id_tap", "/opt/wrappers/tap-ssh", ""),
 		"core.sshCommand=ssh -i ~/.ssh/id_tap -o BatchMode=yes",
 	)
+	// An assignment-shaped GIT_SSH program name must be quoted, or
+	// the shell reads core.sshCommand=NAME=value as an assignment
+	// and never runs the program. A path containing '=' is not
+	// assignment-shaped and stays plain.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "NAME=value", "simple"),
+		"core.sshCommand='NAME=value'",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/opt/NAME=value", "simple"),
+		"core.sshCommand=/opt/NAME=value",
+	)
+	// git config exit codes: 0 present, 1 absent, anything else
+	// (128 malformed config, -1 unknown) is a failed read.
+	testing.expect(t, tap_git_config_exit_ok(0), "present key ok")
+	testing.expect(t, tap_git_config_exit_ok(1), "absent key ok")
+	testing.expect(t, !tap_git_config_exit_ok(128), "fatal config error rejected")
+	testing.expect(t, !tap_git_config_exit_ok(-1), "unknown exit rejected")
 	// A GIT_SSH path with spaces is shell-quoted.
 	testing.expect_value(
 		t,

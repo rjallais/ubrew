@@ -1546,4 +1546,41 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	defer destroy_ruby_cask(c7)
 	testing.expect(t, ok7, "postfix-while helper cask parses")
 	testing.expect_value(t, c7.sha256, real_sha)
+
+	// An unparenthesized setter (`def value= new_value`): the '='
+	// belongs to the method name, so the definition opens a block
+	// and its `end` must not close the cask before sha256. A
+	// genuine endless definition (`def value = 1`) still has no end.
+	setter := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def value= new_value\n" +
+		"    @value = new_value\n" +
+		"  end\n" +
+		"  def answer = 1\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c8, ok8 := parse_ruby_cask(setter, "app")
+	defer destroy_ruby_cask(c8)
+	testing.expect(t, ok8, "setter helper cask parses")
+	testing.expect_value(t, c8.sha256, real_sha)
+
+	// Assigned loop expressions (`result = while false ... end`,
+	// likewise until) open a block; their `end` must not close the
+	// cask before sha256. A postfix condition on an assignment
+	// does not open one.
+	assigned_loop := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  result = while false\n" +
+		"    1\n" +
+		"  end\n" +
+		"  other = until true\n" +
+		"    2\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9, ok9 := parse_ruby_cask(assigned_loop, "app")
+	defer destroy_ruby_cask(c9)
+	testing.expect(t, ok9, "assigned-loop cask parses")
+	testing.expect_value(t, c9.sha256, real_sha)
 }

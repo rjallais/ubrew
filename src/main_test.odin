@@ -160,6 +160,46 @@ test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
 	testing.expect(t, compare_versions("1.0.0b0", "1.0") == .GT, "0b0 tail is not zero")
 	testing.expect(t, compare_versions("1.0.0", "1.0.0x0") == .LT, "segment order agrees with exhausted side")
 	testing.expect(t, compare_versions("1.0.00", "1.0") == .EQ, "bare zero run still equivalent")
+	// A HEAD keg ranks above any stable release, so latest-keg
+	// selection cannot hide an explicitly requested HEAD keg behind
+	// an older dependency keg (autoremove deletes the whole rack).
+	testing.expect(t, compare_versions("HEAD-abc123", "2.0") == .GT, "HEAD keg newer than stable")
+	testing.expect(t, compare_versions("2.0", "HEAD-abc123") == .LT, "stable older than HEAD keg")
+	testing.expect(t, compare_versions("HEAD", "999.0") == .GT, "bare HEAD newer than stable")
+	testing.expect(t, compare_versions("HEAD-aaa", "HEAD-bbb") == .LT, "HEAD revisions order lexically")
+	testing.expect(t, compare_versions("HEAD-abc", "HEAD-abc") == .EQ, "same HEAD revision equal")
+}
+
+@(test)
+test_rack_any_keg_on_request :: proc(t: ^testing.T) {
+	// Autoremove removes the whole rack: any explicitly requested
+	// keg protects it, even when the selected keg is a dependency.
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	root := fmt.tprintf("%s/ubrew-racktest-%d", tmp_dir, os.get_pid())
+	_ = os.remove_all(root)
+	defer os.remove_all(root)
+	write_receipt :: proc(rack, version: string, on_request: bool) {
+		dir := fmt.tprintf("%s/%s", rack, version)
+		_ = os.make_directory_all(dir, os.perm(0o755))
+		_ = os.write_entire_file_from_string(
+			fmt.tprintf("%s/INSTALL_RECEIPT.json", dir),
+			fmt.tprintf(`{{"installed_on_request": %s}}`, "true" if on_request else "false"),
+		)
+	}
+	rack := fmt.tprintf("%s/foo", root)
+	write_receipt(rack, "2.0", false)
+	testing.expect(t, !rack_any_keg_on_request(rack), "dependency-only rack unprotected")
+	write_receipt(rack, "HEAD-abc123", true)
+	testing.expect(t, rack_any_keg_on_request(rack), "requested HEAD keg protects rack")
+	// A keg with no receipt is the legacy safe case.
+	rack2 := fmt.tprintf("%s/bar", root)
+	write_receipt(rack2, "2.0", false)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", rack2), os.perm(0o755))
+	testing.expect(t, rack_any_keg_on_request(rack2), "receiptless keg protects rack")
+	testing.expect(t, !rack_any_keg_on_request(fmt.tprintf("%s/missing", root)), "missing rack unprotected")
 }
 
 @(test)

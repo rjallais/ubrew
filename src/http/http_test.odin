@@ -121,6 +121,27 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_proxy_cacert && !cfg.has_proxy_capath, "no proxy CA options means nothing forwarded")
+	// Client cert/key for mutual TLS must be parsed for
+	// SSLCERT/SSLKEY forwarding (25/87); cert file:password splits
+	// into KEYPASSWD (26), later pass/cert-password wins, and a
+	// later cert without a password keeps the earlier password.
+	testing.expect_value(t, int(option.SSLCERT), 10025)
+	testing.expect_value(t, int(option.SSLKEY), 10087)
+	testing.expect_value(t, int(option.KEYPASSWD), 10026)
+	cfg = {}
+	parse_curlrc_proxy_into("cert = /etc/client.pem:secret\nkey = \"/etc/client key.pem\"\ncert-type = P12\nkey-type = DER\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/client.pem", "curlrc cert parsed without password")
+	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "secret", "cert password parsed")
+	testing.expect(t, cfg.has_key && cfg.key == "/etc/client key.pem", "curlrc key parsed")
+	testing.expect(t, cfg.has_cert_type && cfg.cert_type == "P12", "curlrc cert-type parsed")
+	testing.expect(t, cfg.has_key_type && cfg.key_type == "DER", "curlrc key-type parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("-E /etc/first.pem:one\npass = two\n--cert /etc/second.pem\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/second.pem", "later cert wins over -E")
+	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "two", "later pass wins, bare cert keeps password")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_cert && !cfg.has_key && !cfg.has_key_passwd, "no client-cert options means nothing forwarded")
 	// Unquoted values stop at whitespace (curl tokenization): a
 	// trailing comment is not part of the proxy URL, CA path, or
 	// include path. Quoted values keep their spaces.

@@ -101,6 +101,28 @@ Install_Kernel_Report :: struct {
 	// after a completed install the outcome is preserved and
 	// run_install_one's final write/exit code carries the fact.
 	report_write_failed: bool,
+	// history_failed: a standalone history event could not be
+	// persisted (bounded lock wait expired, unreadable history,
+	// save failure). The installation itself completed; callers
+	// surface this separately instead of reporting plain success
+	// and silently losing the event, matching the batch path.
+	history_failed: bool,
+}
+
+// submit_standalone_history records one history op, folding a
+// submission failure into the report and naming the lost event.
+submit_standalone_history :: proc(rep: ^Install_Kernel_Report, writer: ^History_Writer, op: History_Op) {
+	if !history_writer_submit(writer, op) {
+		rep.history_failed = true
+		fmt.eprintf("Warning: history event not recorded for %s %s; the installation itself completed\n", op.name, op.version)
+	}
+}
+
+// standalone_install_ok is the bool contract of the standalone
+// install path: NoOp counts as success, but a lost history event
+// fails the command even though the keg is installed.
+standalone_install_ok :: proc(outcome: Install_Kernel_Result, history_failed: bool) -> bool {
+	return outcome != .Failed && !history_failed
 }
 
 // dependencies_match compares two dependency lists as order-insensitive
@@ -430,7 +452,7 @@ install_formula_one :: proc(
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
 				writer: History_Writer
-				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 			}
 		}
 		return .Failed
@@ -451,13 +473,13 @@ install_formula_one :: proc(
 		if force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
-				history_writer_submit(&writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 			}
 		}
 		if is_upgrade && old_version != "" && old_version != f.version && !(force && report_removed_prior(rep^, old_version)) {
-			history_writer_submit(&writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
+			submit_standalone_history(rep, &writer, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = old_version})
 		} else {
-			history_writer_submit(&writer, History_Op{kind = .Install, name = f.name, version = f.version})
+			submit_standalone_history(rep, &writer, History_Op{kind = .Install, name = f.name, version = f.version})
 		}
 	}
 
@@ -627,6 +649,12 @@ run_install_one :: proc(args: []string) {
 	destroy_install_one_args(&parsed)
 	if !report_written {
 		os.exit(install_one_report_failure_code(outcome, report.removed_existing, report.removed_ubrew_owned))
+	}
+	if report.history_failed {
+		// Installed (or removal completed), but the history event
+		// was lost: nonzero so the operator sees the failure.
+		// Supervised children run --no-history and never set this.
+		os.exit(INSTALL_ONE_FAIL)
 	}
 	switch outcome {
 	case .Success:

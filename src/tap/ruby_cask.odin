@@ -778,7 +778,7 @@ parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
 
 // ruby_def_is_endless reports whether a masked `def ...` segment is
 // an endless method definition (`def foo = expr`, `def foo(x) = x`),
-// which has no matching `end`. A setter (`def foo=(v)`) and operator
+// which has no matching `end`. A setter (`def foo=(v)`, `def foo= v`) and operator
 // methods (`def ==(other)`) still open a block. The endless `=` sits
 // at paren depth 0; a default argument's `=` is inside the parens.
 @(private)
@@ -800,9 +800,42 @@ ruby_def_is_endless :: proc(seg: string) -> bool {
 			   prev == '=' || prev == '!' || prev == '<' || prev == '>' {
 				continue // comparison operator method / expression
 			}
-			if next == '(' && prev != ' ' && prev != '\t' {
-				continue // setter: def foo=(v)
+			if prev != ' ' && prev != '\t' && prev != ')' {
+				// The '=' is glued to the method name, so it
+				// belongs to it: a setter (`def foo=(v)`,
+				// `def foo= v`, `def []= (k, v)`), not an
+				// endless definition. Endless forms separate
+				// the '=' from the name/parameter list
+				// (`def foo = 1`, `def foo(x) = x`,
+				// `def foo(x)= x`).
+				continue
 			}
+			return true
+		}
+	}
+	return false
+}
+
+// ruby_assigned_opener reports whether masked segment s contains
+// `= kw` or `(kw` as a whole word: an assigned or parenthesized
+// block expression. Postfix uses (`x = compute while y`) have the
+// keyword after a value, not after '='/'(', and longer identifiers
+// (`= whilex`) fail the word-boundary check.
+@(private)
+ruby_assigned_opener :: proc(s, kw: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] != '=' && s[i] != '(' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j += 1
+		}
+		if j + len(kw) > len(s) || s[j:j + len(kw)] != kw {
+			continue
+		}
+		after := j + len(kw)
+		if after == len(s) || s[after] == ' ' || s[after] == '\t' || s[after] == '(' {
 			return true
 		}
 	}
@@ -888,6 +921,23 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 				delta += 1
 				opened = true
 				break
+			}
+		}
+		if !opened {
+			// Assigned/parenthesized loop expressions
+			// (`result = while false ... end`) open a block
+			// whose `end` must not close the enclosing cask.
+			// The keyword must follow '=' or '(' directly
+			// (modulo spaces), so a postfix condition
+			// (`result = compute while false`) and a variable
+			// named e.g. `whilex` do not count.
+			loop_keywords := []string{"while", "until", "for"}
+			for kw in loop_keywords {
+				if ruby_assigned_opener(s, kw) {
+					delta += 1
+					opened = true
+					break
+				}
 			}
 		}
 		if opened {

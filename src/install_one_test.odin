@@ -258,3 +258,14 @@ test_write_version_report_preserves_existing_report :: proc(t: ^testing.T) {
 	testing.expect(t, !write_version_report("", "3.0"), "empty path rejected")
 	testing.expect(t, !write_version_report(version_path, ""), "empty version rejected")
 }
+
+@(test)
+test_standalone_install_ok_history_failure :: proc(t: ^testing.T) {
+	// A lost standalone history event fails the command even though
+	// the installation completed; NoOp still counts as success.
+	testing.expect(t, standalone_install_ok(.Success, false), "clean install ok")
+	testing.expect(t, standalone_install_ok(.NoOp, false), "no-op ok")
+	testing.expect(t, !standalone_install_ok(.Success, true), "lost history event fails")
+	testing.expect(t, !standalone_install_ok(.Failed, false), "failed install fails")
+	testing.expect(t, !standalone_install_ok(.Failed, true), "failed install with lost history fails")
+}

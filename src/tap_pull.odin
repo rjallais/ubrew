@@ -191,14 +191,23 @@ tap_config_remaining :: proc(start: time.Tick, budget: time.Duration) -> time.Du
 // tap_ssh_variant_for resolves the ssh variant for dest: GIT_SSH_VARIANT
 // wins over ssh.variant config, as in Git. ok=false when the configured
 // variant could not be read whole within timeout.
+// tap_git_config_exit_ok reports whether a `git config --get` exit
+// code means the read itself succeeded: 0 (key present) or 1 (key
+// absent). Fatal errors (128, e.g. a malformed included config)
+// must not read as an absent key.
+@(private)
+tap_git_config_exit_ok :: proc(exit_code: int) -> bool {
+	return exit_code == 0 || exit_code == 1
+}
+
 @(private)
 tap_ssh_variant_for :: proc(dest: string, timeout: time.Duration) -> (string, bool) {
 	variant := strings.trim_space(os.get_env("GIT_SSH_VARIANT", context.temp_allocator))
 	if len(variant) == 0 {
 		variant_argv := tap_git_config_argv(dest, "ssh.variant")
 		buf := make([]u8, 256, context.temp_allocator)
-		out, truncated, completed, exec_failed := platform.exec_cmd_capture_bounded_exec("git", variant_argv[:], buf, timeout)
-		if truncated || !completed || exec_failed {
+		out, truncated, completed, exec_failed, exit_code := platform.exec_cmd_capture_bounded_status("git", variant_argv[:], buf, timeout)
+		if truncated || !completed || exec_failed || !tap_git_config_exit_ok(exit_code) {
 			return "", false
 		}
 		variant = strings.trim_space(out)
@@ -241,8 +250,8 @@ tap_ssh_command :: proc(dest: string, budget: time.Duration) -> (override: strin
 		// Raw capture: whitespace in the value is significant (e.g. an
 		// escaped trailing space in a -F path). Strip only the single
 		// newline record delimiter `git config --get` appends.
-		out, truncated, completed, exec_failed := platform.exec_cmd_capture_bounded_exec("git", argv[:], buf, tap_config_remaining(prep_start, budget), true, false)
-		if !completed || exec_failed {
+		out, truncated, completed, exec_failed, exit_code := platform.exec_cmd_capture_bounded_status("git", argv[:], buf, tap_config_remaining(prep_start, budget), true, false)
+		if !completed || exec_failed || !tap_git_config_exit_ok(exit_code) {
 			return "", nil, false
 		}
 		if !truncated {
@@ -1358,11 +1367,33 @@ tap_shell_decode :: proc(word: string) -> string {
 	return strings.to_string(builder)
 }
 
+// tap_shell_assignment_shaped reports whether s matches
+// NAME=value with a valid shell identifier before the '='.
+@(private)
+tap_shell_assignment_shaped :: proc(s: string) -> bool {
+	eq := strings.index_byte(s, '=')
+	if eq <= 0 {
+		return false
+	}
+	for c, i in s[:eq] {
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		     i > 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
 // tap_shell_quote returns s unchanged when it is a plain shell word,
-// otherwise single-quoted with embedded quotes escaped.
+// otherwise single-quoted with embedded quotes escaped. An
+// assignment-shaped word (NAME=value) is quoted even though its
+// characters are plain: in command position the shell would read
+// it as an environment assignment, not the program GIT_SSH named.
+// A path containing '=' (/opt/NAME=value) is not assignment-shaped
+// and stays plain.
 @(private)
 tap_shell_quote :: proc(s: string) -> string {
-	plain := len(s) > 0
+	plain := len(s) > 0 && !tap_shell_assignment_shaped(s)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||

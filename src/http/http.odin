@@ -95,6 +95,11 @@ option :: enum c.int {
 	PRE_PROXY        = OPTTYPE_OBJECTPOINT   + 262,
 	PROXY_CAINFO     = OPTTYPE_OBJECTPOINT   + 246,
 	PROXY_CAPATH     = OPTTYPE_OBJECTPOINT   + 247,
+	SSLCERT          = OPTTYPE_OBJECTPOINT   + 25,
+	KEYPASSWD        = OPTTYPE_OBJECTPOINT   + 26,
+	SSLCERTTYPE      = OPTTYPE_OBJECTPOINT   + 86,
+	SSLKEY           = OPTTYPE_OBJECTPOINT   + 87,
+	SSLKEYTYPE       = OPTTYPE_OBJECTPOINT   + 88,
 }
 
 INFO_LONG :: 0x200000
@@ -361,6 +366,21 @@ Curlrc_Proxy :: struct {
 	has_proxy_cacert: bool,
 	proxy_capath:     string,
 	has_proxy_capath: bool,
+	// Client-certificate settings for mutual TLS: cert/key (and
+	// their types) named only in .curlrc must reach the transfer,
+	// as they did when downloads ran the curl tool. key_passwd is
+	// shared by `pass` and the password half of `cert file:pass`,
+	// later option winning, as in the curl tool.
+	cert:            string,
+	has_cert:        bool,
+	cert_type:       string,
+	has_cert_type:   bool,
+	key:             string,
+	has_key:         bool,
+	key_type:        string,
+	has_key_type:    bool,
+	key_passwd:      string,
+	has_key_passwd:  bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -440,6 +460,8 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "proxytunnel"
 		case 'K':
 			name = "config"
+		case 'E':
+			name = "cert"
 		case:
 			return "", "", false
 		}
@@ -556,6 +578,30 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-capath":
 			cfg.proxy_capath = value
 			cfg.has_proxy_capath = true
+		case "cert":
+			// `cert file:password`: the curl tool splits at the
+			// first colon and uses the password as KEYPASSWD; a
+			// later cert without a password keeps an earlier one.
+			if idx := strings.index_byte(value, ':'); idx >= 0 {
+				cfg.cert = value[:idx]
+				cfg.key_passwd = value[idx + 1:]
+				cfg.has_key_passwd = true
+			} else {
+				cfg.cert = value
+			}
+			cfg.has_cert = true
+		case "cert-type":
+			cfg.cert_type = value
+			cfg.has_cert_type = true
+		case "key":
+			cfg.key = value
+			cfg.has_key = true
+		case "key-type":
+			cfg.key_type = value
+			cfg.has_key_type = true
+		case "pass":
+			cfg.key_passwd = value
+			cfg.has_key_passwd = true
 		case "proxy-header":
 			if cfg.proxy_headers.allocator.procedure == nil {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
@@ -773,6 +819,24 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	}
 	if cfg.has_proxy_capath && len(cfg.proxy_capath) > 0 {
 		set_string_option(api, h, .PROXY_CAPATH, cfg.proxy_capath)
+	}
+	// Client certificate/key for mutual TLS. Empty values are not
+	// forwarded (libcurl treats them as an error, not a reset),
+	// matching the CA settings above.
+	if cfg.has_cert && len(cfg.cert) > 0 {
+		set_string_option(api, h, .SSLCERT, cfg.cert)
+	}
+	if cfg.has_cert_type && len(cfg.cert_type) > 0 {
+		set_string_option(api, h, .SSLCERTTYPE, cfg.cert_type)
+	}
+	if cfg.has_key && len(cfg.key) > 0 {
+		set_string_option(api, h, .SSLKEY, cfg.key)
+	}
+	if cfg.has_key_type && len(cfg.key_type) > 0 {
+		set_string_option(api, h, .SSLKEYTYPE, cfg.key_type)
+	}
+	if cfg.has_key_passwd && len(cfg.key_passwd) > 0 {
+		set_string_option(api, h, .KEYPASSWD, cfg.key_passwd)
 	}
 	if len(cfg.proxy_headers) > 0 {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {

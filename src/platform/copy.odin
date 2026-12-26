@@ -1061,12 +1061,16 @@ drain_deferred_capture_reaps :: proc() {
 	}
 }
 
-// exec_cmd_capture_bounded_exec is exec_cmd_capture_bounded plus
-// exec_failed: true when the child could not exec at all (reported
-// over a cloexec error pipe), distinct from a command that executed
-// and returned nonzero. Configuration callers must reject exec
-// failure instead of reading its empty output as an absent key,
-// while a missing-key nonzero exit still completes.
+// exec_cmd_capture_bounded_status is exec_cmd_capture_bounded plus
+// exec_failed (true when the child could not exec at all, reported
+// over a cloexec error pipe) and exit_code (the child's exit status,
+// or -1 when it was signalled, lost to auto-reaping, killed at the
+// bound, or never exec'd). Configuration callers must reject exec
+// failure and fatal exit codes (e.g. git config exiting 128 on a
+// malformed included file) instead of reading empty output as an
+// absent key, while a missing-key exit (git config: 1) still
+// completes. completed remains a process-completion result,
+// independent of exit status.
 //
 // exec_cmd_capture_bounded is exec_cmd_capture with a hard bound:
 // the read polls instead of blocking, so a command that hangs (e.g.
@@ -1088,13 +1092,13 @@ drain_deferred_capture_reaps :: proc() {
 // whose callers read a missing git config key as empty output.
 // timeout <= 0 or an already-captured cancellation completes
 // nothing and spawns nothing.
-exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool, exec_failed: bool) {
+exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool, exec_failed: bool, exit_code: int) {
 	drain_deferred_capture_reaps()
 	if timeout <= 0 {
-		return "", false, false, false
+		return "", false, false, false, -1
 	}
 	if _, cancelled := cancellation_requested(); cancelled {
-		return "", false, false, false
+		return "", false, false, false, -1
 	}
 	argv := make([]cstring, len(args) + 1, context.temp_allocator)
 	for i in 0 ..< len(args) {
@@ -1109,7 +1113,7 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 	// the write end and hold this capture's pipe open past the
 	// child's exit. dup2 clears it on the child's stdout.
 	if !pipe_cloexec(&pipe_fds) {
-		return "", false, false, false
+		return "", false, false, false, -1
 	}
 	// Exec-error pipe: cloexec write end closes on successful
 	// exec (parent sees EOF); on exec failure the child writes a
@@ -1118,7 +1122,7 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 	if !pipe_cloexec(&err_fds) {
 		posix.close(pipe_fds[0])
 		posix.close(pipe_fds[1])
-		return "", false, false, false
+		return "", false, false, false, -1
 	}
 	// Block cancellation signals around fork, as exec_cmd_async
 	// does: a signal forwarded into the fork/exec window stays
@@ -1164,7 +1168,7 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 		posix.close(pipe_fds[1])
 		posix.close(err_fds[0])
 		posix.close(err_fds[1])
-		return "", false, false, true
+		return "", false, false, true, -1
 	}
 	posix.close(pipe_fds[1])
 	posix.close(err_fds[1])
@@ -1188,6 +1192,7 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 	// already belong to an unrelated process and must never be
 	// signalled, however the deadline expires.
 	lost := false
+	exit_code = -1
 	exec_failed = false
 	for {
 		if !exec_failed {
@@ -1239,7 +1244,7 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 			}
 			posix.close(pipe_fds[0])
 			posix.close(err_fds[0])
-			return "", truncated, false, exec_failed
+			return "", truncated, false, exec_failed, -1
 		}
 		if !eof {
 			if total < len(buf) - 1 {
@@ -1269,6 +1274,9 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 			done, reap_status := try_reap_pid_status(pid)
 			if done {
 				reaped = true
+				if reap_status != -1 && posix.WIFEXITED(reap_status) {
+					exit_code = int(posix.WEXITSTATUS(reap_status))
+				}
 				if reap_status == -1 {
 					// ECHILD, not a reap: ownership was lost
 					// (auto-reaped under SIGCHLD=SIG_IGN), so the
@@ -1335,16 +1343,21 @@ exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, ti
 	posix.close(pipe_fds[0])
 	posix.close(err_fds[0])
 	if exec_failed {
-		return "", truncated, false, true
+		return "", truncated, false, true, -1
 	}
 	if trim_output {
-		return strings.trim_space(string(buf[:total])), truncated, true, false
+		return strings.trim_space(string(buf[:total])), truncated, true, false, exit_code
 	}
-	return string(buf[:total]), truncated, true, false
+	return string(buf[:total]), truncated, true, false, exit_code
+}
+
+exec_cmd_capture_bounded_exec :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool, exec_failed: bool) {
+	output, truncated, completed, exec_failed, _ = exec_cmd_capture_bounded_status(bin, args, buf, timeout, suppress_stderr, trim_output)
+	return output, truncated, completed, exec_failed
 }
 
 exec_cmd_capture_bounded :: proc(bin: string, args: []string, buf: []u8, timeout: time.Duration, suppress_stderr := true, trim_output := true) -> (output: string, truncated: bool, completed: bool) {
-	output, truncated, completed, _ = exec_cmd_capture_bounded_exec(bin, args, buf, timeout, suppress_stderr, trim_output)
+	output, truncated, completed, _, _ = exec_cmd_capture_bounded_status(bin, args, buf, timeout, suppress_stderr, trim_output)
 	return output, truncated, completed
 }
 

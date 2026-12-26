@@ -3560,7 +3560,12 @@ remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -
 
     if ubrew_owns && record_history {
         writer: History_Writer
-        history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = ver})
+        if !history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = ver}) {
+            // Removal completed; name the lost event instead of
+            // discarding the failure. The return value still
+            // reports the removal, which kernel callers rely on.
+            fmt.eprintf("Warning: history event not recorded for %s %s; the removal itself completed\n", name, ver)
+        }
     }
 
     fmt.printf("==> Removed %s", name)
@@ -4528,10 +4533,15 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
 
 install_formula_by_name :: proc(formula_name: string, build_from_source: bool, force: bool = false, on_request: bool = true) -> bool {
     // Thin wrapper preserving the historical bool contract (NoOp counts as
-    // success). The full kernel result is available from install_formula_one
+    // success). A history event that could not be persisted fails the
+    // command even though the installation completed, matching the
+    // batch path, instead of vanishing behind a success. The full
+    // kernel result is available from install_formula_one
     // (install_one.odin), which also backs the hidden `__install-one`
     // child-process entrypoint.
-    return install_formula_one(formula_name, build_from_source, force, on_request) != .Failed
+    report: Install_Kernel_Report
+    outcome := install_formula_one(formula_name, build_from_source, force, on_request, report = &report)
+    return standalone_install_ok(outcome, report.history_failed)
 }
 
 // Cask_Install_Conflict classifies an installed Caskroom directory
@@ -6993,10 +7003,28 @@ strip_version_prefix :: proc(v: string) -> string {
 	return v
 }
 
+// is_head_version reports whether a version names a HEAD keg
+// (`HEAD` / `HEAD-<rev>`), as is_version_dir accepts.
+is_head_version :: proc(v: string) -> bool {
+	return v == "HEAD" || strings.has_prefix(v, "HEAD-")
+}
+
 compare_versions :: proc(a_in, b_in: string) -> Order {
 	a := strip_version_prefix(a_in)
 	b := strip_version_prefix(b_in)
 	if a == b { return .EQ }
+	// A HEAD keg is built from the tip of upstream, newer than any
+	// stable release: ranking it below a numeric version (its
+	// segment has no numeric prefix) hides an explicitly requested
+	// HEAD keg behind an older dependency keg in latest-keg
+	// selection, and autoremove then deletes the whole rack.
+	// Two HEAD kegs order lexically by revision.
+	if is_head_version(a) || is_head_version(b) {
+		if is_head_version(a) && is_head_version(b) {
+			return .LT if a < b else .GT
+		}
+		return .GT if is_head_version(a) else .LT
+	}
  
  	pos_a := 0
  	pos_b := 0
@@ -9103,6 +9131,33 @@ print_formula_json :: proc(f: formula.Formula, is_installed: bool, installed_ver
 // the runtime dependencies recorded in each keg's INSTALL_RECEIPT.json
 // (snapshotted at install time). Legacy installs without a receipt are
 // treated as installed_on_request=true so autoremove skips them (safe).
+// rack_any_keg_on_request reports whether any keg in the rack was
+// installed on request (or has no receipt, the legacy safe case).
+// remove_formula deletes the whole rack, so autoremove must protect
+// it when any keg was explicitly requested, not only the
+// latest-version keg list_installed_formulae selected.
+rack_any_keg_on_request :: proc(rack_dir: string) -> bool {
+	infos, err := os.read_directory_by_path(rack_dir, -1, context.allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	for info in infos {
+		if info.type != .Directory || !is_version_dir(info.name) {
+			continue
+		}
+		receipt, has_receipt := installer.read_install_receipt(info.fullpath)
+		on_request := !has_receipt || receipt.installed_on_request
+		if has_receipt {
+			installer.destroy_install_receipt(receipt)
+		}
+		if on_request {
+			return true
+		}
+	}
+	return false
+}
+
 autoremove_scan :: proc(pkgs: []Installed_Pkg, pins: [dynamic]string) -> [dynamic]string {
     // First pass: read all receipts and build a set of names that have
     // receipts with installed_on_request=true (or no receipt at all —
@@ -9135,6 +9190,19 @@ autoremove_scan :: proc(pkgs: []Installed_Pkg, pins: [dynamic]string) -> [dynami
             continue
         }
         on_request[p.name] = receipt.installed_on_request
+        if !on_request[p.name] {
+            // The selected keg is a dependency, but another keg in
+            // the rack (e.g. an explicitly requested HEAD keg) may
+            // not be: removing the rack would delete it too. The
+            // rack directory is the unqualified formula name.
+            base := p.name
+            if idx := strings.last_index_byte(base, '/'); idx >= 0 {
+                base = base[idx + 1:]
+            }
+            if rack_any_keg_on_request(fmt.tprintf("%s/%s", installer.CELLAR_DIR, base)) {
+                on_request[p.name] = true
+            }
+        }
         if len(receipt.runtime_dependencies) > 0 {
             // Clone so the slice survives receipt destruction.
             arr := make([dynamic]string, context.allocator)
