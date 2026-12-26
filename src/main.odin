@@ -19,6 +19,7 @@ import "installer"
 import "platform"
 import "store"
 import "tap"
+import "http"
 
 // The release pipeline tags calendar-SemVer releases (mise-style, e.g.
 // v2026.8.1) and bakes the version in at build time with
@@ -177,12 +178,18 @@ get_all_versions :: proc(name: string, cellar: string) -> []string {
 	dir := fmt.tprintf("%s/%s", cellar, name)
 	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
 		for info in infos {
-			if os.is_dir(info.fullpath) {
+			// Internal parked/staging directories (.ubrew_bak_*,
+			// .ubrew_stage_*) are recovery state, not installed
+			// versions: listing one would report a false version
+			// while a forced switch is in flight (or after it
+			// stops before recovery). Same exclusion as linking
+			// (keg_selection_candidate).
+			if os.is_dir(info.fullpath) && keg_selection_candidate(info.name) {
 				append(&list, strings.clone(info.name, context.allocator))
 			}
 		}
 	}
-	slice.sort(list[:])
+	sort_version_strings(list[:])
 	return list[:]
 }
 
@@ -195,15 +202,64 @@ get_latest_version :: proc(name: string, cellar: string) -> string {
 get_all_versions_cask :: proc(name: string, caskroom: string) -> []string {
 	list: [dynamic]string
 	dir := fmt.tprintf("%s/%s", caskroom, name)
-	if infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator); err == nil {
+	if infos, err := os.read_directory_by_path(dir, -1, context.allocator); err == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
 		for info in infos {
 			// Skip the .metadata dir Homebrew keeps alongside version dirs.
-			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") {
+			// Keep only candidates that count as installed versions on
+			// their own (the cask_dir_is_installed per-directory rule):
+			// a numeric version dir, or a populated named-version dir
+			// (nightly/stable/unknown). An empty named dir or a stray
+			// directory beside a real install must not be selectable
+			// as the latest version — compare_versions ranks names like
+			// "unknown" last, so an empty unknown/ beside a populated
+			// stable/ would otherwise read as the installed version.
+			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
+			   (is_version_dir(info.name) ||
+				   (is_named_cask_version_dir(info.name) && dir_has_entries(info.fullpath))) {
 				append(&list, strings.clone(info.name, context.allocator))
 			}
 		}
 	}
-	slice.sort(list[:])
+	has_version_dir := false
+	for v in list {
+		if is_version_dir(v) {
+			has_version_dir = true
+			break
+		}
+	}
+	if !has_version_dir {
+		// Metadata-only install: cask_dir_is_installed counts a valid
+		// .metadata caskfile even without a visible version dir, so
+		// version resolution must agree or bundle/upgrade treat the
+		// cask as uninstalled. A stray non-version directory must not
+		// block that fallback (it would read as the installed
+		// version). Only metadata versions holding this cask's own
+		// caskfile count; empty shells do not. When no metadata
+		// version exists, keep the visible list so nonnumeric
+		// installs (nightly/stable) stay visible.
+		meta_versions := make([dynamic]string, context.allocator)
+		meta_dir := fmt.tprintf("%s/.metadata", dir)
+		if infos, err := os.read_directory_by_path(meta_dir, -1, context.allocator); err == nil {
+			defer os.file_info_slice_delete(infos, context.allocator)
+			for info in infos {
+				if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
+				   cask_metadata_dir_has_caskfile(info.fullpath, name) {
+					append(&meta_versions, strings.clone(info.name, context.allocator))
+				}
+			}
+		}
+		if len(meta_versions) > 0 {
+			for v in list {
+				delete(v, context.allocator)
+			}
+			delete(list)
+			list = meta_versions
+		} else {
+			delete(meta_versions)
+		}
+	}
+	sort_version_strings(list[:])
 	return list[:]
 }
 
@@ -399,6 +455,10 @@ run_list :: proc(args: []string) {
 			argv[len(ls_args)] = nil
 
 			bin_cstr := strings.clone_to_cstring("ls", context.temp_allocator)
+			// Ignored dispositions survive exec: restore SIGPIPE
+			// so delegated ls dies quietly on a closed pipe
+			// instead of reporting a broken-pipe write error.
+			platform.restore_sigpipe_default()
 			posix.execvp(bin_cstr, &argv[0])
 			os.exit(1)
 		}
@@ -790,6 +850,352 @@ print_bundle_usage :: proc() {
 	fmt.println("  --tap                      (list/remove/add) Apply to taps")
 }
 
+// cask_entry_matches_installed reports whether an installed Caskroom
+// directory name satisfies a Brewfile cask entry. Entries keep their
+// qualified token (e.g. "projectbluefin/chairlift", needed for tap
+// lookup), but installed directories are basenames whose form depends on
+// the fetch path: tap installs land in "chairlift", registry installs in
+// flattened "projectbluefin-chairlift". Accept both; a bare entry only
+// matches its exact name (suffix matching would cross taps). This is
+// name-form matching only: a basename match for a qualified entry must
+// additionally pass cask_basename_provenance_matches, or a same-named
+// cask from another tap would satisfy the entry.
+cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool {
+	if entry_name == installed_name {
+		return true
+	}
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		if installed_name == entry_name[idx + 1:] {
+			return true
+		}
+		if installed_name == installer.flatten_token(entry_name) {
+			return true
+		}
+		// user/tap/name also matches registry form user-name.
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			return installed_name == installer.flatten_token(user_name)
+		}
+	}
+	return false
+}
+
+// cask_receipt_source returns the source tap and original token
+// recorded in a cask's install receipt
+// (.metadata/INSTALL_RECEIPT.json source.tap / source.token), each ""
+// when absent/unreadable. write_cask_metadata records fetch
+// provenance there; Homebrew receipts carry the tap too. Legacy ubrew
+// receipts recorded neither.
+cask_receipt_source :: proc(cask_dir: string) -> (tap, token: string) {
+	path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
+	if rerr != nil {
+		return "", ""
+	}
+	defer delete(data, context.temp_allocator)
+	val, jerr := json.parse(data)
+	if jerr != nil {
+		return "", ""
+	}
+	defer json.destroy_value(val)
+	obj, ok := val.(json.Object)
+	if !ok {
+		return "", ""
+	}
+	source_val, has_source := obj["source"]
+	if !has_source {
+		return "", ""
+	}
+	source, is_obj := source_val.(json.Object)
+	if !is_obj {
+		return "", ""
+	}
+	if tap_val, has_tap := source["tap"]; has_tap {
+		if tap_str, is_str := tap_val.(json.String); is_str {
+			tap = strings.clone(string(tap_str), context.temp_allocator)
+		}
+	}
+	if token_val, has_token := source["token"]; has_token {
+		if token_str, is_str := token_val.(json.String); is_str {
+			token = strings.clone(string(token_str), context.temp_allocator)
+		}
+	}
+	return tap, token
+}
+
+cask_receipt_tap :: proc(cask_dir: string) -> string {
+	tap, _ := cask_receipt_source(cask_dir)
+	return tap
+}
+
+// cask_entry_token_matches reports whether the original token
+// recorded in a receipt can be the cask a Brewfile entry names. The
+// flattened directory forms are ambiguous: Caskroom/alice-app with
+// receipt tap alice/tools can be that tap's bare-token cask
+// alice-app, not alice/tools/app, and the tap matches either way —
+// only the recorded token separates them. An empty recorded token
+// (legacy receipt) matches, preserving pre-token compatibility. A
+// bare recorded token must be the entry's basename; a qualified one
+// (registry user/name, or a fully qualified token) must be the entry
+// itself or its user/name registry form.
+cask_entry_token_matches :: proc(entry_name, recorded_token: string) -> bool {
+	if recorded_token == "" {
+		return true
+	}
+	entry_base := entry_name
+	if idx := strings.last_index_byte(entry_base, '/'); idx >= 0 {
+		entry_base = entry_base[idx + 1:]
+	}
+	token_base := recorded_token
+	if idx := strings.last_index_byte(token_base, '/'); idx >= 0 {
+		token_base = token_base[idx + 1:]
+	}
+	if !strings.equal_fold(token_base, entry_base) {
+		return false
+	}
+	if !strings.contains(recorded_token, "/") {
+		return true
+	}
+	if strings.equal_fold(recorded_token, entry_name) {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	last := strings.last_index_byte(entry_name, '/')
+	if first >= 0 && first < last {
+		user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[last + 1:])
+		return strings.equal_fold(recorded_token, user_name)
+	}
+	return false
+}
+
+// cask_entry_tap_matches reports whether a recorded receipt tap
+// satisfies a qualified Brewfile cask entry. An empty recorded tap
+// (legacy install, provenance unknown) matches: rejecting it would
+// strand every pre-provenance basename install as permanently
+// unsatisfied. A known tap must be the entry's own source: for
+// user/repo/name exactly user/repo; for user/name the registry owner
+// user or any tap under that owner (user/tap installs the basename,
+// user/name is itself a tap whose cask is named name). Anything else
+// — another tap, homebrew/cask — is a different cask that happens to
+// share the basename.
+cask_entry_tap_matches :: proc(entry_name, recorded_tap: string) -> bool {
+	if recorded_tap == "" {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	if first < 0 {
+		return true // bare entry: exact-name match needs no provenance
+	}
+	last := strings.last_index_byte(entry_name, '/')
+	if last > first {
+		return strings.equal_fold(recorded_tap, entry_name[:last])
+	}
+	owner := entry_name[:first]
+	if strings.equal_fold(recorded_tap, owner) {
+		return true
+	}
+	owner_prefix := fmt.tprintf("%s/", owner)
+	return len(recorded_tap) > len(owner_prefix) &&
+		strings.equal_fold(recorded_tap[:len(owner_prefix)], owner_prefix)
+}
+
+// cask_basename_provenance_matches reports whether the basename
+// Caskroom directory at dir may satisfy qualified entry_name, based
+// on its receipt tap (see cask_entry_tap_matches).
+cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
+	recorded_tap, recorded_token := cask_receipt_source(dir)
+	return cask_entry_token_matches(entry_name, recorded_token) &&
+		cask_entry_tap_matches(entry_name, recorded_tap)
+}
+
+// cask_installed_form_provenance_matches reports whether the
+// Caskroom directory installed_name at dir may satisfy entry_name.
+// Flattened names do not uniquely identify their source either:
+// alice-app can be the bare token of a cask from bob/tools, not the
+// registry form of alice/tools/app, so every form — basename,
+// flattened, and user-name — is checked against its receipt.
+// Unknown provenance (legacy receipt) still matches. The user-name
+// form of a three-part entry additionally accepts the registry
+// owner alone (alice for alice/tools/app, the alice/app install)
+// alongside the entry's own tap. A bare entry naming the exact
+// installed directory always matches: bundle dump emits the
+// flattened name (alice-app for the alice/app registry install,
+// whose receipt token is alice/app), and rejecting it would strand
+// that install as "not installed" for upgrade and Brewfiles alike.
+cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: string) -> bool {
+	if !strings.contains(entry_name, "/") && installed_name == entry_name {
+		return true
+	}
+	recorded_tap, recorded_token := cask_receipt_source(dir)
+	// The recorded token is checked even when the tap is unknown:
+	// a known token naming a different cask (alice-app for
+	// alice/tools/app) rejects the candidate outright.
+	if !cask_entry_token_matches(entry_name, recorded_token) {
+		return false
+	}
+	if recorded_tap == "" {
+		return true
+	}
+	if cask_entry_tap_matches(entry_name, recorded_tap) {
+		return true
+	}
+	first := strings.index_byte(entry_name, '/')
+	last := strings.last_index_byte(entry_name, '/')
+	if first >= 0 && first < last {
+		user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[last + 1:])
+		if installed_name == installer.flatten_token(user_name) {
+			return strings.equal_fold(recorded_tap, entry_name[:first])
+		}
+	}
+	return false
+}
+
+// add_cask_keep_forms records every installed-directory name form of a
+// Brewfile cask entry in kept, mirroring cask_entry_matches_installed:
+// qualified token, basename, flattened token, and user-name form
+// (user/tap/name -> user-name). Bundle cleanup must keep all of them or
+// it uninstalls a listed cask installed under the user-name form. Each
+// form is kept only when the installed directory's receipt provenance
+// does not identify a different cask (legacy unknown provenance still
+// matches): a same-named or same-flattened cask from another tap does
+// not satisfy the entry, so cleanup must not preserve it on the
+// entry's behalf.
+add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name, caskroom_dir: string) {
+	kept[entry_name] = true
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		// Every form is kept only when the installed directory's
+		// known provenance does not identify a different cask: a
+		// flattened alice-app from bob/tools is not alice/tools/app
+		// and cleanup must not preserve it on the entry's behalf.
+		// A form with no installed directory has unknown provenance
+		// and is kept, so a later install under it is preserved.
+		forms := make([dynamic]string, context.temp_allocator)
+		append(&forms, entry_name[idx + 1:])
+		append(&forms, installer.flatten_token(entry_name))
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			append(&forms, installer.flatten_token(user_name))
+		}
+		for form in forms {
+			if cask_installed_form_provenance_matches(entry_name, form, fmt.tprintf("%s/%s", caskroom_dir, form)) {
+				kept[form] = true
+			}
+		}
+	}
+}
+
+// cask_entry_installed_dir returns the existing Caskroom directory for a
+// Brewfile cask entry under any of its installed name forms, or "".
+cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
+	candidates := [4]string{entry_name, "", "", ""}
+	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
+		// Probe qualified forms before the ambiguous basename: with both
+		// Caskroom/foo and Caskroom/alice-foo installed, "alice/foo" must
+		// resolve to alice-foo, not foo.
+		candidates[1] = installer.flatten_token(entry_name)
+		if first := strings.index_byte(entry_name, '/'); first >= 0 && first < idx {
+			user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[idx + 1:])
+			candidates[2] = installer.flatten_token(user_name)
+		}
+		candidates[3] = entry_name[idx + 1:]
+	}
+	for cand in candidates {
+		// Never select the Caskroom root (or a path escaping it): a
+		// path-only entry such as "/" would otherwise resolve to the
+		// root, whose digit-prefixed cask dirs look like version dirs.
+		if !installer.cask_token_safe(cand) do continue
+		dir := fmt.tprintf("%s/%s", caskroom_dir, cand)
+		// An empty leftover directory from an interrupted install is not
+		// an installed cask; require real contents (version dir or
+		// metadata caskfile), matching bundle check's listing.
+		if !cask_dir_is_installed(dir, cand) {
+			continue
+		}
+		// No candidate form carries trustworthy provenance in its
+		// name alone: alice-app can be bob/tools' bare-token cask,
+		// not alice/tools/app's registry form. A candidate whose
+		// receipt identifies a different cask must not satisfy
+		// this entry (upgrade would otherwise remove it).
+		if !cask_installed_form_provenance_matches(entry_name, cand, dir) {
+			continue
+		}
+		return dir
+	}
+	return ""
+}
+
+// cask_entry_installed_versions returns installed versions for a possibly
+// qualified cask entry, resolving basename/flattened Caskroom forms.
+cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []string {
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return nil
+	}
+	base := dir
+	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+		base = dir[idx + 1:]
+	}
+	return get_all_versions_cask(base, caskroom_dir)
+}
+
+// cask_upgrade_selection captures the installed cask an upgrade
+// selected: its metadata lookup identity, its exact Caskroom
+// directory name, and a fingerprint of its receipt provenance and
+// top-level entries at selection time. The upgrade record carries
+// all three through the confirmation prompt; removal revalidates
+// the fingerprint (see remove_cask_installed) so a concurrent
+// replacement of the directory is not removed and then replaced
+// by the originally selected cask. Temp-allocated.
+cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name, installed_name, fingerprint: string) {
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return entry_name, "", ""
+	}
+	installed_name = dir
+	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+		installed_name = dir[idx + 1:]
+	}
+	fingerprint = cask_installed_fingerprint(dir)
+	recorded_tap, recorded_name := cask_receipt_source(dir)
+	lookup_name, _, _ = cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
+	return lookup_name, installed_name, fingerprint
+}
+
+// cask_upgrade_lookup_token resolves the metadata identity of the
+// cask actually installed for entry_name, from its receipt
+// provenance. A supported installed form need not be fetchable under
+// the requested name: alice/tools/app can be satisfied by
+// Caskroom/alice-app with receipt tap alice, token alice/app, and
+// when the alice/tools tap is unavailable only alice/app resolves
+// in the registry (qualified tokens match exactly). The requested
+// name stays the display name; this token is for metadata lookup
+// and reinstall. Unknown provenance keeps the requested name.
+// Temp-allocated.
+cask_upgrade_lookup_token :: proc(caskroom_dir, entry_name: string) -> string {
+	lookup_name, _, _ := cask_upgrade_selection(caskroom_dir, entry_name)
+	return lookup_name
+}
+
+// cask_entry_latest_installed_version returns the newest installed
+// version for a Brewfile cask entry ("" when not installed), resolving
+// metadata-only installs through cask_entry_installed_versions so the
+// Brewfile lock records their actual version instead of "latest".
+cask_entry_latest_installed_version :: proc(caskroom_dir, entry_name: string) -> string {
+	versions := cask_entry_installed_versions(caskroom_dir, entry_name)
+	latest := ""
+	for v in versions {
+		if latest == "" || is_newer(v, latest) {
+			latest = v
+		}
+	}
+	result := strings.clone(latest, context.temp_allocator)
+	for v in versions {
+		delete(v, context.allocator)
+	}
+	delete(versions, context.allocator)
+	return result
+}
+
 bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	satisfied := true
 
@@ -847,10 +1253,22 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 		} else if e.kind == "cask" {
 			found := false
 			for c in installed_casks {
-				if c.name == e.name {
-					found = true
-					break
+				if !cask_entry_matches_installed(e.name, c.name) {
+					continue
 				}
+				// Any installed form (basename, flattened, or
+				// user-name) whose receipt identifies a different
+				// cask does not satisfy a qualified entry (bundle
+				// install applies the same rule via
+				// cask_entry_installed_dir).
+				if strings.contains(e.name, "/") {
+					dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, c.name)
+					if !cask_installed_form_provenance_matches(e.name, c.name, dir) {
+						continue
+					}
+				}
+				found = true
+				break
 			}
 			if !found {
 				fmt.printf("cask \"%s\" needs to be installed.\n", e.name)
@@ -861,8 +1279,28 @@ bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
 	return satisfied
 }
 
+// Upgrade_Request is one named upgrade target. typed requests (from
+// Brewfile entries) carry the entry's package kind: a brew entry must
+// never select a same-named cask the Brewfile does not list, and a
+// cask entry (including qualified alice/tools/app) must select its
+// cask even when a same-named formula is installed. Untyped requests
+// (bare CLI names) select both kinds, subject to --formula/--cask.
+Upgrade_Request :: struct {
+	name:    string,
+	is_cask: bool,
+	typed:   bool,
+}
+
+@(private)
+upgrade_request_kinds :: proc(req: Upgrade_Request, formula_only, cask_only: bool) -> (formula, cask: bool) {
+	if req.typed {
+		return !req.is_cask && !cask_only, req.is_cask && !formula_only
+	}
+	return !cask_only, !formula_only
+}
+
 bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) {
-	pkgs_to_upgrade := make([dynamic]string, context.temp_allocator)
+	pkgs_to_upgrade := make([dynamic]Upgrade_Request, context.temp_allocator)
 	for e in entries {
 		if e.kind == "tap" {
 			taps := tap.read_taps()
@@ -897,12 +1335,11 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 			} else {
 				fmt.printf("Using %s\n", e.name)
 				if upgrade_active {
-					append(&pkgs_to_upgrade, e.name)
+					append(&pkgs_to_upgrade, Upgrade_Request{name = e.name, is_cask = false, typed = true})
 				}
 			}
 		} else if e.kind == "cask" {
-			caskroom_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, e.name)
-			if !os.is_dir(caskroom_dir) {
+			if cask_entry_installed_dir(installer.CASKROOM_DIR, e.name) == "" {
 				fmt.printf("Installing cask %s...\n", e.name)
 				if !install_cask_by_token(e.name) {
 					fmt.printf("Error: Failed to install cask %s\n", e.name)
@@ -910,7 +1347,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 			} else {
 				fmt.printf("Using %s\n", e.name)
 				if upgrade_active {
-					append(&pkgs_to_upgrade, e.name)
+					append(&pkgs_to_upgrade, Upgrade_Request{name = e.name, is_cask = true, typed = true})
 				}
 			}
 		} else if e.kind == "mas" || e.kind == "vscode" || e.kind == "go" || e.kind == "cargo" || e.kind == "uv" || e.kind == "flatpak" || e.kind == "winget" || e.kind == "krew" || e.kind == "npm" {
@@ -918,7 +1355,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 		}
 	}
 	if len(pkgs_to_upgrade) > 0 {
-		run_upgrade(pkgs_to_upgrade[:])
+		run_upgrade_internal(nil, pkgs_to_upgrade[:])
 	}
 }
 
@@ -955,19 +1392,8 @@ write_brewfile_lock :: proc(brewfile_path: string, entries: []Brewfile_Entry) {
 					if latest != "" do ver = latest
 				}
 			} else if e.kind == "cask" {
-				cask_dir := fmt.tprintf("%s/%s", platform.get_caskroom_dir(), e.name)
-				allocator := context.allocator
-				if infos, err := os.read_directory_by_path(cask_dir, -1, allocator); err == nil {
-					defer os.file_info_slice_delete(infos, allocator)
-					latest := ""
-					for info in infos {
-						if info.type == .Directory && is_version_dir(info.name) {
-							if latest == "" || is_newer(info.name, latest) {
-								latest = info.name
-							}
-						}
-					}
-					if latest != "" do ver = latest
+				if latest := cask_entry_latest_installed_version(platform.get_caskroom_dir(), e.name); latest != "" {
+					ver = latest
 				}
 			}
 			strings.write_string(&b, fmt.tprintf("      \"%s\": {{\n        \"version\": \"%s\"\n      }}", e.name, ver))
@@ -1345,7 +1771,10 @@ run_bundle :: proc(args: []string) {
 			} else if e.kind == "brew" {
 				kept_formulae[e.name] = true
 			} else if e.kind == "cask" {
-				kept_casks[e.name] = true
+				// Installed dirs are basenames/flattened/user-name forms
+				// of the qualified entry; keep every form so cleanup
+				// never uninstalls a listed cask.
+				add_cask_keep_forms(&kept_casks, e.name, installer.CASKROOM_DIR)
 			}
 		}
 
@@ -1493,6 +1922,8 @@ run_bundle :: proc(args: []string) {
 		argv[0] = shell_cstr
 		argv[1] = nil
 
+		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(shell_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", shell, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1549,6 +1980,8 @@ run_bundle :: proc(args: []string) {
 		argv[len(cmd_args)] = nil
 
 		exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
+		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(exe_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -1597,6 +2030,8 @@ run_bundle :: proc(args: []string) {
 		argv[1] = brewfile_cstr
 		argv[2] = nil
 
+		platform.restore_sigxfsz_default()
+		platform.restore_sigpipe_default()
 		posix.execve(editor_cstr, &argv[0], posix.environ)
 		fmt.eprintf("Error: execve(%s) failed: %s\n", editor, posix.strerror(posix.errno()))
 		os.exit(127)
@@ -2784,24 +3219,208 @@ run_remove :: proc(args: []string) {
 	}
 }
 
+// cask_removal_metadata_token qualifies a cask basename with the tap
+// recorded in its install receipt, so removal fetches the installed
+// cask's own metadata (and artifact list) rather than a same-named
+// cask from another source. Homebrew casks are fetched by bare token
+// (fetch_cask records their tap as homebrew/cask); a registry owner
+// recorded without a slash yields the registry's user/name token.
+cask_removal_metadata_token :: proc(recorded_tap, basename: string) -> string {
+	if recorded_tap == "" || strings.equal_fold(recorded_tap, "homebrew/cask") {
+		return basename
+	}
+	return fmt.tprintf("%s/%s", recorded_tap, basename)
+}
+
+// cask_removal_metadata_matches reports whether fetched metadata is
+// established to describe the installed cask: its provenance must be
+// the recorded tap (unknown provenance establishes nothing), and its
+// token must name the same cask, in basename or flattened form. A
+// bare-token fetch can otherwise resolve to a different tap's or the
+// registry's same-named cask, whose artifacts are not the installed
+// ones.
+cask_removal_metadata_matches :: proc(recorded_tap, fetched_tap, fetched_token, basename, installed_name: string) -> bool {
+	if recorded_tap == "" || !strings.equal_fold(fetched_tap, recorded_tap) {
+		return false
+	}
+	fetched_basename := fetched_token
+	if idx := strings.last_index_byte(fetched_basename, '/'); idx >= 0 {
+		fetched_basename = fetched_basename[idx + 1:]
+	}
+	return strings.equal_fold(fetched_basename, basename) ||
+		strings.equal_fold(installer.flatten_token(fetched_token), installed_name)
+}
+
+// cask_installed_removal_metadata plans metadata resolution for
+// removing an installed cask directory from its recorded receipt
+// provenance, rather than the requested token: a forced upgrade of
+// alice/tools/app can select Caskroom/alice-app whose receipt says
+// tap alice, token alice/app, and fetching alice/tools/app would
+// remove that different cask's artifacts while deleting the
+// registry install's directory. The recorded token names the
+// installed cask (qualified registry/tap tokens fetch as-is; a bare
+// token is qualified by the recorded tap); with no recorded token
+// the requested basename is qualified by the recorded tap instead.
+// known reports a recorded tap: artifact cleanup must then be
+// established by cask_removal_metadata_matches, and the offline
+// fallback (delete the directory with no artifact cleanup) is
+// reserved for installs whose provenance is unknown.
+cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_token: string) -> (metadata_token, basename: string, known: bool) {
+	basename = recorded_token
+	if basename == "" {
+		basename = requested_token
+	}
+	if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
+		basename = basename[idx + 1:]
+	}
+	if recorded_tap == "" && recorded_token == "" {
+		return requested_token, basename, false
+	}
+	if strings.contains(recorded_token, "/") {
+		return recorded_token, basename, recorded_tap != ""
+	}
+	if recorded_tap != "" {
+		return cask_removal_metadata_token(recorded_tap, basename), basename, true
+	}
+	// Recorded bare token, unknown tap: fetch the recorded token,
+	// but provenance cannot be established, so cleanup is not
+	// gated and the offline fallback stays available.
+	return recorded_token, basename, false
+}
+
+// cask_installed_fingerprint identifies the installed cask a removal
+// plan was made for: recorded receipt provenance plus the sorted
+// top-level entry names (version dirs, .metadata). Removal metadata
+// is fetched before the per-cask lock is taken, so a concurrent
+// replacement of the same token could otherwise make the fetched
+// artifact list delete the replacement's links and Caskroom entry;
+// the fingerprint is re-read under the lock and removal aborts on
+// mismatch. Temp-allocated.
+cask_installed_fingerprint :: proc(cask_dir: string) -> string {
+	tap, token := cask_receipt_source(cask_dir)
+	names := make([dynamic]string, context.temp_allocator)
+	if infos, err := os.read_directory_by_path(cask_dir, -1, context.temp_allocator); err == nil {
+		for info in infos {
+			append(&names, info.name)
+		}
+	}
+	slice.sort(names[:])
+	return fmt.tprintf("%s\x00%s\x00%s", tap, token, strings.join(names[:], "\x00", context.temp_allocator))
+}
+
 remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
-	if !installer.cask_token_safe(cask_token) {
+	return remove_cask_installed(cask_token, "", "", force, false)
+}
+
+// remove_conflicting_cask removes the installed cask occupying
+// installed_name (the exact Caskroom directory the caller selected)
+// so a same-named cask from another tap can replace it. Metadata is
+// resolved from recorded_tap, the receipt provenance of that
+// directory, and cleanup targets installed_name itself: re-deriving
+// either from the bare token could fetch another cask's artifacts or
+// select a different (flattened) directory. When the installed
+// cask's artifact cleanup cannot be established — metadata
+// unresolvable or resolving to a different source — it removes
+// nothing and returns false, stopping the replacement instead of
+// deleting the Caskroom directory and orphaning the old artifacts.
+remove_conflicting_cask :: proc(installed_name, basename, recorded_tap: string) -> bool {
+	return remove_cask_installed(basename, installed_name, recorded_tap, true, true)
+}
+
+// remove_cask_installed is remove_cask_by_token's core. With
+// require_artifact_cleanup, cask_token is the installed cask's
+// basename, installed_name its exact Caskroom directory, and
+// recorded_tap its receipt provenance; the offline fallback (delete
+// the directory without artifact cleanup) is then disabled.
+// expected_fingerprint, when given, is the selected directory's
+// fingerprint from selection time (cask_upgrade_selection): the
+// removal aborts if the directory's receipt provenance or entries
+// no longer match it, checked before metadata resolution and
+// again under the removal lock.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "") -> bool {
+	if !installer.cask_token_safe(cask_token) ||
+	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
 		return false
 	}
-	flat := installer.flatten_token(cask_token)
-	caskroom_cask_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
-	if !os.is_dir(caskroom_cask_dir) {
-		if !force {
-			fmt.printf("ubrew: '%s' is not installed\n", cask_token)
+	metadata_token := cask_token
+	if require_artifact_cleanup {
+		metadata_token = cask_removal_metadata_token(recorded_tap, cask_token)
+		if !installer.cask_token_safe(metadata_token) {
+			fmt.printf("ubrew: refusing to uninstall cask with unsafe recorded tap: %s\n", recorded_tap)
 			return false
 		}
-		return true
+	}
+	// Installed dir may be basename or flattened form of a qualified
+	// token. A caller-selected directory is retained as-is, never
+	// re-derived from the metadata token.
+	removal_basename := cask_token
+	// Provenance discovered from the selected directory below can
+	// upgrade a by-token removal to require established artifact
+	// cleanup; parameters are immutable, so shadow them.
+	installed_name := installed_name
+	recorded_tap := recorded_tap
+	require_artifact_cleanup := require_artifact_cleanup
+	caskroom_cask_dir: string
+	if installed_name != "" {
+		caskroom_cask_dir = fmt.tprintf("%s/%s", installer.CASKROOM_DIR, installed_name)
+		if !cask_dir_is_installed(caskroom_cask_dir, installed_name) {
+			fmt.printf("ubrew: '%s' is not installed\n", installed_name)
+			return false
+		}
+	} else {
+		caskroom_cask_dir = cask_entry_installed_dir(installer.CASKROOM_DIR, cask_token)
+		if len(caskroom_cask_dir) == 0 {
+			if !force {
+				fmt.printf("ubrew: '%s' is not installed\n", cask_token)
+				return false
+			}
+			return true
+		}
 	}
 
-	fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
-	c, err := api.fetch_cask(cask_token)
+	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if expected_fingerprint != "" && installed_fingerprint != expected_fingerprint {
+		fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
+		return false
+	}
+
+	if !require_artifact_cleanup {
+		// Resolve metadata from the selected directory's recorded
+		// provenance, not the requested token (see
+		// cask_installed_removal_metadata): the requested qualified
+		// token can name a different cask than the one installed in
+		// the selected directory. Known provenance requires
+		// established artifact cleanup, exactly like a conflicting-
+		// cask replacement; unknown provenance keeps the requested
+		// token and the offline fallback.
+		receipt_tap, receipt_token := cask_receipt_source(caskroom_cask_dir)
+		planned_token, planned_basename, known := cask_installed_removal_metadata(cask_token, receipt_tap, receipt_token)
+		if !installer.cask_token_safe(planned_token) {
+			fmt.printf("ubrew: refusing to uninstall cask with unsafe recorded provenance: %s\n", planned_token)
+			return false
+		}
+		metadata_token = planned_token
+		removal_basename = planned_basename
+		if known {
+			recorded_tap = receipt_tap
+			require_artifact_cleanup = true
+			if installed_name == "" {
+				installed_name = caskroom_cask_dir
+				if idx := strings.last_index_byte(installed_name, '/'); idx >= 0 {
+					installed_name = installed_name[idx + 1:]
+				}
+			}
+		}
+	}
+
+	fmt.printf("==> Resolving cask metadata for: %s\n", metadata_token)
+	c, err := api.fetch_cask(metadata_token)
 	if err != nil {
+		if require_artifact_cleanup {
+			fmt.printf("ubrew: could not resolve metadata for installed cask %s from %s; leaving it in place\n", installed_name, recorded_tap)
+			return false
+		}
 		// Offline fallback — verify the Caskroom directory has version
 		// subdirectories (i.e. it looks like a genuine cask install)
 		// before removing from the shared Caskroom.
@@ -2818,15 +3437,65 @@ remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
 			fmt.printf("ubrew: '%s' does not appear to be a ubrew-managed cask; skipping fallback removal\n", cask_token)
 			return false
 		}
+		cleanup_name := installed_name
+		if cleanup_name == "" {
+			cleanup_name = caskroom_cask_dir
+			if idx := strings.last_index_byte(cleanup_name, '/'); idx >= 0 {
+				cleanup_name = cleanup_name[idx + 1:]
+			}
+		}
+		lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+		if !lock_ok {
+			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
+			return false
+		}
+		defer posix.close(lock_fd)
+		current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+		if current_fingerprint != installed_fingerprint ||
+		   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
+			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+			return false
+		}
 		_ = os.remove_all(caskroom_cask_dir)
 		fmt.printf("==> Removed %s from Caskroom (offline fallback)\n", cask_token)
 		return true
 	}
 	defer api.destroy_cask(c)
-	return installer.remove_cask(c)
+	if require_artifact_cleanup &&
+	   !cask_removal_metadata_matches(recorded_tap, c.tap, c.token, removal_basename, installed_name) {
+		fmt.printf("ubrew: metadata for %s resolved to %s from %s, not the installed cask from %s; leaving it in place\n", metadata_token, c.token, c.tap, recorded_tap)
+		return false
+	}
+	cleanup_name := installed_name
+	if cleanup_name == "" {
+		cleanup_name = caskroom_cask_dir
+		if idx := strings.last_index_byte(cleanup_name, '/'); idx >= 0 {
+			cleanup_name = cleanup_name[idx + 1:]
+		}
+	}
+	// The artifact list above was fetched before the cask lock: a
+	// concurrent replacement of the same token must not be removed
+	// with the previous install's artifacts. Revalidate the
+	// installed receipt/entries under the lock, then remove through
+	// the locked entry point — installer.remove_cask would take and
+	// close its own descriptor, and closing any descriptor for the
+	// lock file releases this process's fcntl lock.
+	lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+	if !lock_ok {
+		fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", c.token)
+		return false
+	}
+	defer posix.close(lock_fd)
+	current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if current_fingerprint != installed_fingerprint ||
+	   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
+		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+		return false
+	}
+	return installer.remove_cask_locked(c, cleanup_name)
 }
 
-remove_formula :: proc(name: string, missing_ok: bool) -> bool {
+remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
     if !package_name_safe(name) {
         fmt.printf("ubrew: refusing to remove unsafe formula name: %s\n", name)
         return false
@@ -2889,11 +3558,14 @@ remove_formula :: proc(name: string, missing_ok: bool) -> bool {
     }
     unlink_formula_opt_links(name)
 
-    if ubrew_owns {
-        h_names, h_entries := history.load(context.allocator)
-        defer history.destroy(&h_names, &h_entries)
-        history.record_uninstall(&h_names, &h_entries, name, ver)
-        history.save(h_names, h_entries)
+    if ubrew_owns && record_history {
+        writer: History_Writer
+        if !history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = ver}) {
+            // Removal completed; name the lost event instead of
+            // discarding the failure. The return value still
+            // reports the removal, which kernel callers rely on.
+            fmt.eprintf("Warning: history event not recorded for %s %s; the removal itself completed\n", name, ver)
+        }
     }
 
     fmt.printf("==> Removed %s", name)
@@ -2940,14 +3612,446 @@ is_compatible_version_installed :: proc(name, version: string) -> bool {
     return false
 }
 
-install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool) -> Install_Kernel_Result {
+// Kernel_Marker_Ownership is the error-bearing result of inspecting an
+// ownership marker: only .Foreign (readable, another attempt's PID) and
+// .Absent (confirmed Not_Exist) prove the marker is not this attempt's.
+// .Unknown (marker exists but cannot be read) must never fold into
+// "not owned": skipping cleanup on it while reporting completion lets
+// the caller drop the marker and recovery evidence, and a retained
+// incomplete keg then passes the next already-installed check.
+@(private)
+Kernel_Marker_Ownership :: enum {
+    Owned,
+    Foreign,
+    Absent,
+    Unknown,
+}
+
+@(private)
+kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Marker_Ownership {
+    data, rerr := os.read_entire_file(marker_path, context.allocator)
+    if rerr != nil {
+        if rerr == .Not_Exist {
+            return .Absent
+        }
+        return .Unknown
+    }
+    defer delete(data, context.allocator)
+    if strings.trim_space(string(data)) == expected_pid {
+        return .Owned
+    }
+    return .Foreign
+}
+
+// persist_standalone_recovery queues deferred recovery for this
+// process's own attempt (standalone callers have no parent supervisor):
+// an unrestored parked backup or pending marker cleanup must survive
+// process exit so the next install's consume_deferred_recovery retries
+// it under the formula lock with this PID as marker owner.
+//
+// result_file is the supervised child's report reference, carried
+// from the pre-mutation payload on: if the child writes its commit
+// report and dies before removing the payload, and the parent
+// cannot take the formula lock to merge its stronger evidence
+// (no-replace queueing preserves this payload), the later consumer
+// re-reads the report from this reference instead of deleting a
+// completed fresh keg on target_committed=false. target_committed
+// is set only by the successful-commit update below; pre-mutation
+// and failed-attempt payloads keep it false.
+@(private)
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false) -> bool {
+    return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
+        pid = i64(os.get_pid()),
+        name = name,
+        version = version,
+        old_version = old_version,
+        force = force,
+        attempt_mutated = true,
+        snapshot_name = snap.name,
+        snapshot_failed_version = snap.failed_version,
+        snapshot_old_linked_version = snap.old_linked_version,
+        snapshot_old_prefix_opt = snap.old_prefix_opt_target,
+        snapshot_old_hb_opt = snap.old_hb_opt_target,
+        snapshot_old_version = snap.old_version,
+        target_committed = target_committed,
+        target_retained = target_retained,
+        snapshot_inspection_failed = snap.inspection_failed,
+        snapshot_selection_generation = snap.selection_generation,
+        result_file = result_file,
+        // The report temp file belongs to the supervising parent,
+        // which has not read it yet when this payload is written:
+        // a competing recovery consumer must not delete it.
+        report_parent_pending = len(result_file) > 0,
+    })
+}
+
+// cleanup_kernel_failed_attempt removes a failed attempt's target keg.
+// It deliberately does NOT repair prefix links: when the target is
+// retained, the caller must first persist target_retained evidence,
+// and only then restore the previous selection — repair onto a
+// retained same-version keg restores its linked record and opt links,
+// and if the payload write afterwards failed, the surviving
+// pre-mutation payload (target_retained=false) would let recovery
+// accept the failed keg as committed. If that evidence cannot be
+// persisted, the caller skips repair entirely (fail-closed).
+// complete is false when the target keg could not be removed: the
+// caller must persist deferred recovery before the ownership marker
+// is dropped, and retain the marker while target_retained so the next
+// install's consume_deferred_recovery can prove ownership, retry the
+// removal, and block the already-installed check meanwhile. Dropping
+// the marker after a failed removal would strand an incomplete keg
+// that the next non-forced install accepts as completed.
+@(private)
+cleanup_kernel_failed_attempt :: proc(
+    f: formula.Formula,
+    target_marker, expected_pid: string,
+) -> (bool, bool) {
+    complete := true
+    target_retained := false
+    if len(target_marker) > 0 {
+        // Error-bearing inspections throughout: an unreadable marker or
+        // an uninspectable target is inconclusive, not absence. Only
+        // confirmed foreign ownership, a confirmed-absent marker, or a
+        // confirmed-absent target may skip removal successfully;
+        // anything else retains the keg and marker and reports
+        // incomplete so the caller persists deferred recovery instead
+        // of dropping the evidence (a retained incomplete keg would
+        // otherwise pass the next already-installed check).
+        switch kernel_marker_ownership(target_marker, expected_pid) {
+        case .Owned:
+            target_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
+            switch inspect_dir(target_path) {
+            case .Directory:
+                if !installer.cleanup_failed_keg_links(target_path, f.name, f.version) {
+                    // Owned links survive: retain keg and marker so
+                    // deferred recovery retries cleanup; deleting the keg
+                    // would strand dangling links and let the parked
+                    // backup restore under a broken selection.
+                    fmt.eprintf("Warning: link cleanup incomplete for %s %s; retaining keg for recovery\n", f.name, f.version)
+                    complete = false
+                    target_retained = true
+                } else if err := os.remove_all(target_path); err != nil {
+                    fmt.eprintf("Warning: failed to remove incomplete keg %s: %v\n", target_path, err)
+                    complete = false
+                    target_retained = true
+                }
+            case .Absent:
+                // Confirmed gone; nothing to remove.
+            case .Unknown:
+                fmt.eprintf("Warning: could not inspect incomplete keg %s; retaining keg and marker for recovery\n", target_path)
+                complete = false
+                target_retained = true
+            }
+        case .Unknown:
+            fmt.eprintf("Warning: could not read ownership marker %s; retaining keg and marker for recovery\n", target_marker)
+            complete = false
+            target_retained = true
+        case .Foreign, .Absent:
+            // Confirmed not this attempt's keg; skip removal.
+        }
+    }
+    if f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid)
+    }
+    return complete, target_retained
+}
+
+// cleanup_source_old_kegs removes every other version keg in the rack after a
+// successful forced source install, unlinking everything that still points at
+// those old kegs first. Returns the version-specific removal evidence for
+// history: the prior version when it was among those removed (it decides
+// Install vs Upgrade), else the first old keg removed, plus that keg's
+// pre-deletion ownership. ("", false) when nothing was removed — in
+// particular when the prior keg's cleanup failed and it was retained while
+// an older keg was removed, the returned version is the older one, never
+// the retained prior.
+@(private)
+cleanup_source_old_kegs :: proc(name, keep_version, prior_version: string) -> (removed_version: string, removed_owned: bool) {
+    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+    infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
+    if rerr != nil {
+        return "", false
+    }
+    defer os.file_info_slice_delete(infos, context.allocator)
+
+    for info in infos {
+        if info.type != .Directory || !is_version_dir(info.name) || info.name == keep_version {
+            continue
+        }
+        // Construct the cleanup path from the configured Cellar spelling:
+        // info.fullpath may carry the canonical spelling (symlinked
+        // Cellar prefix), and an old-only link targeting the configured
+        // spelling would then fail unlink_keg_files' target comparison
+        // and dangle after deletion. link_targets_keg also matches the
+        // canonical spelling, so both link forms are removed. Deletion
+        // below keeps info.fullpath.
+        if !installer.cleanup_failed_keg_links(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, info.name), name, info.name) {
+            // Owned links survive: keep the old keg they point at
+            // rather than leaving them dangling; a later forced
+            // install retries the cleanup.
+            fmt.eprintf("Warning: link cleanup incomplete for old keg %s %s; retaining it\n", name, info.name)
+            continue
+        }
+        owned := is_ubrew_owned(info.fullpath)
+        if err := os.remove_all(info.fullpath); err != nil {
+            fmt.eprintf("Warning: failed to remove old keg %s: %v\n", info.fullpath, err)
+        } else if len(removed_version) == 0 ||
+           (info.name == prior_version && removed_version != prior_version) {
+            removed_version = strings.clone(info.name, context.temp_allocator)
+            removed_owned = owned
+        }
+    }
+    return removed_version, removed_owned
+}
+
+// Preserved_Tool is a relocation tool copied out of a keg that is
+// about to be parked, with its directory prepended to PATH so
+// execvp("patchelf") keeps resolving while the keg is parked.
+Preserved_Tool :: struct {
+    dir:        string,
+    saved_path: string,
+    had_path:   bool,
+    active:     bool,
+}
+
+// preserve_patchelf_tool copies bin/patchelf from a keg in
+// cellar_dir (not an internal backup/staging dir) into a fresh temp
+// directory and prepends that directory to PATH. A forced patchelf
+// version switch parks the old keg before install_bottle relocates
+// the new one; when PATH resolves patchelf only through that keg
+// (PREFIX/bin/patchelf dangling while parked, no relocated store
+// entry), relocation's required patchelf probe would fail and the
+// switch could never complete. Same-version replacement removes the
+// keg outright before reinstalling (run_reinstall, the forced
+// exact-target path), so those callers pass include_target=true to
+// preserve the target version being replaced — it is the only keg
+// that may hold a usable tool, and the replacement is not linked
+// until after relocation. The copy keeps a usable tool available
+// until relocation finishes; rollback semantics are unchanged (the
+// parked keg is still restored on failure). ok=false only when a
+// preservable tool exists but could not be preserved: the caller
+// must abort before parking/removal rather than strand relocation
+// without a tool. No preservable tool is ok (nothing to preserve; a
+// system patchelf, if any, stays in charge).
+preserve_patchelf_tool :: proc(cellar_dir, target_version, tmp_parent: string, include_target := false) -> (tool: Preserved_Tool, ok: bool) {
+    infos, rerr := os.read_directory_by_path(cellar_dir, -1, context.allocator)
+    if rerr != nil {
+        return tool, true
+    }
+    defer os.file_info_slice_delete(infos, context.allocator)
+    src := ""
+    // Prefer the keg the caller is about to park/remove: the target
+    // itself when replacing it, otherwise a non-target old keg. Any
+    // other preservable keg is a fallback.
+    for pass in 0..<2 {
+        for info in infos {
+            if info.type != .Directory ||
+                strings.has_prefix(info.name, ".ubrew_bak_") ||
+                strings.has_prefix(info.name, ".ubrew_stage_") {
+                continue
+            }
+            preferred := (info.name == target_version) == include_target
+            if pass == 0 && !preferred {
+                continue
+            }
+            if pass == 1 && info.name == target_version && !include_target {
+                continue
+            }
+            candidate := fmt.tprintf("%s/%s/bin/patchelf", cellar_dir, info.name)
+            if os.is_file(candidate) {
+                src = candidate
+                break
+            }
+        }
+        if len(src) > 0 {
+            break
+        }
+    }
+    if len(src) == 0 {
+        return tool, true
+    }
+    data, derr := os.read_entire_file(src, context.allocator)
+    if derr != nil {
+        return tool, false
+    }
+    defer delete(data, context.allocator)
+    // The copy must execute, so the caller places it under
+    // UBREW_ROOT/cache/tmp (where the installed prefix binaries
+    // already run from), not the system temp directory, which may
+    // be mounted noexec. cache/tmp is outside the Cellar, so the
+    // parking loop never moves it.
+    if os.make_directory_all(tmp_parent, os.perm(0o755)) != nil && !os.is_dir(tmp_parent) {
+        return tool, false
+    }
+    dir, merr := os.make_directory_temp(tmp_parent, "ubrew-patchelf-*", context.allocator)
+    if merr != nil {
+        return tool, false
+    }
+    dst := fmt.tprintf("%s/patchelf", dir)
+    if werr := os.write_entire_file(dst, data); werr != nil {
+        _ = os.remove_all(dir)
+        delete(dir, context.allocator)
+        return tool, false
+    }
+    _ = os.chmod(dst, os.perm(0o755))
+    saved_path, had_path := os.lookup_env_alloc("PATH", context.allocator)
+    new_path: string
+    if had_path {
+        // Preserve every element, including an explicitly empty
+        // PATH's current-directory element (trailing colon).
+        new_path = fmt.tprintf("%s:%s", dir, saved_path)
+    } else {
+        // Absent PATH means execvp's default search path; keep it
+        // behind the preserved tool instead of dropping it.
+        new_path = fmt.tprintf("%s:/bin:/usr/bin", dir)
+    }
+    if os.set_env("PATH", new_path) != nil {
+        _ = os.remove_all(dir)
+        delete(dir, context.allocator)
+        if had_path {
+            delete(saved_path, context.allocator)
+        }
+        return tool, false
+    }
+    return Preserved_Tool{dir = dir, saved_path = saved_path, had_path = had_path, active = true}, true
+}
+
+// restore_preserved_tool undoes preserve_patchelf_tool: PATH back to
+// its saved value (or unset) and the temp copy removed.
+restore_preserved_tool :: proc(tool: ^Preserved_Tool) {
+    if !tool.active {
+        return
+    }
+    if tool.had_path {
+        _ = os.set_env("PATH", tool.saved_path)
+        delete(tool.saved_path, context.allocator)
+    } else {
+        _ = os.unset_env("PATH")
+    }
+    _ = os.remove_all(tool.dir)
+    delete(tool.dir, context.allocator)
+    tool^ = {}
+}
+
+install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, force: bool, on_request: bool, record_history := true, report: ^Install_Kernel_Report = nil) -> Install_Kernel_Result {
+    caller_report := report
+    local_report: Install_Kernel_Report
+    rep := report
+    if rep == nil {
+        rep = &local_report
+    }
+
+    has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0
+
+    // Serialize installs of this formula across processes before taking any
+    // snapshot: marker/backup/link ownership proofs below are only sound
+    // while no other process can mutate the same rack concurrently.
+    lock_fd, lock_ok := acquire_formula_lock(f.name)
+    if !lock_ok {
+        fmt.eprintf("Error: could not acquire install lock for %s\n", f.name)
+        return .Failed
+    }
+    defer posix.close(lock_fd)
+
+    // Consume any deferred recovery persisted by an earlier process
+    // whose parent recovery was blocked on this lock, before taking
+    // snapshots or the already-installed check: an incomplete target
+    // keg left by that attempt must not read as a completed install,
+    // and a parked backup must be restored before old_version is read.
+    if !consume_deferred_recovery(f.name) {
+        fmt.eprintf("Error: deferred recovery for %s could not remove an incomplete keg; refusing to install over it\n", f.name)
+        return .Failed
+    }
+
+    old_version := snapshot_old_version(f.name, context.allocator)
+    defer if len(old_version) > 0 {
+        delete(old_version, context.allocator)
+    }
+    // History facts must describe the rack state protected by the lock:
+    // a competitor may complete a keg while this process waits for it,
+    // so any pre-lock snapshot the caller took can be stale by now.
+    rep.prior_version = strings.clone(old_version, context.temp_allocator) if len(old_version) > 0 else ""
+    rep.removed_ubrew_owned = len(old_version) > 0 &&
+        is_ubrew_owned(fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, old_version))
+    keg_snap, keg_snap_complete := snapshot_keg_repair(f.name, f.version, old_version, context.allocator)
+    defer destroy_keg_repair_snapshots(&keg_snap, context.allocator)
+    if force && !keg_snap_complete {
+        // A forced install mutates links/record (removal, parking,
+        // relinking); without a complete rollback snapshot a later
+        // failure could discard a selection repair cannot restore.
+        // Stop before any mutation. Non-forced installs gate below,
+        // after the already-installed NoOp checks.
+        fmt.eprintf("Error: could not inspect current link selection for %s; refusing forced install without a complete rollback snapshot\n", f.name)
+        return .Failed
+    }
+
+    owner_pid := fmt.aprintf("%d", os.get_pid(), allocator = context.allocator)
+    defer delete(owner_pid, context.allocator)
+
+    // Set when recovery evidence was persisted before mutation
+    // (forced removal/parking, or the target-marker write below);
+    // removed again after a successful replacement or clean
+    // rollback.
+    recovery_persisted_before_mutation := false
+
+    // A forced patchelf replacement removes or parks the keg PATH may
+    // resolve the relocation tool through; preserve a copy first (see
+    // preserve_patchelf_tool). Restored when the kernel returns, so
+    // every early-return path below keeps PATH/temp state clean.
+    preserved_tool: Preserved_Tool
+    defer restore_preserved_tool(&preserved_tool)
+
     if f.version != "" && !strings.contains(f.name, "/") {
         // Exact match fast path
         keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, f.version)
         if os.is_dir(keg_dir) {
             if force {
-                if !remove_formula(f.name, true) {
+                if !has_install_url {
+                    fmt.println("Error: No bottle or source URL available for this formula.")
+                    return .Failed
+                }
+                // Persist recovery evidence before the removal starts:
+                // a kill during/after it (before mark_removed_existing)
+                // otherwise leaves no payload for the next install to
+                // repair links/record from. Abort before mutating if
+                // the evidence cannot be persisted.
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
+                    return .Failed
+                }
+                recovery_persisted_before_mutation = true
+                // Same-version replacement removes the whole rack
+                // before reinstalling; if that rack holds the only
+                // patchelf PATH resolves, relocation of the
+                // replacement (not linked until afterwards) would
+                // fail its required probe and lose the tool.
+                // Preserve the target keg's copy before removal.
+                when ODIN_OS == .Linux {
+                    if f.name == "patchelf" {
+                        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+                        tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT), true)
+                        if !tool_ok {
+                            fmt.eprintf("Error: could not preserve patchelf from the installed keg before removing it; aborting reinstall\n")
+                            return .Failed
+                        }
+                        preserved_tool = tool
+                    }
+                }
+                if !remove_formula(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
+                    return .Failed
+                }
+                // remove_formula removes the whole rack, prior version
+                // included; name it (its ownership was captured above).
+                removed_ver := old_version if len(old_version) > 0 else f.version
+                if !mark_removed_version(rep, removed_ver, rep.removed_ubrew_owned) {
+                    // The removal is done but its evidence could not be
+                    // persisted; abort before the long install so a
+                    // supervision kill cannot leave the parent treating
+                    // this as no removal. The removal-aware exit code /
+                    // final report carries the completed Uninstall.
+                    fmt.eprintf("Error: removed existing %s but could not persist the removal report; aborting before reinstall\n", f.name)
                     return .Failed
                 }
             } else {
@@ -2962,18 +4066,427 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
     }
 
+    if !has_install_url {
+        fmt.println("Error: No bottle or source URL available for this formula.")
+        return .Failed
+    }
+    if !keg_snap_complete {
+        // Same gate as the forced path above, for non-forced installs
+        // that got past the already-installed checks and are about to
+        // mutate links: an incomplete snapshot cannot roll back.
+        fmt.eprintf("Error: could not inspect current link selection for %s; refusing to install without a complete rollback snapshot\n", f.name)
+        return .Failed
+    }
+
+    // For forced bottle version switches (e.g. foo/1 -> foo/2 or foo/1.2_1 -> foo/1.2),
+    // temporarily park older kegs aside so bottle extraction cannot collide
+    // with a revisioned directory, restoring them intact on failure.
+    // Source builds keep their existing kegs live during compilation (e.g. `make`).
+    is_bottle_install := !build_from_source && len(f.bottle_url) > 0
+    Old_Keg_Backup :: struct {
+        orig_path:   string,
+        // canon_orig_path: orig_path resolved through symlinks,
+        // captured before parking. Prefix links may target either
+        // spelling (a symlinked Cellar component makes the
+        // canonical spelling the one read_directory_by_path
+        // produced); after parking, neither spelling resolves, so
+        // cleanup must match both explicitly or canonical-spelled
+        // old-only links dangle. "" when resolution failed.
+        canon_orig_path: string,
+        bak_path:    string,
+        marker_path: string,
+    }
+    old_backups := make([dynamic]Old_Keg_Backup, context.allocator)
+    defer {
+        for b in old_backups {
+            delete(b.orig_path, context.allocator)
+            if len(b.canon_orig_path) > 0 {
+                delete(b.canon_orig_path, context.allocator)
+            }
+            delete(b.bak_path, context.allocator)
+            delete(b.marker_path, context.allocator)
+        }
+        delete(old_backups)
+    }
+    // Returns (restored, incomplete): incomplete when any owned backup
+    // remains parked (.Failed/.Occupied) or its marker cleanup is
+    // pending, so callers persist deferred recovery instead of leaving
+    // the old keg hidden with no retry.
+    restore_old_kegs :: proc(backups: []Old_Keg_Backup, expected_owner_pid: string) -> (bool, bool) {
+        restored := false
+        incomplete := false
+        for b in backups {
+            // Only restore backups owned by this process, and only when
+            // nobody replaced the destination while the keg was parked;
+            // restore_parked_keg retains both kegs on a conflict.
+            switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, expected_owner_pid) {
+            case .Restored:
+                restored = true
+            case .Restored_Marker_Pending:
+                restored = true
+                incomplete = true
+            case .Failed, .Occupied:
+                incomplete = true
+            case .Not_Owned, .Stale_Cleaned:
+            }
+        }
+        return restored, incomplete
+    }
+    // A forced patchelf version switch parks the keg PATH may
+    // resolve the relocation tool through; preserve a copy first
+    // (see preserve_patchelf_tool), unless the same-version removal
+    // above already preserved one.
+    if force && is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        when ODIN_OS == .Linux {
+            if f.name == "patchelf" && !preserved_tool.active {
+                tool, tool_ok := preserve_patchelf_tool(cellar_dir, f.version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT))
+                if !tool_ok {
+                    fmt.eprintf("Error: could not preserve patchelf from the installed keg before parking it; aborting version switch\n")
+                    return .Failed
+                }
+                preserved_tool = tool
+            }
+        }
+        if infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator); rerr == nil {
+            defer os.file_info_slice_delete(infos, context.allocator)
+            // Persist recovery evidence before the first parking
+            // rename (still under the formula lock): the exact-target
+            // persistence above does not cover a version switch to an
+            // absent target, and a kill during the download/extraction
+            // that follows would otherwise leave the old keg parked at
+            // .ubrew_bak_<version> with dangling links and no payload
+            // for consume_deferred_recovery to restore it from. Abort
+            // before parking anything if the evidence cannot be
+            // persisted. Kegs whose backup/marker already exist are
+            // left unparked below, so they need no payload.
+            if !recovery_persisted_before_mutation {
+                parkable := false
+                for info in infos {
+                    if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
+                        strings.has_prefix(info.name, ".ubrew_stage_") {
+                        continue
+                    }
+                    bak := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, info.name)
+                    if !os.exists(bak) && !os.exists(fmt.tprintf("%s.active", bak)) {
+                        parkable = true
+                        break
+                    }
+                }
+                if parkable {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                        fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
+                        return .Failed
+                    }
+                    recovery_persisted_before_mutation = true
+                }
+            }
+            for info in infos {
+                if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
+                    strings.has_prefix(info.name, ".ubrew_stage_") {
+                    continue
+                }
+                orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)
+                bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
+                marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
+                // Marker before rename (under the formula lock): a kill
+                // between rename and marker write would leave a parked
+                // keg recovery cannot prove ownership of. A kill after
+                // the marker but before the rename leaves a stale
+                // marker, which restore_parked_keg cleans up. An
+                // existing backup/marker is another attempt's evidence:
+                // never overwrite it, just leave this keg unparked.
+                if os.exists(bak) || os.exists(marker) {
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                    delete(marker, context.allocator)
+                    continue
+                }
+                marker_text := fmt.tprintf("%s\n", owner_pid)
+                if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+                    fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                    delete(marker, context.allocator)
+                    restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                    if restored {
+                        rep.rollback = true
+                    }
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                        fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
+                    }
+                    return .Failed
+                }
+                canon_orig := ""
+                if canon_c := installer.canonical_realpath(orig); canon_c != nil {
+                    canon_orig = strings.clone(string(canon_c), context.allocator)
+                    posix.free(canon_c)
+                }
+                if os.rename(orig, bak) == nil {
+                    append(&old_backups, Old_Keg_Backup{orig_path = orig, canon_orig_path = canon_orig, bak_path = bak, marker_path = marker})
+                } else {
+                    if len(canon_orig) > 0 {
+                        delete(canon_orig, context.allocator)
+                    }
+                    _ = os.remove(marker)
+                    delete(orig, context.allocator)
+                    delete(bak, context.allocator)
+                    delete(marker, context.allocator)
+                }
+            }
+        }
+    }
+
+    target_marker := ""
+    retain_target_marker := false
+    created_cellar_dir := false
+    target_rack_dir := ""
+    defer {
+        if len(target_marker) > 0 {
+            // Remove the marker only while it still belongs to this attempt;
+            // a concurrent install may have re-created it. A retained
+            // marker stays: failed-install cleanup was incomplete and
+            // deferred recovery needs it to prove ownership of the
+            // surviving incomplete keg.
+            if !retain_target_marker {
+                if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
+                    owned := strings.trim_space(string(tdata)) == owner_pid
+                    delete(tdata, context.allocator)
+                    if owned {
+                        _ = os.remove(target_marker)
+                    }
+                }
+            }
+            delete(target_marker, context.allocator)
+        }
+        if created_cellar_dir && len(target_rack_dir) > 0 {
+            // os.remove on a directory calls rmdir(2), which only removes it
+            // when empty — safe for racks containing existing kegs.
+            _ = os.remove(target_rack_dir)
+        }
+        if len(target_rack_dir) > 0 {
+            delete(target_rack_dir, context.allocator)
+        }
+    }
+    if f.version != "" && !strings.contains(f.name, "/") {
+        cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
+        target_path := fmt.tprintf("%s/%s", cellar_dir, f.version)
+        if !os.is_dir(target_path) {
+            had_cellar := os.is_dir(cellar_dir)
+            if merr := os.make_directory_all(cellar_dir, os.perm(0o755)); merr != nil && !os.is_dir(cellar_dir) {
+                fmt.eprintf("Error: failed to create formula directory %s: %v\n", cellar_dir, merr)
+                restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                if restored {
+                    rep.rollback = true
+                }
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
+                }
+                return .Failed
+            }
+            if !had_cellar {
+                created_cellar_dir = true
+                target_rack_dir = strings.clone(cellar_dir, context.allocator)
+            }
+            if !recovery_persisted_before_mutation {
+                // Persist the complete lock-time snapshot before the
+                // target marker and any mutation, for non-forced
+                // attempts too (forced removal/parking persisted
+                // above): a killed non-forced child otherwise leaves
+                // no payload, and parent recovery falls back to its
+                // pre-batch snapshot, which can restore a selection
+                // this child already observed superseded under the
+                // lock. Abort before mutating if it cannot persist.
+                // Removed again on success / clean rollback below.
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
+                    restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                    if restored {
+                        rep.rollback = true
+                    }
+                    if incomplete {
+                        fmt.eprintf("Warning: parked kegs of %s retained for manual recovery\n", f.name)
+                    }
+                    return .Failed
+                }
+                recovery_persisted_before_mutation = true
+            }
+            marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
+            marker_text := fmt.tprintf("%s\n", owner_pid)
+            if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
+                fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
+                delete(marker, context.allocator)
+                restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
+                if restored {
+                    rep.rollback = true
+                }
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
+                } else if !incomplete && recovery_persisted_before_mutation {
+                    // Nothing mutated and backups are restored: the
+                    // pre-mutation payload must not replay later.
+                    remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+                }
+                return .Failed
+            }
+            target_marker = marker
+        }
+    }
+
     install_ok := false
-    if !build_from_source && len(f.bottle_url) > 0 {
+    if is_bottle_install {
         install_ok = installer.install_bottle(f, installer.PREFIX, on_request)
     } else if len(f.source_url) > 0 {
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
         fmt.println("Error: No bottle or source URL available for this formula.")
-        return .Failed
     }
 
     if !install_ok {
+        restored, restore_incomplete := restore_old_kegs(old_backups[:], owner_pid)
+        if restored {
+            rep.rollback = true
+        }
+        // Adopt an ownership marker the installer retained when its own
+        // failed-keg removal failed and the kernel had not written one
+        // (target directory pre-existed): cleanup, persistence and the
+        // defer above must all see the same marker.
+        if len(target_marker) == 0 && f.version != "" && !strings.contains(f.name, "/") {
+            candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
+            // Adopt on .Unknown too: a marker that exists but cannot be
+            // read may be this attempt's, and cleanup must treat it as
+            // inconclusive (retain + persist) rather than never seeing
+            // it and reporting completion while it strands on disk.
+            ownership := kernel_marker_ownership(candidate, owner_pid)
+            if ownership == .Owned || ownership == .Unknown {
+                target_marker = candidate
+            } else {
+                delete(candidate, context.allocator)
+            }
+        }
+        cleanup_complete, target_retained := cleanup_kernel_failed_attempt(f, target_marker, owner_pid)
+        // Persist retained-target evidence BEFORE restoring the
+        // previous selection: repair onto a retained same-version
+        // keg restores its linked record and opt links, satisfying
+        // every signal-based committed check, so the evidence must
+        // already be durable if the later payload write fails (the
+        // atomic writer would preserve the pre-mutation payload with
+        // target_retained=false). If the evidence cannot be
+        // persisted, skip repair: leaving the selection unrestored
+        // keeps recovery fail-closed, and the retained marker plus
+        // the surviving payload retry cleanup on the next install.
+        retained_evidence_persisted := false
+        if target_retained {
+            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = true)
+            if !retained_evidence_persisted {
+                fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving link selection unrestored for recovery\n", f.name)
+                cleanup_complete = false
+            }
+        }
+        if !target_retained || retained_evidence_persisted {
+            if !repair_prefix_links_after_failure(keg_snap) {
+                cleanup_complete = false
+            }
+        }
+        // Report a clean rollback: cleanup repaired links from
+        // this lock-time snapshot, so the parent must not replay
+        // its stale pre-batch snapshot over a selection change
+        // (e.g. an unlink) that landed before this child took
+        // the lock.
+        rep.repair_complete = cleanup_complete && !restore_incomplete
+        if !cleanup_complete || restore_incomplete {
+            // Persist pending recovery before the marker is dropped,
+            // and retain the marker while the incomplete keg survives:
+            // standalone callers have no parent to queue recovery, so
+            // without the payload consume_deferred_recovery would never
+            // retry, and without the marker it could not prove the
+            // surviving keg is this attempt's to remove. Retained
+            // evidence persisted above already carries the same
+            // payload, so a second write is only needed when it did
+            // not land.
+            retain_target_marker = target_retained && len(target_marker) > 0
+            persisted := retained_evidence_persisted ||
+                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = target_retained)
+            if !persisted {
+                fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
+                retain_target_marker = len(target_marker) > 0
+            }
+        } else if recovery_persisted_before_mutation {
+            // Clean rollback: the pre-mutation payload has served
+            // its purpose. Leaving it would let the next install
+            // replay this snapshot as deferred recovery, reversing
+            // any selection change (e.g. an unlink) made meanwhile.
+            remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+        }
         return .Failed
+    }
+
+    // Replacement succeeded: unlink symlinks scoped to each old keg (trailing
+    // slash enforces a directory boundary so 1.2 never matches 1.20), then
+    // delete the parked backup directories.
+    for b in old_backups {
+        unlinked, failed := 0, 0
+        // Trailing slash on each spelling enforces the directory
+        // boundary (1.2 never matches 1.20). The parked keg no
+        // longer resolves under either spelling, so both the
+        // configured and the pre-parking canonical spelling are
+        // matched explicitly in both prefixes.
+        orig_dir := fmt.tprintf("%s/", b.orig_path)
+        installer.unlink_keg_files(b.bak_path, installer.PREFIX, orig_dir, false, &unlinked, &failed)
+        if installer.HOMEBREW_PREFIX != installer.PREFIX {
+            installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, orig_dir, false, &unlinked, &failed)
+        }
+        if len(b.canon_orig_path) > 0 && b.canon_orig_path != b.orig_path {
+            canon_dir := fmt.tprintf("%s/", b.canon_orig_path)
+            installer.unlink_keg_files(b.bak_path, installer.PREFIX, canon_dir, false, &unlinked, &failed)
+            if installer.HOMEBREW_PREFIX != installer.PREFIX {
+                installer.unlink_keg_files(b.bak_path, installer.HOMEBREW_PREFIX, canon_dir, false, &unlinked, &failed)
+            }
+        }
+        if failed > 0 {
+            // Old-only prefix links could not be removed; deleting the
+            // parked keg would leave them dangling at a removed
+            // version. Restore the old keg to its original path (the
+            // surviving links resolve again) instead. A later forced
+            // install retries the cleanup. No deferred-recovery
+            // payload: that machinery rolls back a failed attempt,
+            // and this install succeeded.
+            fmt.eprintf("Warning: could not remove all links for old keg %s; restoring it instead of deleting\n", b.orig_path)
+            switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, owner_pid) {
+            case .Restored, .Stale_Cleaned:
+            case .Restored_Marker_Pending, .Occupied, .Failed, .Not_Owned:
+                fmt.eprintf("Warning: old keg retained at %s with marker %s for manual recovery\n", b.bak_path, b.marker_path)
+            }
+            continue
+        }
+        bak_owned := is_ubrew_owned(b.bak_path)
+        if rerr := os.remove_all(b.bak_path); rerr != nil {
+            // Keep the marker: without it the parked keg is orphaned
+            // (recovery cannot prove ownership).
+            fmt.eprintf("Warning: failed to remove parked keg %s: %v; marker retained\n", b.bak_path, rerr)
+        } else {
+            // Install already completed: preserve the outcome even if the
+            // early report write fails; the final write/exit code carries
+            // the removal fact (rep.report_write_failed records it).
+            bak_version := b.orig_path
+            if idx := strings.last_index_byte(bak_version, '/'); idx >= 0 {
+                bak_version = bak_version[idx + 1:]
+            }
+            _ = mark_removed_version(rep, bak_version, bak_owned)
+            _ = os.remove(b.marker_path)
+        }
+    }
+
+    // Forced source installs into a version whose target directory did not
+    // previously exist leave older kegs behind unless cleaned up explicitly.
+    if force && !is_bottle_install && f.version != "" && !strings.contains(f.name, "/") {
+        if removed_ver, removed_owned := cleanup_source_old_kegs(f.name, f.version, old_version); len(removed_ver) > 0 {
+            // As above: completed install, outcome preserved on report
+            // write failure. The evidence names the keg actually
+            // removed, which may be an older keg while the prior
+            // version was retained.
+            _ = mark_removed_version(rep, removed_ver, removed_owned)
+        }
     }
 
     binary_path := fmt.tprintf("%s/bin/%s", installer.PREFIX, f.name)
@@ -2981,56 +4494,96 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         fmt.printf("==> Verification: Staged binary found at %s\n", binary_path)
     }
 
+    // Persist committed evidence before returning: the deferred target
+    // marker removal runs on return, and a kill after it but before the
+    // child's version report must not erase proof of the replacement.
+    // On a result-write failure the version report is persisted early
+    // and the write retried (persist_committed_evidence), so a fresh
+    // install still leaves commit evidence. Outcome is preserved on
+    // write failure (final report/exit code carries it), matching
+    // mark_removed_existing after completion.
+    if recovery_persisted_before_mutation {
+        // Durable commitment evidence in the payload itself,
+        // standalone installs included, before the payload is
+        // cleared below: persist_committed_evidence alone updates
+        // only the in-memory report when there is no result file,
+        // so a kill after commit but before payload removal left
+        // a pre-mutation payload with target_committed=false and
+        // no report reference, and recovery deleted the completed
+        // fresh keg. Updating the payload first makes that kill
+        // safe; the removal below then retires it. If this write
+        // itself fails and the process is killed before the payload
+        // removal, recovery's signal-based committed branch
+        // (receipt + linked record + opt links at the target, no
+        // old_version required) still preserves the completed keg.
+        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file) {
+            fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
+        }
+    }
+    _ = persist_committed_evidence(rep, f.version)
+    if recovery_persisted_before_mutation {
+        // Replacement committed; the pre-mutation payload has served
+        // its purpose. (A kill before this line is still safe: the
+        // payload now carries target_committed and the report
+        // reference, so the next consume preserves the keg.)
+        remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+    }
     return .Success
 }
 
 install_formula_by_name :: proc(formula_name: string, build_from_source: bool, force: bool = false, on_request: bool = true) -> bool {
-    if !package_name_safe(formula_name) {
-        fmt.printf("ubrew: refusing to install unsafe formula name: %s\n", formula_name)
-        return false
+    // Thin wrapper preserving the historical bool contract (NoOp counts as
+    // success). A history event that could not be persisted fails the
+    // command even though the installation completed, matching the
+    // batch path, instead of vanishing behind a success. The full
+    // kernel result is available from install_formula_one
+    // (install_one.odin), which also backs the hidden `__install-one`
+    // child-process entrypoint.
+    report: Install_Kernel_Report
+    outcome := install_formula_one(formula_name, build_from_source, force, on_request, report = &report)
+    return standalone_install_ok(outcome, report.history_failed)
+}
+
+// Cask_Install_Conflict classifies an installed Caskroom directory
+// occupying the requested cask's flattened name. Replace: known
+// receipt provenance identifies a different cask and names its tap,
+// so verified removal can replace it. Unverifiable: the recorded
+// token alone identifies a different cask but no tap is recorded, so
+// artifact cleanup cannot be established — claiming "already
+// installed" would leave the requested cask permanently
+// unsatisfied, and deleting without cleanup would orphan the old
+// cask's artifacts. None: provenance matches, or both fields are
+// unknown (legacy install, compatibility preserved).
+Cask_Install_Conflict :: enum {
+    None,
+    Replace,
+    Unverifiable,
+}
+
+cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_name: string) -> Cask_Install_Conflict {
+    if !strings.contains(requested, "/") ||
+       cask_installed_form_provenance_matches(requested, flat, flat_dir) {
+        return .None
     }
-
-    fmt.printf("==> Resolving formula metadata for: %s\n", formula_name)
-
-    f, err := api.fetch_formula(formula_name)
-    if err != nil {
-        fmt.printf("Error: Failed to fetch formula metadata: %v\n", err)
-        return false
+    if recorded_tap == "" {
+        // A known recorded name with no tap (both unknown matches
+        // above): conflict proven, removal unverifiable.
+        return .Unverifiable if recorded_name != "" else .None
     }
-    defer api.destroy_formula(f)
-    print_formula(f)
+    return .Replace
+}
 
-    is_upgrade := false
-    old_version := ""
-    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
-    if os.is_dir(cellar_dir) {
-        is_upgrade = true
-        if keg_path, ok := exec_formula_latest_keg(f.name); ok {
-            if idx := strings.last_index(keg_path, "/"); idx >= 0 {
-                old_version = strings.clone(keg_path[idx+1:], context.temp_allocator)
-            }
-        }
-    }
-
-    switch install_formula_kernel(f, build_from_source, force, on_request) {
-    case .Failed:
-        return false
-    case .NoOp:
-        return true
-    case .Success:
-        // fall through to history recording
-    }
-
-    h_names, h_entries := history.load(context.allocator)
-    defer history.destroy(&h_names, &h_entries)
-    if is_upgrade && old_version != "" {
-        history.record_upgrade(&h_names, &h_entries, f.name, f.version, old_version)
-    } else {
-        history.record_install(&h_names, &h_entries, f.name, f.version)
-    }
-    history.save(h_names, h_entries)
-
-    return true
+// cask_replacement_needs_host_check reports whether this install
+// will remove the installed cask before installing the requested
+// one (a cross-tap replacement, or a forced reinstall of the same
+// cask). Those branches must check host compatibility first:
+// install_cask rejects an incompatible format only after the
+// working installation would already be removed. An
+// already-installed cask that is left in place, and an
+// unverifiable conflict that is refused, remove nothing and need
+// no check.
+cask_replacement_needs_host_check :: proc(conflict: Cask_Install_Conflict, force: bool) -> bool {
+    return conflict == .Replace || (conflict == .None && force)
 }
 
 install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
@@ -3044,8 +4597,56 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
 
     flat := installer.flatten_token(c.token)
     if cask_is_installed(flat) {
-        if force {
-            remove_cask_by_token(cask_token, true)
+        // A qualified request whose basename directory holds a
+        // same-named cask from a different tap (known receipt
+        // provenance) is not "already installed": bundle check
+        // rejects that basename, so claiming success here would
+        // leave the requested cask permanently unsatisfied.
+        // Replace the conflicting install with the requested one.
+        flat_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
+        recorded_tap, recorded_token := cask_receipt_source(flat_dir)
+        // Provenance includes the recorded token: alice-app from
+        // alice/tools (token alice-app) is not alice/app or
+        // alice/tools/app even though its tap matches both.
+        conflict := cask_install_conflict(cask_token, flat, flat_dir, recorded_tap, recorded_token)
+        if cask_replacement_needs_host_check(conflict, force) && !installer.cask_host_supported(c) {
+            // Reject before either removal branch below: the
+            // installed cask stays in place when the requested
+            // replacement cannot install on this host.
+            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", cask_token, flat)
+            return false
+        }
+        if conflict == .Unverifiable {
+            fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", cask_token, flat, recorded_token)
+            return false
+        } else if conflict == .Replace {
+            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
+            // Remove the old cask by its recorded provenance, not
+            // the requested token: bare-token metadata (or the
+            // offline fallback) would miss the old tap's artifacts
+            // and orphan them while the replacement proceeds. The
+            // recorded token names the installed cask (alice-app),
+            // which can differ from the requested basename (app).
+            basename := recorded_token
+            if basename == "" {
+                basename = c.token
+            }
+            if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
+                basename = basename[idx + 1:]
+            }
+            if !remove_conflicting_cask(flat, basename, recorded_tap) {
+                fmt.printf("Error: could not remove conflicting cask %s from %s\n", flat, recorded_tap)
+                return false
+            }
+        } else if force {
+            // A failed removal deliberately preserved the installed
+            // cask (artifact cleanup incomplete): installing over it
+            // would mutate that preserved installation and could
+            // report success while leaving the failed artifact.
+            if !remove_cask_by_token(cask_token, true) {
+                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", cask_token)
+                return false
+            }
         } else {
             fmt.printf("==> %s is already installed\n", cask_token)
             return true
@@ -3060,7 +4661,32 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
 // Empty leftover dirs and stray .metadata shells from failed installs do not
 // count as installed.
 cask_is_installed :: proc(flat: string) -> bool {
-	dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
+	return cask_dir_is_installed(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat), flat)
+}
+
+// is_named_cask_version_dir reports whether name is a supported
+// non-numeric cask version directory: nightly/stable channel
+// versions, or the font installer's "unknown" fallback when the
+// cask carries no version. Cask-scoped on purpose: is_version_dir
+// also gates formula keg pruning, where these names are not kegs.
+is_named_cask_version_dir :: proc(name: string) -> bool {
+	return name == "nightly" || name == "stable" || name == "unknown"
+}
+
+// dir_has_entries reports whether dir contains at least one entry.
+// An unreadable directory is not evidence of an install.
+dir_has_entries :: proc(dir: string) -> bool {
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	return len(infos) > 0
+}
+
+// cask_dir_is_installed is cask_is_installed against an explicit Caskroom
+// entry directory, so bundle candidate probing can validate each name form.
+cask_dir_is_installed :: proc(dir, flat: string) -> bool {
 	if !os.is_dir(dir) {
 		return false
 	}
@@ -3079,27 +4705,56 @@ cask_is_installed :: proc(flat: string) -> bool {
 			has_metadata = true
 		} else if is_version_dir(info.name) {
 			has_version = true
+		} else if is_named_cask_version_dir(info.name) && dir_has_entries(info.fullpath) {
+			// Named-version casks (nightly/stable, and the font
+			// installer's "unknown" fallback) extract into a
+			// non-numeric visible directory. When metadata
+			// writing then fails, that directory is the only
+			// installation evidence: rejecting it makes
+			// uninstall report "not installed" and strand the
+			// installed artifacts. Require contents so an
+			// empty stray directory still does not count.
+			has_version = true
 		}
+	}
+	// Either signal counts: a version directory (matching bundle check's
+	// listing) or a valid metadata caskfile. An incomplete .metadata
+	// beside a real version dir must not mask the install, or uninstall
+	// reports "not installed" and --force succeeds without removing it.
+	// Empty dirs and empty metadata alone still do not count.
+	if has_version {
+		return true
 	}
 	if has_metadata {
 		return cask_metadata_has_caskfile(dir, flat)
 	}
-	return has_version
+	return false
 }
 
 // cask_metadata_has_caskfile reports whether Homebrew metadata for a cask
-// contains a caskfile (`.metadata/<version>/<timestamp>/Casks/<flat>.json`),
-// which is what brew uses to consider a cask installed.
+// contains a caskfile (`.metadata/<version>/<timestamp>/Casks/<flat>.json`
+// or the Ruby form `Casks/<flat>.rb`; Homebrew supports both), which is
+// what brew uses to consider a cask installed. An empty `.metadata`
+// directory holds neither and does not count.
 cask_metadata_has_caskfile :: proc(cask_dir, flat: string) -> bool {
-	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
+	return cask_metadata_dir_has_caskfile(fmt.tprintf("%s/.metadata", cask_dir), flat)
+}
+
+// cask_metadata_dir_has_caskfile is cask_metadata_has_caskfile scoped to
+// one metadata directory (the whole .metadata tree, or a single
+// .metadata/<version> subtree when resolving metadata-only versions).
+cask_metadata_dir_has_caskfile :: proc(meta_dir, flat: string) -> bool {
 	if !os.is_dir(meta_dir) {
 		return false
 	}
 	w := os.walker_create(meta_dir)
 	defer os.walker_destroy(&w)
-	target := fmt.tprintf("Casks/%s.json", flat)
+	target_json := fmt.tprintf("Casks/%s.json", flat)
+	target_rb := fmt.tprintf("Casks/%s.rb", flat)
 	for info in os.walker_walk(&w) {
-		if info.type == .Regular && strings.has_suffix(info.fullpath, target) {
+		if info.type == .Regular &&
+		   (strings.has_suffix(info.fullpath, target_json) ||
+			   strings.has_suffix(info.fullpath, target_rb)) {
 			return true
 		}
 	}
@@ -3388,10 +5043,6 @@ run_install :: proc(args: []string) {
 	}
 
 	visit :: proc(name: string, resolved_formulae: ^map[string]formula.Formula, temp_visited, perm_visited: ^map[string]bool, install_order: ^[dynamic]string) {
-		if name in perm_visited^ do return
-		if name in temp_visited^ do return
-		temp_visited[name] = true
-
 		canonical := name
 		for k, v in resolved_formulae^ {
 			if k == name {
@@ -3405,6 +5056,13 @@ run_install :: proc(args: []string) {
 				}
 			}
 		}
+		// Key visited by canonical name: requesting an alias and its
+		// canonical name must schedule one job, not two workers for
+		// the same formula (whose per-process fcntl lock one worker
+		// closing would drop for both).
+		if canonical in perm_visited^ do return
+		if canonical in temp_visited^ do return
+		temp_visited[canonical] = true
 
 		if f, ok := resolved_formulae[canonical]; ok {
 			for dep in f.dependencies {
@@ -3416,8 +5074,8 @@ run_install :: proc(args: []string) {
 				}
 			}
 		}
-		temp_visited[name] = false
-		perm_visited[name] = true
+		temp_visited[canonical] = false
+		perm_visited[canonical] = true
 		append(install_order, canonical)
 	}
 
@@ -3470,10 +5128,24 @@ run_install :: proc(args: []string) {
 			on_request = is_target,
 		}
 
-		if is_installed && !job.force {
+		if is_installed && !job.force && !has_pending_deferred_recovery(f.name) {
 			continue
 		}
-		append(&formula_jobs, job)
+		// Belt-and-braces canonical dedupe (visit already keys by
+		// canonical name): merge force/on_request into the first job
+		// so one formula never gets two concurrent workers.
+		duplicate := false
+		for &existing in formula_jobs {
+			if existing.f.name == job.f.name {
+				existing.force = existing.force || job.force
+				existing.on_request = existing.on_request || job.on_request
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			append(&formula_jobs, job)
+		}
 	}
 
 	// 7. Build the list of actual cask jobs to install
@@ -3704,8 +5376,12 @@ run_install :: proc(args: []string) {
 	}
 
 	for job in cask_jobs {
-		if job.force {
-			_ = installer.remove_cask(job.c)
+		if job.force && !installer.remove_cask(job.c) {
+			// Removal preserved the installed cask; do not install
+			// over it (see install_cask_by_token).
+			fmt.printf("Error: could not remove installed cask %s; not replacing it\n", job.c.token)
+			failed = true
+			continue
 		}
 		if !installer.install_cask(job.c) {
 			failed = true
@@ -3755,19 +5431,53 @@ run_reinstall :: proc(args: []string) {
                 resolved_name = strings.clone(f.name)
                 cloned = true
             }
+            target_version := strings.clone(f.version, context.temp_allocator)
             api.destroy_formula(f)
+            // Reinstall removes the keg before installing its
+            // replacement, which is not linked until after
+            // relocation: preserve patchelf's own tool first (the
+            // target version included), or a PATH that resolves it
+            // only through the removed keg strands relocation and
+            // loses the previously usable tool.
+            preserved_tool: Preserved_Tool
+            when ODIN_OS == .Linux {
+                if resolved_name == "patchelf" {
+                    cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, resolved_name)
+                    tool, tool_ok := preserve_patchelf_tool(cellar_dir, target_version, fmt.tprintf("%s/cache/tmp", installer.UBREW_ROOT), true)
+                    if !tool_ok {
+                        fmt.eprintf("Error: could not preserve patchelf from the installed keg before removing it; aborting reinstall\n")
+                        failed = true
+                        if cloned { delete(resolved_name) }
+                        continue
+                    }
+                    preserved_tool = tool
+                }
+            }
             if !remove_formula(resolved_name, true) {
                 failed = true
+                restore_preserved_tool(&preserved_tool)
                 if cloned { delete(resolved_name) }
                 continue
             }
             if !install_formula_by_name(name, false) {
                 failed = true
             }
+            restore_preserved_tool(&preserved_tool)
             if cloned { delete(resolved_name) }
         } else if c, cerr := api.fetch_cask(name); cerr == nil {
-            _ = installer.remove_cask(c)
-            if !installer.install_cask(c) {
+            if !installer.cask_host_supported(c) {
+                // Reject before removal, as in
+                // install_cask_by_token: reinstalling an
+                // incompatible cask must not delete the working
+                // installation first.
+                fmt.printf("Error: Cask %s is not supported on this host; leaving it in place\n", name)
+                failed = true
+            } else if !installer.remove_cask(c) {
+                // Removal preserved the installed cask; do not
+                // install over it (see install_cask_by_token).
+                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", name)
+                failed = true
+            } else if !installer.install_cask(c) {
                 failed = true
             }
             api.destroy_cask(c)
@@ -5225,10 +6935,16 @@ print_formula :: proc(f: formula.Formula) {
 // ── upgrade helpers ──
 
 Upgrade_Item :: struct {
- 	name: string,
+ 	name: string, // requested/display name
+ 	lookup_name: string, // resolved metadata identity (casks: see cask_upgrade_lookup_token)
  	old_version: string,
  	new_version: string,
  	is_cask: bool,
+ 	// Casks only: the exact Caskroom directory selected for
+ 	// upgrade and its selection-time fingerprint, revalidated
+ 	// at removal so a concurrent replacement is not deleted.
+ 	cask_installed_name: string,
+ 	cask_fingerprint: string,
  }
  
  Order :: enum {
@@ -5254,8 +6970,88 @@ Upgrade_Item :: struct {
  	return s[start:pos^], true
  }
  
- compare_versions :: proc(a, b: string) -> Order {
- 	if a == b { return .EQ }
+// version_segment_split separates a version segment into its leading
+// digit run and the remaining suffix, so "1a" compares as (1, "a"):
+// numeric prefixes order numerically before suffixes are considered.
+version_segment_split :: proc(seg: string) -> (num, suffix: string) {
+	i := 0
+	for i < len(seg) && seg[i] >= '0' && seg[i] <= '9' {
+		i += 1
+	}
+	return seg[:i], seg[i:]
+}
+
+// compare_version_numbers orders two digit strings numerically without
+// parsing, so arbitrarily long runs cannot overflow. Empty means 0.
+compare_version_numbers :: proc(a, b: string) -> Order {
+	ia, ib := 0, 0
+	for ia < len(a) && a[ia] == '0' { ia += 1 }
+	for ib < len(b) && b[ib] == '0' { ib += 1 }
+	ta, tb := a[ia:], b[ib:]
+	if len(ta) != len(tb) {
+		if len(ta) < len(tb) { return .LT }
+		return .GT
+	}
+	if ta == tb { return .EQ }
+	if ta < tb { return .LT }
+	return .GT
+}
+
+// compare_version_segments orders single segments by (numeric prefix,
+// suffix): "1" < "1a" < "2" < "10", and "1.1.1a" lands between "1.1.1"
+// and "1.1.2". This is a total order, so version sorting stays a strict
+// weak ordering.
+compare_version_segments :: proc(a, b: string) -> Order {
+	anum, asuf := version_segment_split(a)
+	bnum, bsuf := version_segment_split(b)
+	if ord := compare_version_numbers(anum, bnum); ord != .EQ {
+		return ord
+	}
+	if asuf == bsuf { return .EQ }
+	if asuf < bsuf { return .LT }
+	return .GT
+}
+
+ // sort_version_strings orders version strings numerically segment by
+// segment; plain lexicographic sort puts "2.0" after "10.0".
+sort_version_strings :: proc(list: []string) {
+	slice.sort_by(list, proc(a, b: string) -> bool {
+		return compare_versions(a, b) == .LT
+	})
+}
+
+// strip_version_prefix removes a leading v/V when it prefixes a digit
+// ("v2.0" is version 2.0, as is_version_dir accepts); a bare letter
+// start ("version1") is left alone.
+strip_version_prefix :: proc(v: string) -> string {
+	if len(v) > 1 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
+		return v[1:]
+	}
+	return v
+}
+
+// is_head_version reports whether a version names a HEAD keg
+// (`HEAD` / `HEAD-<rev>`), as is_version_dir accepts.
+is_head_version :: proc(v: string) -> bool {
+	return v == "HEAD" || strings.has_prefix(v, "HEAD-")
+}
+
+compare_versions :: proc(a_in, b_in: string) -> Order {
+	a := strip_version_prefix(a_in)
+	b := strip_version_prefix(b_in)
+	if a == b { return .EQ }
+	// A HEAD keg is built from the tip of upstream, newer than any
+	// stable release: ranking it below a numeric version (its
+	// segment has no numeric prefix) hides an explicitly requested
+	// HEAD keg behind an older dependency keg in latest-keg
+	// selection, and autoremove then deletes the whole rack.
+	// Two HEAD kegs order lexically by revision.
+	if is_head_version(a) || is_head_version(b) {
+		if is_head_version(a) && is_head_version(b) {
+			return .LT if a < b else .GT
+		}
+		return .GT if is_head_version(a) else .LT
+	}
  
  	pos_a := 0
  	pos_b := 0
@@ -5272,34 +7068,36 @@ Upgrade_Item :: struct {
  		sb := seg_b if ok_b else ""
  
  		if !ok_a {
- 			val_b, is_num_b := strconv.parse_u64(sb)
- 			if is_num_b && val_b > 0 {
- 				return .LT
- 			} else if !is_num_b {
+ 			// An empty segment ("1.") counts as zero, like an
+ 			// explicit trailing ".0"; a non-numeric segment
+ 			// still ranks above the exhausted side.
+ 			if len(sb) == 0 {
+ 				continue
+ 			}
+ 			// Only a bare digit run can be a trailing zero:
+ 			// parse_u64 would also accept 0x0/0o0/0b0 as zero,
+ 			// making 1.0 == 1.0.0x0 while the segment comparator
+ 			// ranks 1.0.0 < 1.0.0x0 (non-transitive ordering).
+ 			num_b, suffix_b := version_segment_split(sb)
+ 			if suffix_b != "" || compare_version_numbers(num_b, "") == .GT {
  				return .LT
  			}
  			continue
  		}
  
  		if !ok_b {
- 			val_a, is_num_a := strconv.parse_u64(sa)
- 			if is_num_a && val_a > 0 {
- 				return .GT
- 			} else if !is_num_a {
+ 			if len(sa) == 0 {
+ 				continue
+ 			}
+ 			num_a, suffix_a := version_segment_split(sa)
+ 			if suffix_a != "" || compare_version_numbers(num_a, "") == .GT {
  				return .GT
  			}
  			continue
  		}
  
- 		val_a, is_num_a := strconv.parse_u64(sa)
- 		val_b, is_num_b := strconv.parse_u64(sb)
- 
- 		if is_num_a && is_num_b {
- 			if val_a < val_b { return .LT }
- 			if val_a > val_b { return .GT }
- 		} else {
- 			if sa < sb { return .LT }
- 			if sa > sb { return .GT }
+ 		if ord := compare_version_segments(sa, sb); ord != .EQ {
+ 			return ord
  		}
  	}
  }
@@ -5417,8 +7215,15 @@ Upgrade_Item :: struct {
 }
 
 list_installed_casks :: proc() -> [dynamic]Installed_Pkg {
+	return list_installed_casks_in(installer.CASKROOM_DIR)
+}
+
+// list_installed_casks_in is list_installed_casks against an explicit
+// Caskroom. Metadata-only installs (valid .metadata caskfile, no
+// visible version dir) count, matching cask_dir_is_installed /
+// cask_entry_installed_dir: bundle install/check must agree on them.
+list_installed_casks_in :: proc(caskroom: string) -> [dynamic]Installed_Pkg {
 	pkgs := make([dynamic]Installed_Pkg, context.allocator)
-	caskroom := installer.CASKROOM_DIR
 	ccaskroom := strings.clone_to_cstring(caskroom, context.temp_allocator)
 	dirp := posix.opendir(ccaskroom)
 	if dirp == nil do return pkgs
@@ -5465,6 +7270,20 @@ list_installed_casks :: proc() -> [dynamic]Installed_Pkg {
 		}
 		posix.closedir(v_dirp)
 
+		if latest_ver == "" {
+			meta_vers := get_all_versions_cask(pkg_name_base, caskroom)
+			// get_all_versions_cask returns only per-directory-valid
+			// candidates (numeric, populated named, or metadata
+			// versions); the cask_dir_is_installed gate keeps a stray
+			// directory from listing as installed regardless.
+			if len(meta_vers) > 0 && cask_dir_is_installed(v_dir, pkg_name_base) {
+				latest_ver = strings.clone(meta_vers[len(meta_vers) - 1], context.temp_allocator)
+			}
+			for v in meta_vers {
+				delete(v, context.allocator)
+			}
+			delete(meta_vers)
+		}
 		if latest_ver != "" {
 			append(&pkgs, Installed_Pkg{
 				name = strings.clone(pkg_name_base, context.allocator),
@@ -5889,15 +7708,11 @@ git_pull_ff_only :: proc(dir: string) -> bool {
 	// cap the connect phase, and never fall back to an interactive
 	// credential prompt — the `true` ask-pass helper reports no
 	// credentials instead of hanging on the terminal.
-	args := []string{
-		"git",
-		"-c", "http.connectTimeout=10",
-		"-c", "http.lowSpeedLimit=1000",
-		"-c", "http.lowSpeedTime=30",
-		"-c", "core.askPass=true",
-		"-C", dir, "pull", "--ff-only", "--quiet",
-	}
-	return platform.exec_cmd("git", args[:])
+	// Single-job legacy pull: same non-interactive ssh transport and
+	// cancellation forwarding as the batch backends.
+	jobs := []Pull_Job{{name = dir, dest = dir}}
+	results := run_tap_pulls_legacy(jobs, 1, context.temp_allocator)
+	return len(results) == 1 && results[0]
 }
 
 run_update :: proc(args: []string) -> bool {
@@ -6015,9 +7830,13 @@ run_update :: proc(args: []string) -> bool {
 
 		urls := make([dynamic]string, context.temp_allocator)
 		out_files := make([dynamic]string, context.temp_allocator)
+		// url_tap_indices[i] is the job_taps index urls[i] probes, so
+		// per-transfer outcomes can be attributed to their tap.
+		url_tap_indices := make([dynamic]int, context.temp_allocator)
 		defer {
 			delete(urls)
 			delete(out_files)
+			delete(url_tap_indices)
 		}
 
 		token := platform.get_gh_token()
@@ -6145,21 +7964,20 @@ run_update :: proc(args: []string) -> bool {
 			temp_file_upstream = strings.clone(os.name(temp_f3), context.allocator)
 			os.close(temp_f3)
 			upstream_url := "https://raw.githubusercontent.com/rjallais/ubrew/main/registry/upstream.json"
-			upstream_args := make([dynamic]string, context.temp_allocator)
-			defer delete(upstream_args)
-			append(&upstream_args, "curl")
-			append(&upstream_args, "-sfL")
-			append(&upstream_args, "--compressed")
-			append(&upstream_args, "--http2")
-			append(&upstream_args, "--no-progress-meter")
+			z_files := []string{}
 			if os.is_file(db_path) {
-				append(&upstream_args, "-z")
-				append(&upstream_args, db_path)
+				z_files = make([]string, 1, context.temp_allocator)
+				z_files[0] = db_path
 			}
-			append(&upstream_args, "-o")
-			append(&upstream_args, temp_file_upstream)
-			append(&upstream_args, upstream_url)
-			_ = platform.exec_cmd("curl", upstream_args[:])
+			tmp_urls := make([]string, 1, context.temp_allocator)
+			tmp_out := make([]string, 1, context.temp_allocator)
+			tmp_urls[0] = upstream_url
+			tmp_out[0] = temp_file_upstream
+			if !http.fetch_parallel(tmp_urls, tmp_out, nil, z_files) {
+				_ = os.remove(temp_file_upstream)
+				delete(temp_file_upstream)
+				temp_file_upstream = ""
+			}
 		}
 
 		// 4. Add tap Formula_listing.json requests
@@ -6228,6 +8046,20 @@ run_update :: proc(args: []string) -> bool {
 					}
 					continue
 				}
+				// Skip redundant git pull + rev-parse when a prior ubrew pull
+				// succeeded recently (< 5 min). Uses a dedicated stamp file so
+				// a failed pull or unrelated `git fetch` never suppresses retry.
+				TAP_PULL_MAX_AGE :: 300
+				if fi, ferr := os.stat(fmt.tprintf("%s/.git/ubrew_last_pull", dest), context.temp_allocator); ferr == nil {
+					mod_sec := time.time_to_unix(fi.modification_time)
+					age := time.time_to_unix(time.now()) - mod_sec
+					if age >= 0 && age < TAP_PULL_MAX_AGE && !force {
+						if verbose {
+							fmt.printf("  [cache] tap %s was pulled recently, skipping pull\n", entry.name)
+						}
+						continue
+					}
+				}
 				already_queued := false
 				for p in pulls {
 					if p.dest == dest {
@@ -6244,43 +8076,62 @@ run_update :: proc(args: []string) -> bool {
 				})
 			}
 
-			// Fan out the pulls in a bounded concurrency window and reap
-			// each child as its window completes. The window is sized to
-			// saturate the (mostly network-bound) git fetches: hosts with
+			// Fan out the pulls with bounded concurrency. Two backends:
+			// TINA-supervised (default; non-blocking spawn + WNOHANG reap
+			// under an isolate, see tap_pull.odin) or the legacy windowed
+			// fork/wait loop (UBREW_TINA_PULLS=0). Both saturate the
+			// (mostly network-bound) git fetches the same way: hosts with
 			// fewer cores still work fine since the children sleep in
 			// network I/O, and GitHub throttles concurrent fetches to a
 			// handful anyway.
 			pull_concurrency := 16
+			// Conservative freshness stamp: a tap that finishes early
+			// must not gain a fresh timestamp only after a slow sibling
+			// drains the batch (up to the ten-minute deadline), or the
+			// next update would skip it past the 300 s window. Stamp
+			// successes with the batch start instead.
+			pull_batch_start := time.now()
 			pull_ok := make([]bool, len(pulls), context.temp_allocator)
-			for start := 0; start < len(pulls); start += pull_concurrency {
-				window := min(len(pulls) - start, pull_concurrency)
-				window_pids := make([]posix.pid_t, window, context.temp_allocator)
-				for i in 0 ..< window {
-					window_pids[i] = -1
-					job := pulls[start + i]
-					pid, fork_ok := platform.exec_cmd_async("git", []string{
-						"git",
-						"-c", "http.connectTimeout=10",
-						"-c", "http.lowSpeedLimit=1000",
-						"-c", "http.lowSpeedTime=30",
-						"-c", "core.askPass=true",
-						"-C", job.dest, "pull", "--ff-only", "--quiet",
-					})
-					if fork_ok {
-						window_pids[i] = pid
-					} else {
-						pull_ok[start + i] = false
+			if tina_pulls_enabled() && len(pulls) > 0 {
+				pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+				for job, i in pulls {
+					pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
+				}
+				tina_pull_results, tina_active := run_tap_pulls_tina(pull_jobs, pull_concurrency, context.temp_allocator)
+				if !tina_active {
+					// TINA event loop acquisition fell back; use legacy fork/wait for all pulls.
+					pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+					for job, i in pulls {
+						pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
+					}
+					legacy_results := run_tap_pulls_legacy(pull_jobs, pull_concurrency, context.temp_allocator)
+					for ok, i in legacy_results {
+						pull_ok[i] = ok
+					}
+				} else {
+					// Allocator must match the make() inside run_tap_pulls_tina:
+					// plain delete() would free temp-arena memory via the heap.
+					defer delete(tina_pull_results, context.temp_allocator)
+					for ok, i in tina_pull_results {
+						pull_ok[i] = ok
 					}
 				}
-				for i in 0 ..< window {
-					if window_pids[i] >= 0 {
-						pull_ok[start + i] = platform.wait_pid_ok(window_pids[i])
-					}
+			} else {
+				pull_jobs := make([]Pull_Job, len(pulls), context.temp_allocator)
+				for job, i in pulls {
+					pull_jobs[i] = Pull_Job{name = job.name, dest = job.dest}
+				}
+				legacy_results := run_tap_pulls_legacy(pull_jobs, pull_concurrency, context.temp_allocator)
+				for ok, i in legacy_results {
+					pull_ok[i] = ok
 				}
 			}
 
 			for job, i in pulls {
 				if pull_ok[i] {
+					stamp_path := fmt.tprintf("%s/.git/ubrew_last_pull", job.dest)
+					_ = os.write_entire_file(stamp_path, nil)
+					_ = os.chtimes(stamp_path, pull_batch_start, pull_batch_start)
 					after := git_head_short(job.dest)
 					if len(job.before) > 0 && job.before != after {
 						append(&updated_tap_names, strings.clone(job.name, context.temp_allocator))
@@ -6335,14 +8186,17 @@ run_update :: proc(args: []string) -> bool {
 			if len(branch_url) == 0 {
 				branch_url = fmt.tprintf("https://github.com/%s", entry.name)
 			}
-			branch := tap.derive_branch_from_url(branch_url)
+			branch, branch_confirmed, branch_repo := tap.derive_branch_from_url(branch_url)
 			t_ptr := new(tap.Tap)
 			t_ptr^ = tap.Tap{
-				name   = strings.clone(entry.name, context.allocator),
-				url    = strings.clone(branch_url, context.allocator),
-				branch = strings.clone(branch, context.allocator),
+				name             = strings.clone(entry.name, context.allocator),
+				url              = strings.clone(branch_url, context.allocator),
+				branch           = strings.clone(branch, context.allocator),
+				branch_confirmed = branch_confirmed,
+				branch_repo      = strings.clone(branch_repo, context.allocator),
 			}
 			delete(branch)
+			delete(branch_repo)
 			append(&job_taps, t_ptr)
 			t := t_ptr^
 			cache_dir = fmt.tprintf("%s/cache/taps/%s", installer.UBREW_ROOT, t.name)
@@ -6379,6 +8233,7 @@ run_update :: proc(args: []string) -> bool {
 				_ = os.remove(tmp_path)
 				append(&urls, api.tap_api_url(t, candidates[hit_c_idx], suffixes[hit_s_idx]))
 				append(&out_files, strings.clone(tmp_path, context.temp_allocator))
+				append(&url_tap_indices, len(job_taps) - 1)
 			} else {
 				// No cached hit: probe all candidates
 				for c, c_idx in candidates {
@@ -6387,6 +8242,7 @@ run_update :: proc(args: []string) -> bool {
 						_ = os.remove(tmp_path)
 						append(&urls, api.tap_api_url(t, c, suffix))
 						append(&out_files, strings.clone(tmp_path, context.temp_allocator))
+						append(&url_tap_indices, len(job_taps) - 1)
 					}
 				}
 			}
@@ -6394,10 +8250,12 @@ run_update :: proc(args: []string) -> bool {
 
 
 
-		// Execute the parallel HTTP/2 download
-		curl_ok := len(urls) == 0 // no work = no error
+		// Execute the parallel HTTP/2 download, keeping per-transfer
+		// outcomes: a completed 404 candidate miss must not block
+		// stale-cache reuse the way a transport failure does.
+		probe_outcomes := make([]http.Fetch_Parallel_Outcome, len(urls), context.temp_allocator)
 		if len(urls) > 0 {
-			curl_ok = api.fetch_urls_parallel_http2(urls[:], out_files[:], headers[:])
+			_ = api.fetch_urls_parallel_http2_outcomes(urls[:], out_files[:], headers[:], probe_outcomes)
 		}
 
 		// Compute New Formulae / New Casks diffs (Homebrew parity) BEFORE the
@@ -6417,13 +8275,13 @@ run_update :: proc(args: []string) -> bool {
 			cask_dirty = true
 		}
 		if formula_payload_ok && formula_dirty && os.is_file(api.FORMULA_LIST_CACHE) {
-			old_f := api.load_api_name_map(api.FORMULA_LIST_CACHE)
-			new_formulae = api.diff_api_list_new_entries(old_f, temp_file_formula, context.temp_allocator)
+			old_f := api.load_api_name_map(api.FORMULA_LIST_CACHE, false)
+			new_formulae = api.diff_api_list_new_entries(old_f, temp_file_formula, context.temp_allocator, false)
 			api.destroy_api_name_map(old_f)
 		}
 		if cask_payload_ok && cask_dirty && os.is_file(api.CASK_LIST_CACHE) {
-			old_c := api.load_api_name_map(api.CASK_LIST_CACHE)
-			new_casks = api.diff_api_list_new_entries(old_c, temp_file_cask, context.temp_allocator)
+			old_c := api.load_api_name_map(api.CASK_LIST_CACHE, true)
+			new_casks = api.diff_api_list_new_entries(old_c, temp_file_cask, context.temp_allocator, true)
 			api.destroy_api_name_map(old_c)
 		}
 
@@ -6559,7 +8417,7 @@ run_update :: proc(args: []string) -> bool {
 
 		// Post-process Formula listings for each tap
 		ok_count := 0
-		for t_ptr in job_taps {
+		for t_ptr, tap_idx in job_taps {
 			t := t_ptr^
 			cache_dir := fmt.tprintf("%s/cache/taps/%s", installer.UBREW_ROOT, t.name)
 			cache_path := fmt.tprintf("%s/Formula_listing.json", cache_dir)
@@ -6586,7 +8444,23 @@ run_update :: proc(args: []string) -> bool {
 					}
 				}
 			}
-			if !promoted && os.is_file(cache_path) && curl_ok {
+			// Stale-cache reuse is allowed when every probe for this
+			// tap completed (success or a 404 candidate miss) but none
+			// promoted a listing; a transport/other failure keeps the
+			// tap failed so the fallback below can retry. The cached
+			// listing itself must still validate.
+			probes_completed := false
+			for outcome, url_idx in probe_outcomes {
+				if url_tap_indices[url_idx] != tap_idx {
+					continue
+				}
+				if outcome == .Failed {
+					probes_completed = false
+					break
+				}
+				probes_completed = true
+			}
+			if !promoted && probes_completed && api.verify_tap_cache(t) {
 				// Keep old cache, infer .hit if missing so future runs skip probes
 				if !os.is_file(hit_path) {
 					if data, rerr := os.read_entire_file(cache_path, context.temp_allocator); rerr == nil {
@@ -6739,6 +8613,14 @@ print_upgrade_usage :: proc() {
 }
 
 run_upgrade :: proc(args: []string) {
+	run_upgrade_internal(args, nil)
+}
+
+// run_upgrade_internal is run_upgrade with optional typed requests
+// (Brewfile entries, see Upgrade_Request): typed kinds are preserved
+// through selection instead of flattening to bare names that would
+// select both a formula and a same-named cask.
+run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) {
 	// Homebrew parity: refresh taps/API before upgrading (freshness-gated).
 	// Skipped for --help invocations.
 	has_help := false
@@ -6842,9 +8724,14 @@ run_upgrade :: proc(args: []string) {
 	greedy_auto_updates := opt_greedy || opt_greedy_auto_updates || greedy_default
 
 	Upgrade_Target :: struct {
-		name: string,
+		name: string, // requested/display name
+		lookup_name: string, // resolved metadata identity (casks)
 		is_cask: bool,
 		current_version: string,
+		// Casks only: selected Caskroom directory + fingerprint
+		// (see cask_upgrade_selection).
+		cask_installed_name: string,
+		cask_fingerprint: string,
 	}
 
 	targets := make([dynamic]Upgrade_Target, context.temp_allocator)
@@ -6863,14 +8750,21 @@ run_upgrade :: proc(args: []string) {
 		delete(installed_casks)
 	}
 
-	if len(pkg_names) > 0 {
-		for name in pkg_names {
+	requests := make([dynamic]Upgrade_Request, context.temp_allocator)
+	append(&requests, ..typed_requests)
+	for name in pkg_names {
+		append(&requests, Upgrade_Request{name = name})
+	}
+	if len(requests) > 0 {
+		for req in requests {
+			name := req.name
+			select_formula, select_cask := upgrade_request_kinds(req, formula_only, cask_only)
 			found_formula := false
 			found_cask := false
 			formula_ver := ""
 			cask_ver := ""
 
-			if !cask_only {
+			if select_formula {
 				if keg_path, ok := exec_formula_latest_keg(name); ok {
 					if idx := strings.last_index(keg_path, "/"); idx >= 0 {
 						found_formula = true
@@ -6878,18 +8772,23 @@ run_upgrade :: proc(args: []string) {
 					}
 				}
 			}
-			if !formula_only && !found_formula {
-				flat := installer.flatten_token(name)
-				if c_vers := get_all_versions_cask(flat, installer.CASKROOM_DIR); len(c_vers) > 0 {
+			// A same-named installed cask is a target too, even when a
+			// formula also exists (qualified Brewfile cask alice/tools/app
+			// with Cellar/app present): skipping the cask lookup here
+			// would silently leave the cask unupgraded. A typed brew
+			// entry is the exception: select_cask is false for it, so
+			// an unlisted same-named cask is never upgraded.
+			if select_cask {
+				if c_vers := cask_entry_installed_versions(installer.CASKROOM_DIR, name); len(c_vers) > 0 {
 					found_cask = true
 					cask_ver = c_vers[len(c_vers)-1]
 				}
 			}
 
 			if !found_formula && !found_cask {
-				if formula_only {
+				if select_formula && !select_cask {
 					fmt.printf("Error: formula '%s' is not installed\n", name)
-				} else if cask_only {
+				} else if select_cask && !select_formula {
 					fmt.printf("Error: cask '%s' is not installed\n", name)
 				} else {
 					fmt.printf("Error: formula or cask '%s' is not installed\n", name)
@@ -6898,10 +8797,11 @@ run_upgrade :: proc(args: []string) {
 			}
 
 			if found_formula {
-				append(&targets, Upgrade_Target{name = name, is_cask = false, current_version = formula_ver})
+				append(&targets, Upgrade_Target{name = name, lookup_name = name, is_cask = false, current_version = formula_ver})
 			}
 			if found_cask {
-				append(&targets, Upgrade_Target{name = name, is_cask = true, current_version = cask_ver})
+				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, name)
+				append(&targets, Upgrade_Target{name = name, lookup_name = lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
 			}
 		}
 	} else {
@@ -6915,7 +8815,7 @@ run_upgrade :: proc(args: []string) {
 					fmt.printf("==> Skipping pinned formula %s\n", f.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = f.name, is_cask = false, current_version = f.version})
+				append(&targets, Upgrade_Target{name = f.name, lookup_name = f.name, is_cask = false, current_version = f.version})
 			}
 		}
 		if !formula_only {
@@ -6925,7 +8825,8 @@ run_upgrade :: proc(args: []string) {
 					fmt.printf("==> Skipping pinned cask %s\n", c.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = c.name, is_cask = true, current_version = c.version})
+				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, c.name)
+				append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = c.version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
 			}
 		}
 	}
@@ -6935,7 +8836,7 @@ run_upgrade :: proc(args: []string) {
 	cask_tokens_to_query := make([dynamic]string, context.temp_allocator)
 	for t in targets {
 		if t.is_cask {
-			append(&cask_tokens_to_query, t.name)
+			append(&cask_tokens_to_query, t.lookup_name)
 		} else {
 			if !strings.contains(t.name, "/") {
 				append(&formula_names_to_query, t.name)
@@ -6958,7 +8859,7 @@ run_upgrade :: proc(args: []string) {
 	for t in targets {
 		if !force && min_version == "" {
 			if t.is_cask {
-				if latest_ver, found := cat_cask_versions[t.name]; found {
+				if latest_ver, found := cat_cask_versions[t.lookup_name]; found {
 					if latest_ver != "latest" && !is_update_available(t.current_version, latest_ver) {
 						continue // Already up to date! Skip network and metadata fetch completely.
 					}
@@ -6974,7 +8875,7 @@ run_upgrade :: proc(args: []string) {
 
 		append(&filtered_targets, t)
 		if t.is_cask {
-			append(&casks_to_warm, t.name)
+			append(&casks_to_warm, t.lookup_name)
 		} else if !strings.contains(t.name, "/") {
 			append(&formulae_to_warm, t.name)
 		}
@@ -6996,15 +8897,26 @@ run_upgrade :: proc(args: []string) {
 	defer {
 		for pkg in upgrades {
 			delete(pkg.name)
+			delete(pkg.lookup_name)
 			delete(pkg.old_version)
 			delete(pkg.new_version)
+			delete(pkg.cask_installed_name)
+			delete(pkg.cask_fingerprint)
 		}
 	}
 
+	// Unresolved metadata is not proof an installation is current:
+	// a target whose metadata cannot be fetched is reported and
+	// fails the run instead of silently reading as up to date.
+	metadata_unresolved := false
 	for t in filtered_targets {
 		if t.is_cask {
-			c, err := api.fetch_cask(t.name)
-			if err != nil { continue }
+			c, err := api.fetch_cask(t.lookup_name)
+			if err != nil {
+				fmt.printf("Error: could not resolve metadata for %s; cannot tell whether it is up to date\n", t.name)
+				metadata_unresolved = true
+				continue
+			}
 
 			is_outdated := false
 			latest_ver := c.version
@@ -7029,15 +8941,22 @@ run_upgrade :: proc(args: []string) {
 			if is_outdated {
 				append(&upgrades, Upgrade_Item{
 					name = strings.clone(t.name, context.allocator),
+					lookup_name = strings.clone(t.lookup_name, context.allocator),
 					old_version = strings.clone(t.current_version, context.allocator),
 					new_version = strings.clone(latest_ver, context.allocator),
 					is_cask = true,
+					cask_installed_name = strings.clone(t.cask_installed_name, context.allocator),
+					cask_fingerprint = strings.clone(t.cask_fingerprint, context.allocator),
 				})
 			}
 			api.destroy_cask(c)
 		} else {
 			f, err := api.fetch_formula(t.name)
-			if err != nil { continue }
+			if err != nil {
+				fmt.printf("Error: could not resolve metadata for %s; cannot tell whether it is up to date\n", t.name)
+				metadata_unresolved = true
+				continue
+			}
 
 			is_outdated := false
 			latest_ver := f.version
@@ -7054,6 +8973,7 @@ run_upgrade :: proc(args: []string) {
 			if is_outdated {
 				append(&upgrades, Upgrade_Item{
 					name = strings.clone(t.name, context.allocator),
+					lookup_name = strings.clone(t.lookup_name, context.allocator),
 					old_version = strings.clone(t.current_version, context.allocator),
 					new_version = strings.clone(latest_ver, context.allocator),
 					is_cask = false,
@@ -7064,6 +8984,9 @@ run_upgrade :: proc(args: []string) {
 	}
 
 	if len(upgrades) == 0 {
+		if metadata_unresolved {
+			os.exit(1)
+		}
 		fmt.println("==> All packages are up to date.")
 		return
 	}
@@ -7082,6 +9005,9 @@ run_upgrade :: proc(args: []string) {
 	}
 
 	if dry_run {
+		if metadata_unresolved {
+			os.exit(1)
+		}
 		return
 	}
 
@@ -7095,23 +9021,29 @@ run_upgrade :: proc(args: []string) {
 		}
 	}
 
-	failed := false
+	failed := metadata_unresolved
 	for pkg in upgrades {
 		fmt.printf("==> Upgrading %s to version %s\n", pkg.name, pkg.new_version)
 		if pkg.is_cask {
-			if !remove_cask_by_token(pkg.name, true) {
+			// Remove exactly the directory selected for upgrade,
+			// revalidating its receipt provenance/entries: the
+			// bare name could now resolve to a concurrent
+			// replacement from another tap, which must not be
+			// deleted before reinstalling the selected cask.
+			if pkg.cask_installed_name == "" ||
+			   !remove_cask_installed(pkg.name, pkg.cask_installed_name, "", true, false, pkg.cask_fingerprint) {
 				fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
 				failed = true
 				continue
 			}
-			if !install_cask_by_token(pkg.name) {
+			if !install_cask_by_token(pkg.lookup_name) {
 				fmt.printf("Error: Failed to install new version of cask %s\n", pkg.name)
 				failed = true
 				continue
 			}
 		} else {
 			on_request := true
-			if len(pkg_names) == 0 {
+			if len(pkg_names) == 0 && len(typed_requests) == 0 {
 				old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, pkg.name, pkg.old_version)
 				if receipt, ok := installer.read_install_receipt(old_keg_dir, context.temp_allocator); ok {
 					on_request = receipt.installed_on_request
@@ -7226,6 +9158,33 @@ print_formula_json :: proc(f: formula.Formula, is_installed: bool, installed_ver
 // the runtime dependencies recorded in each keg's INSTALL_RECEIPT.json
 // (snapshotted at install time). Legacy installs without a receipt are
 // treated as installed_on_request=true so autoremove skips them (safe).
+// rack_any_keg_on_request reports whether any keg in the rack was
+// installed on request (or has no receipt, the legacy safe case).
+// remove_formula deletes the whole rack, so autoremove must protect
+// it when any keg was explicitly requested, not only the
+// latest-version keg list_installed_formulae selected.
+rack_any_keg_on_request :: proc(rack_dir: string) -> bool {
+	infos, err := os.read_directory_by_path(rack_dir, -1, context.allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	for info in infos {
+		if info.type != .Directory || !is_version_dir(info.name) {
+			continue
+		}
+		receipt, has_receipt := installer.read_install_receipt(info.fullpath)
+		on_request := !has_receipt || receipt.installed_on_request
+		if has_receipt {
+			installer.destroy_install_receipt(receipt)
+		}
+		if on_request {
+			return true
+		}
+	}
+	return false
+}
+
 autoremove_scan :: proc(pkgs: []Installed_Pkg, pins: [dynamic]string) -> [dynamic]string {
     // First pass: read all receipts and build a set of names that have
     // receipts with installed_on_request=true (or no receipt at all —
@@ -7258,6 +9217,19 @@ autoremove_scan :: proc(pkgs: []Installed_Pkg, pins: [dynamic]string) -> [dynami
             continue
         }
         on_request[p.name] = receipt.installed_on_request
+        if !on_request[p.name] {
+            // The selected keg is a dependency, but another keg in
+            // the rack (e.g. an explicitly requested HEAD keg) may
+            // not be: removing the rack would delete it too. The
+            // rack directory is the unqualified formula name.
+            base := p.name
+            if idx := strings.last_index_byte(base, '/'); idx >= 0 {
+                base = base[idx + 1:]
+            }
+            if rack_any_keg_on_request(fmt.tprintf("%s/%s", installer.CELLAR_DIR, base)) {
+                on_request[p.name] = true
+            }
+        }
         if len(receipt.runtime_dependencies) > 0 {
             // Clone so the slice survives receipt destruction.
             arr := make([dynamic]string, context.allocator)
@@ -7500,9 +9472,8 @@ run_fetch :: proc(args: []string) {
                 } else {
                     _ = os.make_directory_all(installer.CACHE_DIR, os.perm(0o755))
                     cache_path := fmt.tprintf("%s/%s-%s.bottle.tar.gz", installer.CACHE_DIR, f.name, f.version)
-                    // Single download: progress bar, no --parallel.
-                    args_curl := []string{"curl", "-#", "-fL", f.bottle_url, "-o", cache_path}
-                    if platform.exec_cmd("curl", args_curl) {
+                    // Single download.
+                    if http.fetch_to_file(f.bottle_url, cache_path, show_progress = true, accept_encoding = false) {
                         if installer.sha256_matches(cache_path, f.bottle_sha256) {
                             fmt.printf("Downloaded to: %s\n", cache_path)
                         } else {
@@ -7926,6 +9897,16 @@ run_leaves :: proc() {
 }
 // ── link / unlink / home / desc / formulae / casks / commands ──
 
+// keg_selection_candidate reports whether a rack entry may be
+// selected as a keg by `link`: internal backup/staging directories
+// (.ubrew_bak_*, .ubrew_stage_*, and any other .ubrew_* state) are
+// temporary recovery paths, never user-selectable versions. Selecting
+// one would point opt links and the linked-keg record at a path
+// deferred recovery later renames away.
+keg_selection_candidate :: proc(name: string) -> bool {
+    return len(name) > 0 && !strings.has_prefix(name, ".ubrew_")
+}
+
 run_link :: proc(args: []string) {
     Link_Flags :: struct {
         overwrite: bool,
@@ -7990,10 +9971,44 @@ run_link :: proc(args: []string) {
             }
         }
 
+        // Serialize with installs and post-failure repair on the
+        // formula lock: repair's scoped link replacement must not
+        // delete a selection this command just made (or vice versa).
+        // Dry runs mutate nothing and take no lock.
+        lock_fd := posix.FD(-1)
+        lock_name := name
+        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+            lock_name = name[idx + 1:]
+        }
+        if !flags.dry_run {
+            fd, lock_ok := acquire_formula_lock(lock_name)
+            if !lock_ok {
+                fmt.eprintf("Error: could not acquire install lock for %s\n", name)
+                failed = true
+                continue
+            }
+            lock_fd = fd
+        }
+
+        // Consume pending deferred recovery under the formula lock
+        // before selecting: a parked backup (.ubrew_bak_<version>)
+        // must be restored to its real version first, or selection
+        // could pick the temporary path and the generation bump below
+        // would suppress the snapshot repair that fixes the links.
+        // Dry runs take no lock and mutate nothing, so they only get
+        // the internal-directory exclusion in the selection loops.
+        if !flags.dry_run && !consume_deferred_recovery(lock_name) {
+            fmt.eprintf("Error: deferred recovery for %s is incomplete; refusing to link\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8001,13 +10016,14 @@ run_link :: proc(args: []string) {
         if err != nil || len(infos) == 0 {
             fmt.printf("ubrew: '%s' has no kegs\n", name)
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
         version_to_link := ""
         if flags.head {
             for info in infos {
-                if info.type == .Directory {
+                if info.type == .Directory && keg_selection_candidate(info.name) {
                     if strings.contains(strings.to_lower(info.name, context.temp_allocator), "head") {
                         version_to_link = info.name
                         break
@@ -8017,12 +10033,13 @@ run_link :: proc(args: []string) {
             if version_to_link == "" {
                 fmt.printf("ubrew: HEAD version of '%s' is not installed\n", name)
                 failed = true
+                posix.close(lock_fd)
                 continue
             }
         } else {
             // Prefer stable versions
             for info in infos {
-                if info.type == .Directory {
+                if info.type == .Directory && keg_selection_candidate(info.name) {
                     is_head := strings.contains(strings.to_lower(info.name, context.temp_allocator), "head")
                     if !is_head {
                         if version_to_link == "" || is_newer(info.name, version_to_link) {
@@ -8034,7 +10051,7 @@ run_link :: proc(args: []string) {
             // Fall back to any version if no stable version was found
             if version_to_link == "" {
                 for info in infos {
-                    if info.type == .Directory {
+                    if info.type == .Directory && keg_selection_candidate(info.name) {
                         if version_to_link == "" || is_newer(info.name, version_to_link) {
                             version_to_link = info.name
                         }
@@ -8046,6 +10063,19 @@ run_link :: proc(args: []string) {
         if version_to_link == "" {
             fmt.printf("ubrew: '%s' has no kegs\n", name)
             failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
+        // Invalidate repair snapshots taken before this selection
+        // change (under the formula lock): a pending deferred
+        // recovery must not replay its older snapshot over the
+        // selection this command is about to make. Abort before
+        // mutating if the invalidation cannot be recorded.
+        if !flags.dry_run && !bump_selection_generation(installer.UBREW_ROOT, lock_name) {
+            fmt.eprintf("Error: could not record selection change for %s; refusing to link\n", name)
+            failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8066,6 +10096,7 @@ run_link :: proc(args: []string) {
 
         if local_failed > 0 {
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8083,6 +10114,7 @@ run_link :: proc(args: []string) {
                 failed = true
             }
         }
+        posix.close(lock_fd)
     }
 
     if failed {
@@ -8129,10 +10161,55 @@ run_unlink :: proc(args: []string) {
         unlinked_count := 0
         local_failed := 0
 
+        // Same formula lock as link/install/repair (see run_link).
+        lock_fd := posix.FD(-1)
+        lock_name := name
+        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+            lock_name = name[idx + 1:]
+        }
+        if !dry_run {
+            fd, lock_ok := acquire_formula_lock(lock_name)
+            if !lock_ok {
+                fmt.eprintf("Error: could not acquire install lock for %s\n", name)
+                failed = true
+                continue
+            }
+            lock_fd = fd
+        }
+
+        // Consume pending deferred recovery under the formula lock
+        // before bumping the generation (same ordering as run_link):
+        // a parked backup (.ubrew_bak_<version>) must be restored to
+        // its real version first, or the version-directory walk
+        // below skips it, the existing prefix links stay in place,
+        // and the generation bump suppresses the snapshot repair
+        // that would have removed them — unlink would report
+        // success with the links retained. Dry runs take no lock
+        // and mutate nothing, so they skip consumption.
+        if !dry_run && !consume_deferred_recovery(lock_name) {
+            fmt.eprintf("Error: deferred recovery for %s is incomplete; refusing to unlink\n", name)
+            failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
         rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
+            posix.close(lock_fd)
+            continue
+        }
+
+        // Invalidate repair snapshots taken before this unlink
+        // (under the formula lock): a pending deferred recovery
+        // must not recreate the opt links / linked record this
+        // command removes. Abort before mutating if the
+        // invalidation cannot be recorded.
+        if !dry_run && !bump_selection_generation(installer.UBREW_ROOT, lock_name) {
+            fmt.eprintf("Error: could not record selection change for %s; refusing to unlink\n", name)
+            failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8153,6 +10230,7 @@ run_unlink :: proc(args: []string) {
 
         if local_failed > 0 {
             failed = true
+            posix.close(lock_fd)
             continue
         }
 
@@ -8163,6 +10241,7 @@ run_unlink :: proc(args: []string) {
             unlink_formula_opt_links(name)
             fmt.printf("==> Unlinked %s (%d link(s))\n", name, unlinked_count)
         }
+        posix.close(lock_fd)
     }
 
     if failed {
@@ -9023,10 +11102,7 @@ is_ubrew_owned :: proc(keg_dir: string) -> bool {
     if err != nil {
         return false
     }
-    // No `delete(data)` — the buffer came from the temp arena (see AGENTS.md
-    // "Temp Arena Directory Walks"). Manual `delete` on a temp-allocated
-    // buffer crashes with `free(): invalid pointer`.
-    defer delete(data)
+    defer delete(data, context.temp_allocator)
 
     s := strings.trim_space(string(data))
     // Skip the leading '{' if present (always present for receipts).
@@ -9298,6 +11374,8 @@ run_exec :: proc(args: []string) {
     argv[len(cmd_args)] = nil
 
     exe_cstr := strings.clone_to_cstring(exe_path, context.allocator)
+    platform.restore_sigxfsz_default()
+    platform.restore_sigpipe_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     // execve only returns on failure.
     fmt.eprintf("ubrew exec: execve(%s) failed: %s\n", exe_path, posix.strerror(posix.errno()))
@@ -9707,6 +11785,39 @@ run_completions :: proc(args: []string) {
 }
 
 main :: proc() {
+    // Ignore SIGXFSZ so a write past RLIMIT_FSIZE returns EFBIG instead of
+    // terminating ubrew: in-process writers (libcurl download callback,
+    // report/history writes) handle write errors and clean up their stage
+    // files, which a signal death would skip. Forked children reset it to
+    // the default in platform.reset_child_signals.
+    platform.ignore_sigxfsz()
+    // Ignore SIGPIPE likewise: libcurl transfers run with NOSIGNAL, so
+    // a closed-peer write must surface as a transfer error (EPIPE),
+    // not terminate ubrew before stage cleanup. Forked children reset
+    // it to the default in platform.reset_child_signals.
+    platform.ignore_sigpipe()
+    when ODIN_DEBUG {
+        track: mem.Tracking_Allocator
+        mem.tracking_allocator_init(&track, context.allocator)
+        context.allocator = mem.tracking_allocator(&track)
+
+        defer {
+            if len(track.allocation_map) > 0 {
+                fmt.eprintf("=== %v allocations not freed: ===\n", len(track.allocation_map))
+                for _, entry in track.allocation_map {
+                    fmt.eprintf("- %v bytes @ %v\n", entry.size, entry.location)
+                }
+            }
+            if len(track.bad_free_array) > 0 {
+                fmt.eprintf("=== %v incorrect frees: ===\n", len(track.bad_free_array))
+                for entry in track.bad_free_array {
+                    fmt.eprintf("- %p @ %v\n", entry.memory, entry.location)
+                }
+            }
+            mem.tracking_allocator_destroy(&track)
+        }
+    }
+
     if len(os.args) < 2 || os.args[1] == "--help" || os.args[1] == "-h" {
         print_usage()
         os.exit(0)
@@ -9736,6 +11847,15 @@ main :: proc() {
     store.init_paths()
     tap.init_paths()
     history.init_paths()
+
+    // Hidden internal plumbing for Phase-3 child-process installs.
+    // Dispatched before alias expansion (and absent from usage,
+    // completions, and the known-commands list) so it can never be
+    // shadowed or discovered by accident. Always exits.
+    if cmd == "__install-one" {
+        run_install_one(args_slice)
+        return
+    }
 
     // User-defined alias expansion: only read alias file from disk if cmd
     // is not already a built-in command. Built-in commands can never be shadowed.
@@ -10747,6 +12867,8 @@ run_mirror :: proc(args: []string) {
     argv[len(cmd_args)] = nil
 
     exe_cstr := strings.clone_to_cstring(stout_path, context.allocator)
+    platform.restore_sigxfsz_default()
+    platform.restore_sigpipe_default()
     posix.execve(exe_cstr, &argv[0], posix.environ)
     
     // execve only returns on failure
@@ -11067,8 +13189,7 @@ run_info :: proc(args: []string) {
 				url = fmt.tprintf("https://formulae.brew.sh/api/analytics/%s/homebrew-core/%sd.json", opt_category, opt_days)
 			}
 
-			dl_args := []string{"curl", "-s", "-f", "-L", url, "-o", temp_path}
-			if !platform.exec_cmd("curl", dl_args) {
+			if !http.fetch_to_file(url, temp_path) {
 				fmt.eprintln("Error: Failed to fetch global analytics data from Homebrew API.")
 				os.exit(1)
 			}

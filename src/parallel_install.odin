@@ -16,10 +16,11 @@
 //     if they do the `overwrite=false` conflict path in link_one
 //     serialises via filesystem atomicity (os.remove+symlink) — a lost
 //     race would be retried on next `ubrew link`.
-//   - history.load + history.save are serialised under dag_history_mutex
-//     because the file is a single JSON blob.  remove_formula (called on
-//     forced reinstalls) serialises its own history writes under the same
-//     mutex.
+//   - history.json is mutated ONLY through History_Writer
+//     (history_writer.odin), the single-writer façade. The file is a
+//     single JSON blob, so every mutation is a load → record → save
+//     applied synchronously through the writer — no worker touches
+//     history.load/save directly.
 //   - The error flag is set under a mutex and checked once after the pool
 //     finishes.
 
@@ -27,14 +28,10 @@ package main
 
 import "core:fmt"
 import "base:intrinsics"
-import "core:os"
-import "core:strings"
 import "core:sync"
 import "core:sys/info"
 import "core:thread"
 import "formula"
-import "history"
-import "installer"
 
 // ── DAG node ─────────────────────────────────────────────────────────────
 
@@ -54,19 +51,99 @@ DAG_State :: struct {
 	dependents_flat:   []int,
 	pool:              ^thread.Pool,
 	error_flag:        bool,
-	error_mutex:       sync.Mutex,
+	completed:         int, // tasks that ran (installed, no-op, failed, or skipped)
+	error_mutex:       sync.Mutex, // guards error_flag and completed
+	history_writer:    ^History_Writer, // single writer for history.json
 	build_from_source: bool,
 }
 
-// Package-level mutex for serialising history file access.
-@(private)
-dag_history_mutex: sync.Mutex
+// ── Pure graph construction (shared by pool path and simulator) ────────
+//
+// dep_indices[i] lists i's dependencies by index in the batch. The inverted
+// adjacency (each node knows its dependents) is built here so the pool path
+// and the deterministic simulator (dag_sim.odin) cannot diverge.
+
+DAG_Graph :: struct {
+	nodes:           []Formula_DAG_Node,
+	dependents_flat: []int,
+}
+
+dag_graph_build :: proc(dep_indices: [][]int, allocator := context.allocator) -> DAG_Graph {
+	graph: DAG_Graph
+	n := len(dep_indices)
+	if n == 0 do return graph
+
+	total_deps := 0
+	for i in 0 ..< n do total_deps += len(dep_indices[i])
+
+	graph.nodes = make([]Formula_DAG_Node, n, allocator)
+	graph.dependents_flat = make([]int, total_deps, allocator)
+
+	// Pass 1: count deps per node (for dep_remaining) and dependent count.
+	for i in 0 ..< n {
+		graph.nodes[i].dep_remaining = i32(len(dep_indices[i]))
+	}
+	for i in 0 ..< n {
+		for d in dep_indices[i] {
+			graph.nodes[d].dependents_count += 1
+		}
+	}
+
+	// Pass 2: assign start offsets using the counts from pass 1.
+	cursor := 0
+	for i in 0 ..< n {
+		graph.nodes[i].dependents_start = cursor
+		cursor += graph.nodes[i].dependents_count
+		graph.nodes[i].dependents_count = 0  // reset to use as fill cursor below
+	}
+
+	// Pass 3: fill the dependent lists.  dependents_count doubles as fill
+	// cursor during this pass.  Fill order is deterministic: ascending node
+	// index, ascending dep order within each node.
+	for i in 0 ..< n {
+		for d in dep_indices[i] {
+			pos := graph.nodes[d].dependents_start + graph.nodes[d].dependents_count
+			graph.dependents_flat[pos] = i
+			graph.nodes[d].dependents_count += 1
+		}
+	}
+
+	return graph
+}
+
+dag_graph_destroy :: proc(graph: ^DAG_Graph, allocator := context.allocator) {
+	delete(graph.nodes, allocator)
+	delete(graph.dependents_flat, allocator)
+	graph.nodes = nil
+	graph.dependents_flat = nil
+}
+
+// dag_dep_completed applies one completion edge (a finished parent notifying
+// dependent dep_idx). It propagates the skip flag when the parent failed or
+// was itself skipped, then decrements the dependent's remaining counter.
+// Returns true when the dependent became ready (counter reached 0).
+//
+// Atomics are used (not plain ops) so the pool path — many threads
+// notifying concurrently — and the single-threaded simulator share
+// identical transition semantics. The skip-store-before-decrement ordering
+// is what makes the flag visible to the dependent when it starts.
+dag_dep_completed :: proc(nodes: []Formula_DAG_Node, dep_idx: int, parent_failed_or_skipped: bool) -> bool {
+	if parent_failed_or_skipped {
+		intrinsics.atomic_store(&nodes[dep_idx].skipped, i32(1))
+	}
+	old := intrinsics.atomic_sub(&nodes[dep_idx].dep_remaining, i32(1))
+	return old == 1
+}
 
 // ── Task proc ────────────────────────────────────────────────────────────
 
 dag_formula_task :: proc(t: thread.Task) {
 	ctx := cast(^DAG_State)t.data
 	idx := cast(int)t.user_index
+	defer {
+		sync.guard(&ctx.error_mutex)
+		ctx.completed += 1
+	}
 
 	f := &ctx.formulas[idx]
 	force := ctx.force_flags[idx]
@@ -80,59 +157,18 @@ dag_formula_task :: proc(t: thread.Task) {
 		return
 	}
 
-	// Snapshot the old version BEFORE installing, so we can distinguish
-	// install from upgrade correctly in history.
-	old_version := ""
-	if os.is_dir(fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)) {
-		if keg_path, ok := exec_formula_latest_keg(f.name); ok {
-			if idx := strings.last_index(keg_path, "/"); idx >= 0 {
-				old_version = strings.clone(keg_path[idx+1:], context.temp_allocator)
-			}
-		}
-	}
-
-	// Handle force reinstall: remove the existing keg + record uninstall
-	// history under dag_history_mutex.
-	if force {
-		_ = unlink_formula_bins(f.name)
-		formula_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
-		// brew-parity: drop the shared prefix's links and the linked-keg
-		// record before the keg goes away, so a failed reinstall never
-		// leaves dangling links behind.
-		formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, f.name)
-		listing_alloc := context.allocator
-		if v_infos, v_err := os.read_directory_by_path(formula_dir, -1, listing_alloc); v_err == nil {
-			defer os.file_info_slice_delete(v_infos, listing_alloc)
-			for v_info in v_infos {
-				if v_info.type == .Directory && is_version_dir(v_info.name) {
-					unlinked, unlink_failed := 0, 0
-					installer.unlink_keg_files(v_info.fullpath, installer.HOMEBREW_PREFIX, formula_marker, false, &unlinked, &unlink_failed)
-					if unlink_failed > 0 {
-						fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in shared prefix\n", unlink_failed, f.name, v_info.name)
-					}
-					if installer.PREFIX != installer.HOMEBREW_PREFIX {
-						unlinked, unlink_failed = 0, 0
-						installer.unlink_keg_files(v_info.fullpath, installer.PREFIX, formula_marker, false, &unlinked, &unlink_failed)
-						if unlink_failed > 0 {
-							fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in ubrew prefix\n", unlink_failed, f.name, v_info.name)
-						}
-					}
-				}
-			}
-		}
-		installer.remove_linked_keg_record(f.name)
-		os.remove_all(formula_dir)
-		unlink_formula_opt_links(f.name)
-
-		sync.guard(&dag_history_mutex)
-		h_names, h_entries := history.load(context.allocator)
-		defer history.destroy(&h_names, &h_entries)
-		history.record_uninstall(&h_names, &h_entries, f.name, f.version)
-		history.save(h_names, h_entries)
-	}
-
-	// Install the formula.
-	result := install_formula_kernel(f^, ctx.build_from_source, force, on_request)
+	// Force removal happens inside install_formula_kernel under the
+	// formula lock: exact-match rack removal, parked bottle backups
+	// (deleted on success, restored on failure), and source old-keg
+	// cleanup. Deleting the rack here, before the lock, could destroy
+	// another process's parked backup and marker mid-install.
+	// Install the formula. The kernel re-reads the prior version under
+	// the formula lock; its report is authoritative for the history
+	// decision because any pre-lock snapshot can be stale (a competitor
+	// may complete an install, or deferred recovery may restore a parked
+	// keg, while this task waits for the lock).
+	kernel_report: Install_Kernel_Report
+	result := install_formula_kernel(f^, ctx.build_from_source, force, on_request, true, &kernel_report)
 
 	did_install := false
 	switch result {
@@ -146,39 +182,55 @@ dag_formula_task :: proc(t: thread.Task) {
 		did_install = true
 	}
 
-	// Record install/upgrade history under dag_history_mutex.
-	if did_install {
-		sync.guard(&dag_history_mutex)
-
-		h_names, h_entries := history.load(context.allocator)
-		defer history.destroy(&h_names, &h_entries)
-
-		if old_version != "" && old_version != f.version {
-			history.record_upgrade(&h_names, &h_entries, f.name, f.version, old_version)
-		} else {
-			history.record_install(&h_names, &h_entries, f.name, f.version)
+	// Record history through the single writer (dag_submit_history
+	// folds a submission failure into the batch result). A completed removal
+	// is recorded even when the replacement then fails (the kernel
+	// suppresses its own history write because a report was passed);
+	// Install/Upgrade records stay conditional on success.
+	if force && kernel_report.removed_existing && kernel_report.removed_ubrew_owned && len(kernel_report.removed_version) > 0 {
+		// Name the version actually removed: removed_existing may be
+		// an older keg while the prior version was retained.
+		uninstall_ver := kernel_report.removed_version
+		if len(uninstall_ver) > 0 {
+			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver})
 		}
-		history.save(h_names, h_entries)
+	}
+	if did_install {
+		if len(kernel_report.prior_version) > 0 && kernel_report.prior_version != f.version && !(force && report_removed_prior(kernel_report, kernel_report.prior_version)) {
+			dag_submit_history(ctx, History_Op{kind = .Upgrade, name = f.name, version = f.version, old_version = kernel_report.prior_version})
+		} else {
+			dag_submit_history(ctx, History_Op{kind = .Install, name = f.name, version = f.version})
+		}
 	}
 
 	// Notify dependents: decrement dep_remaining; submit if zero.
 	dag_notify_dependents(ctx, idx)
 }
 
-// dag_notify_dependents decrements dep_remaining on every node that depends
-// on idx and submits any that reach 0.
+// dag_submit_history records one history event for a DAG task. A
+// submission failure (corrupt/unreadable history.json, save failure)
+// must fail the batch instead of vanishing behind a successful
+// install, matching the supervised backend. The installed node is
+// NOT marked skipped: the installation completed, so dependents may
+// still use it; only the batch result reports the lost event.
+dag_submit_history :: proc(ctx: ^DAG_State, op: History_Op) {
+	if !history_writer_submit(ctx.history_writer, op) {
+		sync.guard(&ctx.error_mutex)
+		ctx.error_flag = true
+	}
+}
+
+// dag_notify_dependents marks dependents skipped when idx failed and
+// submits any that became ready to the pool.
 dag_notify_dependents :: proc(ctx: ^DAG_State, idx: int) {
 	node := &ctx.nodes[idx]
 	for i in 0 ..< node.dependents_count {
 		dep_idx := ctx.dependents_flat[node.dependents_start + i]
-		if intrinsics.atomic_load(&node.skipped) != 0 {
-			// A failed dependency: this dependent must not install either.
-			// The flag is set before the counter decrement so it is visible
-			// when the dependent is submitted (atomic ordering guarantees it).
-			intrinsics.atomic_store(&ctx.nodes[dep_idx].skipped, i32(1))
-		}
-		old := intrinsics.atomic_sub(&ctx.nodes[dep_idx].dep_remaining, i32(1))
-		if old == 1 {
+		// A failed dependency: this dependent must not install either.
+		// The flag is set before the counter decrement so it is visible
+		// when the dependent is submitted (atomic ordering guarantees it).
+		parent_bad := intrinsics.atomic_load(&node.skipped) != 0
+		if dag_dep_completed(ctx.nodes, dep_idx, parent_bad) {
 			// All dependencies satisfied — submit to pool.
 			thread.pool_add_task(ctx.pool, context.allocator, dag_formula_task, ctx, dep_idx)
 		}
@@ -200,6 +252,7 @@ run_parallel_formula_install :: proc(
 	// Fast path for single package: avoid thread pool initialization and thread spawning overhead
 	if n == 1 {
 		dummy_nodes := [1]Formula_DAG_Node{}
+		writer: History_Writer
 		ctx := DAG_State {
 			formulas          = formulas,
 			force_flags       = force_flags,
@@ -207,14 +260,30 @@ run_parallel_formula_install :: proc(
 			nodes             = dummy_nodes[:],
 			dependents_flat   = nil,
 			pool              = nil,
+			history_writer    = &writer,
 			build_from_source = build_from_source,
 		}
+		// Synchronous fast path: dag_formula_task runs inside this scope, so
+		// the local ctx is valid for the whole call. Cast the address to
+		// rawptr to acknowledge it does not escape (dev-2026-12 escape analysis).
 		t := thread.Task {
-			data = &ctx,
+			data = cast(rawptr)&ctx,
 			user_index = 0,
 		}
 		dag_formula_task(t)
 		return !ctx.error_flag
+	}
+
+	// TINA-supervised child-process batch (default; UBREW_TINA_INSTALLS=0
+	// selects the legacy in-process thread pool below). Singles stay
+	// in-process via the fast path above regardless of the flag. If nothing
+	// was started (event loop unavailable, or prep failed before spawning),
+	// the batch falls through to the thread pool.
+	if tina_installs_enabled() {
+		ok, backend_available := run_parallel_install_tina(formulas, force_flags, on_request_flags, dep_indices, build_from_source)
+		if backend_available {
+			return ok
+		}
 	}
 
 	// Size the worker pool.
@@ -228,43 +297,15 @@ run_parallel_formula_install :: proc(
 	//
 	// dep_indices[i] = [d_0, d_1, ...] means "i depends on d_0, d_1".
 	// We invert so that each node d knows which nodes depend on it.
+	// Shared with the deterministic simulator (dag_sim.odin).
 
-	total_deps := 0
-	for i in 0 ..< n do total_deps += len(dep_indices[i])
-
-	nodes := make([]Formula_DAG_Node, n, context.allocator)
-	dependents_flat := make([]int, total_deps, context.allocator)
-
-	// Pass 1: count deps per node (for dep_remaining) and dependent count.
-	for i in 0 ..< n {
-		nodes[i].dep_remaining = i32(len(dep_indices[i]))
-	}
-	for i in 0 ..< n {
-		for d in dep_indices[i] {
-			nodes[d].dependents_count += 1
-		}
-	}
-
-	// Pass 2: assign start offsets using the counts from pass 1.
-	cursor := 0
-	for i in 0 ..< n {
-		nodes[i].dependents_start = cursor
-		cursor += nodes[i].dependents_count
-		nodes[i].dependents_count = 0  // reset to use as fill cursor below
-	}
-
-	// Pass 3: fill the dependent lists.  dependents_count doubles as fill
-	// cursor during this pass.
-	for i in 0 ..< n {
-		for d in dep_indices[i] {
-			pos := nodes[d].dependents_start + nodes[d].dependents_count
-			dependents_flat[pos] = i
-			nodes[d].dependents_count += 1
-		}
-	}
+	graph := dag_graph_build(dep_indices, context.allocator)
+	nodes := graph.nodes
+	dependents_flat := graph.dependents_flat
 
 	// Prepare pool.
 	pool: thread.Pool
+	writer: History_Writer
 	ctx := DAG_State {
 		formulas          = formulas,
 		force_flags       = force_flags,
@@ -272,6 +313,7 @@ run_parallel_formula_install :: proc(
 		nodes             = nodes,
 		dependents_flat   = dependents_flat,
 		pool              = &pool,
+		history_writer    = &writer,
 		build_from_source = build_from_source,
 	}
 
@@ -288,8 +330,20 @@ run_parallel_formula_install :: proc(
 	thread.pool_finish(&pool)
 	thread.pool_destroy(&pool)
 
-	delete(nodes)
-	delete(dependents_flat)
+	// Nodes in (or downstream of) a dependency cycle are never seeded, so
+	// no task runs for them and error_flag stays false. Report the batch as
+	// failed instead of success-with-nothing-installed, matching the TINA
+	// supervisor's .Skipped handling.
+	if ctx.completed < n {
+		for i in 0 ..< n {
+			if intrinsics.atomic_load(&nodes[i].dep_remaining) > 0 {
+				fmt.eprintf("Error: %s was not installed (dependency cycle)\n", formulas[i].name)
+			}
+		}
+		ctx.error_flag = true
+	}
+
+	dag_graph_destroy(&graph, context.allocator)
 
 	return !ctx.error_flag
 }

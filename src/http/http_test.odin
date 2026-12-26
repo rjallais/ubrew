@@ -1,0 +1,619 @@
+package http
+
+import "base:runtime"
+import "core:fmt"
+import "core:net"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import "core:testing"
+import "core:thread"
+import "core:time"
+
+@(private)
+live_tests_enabled :: proc() -> bool {
+	return os.get_env("UBREW_LIVE_TESTS", context.temp_allocator) == "1"
+}
+
+// Deterministic offline unit tests for header_cb (Content-Length parsing &
+// redirect reset semantics).
+@(test)
+test_header_cb_parses_and_resets_on_redirect :: proc(t: ^testing.T) {
+	ss := header_sink_state{}
+
+	feed :: proc(ss: ^header_sink_state, line: string) {
+		_ = header_cb(raw_data(line), 1, len(line), ss)
+	}
+
+	feed(&ss, "HTTP/2 302 \r\n")
+	feed(&ss, "Content-Length: 123\r\n")
+	testing.expect(t, ss.has_length && ss.content_length == 123, "should parse Content-Length")
+
+	// A subsequent redirect response without Content-Length must clear it.
+	feed(&ss, "HTTP/2 200 \r\n")
+	feed(&ss, "Content-Type: application/json\r\n")
+	testing.expect(t, !ss.has_length && ss.content_length == 0, "should clear Content-Length on new status line")
+
+	feed(&ss, "content-length: 45678\r\n")
+	testing.expect(t, ss.has_length && ss.content_length == 45678, "should parse lowercase Content-Length")
+}
+
+@(test)
+test_ca_bundle_from_env :: proc(t: ^testing.T) {
+	// CURL_CA_BUNDLE (curl-tool variable libcurl ignores) wins over
+	// SSL_CERT_FILE; either alone is honoured; neither means libcurl's
+	// default bundle.
+	testing.expect_value(t, ca_bundle_from_env("/etc/custom-ca.pem", "/etc/ssl-cert.pem"), "/etc/custom-ca.pem")
+	testing.expect_value(t, ca_bundle_from_env("", "/etc/ssl-cert.pem"), "/etc/ssl-cert.pem")
+	testing.expect_value(t, ca_bundle_from_env("/etc/custom-ca.pem", ""), "/etc/custom-ca.pem")
+	testing.expect_value(t, ca_bundle_from_env("", ""), "")
+	// SSL_CERT_DIR forwards as CAPATH alongside any bundle, so setting
+	// CAINFO cannot lose directory trust; unset means no CAPATH.
+	testing.expect_value(t, ca_path_from_env("/etc/ssl/certs"), "/etc/ssl/certs")
+	testing.expect_value(t, ca_path_from_env(""), "")
+}
+
+@(test)
+test_parse_curlrc_proxy :: proc(t: ^testing.T) {
+	// Libcurl does not read .curlrc: proxy settings configured only
+	// there must be parsed and forwarded, or downloads that used the
+	// curl subprocess go direct and fail behind a required proxy.
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into(
+		"# comment\n" +
+		"proxy = \"http://proxy.example.com:8080\"\n" +
+		"noproxy = localhost,127.0.0.1\n" +
+		"proxy-user = alice:secret\n" +
+		"proxytunnel\n" +
+		"proxy-header = \"X-Proxy-Auth: token\"\n" +
+		"user-agent = ignored\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "http://proxy.example.com:8080", "curlrc proxy parsed")
+	testing.expect(t, cfg.has_noproxy && cfg.noproxy == "localhost,127.0.0.1", "curlrc noproxy parsed")
+	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "curlrc proxy-user parsed")
+	testing.expect(t, cfg.has_proxytunnel && cfg.proxytunnel, "curlrc proxytunnel parsed")
+	testing.expect(t, len(cfg.proxy_headers) == 1 && cfg.proxy_headers[0] == "X-Proxy-Auth: token", "curlrc proxy-header parsed")
+	// Origin credentials (`user`/`-u`) parse separately from
+	// proxy-user for CURLOPT_USERPWD (5) forwarding: dropping
+	// them makes an authenticated origin return 401 where the
+	// curl subprocess sent them. Later options win.
+	testing.expect_value(t, int(option.USERPWD), 10005)
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:first\nproxy-user = alice:secret\n-u carol:second\n", &cfg)
+	testing.expect(t, cfg.has_user && cfg.user == "carol:second", "curlrc user/-u parsed, later wins")
+	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "proxy-user stays separate from user")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_user, "no user option means no USERPWD forwarding")
+
+	// Short forms, SOCKS spellings, later options winning, and an
+	// explicit empty proxy (disables proxying, overriding env vars).
+	cfg = {}
+	parse_curlrc_proxy_into("-x http://first.example.com:3128\nsocks5 = 127.0.0.1:1080\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "socks5://127.0.0.1:1080", "later socks5 wins over -x")
+	// socks5-hostname has no libcurl scheme of that name; it maps to
+	// socks5h:// (proxy-side hostname resolution).
+	cfg = {}
+	parse_curlrc_proxy_into("socks5-hostname = localhost:1080\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "socks5h://localhost:1080", "socks5-hostname maps to socks5h scheme")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "", "empty curlrc proxy disables proxying")
+	cfg = {}
+	parse_curlrc_proxy_into("--proxy1.0 proxy.example.com:8080\nproxy-anyauth\nno-proxytunnel\n", &cfg)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "proxy.example.com:8080", "proxy1.0 host parsed")
+	testing.expect(t, cfg.has_proxy_type && cfg.proxy_type == CURLPROXY_HTTP_1_0, "proxy1.0 type parsed")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "proxy-anyauth parsed")
+	testing.expect(t, cfg.has_proxytunnel && !cfg.proxytunnel, "no-proxytunnel parsed")
+	// No proxy options: nothing forwarded, libcurl env vars apply.
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy && !cfg.has_noproxy, "no proxy options means no forwarding")
+	// cacert/capath are parsed for CAINFO/CAPATH forwarding (libcurl
+	// never reads .curlrc, so a custom issuer named only there would
+	// fail verification). Later options win; quoted values unquote.
+	cfg = {}
+	parse_curlrc_proxy_into("cacert = /etc/first-ca.pem\n--cacert \"/etc/custom ca.pem\"\ncapath: /etc/ssl/certs\n", &cfg)
+	testing.expect(t, cfg.has_cacert && cfg.cacert == "/etc/custom ca.pem", "curlrc cacert parsed, later wins")
+	testing.expect(t, cfg.has_capath && cfg.capath == "/etc/ssl/certs", "curlrc capath parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "no CA options means env CA settings stand")
+	// proxy-cacert/proxy-capath verify an HTTPS proxy itself and
+	// must reach CURLOPT_PROXY_CAINFO/CAPATH (246/247), separately
+	// from the origin cacert/capath. Later options win.
+	testing.expect_value(t, int(option.PROXY_CAINFO), 10246)
+	testing.expect_value(t, int(option.PROXY_CAPATH), 10247)
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-cacert = /etc/first-proxy-ca.pem\n--proxy-cacert \"/etc/proxy ca.pem\"\nproxy-capath: /etc/proxy-certs\n", &cfg)
+	testing.expect(t, cfg.has_proxy_cacert && cfg.proxy_cacert == "/etc/proxy ca.pem", "curlrc proxy-cacert parsed, later wins")
+	testing.expect(t, cfg.has_proxy_capath && cfg.proxy_capath == "/etc/proxy-certs", "curlrc proxy-capath parsed")
+	testing.expect(t, !cfg.has_cacert && !cfg.has_capath, "proxy CA options do not set origin CA")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_cacert && !cfg.has_proxy_capath, "no proxy CA options means nothing forwarded")
+	// Client cert/key for mutual TLS must be parsed for
+	// SSLCERT/SSLKEY forwarding (25/87); cert file:password splits
+	// into KEYPASSWD (26), later pass/cert-password wins, and a
+	// later cert without a password keeps the earlier password.
+	testing.expect_value(t, int(option.SSLCERT), 10025)
+	testing.expect_value(t, int(option.SSLKEY), 10087)
+	testing.expect_value(t, int(option.KEYPASSWD), 10026)
+	cfg = {}
+	parse_curlrc_proxy_into("cert = /etc/client.pem:secret\nkey = \"/etc/client key.pem\"\ncert-type = P12\nkey-type = DER\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/client.pem", "curlrc cert parsed without password")
+	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "secret", "cert password parsed")
+	testing.expect(t, cfg.has_key && cfg.key == "/etc/client key.pem", "curlrc key parsed")
+	testing.expect(t, cfg.has_cert_type && cfg.cert_type == "P12", "curlrc cert-type parsed")
+	testing.expect(t, cfg.has_key_type && cfg.key_type == "DER", "curlrc key-type parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("-E /etc/first.pem:one\npass = two\n--cert /etc/second.pem\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/second.pem", "later cert wins over -E")
+	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "two", "later pass wins, bare cert keeps password")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_cert && !cfg.has_key && !cfg.has_key_passwd, "no client-cert options means nothing forwarded")
+	// Unquoted values stop at whitespace (curl tokenization): a
+	// trailing comment is not part of the proxy URL, CA path, or
+	// include path. Quoted values keep their spaces.
+	cfg = {}
+	parse_curlrc_proxy_into(
+		"proxy = http://proxy.example:8080 #comment\n" +
+		"cacert = /etc/ca.pem # comment\n" +
+		"noproxy = localhost,127.0.0.1\t#comment\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy && cfg.proxy == "http://proxy.example:8080", "unquoted proxy stops at whitespace")
+	testing.expect(t, cfg.has_cacert && cfg.cacert == "/etc/ca.pem", "unquoted cacert stops at whitespace")
+	testing.expect(t, cfg.has_noproxy && cfg.noproxy == "localhost,127.0.0.1", "unquoted noproxy stops at tab")
+	if include, is_include := curlrc_include_path("config = /etc/extra.curlrc # comment"); true {
+		testing.expect(t, is_include && include == "/etc/extra.curlrc", "unquoted include path stops at whitespace")
+	}
+}
+
+@(test)
+test_curlrc_candidates_order :: proc(t: ^testing.T) {
+	// Curl's search order: CURL_HOME first, then the XDG file before
+	// $HOME/.curlrc when both exist.
+	candidates := curlrc_candidates("/curlhome", "/xdg", "/home")
+	testing.expect_value(t, len(candidates), 3)
+	testing.expect_value(t, candidates[0], "/curlhome/.curlrc")
+	testing.expect_value(t, candidates[1], "/xdg/curlrc")
+	testing.expect_value(t, candidates[2], "/home/.curlrc")
+	// Without XDG_CONFIG_HOME the default XDG location stays a
+	// fallback after $HOME/.curlrc.
+	candidates = curlrc_candidates("", "", "/home")
+	testing.expect_value(t, len(candidates), 2)
+	testing.expect_value(t, candidates[0], "/home/.curlrc")
+	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
+	testing.expect_value(t, len(curlrc_candidates("", "", "")), 0)
+}
+
+@(test)
+test_fetch_parallel_outcome_staging_failure_wins :: proc(t: ^testing.T) {
+	// A staging cleanup failure after a 304 must not report Ok, and
+	// after a 404 must not report the speculative-probe Not_Found.
+	testing.expect_value(t, fetch_parallel_outcome(true, false, true), Fetch_Parallel_Outcome.Failed)
+	testing.expect_value(t, fetch_parallel_outcome(false, true, true), Fetch_Parallel_Outcome.Failed)
+	testing.expect_value(t, fetch_parallel_outcome(true, false, false), Fetch_Parallel_Outcome.Ok)
+	testing.expect_value(t, fetch_parallel_outcome(false, true, false), Fetch_Parallel_Outcome.Not_Found)
+	testing.expect_value(t, fetch_parallel_outcome(false, false, false), Fetch_Parallel_Outcome.Failed)
+}
+
+@(test)
+test_fetch_parallel_rejects_empty_or_mismatched :: proc(t: ^testing.T) {
+	testing.expect(t, !fetch_parallel(nil, nil), "empty slice must return false")
+	testing.expect(t, !fetch_parallel([]string{"https://example.com"}, nil), "mismatched lengths must return false")
+}
+
+// Completed 404 candidate misses classify as Not_Found (and their
+// error bodies never reach the destination), transport failures as
+// Failed, and successes as Ok, so speculative-probe callers can
+// reuse a stale cache after all-404 without masking network errors.
+@(test)
+test_fetch_parallel_outcomes_classify :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+	dir, derr := os.make_directory_temp("", "ubrew-http-outcomes-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "listing.json"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(out_path, "[cached]") == nil, "seed cache file")
+
+	// 404: completed miss, destination untouched.
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"message\":\"Not Found\"}"},
+	)
+	if !sok do return
+	outcomes := make([]Fetch_Parallel_Outcome, 1, context.allocator)
+	defer delete(outcomes)
+	ok := fetch_parallel_outcomes(
+		[]string{fmt.tprintf("http://127.0.0.1:%d/listing.json", port)},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	stop_loopback_server(server, state)
+	testing.expect(t, !ok, "404 batch must not report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Not_Found)
+	data, rerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, rerr == nil, "destination should still exist")
+	if rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "[cached]")
+	}
+
+	// Transport failure (nothing listening): Failed, not Not_Found.
+	ok = fetch_parallel_outcomes(
+		[]string{"http://127.0.0.1:1/listing.json"},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	testing.expect(t, !ok, "transport failure must not report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Failed)
+
+	// Success: Ok and the body is promoted.
+	port, server, state, sok = start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n[]"},
+	)
+	if !sok do return
+	ok = fetch_parallel_outcomes(
+		[]string{fmt.tprintf("http://127.0.0.1:%d/listing.json", port)},
+		[]string{out_path},
+		connect_timeout = 5,
+		timeout = 10,
+		outcomes = outcomes,
+	)
+	stop_loopback_server(server, state)
+	testing.expect(t, ok, "200 batch should report all-ok")
+	testing.expect_value(t, outcomes[0], Fetch_Parallel_Outcome.Ok)
+}
+
+// isolate_loopback_from_proxy adds 127.0.0.1 to no_proxy/NO_PROXY for the
+// test process: libcurl honours an inherited http_proxy for loopback URLs
+// (no built-in exemption), which would route fixture requests to a proxy
+// that never reaches the loopback server. Not restored afterward: tests
+// run on parallel threads, so one loopback test restoring the original
+// value could re-expose another still running; the added loopback entry
+// is harmless to the remaining tests. Production proxy behaviour is
+// untouched.
+// The environment bypass alone is not enough: apply_curlrc_proxy sets
+// an explicit CURLOPT_NOPROXY from the developer's .curlrc, which
+// overrides the environment, so a curlrc bypass list without loopback
+// would still route fixtures to the proxy. Merge loopback into any
+// forwarded curlrc bypass list for the whole test process as well —
+// without suppressing the proxy/CA settings the live tests need.
+// Runs once at process startup, before the test runner spawns parallel
+// workers: setenv racing other workers' getenv (live_tests_enabled,
+// libcurl proxy lookup) is not thread-safe under glibc.
+@(init)
+isolate_loopback_from_proxy_init :: proc "contextless" () {
+	context = runtime.default_context()
+	curlrc_ensure_loopback_bypass = true
+	isolate_loopback_from_proxy()
+}
+
+// effective_no_proxy seeds an unset/blank spelling from the other:
+// libcurl prefers lowercase no_proxy, so writing loopback-only there
+// would shadow an inherited NO_PROXY bypass list entirely.
+@(private)
+effective_no_proxy :: proc(primary, fallback: string) -> string {
+	if len(strings.trim_space(primary)) == 0 {
+		return fallback
+	}
+	return primary
+}
+
+@(private)
+isolate_loopback_from_proxy :: proc() {
+	lower := os.get_env("no_proxy", context.temp_allocator)
+	upper := os.get_env("NO_PROXY", context.temp_allocator)
+	_ = os.set_env("no_proxy", noproxy_with_loopback(effective_no_proxy(lower, upper)))
+	_ = os.set_env("NO_PROXY", noproxy_with_loopback(effective_no_proxy(upper, lower)))
+}
+
+@(test)
+test_noproxy_with_loopback :: proc(t: ^testing.T) {
+	testing.expect_value(t, noproxy_with_loopback(""), "127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("example.com"), "example.com,127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("example.com, 127.0.0.1"), "example.com, 127.0.0.1")
+	testing.expect_value(t, noproxy_with_loopback("*"), "*")
+	// Bypass-all is only the complete value: a "*" list entry does
+	// not bypass loopback in libcurl, so the entry is still added.
+	testing.expect_value(t, noproxy_with_loopback("example.com,*"), "example.com,*,127.0.0.1")
+	testing.expect_value(t, effective_no_proxy("", "example.com"), "example.com")
+	testing.expect_value(t, effective_no_proxy("  ", "example.com"), "example.com")
+	testing.expect_value(t, effective_no_proxy("a.com", "b.com"), "a.com")
+}
+
+@(private)
+Serve_Responses :: struct {
+	listener:       net.TCP_Socket,
+	responses:      []string,
+	accept_timeout: time.Duration,
+}
+
+// accept_bounded waits at most timeout for one connection. SO_RCVTIMEO does
+// not bound accept() on macOS/BSD, so poll a non-blocking listener instead;
+// otherwise a client that never connects hangs thread.join forever there.
+@(private)
+accept_bounded :: proc(listener: net.TCP_Socket, timeout: time.Duration) -> (net.TCP_Socket, bool) {
+	start := time.tick_now()
+	for {
+		client, _, aerr := net.accept_tcp(listener)
+		if aerr == nil {
+			// Accepted sockets may inherit O_NONBLOCK (Darwin); the recv
+			// loop below wants blocking-with-timeout semantics everywhere.
+			_ = net.set_blocking(client, true)
+			_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
+			return client, true
+		}
+		if aerr != .Would_Block && aerr != .Interrupted {
+			return {}, false
+		}
+		if time.tick_since(start) >= timeout {
+			return {}, false
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+}
+
+@(private)
+serve_responses :: proc(data: rawptr) {
+	req := (^Serve_Responses)(data)
+	for response in req.responses {
+		client, ok := accept_bounded(req.listener, req.accept_timeout)
+		if !ok do return
+		request: [4096]u8
+		n := 0
+		for n < len(request) {
+			got, rerr := net.recv_tcp(client, request[n:])
+			if rerr != nil || got == 0 do break
+			n += got
+			if strings.contains(string(request[:n]), "\r\n\r\n") do break
+		}
+		_, _ = net.send_tcp(client, transmute([]u8)response)
+		net.close(client)
+	}
+}
+
+// start_loopback_server serves each canned response to one connection, in
+// order. The accept deadline exceeds the client timeouts used below so a
+// slow-but-working fetch cannot lose the race, while still bounding join.
+@(private)
+start_loopback_server :: proc(
+	t: ^testing.T,
+	responses: []string,
+	accept_timeout := 15 * time.Second,
+) -> (port: int, server: ^thread.Thread, state: ^Serve_Responses, ok: bool) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil, "loopback listener should start")
+	if lerr != nil do return 0, nil, nil, false
+	if berr := net.set_blocking(listener, false); berr != nil {
+		testing.expect(t, false, "listener should switch to non-blocking")
+		net.close(listener)
+		return 0, nil, nil, false
+	}
+	endpoint, eerr := net.bound_endpoint(listener)
+	testing.expect(t, eerr == nil, "listener endpoint should resolve")
+	if eerr != nil {
+		net.close(listener)
+		return 0, nil, nil, false
+	}
+	state = new(Serve_Responses)
+	state^ = Serve_Responses{listener = listener, responses = responses, accept_timeout = accept_timeout}
+	server = thread.create_and_start_with_data(state, serve_responses)
+	return endpoint.port, server, state, true
+}
+
+@(private)
+stop_loopback_server :: proc(server: ^thread.Thread, state: ^Serve_Responses) {
+	thread.join(server)
+	thread.destroy(server)
+	net.close(state.listener)
+	free(state)
+}
+
+@(test)
+test_loopback_server_returns_without_client :: proc(t: ^testing.T) {
+	_, server, state, ok := start_loopback_server(t, []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}, 200 * time.Millisecond)
+	if !ok do return
+	start := time.tick_now()
+	stop_loopback_server(server, state)
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "server join must be bounded when no client connects")
+}
+
+// A 304 (here forced with a caller-supplied conditional header) carries no
+// body, so it must not replace the cached destination with the empty staging
+// file. Uses a loopback server; skipped when libcurl is not installed.
+@(test)
+test_fetch_to_file_keeps_destination_on_304 :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+
+	dir, derr := os.make_directory_temp("", "ubrew-http-304-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "cached.json"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(out_path, "cached") == nil, "seed cache file")
+
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"},
+	)
+	if !sok do return
+	defer stop_loopback_server(server, state)
+
+	url := fmt.tprintf("http://127.0.0.1:%d/cached.json", port)
+	ok := fetch_to_file(url, out_path, []string{"If-None-Match: \"abc\""}, connect_timeout = 5, timeout = 10)
+	testing.expect(t, ok, "304 is a successful conditional fetch")
+
+	data, rerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, rerr == nil, "destination should still exist")
+	if rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "cached")
+	}
+	infos, ierr := os.read_directory_by_path(dir, -1, context.allocator)
+	if ierr == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
+		testing.expect_value(t, len(infos), 1) // no leftover .part staging file
+	}
+}
+
+// A 404 must fail the fetch and leave the destination untouched
+// (FAILONERROR aborts at the status line; the error body never
+// reaches the destination or a leftover staging file).
+@(test)
+test_fetch_to_file_rejects_404 :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+
+	dir, derr := os.make_directory_temp("", "ubrew-http-404-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "cached.json"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(out_path, "cached") == nil, "seed cache file")
+
+	port, server, state, sok := start_loopback_server(
+		t,
+		[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{\"message\":\"Not Found\"}"},
+	)
+	if !sok do return
+	defer stop_loopback_server(server, state)
+
+	url := fmt.tprintf("http://127.0.0.1:%d/missing.json", port)
+	ok := fetch_to_file(url, out_path, connect_timeout = 5, timeout = 10)
+	testing.expect(t, !ok, "404 fetch must fail")
+
+	data, rerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, rerr == nil, "destination should still exist")
+	if rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "cached")
+	}
+	infos, ierr := os.read_directory_by_path(dir, -1, context.allocator)
+	if ierr == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
+		testing.expect_value(t, len(infos), 1) // no leftover .part staging file
+	}
+}
+
+// Live HTTPS integration tests — opt-in via UBREW_LIVE_TESTS=1 (`mise run test-http-live`).
+@(test)
+test_fetch_to_file_downloads_over_https :: proc(t: ^testing.T) {
+	if !live_tests_enabled() do return
+	dir, derr := os.make_directory_temp("", "ubrew-http-test-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out_path, _ := filepath.join({dir, "cask.json"}, context.allocator)
+	defer delete(out_path)
+
+	ok := fetch_to_file("https://formulae.brew.sh/api/cask.json", out_path)
+	testing.expect(t, ok, "fetch_to_file should succeed over HTTPS")
+	if !ok do return
+	st, err := os.stat(out_path, context.allocator)
+	testing.expect(t, err == nil, "stat should succeed")
+	testing.expect(t, st.size > 100000, "downloaded file should be substantial")
+}
+
+@(test)
+test_fetch_buffer_over_https :: proc(t: ^testing.T) {
+	if !live_tests_enabled() do return
+	buf := make([]u8, 32 * 1024 * 1024, context.allocator)
+	defer delete(buf)
+	n, ok := fetch_buffer("https://formulae.brew.sh/api/cask.json", buf)
+	testing.expect(t, ok, "fetch_buffer should succeed")
+	if !ok do return
+	testing.expect(t, n > 100000, "buffered body should be substantial")
+	trimmed := strings.trim_space(string(buf[:n]))
+	testing.expect(t, len(trimmed) > 0 && trimmed[0] == '[', "body should start with [")
+}
+
+@(test)
+test_fetch_parallel_downloads :: proc(t: ^testing.T) {
+	if !live_tests_enabled() do return
+	dir, derr := os.make_directory_temp("", "ubrew-http-par-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	out1, _ := filepath.join({dir, "cask.json"}, context.allocator)
+	out2, _ := filepath.join({dir, "formula.json"}, context.allocator)
+	defer delete(out1)
+	defer delete(out2)
+
+	urls := []string{
+		"https://formulae.brew.sh/api/cask.json",
+		"https://formulae.brew.sh/api/formula.json",
+	}
+	outs := []string{out1, out2}
+	ok := fetch_parallel(urls, outs)
+	testing.expect(t, ok, "fetch_parallel should succeed")
+	for out_path in outs {
+		st, err := os.stat(out_path, context.allocator)
+		testing.expect(t, err == nil, "stat should succeed")
+		testing.expect(t, st.size > 100000, "each file should be substantial")
+	}
+}
+
+@(test)
+test_head_content_length_offline :: proc(t: ^testing.T) {
+	if _, loaded := ensure_curl(); !loaded do return
+
+	cases := []struct {
+		responses: []string,
+		expected:  i64,
+	}{
+		{[]string{"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1234\r\n\r\n"}, 1234},
+		// Error pages carry their own Content-Length; it is not the artifact size.
+		{[]string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 1234\r\n\r\n"}, 0},
+		{[]string{"HTTP/1.1 500 Server Error\r\nConnection: close\r\nContent-Length: 99\r\n\r\n"}, 0},
+		{
+			[]string{
+				"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /gone\r\nContent-Length: 0\r\n\r\n",
+				"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4321\r\n\r\n",
+			},
+			0,
+		},
+	}
+	for c in cases {
+		port, server, state, sok := start_loopback_server(t, c.responses)
+		if !sok do continue
+		url := fmt.tprintf("http://127.0.0.1:%d/artifact.tar.gz", port)
+		n := head_content_length(url, connect_timeout = 5, timeout = 10)
+		stop_loopback_server(server, state)
+		testing.expect_value(t, n, c.expected)
+	}
+}
+
+@(test)
+test_head_content_length_returns_length :: proc(t: ^testing.T) {
+	if !live_tests_enabled() do return
+	n := head_content_length("https://formulae.brew.sh/api/cask.json")
+	testing.expect(t, n > 0, "head_content_length should return a positive length")
+}

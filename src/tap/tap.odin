@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "../platform"
+import "../http"
 
 // Runtime tap paths. Re-bound by init_paths() after platform.init_paths().
 TAPS_DB_PATH:       string = "/opt/ubrew/db/taps.txt"
@@ -226,12 +227,24 @@ Tap :: struct {
 	name:   string, // "user/repo" e.g. "justrach/nanobrew"
 	url:    string, // e.g. "https://github.com/justrach/nanobrew"
 	branch: string, // e.g. "main" or "master"
+	// branch_confirmed: branch came from a successful default-branch
+	// probe. When false, branch is only the "main" fallback/placeholder
+	// and must not be treated as the remote default (use HEAD).
+	branch_confirmed: bool,
+	// branch_repo: the "owner/repo" whose default-branch probe
+	// supplied branch, when branch_confirmed. The probe tries the
+	// configured repo, then the homebrew- convention repo, so a
+	// confirmed branch may describe the convention repo only;
+	// applying it to the other candidate could fetch a non-default
+	// branch definition. Empty when unconfirmed.
+	branch_repo: string,
 }
 
 destroy_tap :: proc(t: Tap) {
 	delete(t.name)
 	delete(t.url)
 	delete(t.branch)
+	delete(t.branch_repo)
 }
 
 // Read_Tap_Entry represents a single line in taps.txt.
@@ -655,13 +668,20 @@ tap_remove :: proc(name: string) -> bool {
 }
 
 // derive_branch_from_url attempts to determine the default branch of a GitHub
-// repository by querying the GitHub API. Returns "main" as a fallback if the
-// query fails. This is best-effort; callers should fall back to "main" on any
-// fetch failure regardless of what this returns. The returned string is
-// always heap-allocated so callers can pass it to `delete()`.
-derive_branch_from_url :: proc(url: string) -> string {
+// repository by querying the GitHub API. The second result reports
+// whether discovery was confirmed: on any failure it returns the
+// "main" fallback with confirmed=false, and callers that need the
+// remote default must use HEAD rather than treating that fallback as
+// the default branch (a tap defaulting to master may still carry a
+// stale main). The third result is the candidate repository that
+// supplied a confirmed branch (the configured repo, or the homebrew-
+// convention repo when the configured one could not be probed);
+// it is "" when unconfirmed. A confirmed branch describes only
+// that repository. The returned strings are always heap-allocated
+// so callers can pass them to `delete()`.
+derive_branch_from_url :: proc(url: string) -> (string, bool, string) {
 	if !strings.contains(url, "github.com") {
-		return strings.clone("main", context.allocator)
+		return strings.clone("main", context.allocator), false, strings.clone("", context.allocator)
 	}
 
 	repo := ""
@@ -674,7 +694,7 @@ derive_branch_from_url :: proc(url: string) -> string {
 	}
 
 	if len(repo) == 0 {
-		return strings.clone("main", context.allocator)
+		return strings.clone("main", context.allocator), false, strings.clone("", context.allocator)
 	}
 	if strings.has_suffix(repo, ".git") {
 		repo = repo[:len(repo) - 4]
@@ -701,17 +721,7 @@ derive_branch_from_url :: proc(url: string) -> string {
 		os.close(temp_f)
 		defer os.remove(temp_file)
 
-		cmd_args := []string{
-			"curl",
-			"-sfL",
-			"--no-progress-meter",
-			"--connect-timeout", "5",
-			"--max-time", "30",
-			"-H", "Accept: application/vnd.github+json",
-			api_url,
-			"-o", temp_file,
-		}
-		if !platform.exec_cmd("curl", cmd_args) do continue
+		if !http.fetch_to_file(api_url, temp_file, []string{"Accept: application/vnd.github+json"}, connect_timeout = 5, timeout = 30) do continue
 
 		data, read_err := os.read_entire_file(temp_file, context.temp_allocator)
 		if read_err != nil || len(data) == 0 do continue
@@ -726,14 +736,14 @@ derive_branch_from_url :: proc(url: string) -> string {
 		if quote_start < 0 do continue
 		rest = rest[quote_start + 1:]
 		quote_end := strings.index(rest, "\"")
-		if quote_end < 0 do continue
-		return strings.clone(rest[:quote_end], context.allocator)
+		if quote_end <= 0 do continue
+		return strings.clone(rest[:quote_end], context.allocator), true, strings.clone(candidate, context.allocator)
 	}
 
-	return strings.clone("main", context.allocator)
+	return strings.clone("main", context.allocator), false, strings.clone("", context.allocator)
 }
 
-// derive_branches_batch fires a single curl --parallel for all GitHub URLs
+// derive_branches_batch fetches all GitHub URLs using ubrew’s in-process libcurl client
 // and returns a slice of branch names, one per input URL. Non-GitHub URLs
 // get "main" immediately.
 //
@@ -794,30 +804,10 @@ derive_branches_batch :: proc(urls: []string) -> []string {
 	}
 
 	if len(api_urls) > 0 {
-		args := make([dynamic]string, context.temp_allocator)
-		defer delete(args)
-		append(&args, "curl")
-		append(&args, "-sfL")
-		append(&args, "--compressed")
-		append(&args, "--no-progress-meter")
-		append(&args, "--connect-timeout")
-		append(&args, "5")
-		append(&args, "--max-time")
-		append(&args, "30")
-		append(&args, "--http2")
-		append(&args, "--parallel")
-
-		for i in 0..<len(api_urls) {
-			if len(temp_files[i]) > 0 {
-				append(&args, "-o")
-				append(&args, temp_files[i])
-			}
-			append(&args, api_urls[i])
-		}
-
-		_ = platform.exec_cmd("curl", args[:])
-		// Ignore curl exit code — we parse each response individually;
-		// failed requests just fall back to "main" below.
+		// Fetch all branch manifests in parallel (HTTP/2 multiplexed via
+		// libcurl multi). Exit code is intentionally ignored; each response
+		// is parsed individually and failures fall back to "main" below.
+		_ = http.fetch_parallel(api_urls[:], temp_files[:], []string{"Accept: application/vnd.github+json"}, connect_timeout = 5, timeout = 30)
 	}
 
 	for i in 0..<len(gh_indices) {
@@ -862,6 +852,8 @@ tap_from_entry :: proc(e: Read_Tap_Entry) -> Tap {
 		url = strings.clone(e.url, context.allocator)
 	}
 	branch: string
+	branch_confirmed := false
+	branch_repo := strings.clone("", context.allocator)
 	if mode() == .Shared && os.is_dir(shared_tap_dir(e.name)) {
 		// Shared mode with a local clone reads Ruby straight from the
 		// working tree, so skip the GitHub API probe entirely.
@@ -870,12 +862,15 @@ tap_from_entry :: proc(e: Read_Tap_Entry) -> Tap {
 		// Standalone mode — or shared mode without a local clone (clone
 		// failed or not yet migrated): the raw-URL fallback needs the real
 		// default branch.
-		branch = derive_branch_from_url(url)
+		delete(branch_repo)
+		branch, branch_confirmed, branch_repo = derive_branch_from_url(url)
 	}
 	return Tap{
-		name   = strings.clone(e.name, context.allocator),
-		url    = url,
-		branch = branch,
+		name             = strings.clone(e.name, context.allocator),
+		url              = url,
+		branch           = branch,
+		branch_confirmed = branch_confirmed,
+		branch_repo      = branch_repo,
 	}
 }
 
@@ -889,12 +884,10 @@ tap_repo_path :: proc(t: Tap) -> string {
 	stripped, _ := strings.replace_all(t.url, "https://github.com/", "", allocator = context.temp_allocator)
 	stripped, _ = strings.replace_all(stripped, "http://github.com/", "", allocator = context.temp_allocator)
 	stripped, _ = strings.replace_all(stripped, "git@github.com:", "", allocator = context.temp_allocator)
-	if strings.has_suffix(stripped, ".git") {
-		stripped = stripped[:len(stripped) - 4]
-	}
-	if strings.has_suffix(stripped, "/") {
-		stripped = stripped[:len(stripped) - 1]
-	}
+	// Trailing slash first, then .git (normalize_git_url's order):
+	// ".../tools.git/" must resolve to owner/tools, not owner/tools.git.
+	stripped = strings.trim_suffix(stripped, "/")
+	stripped = strings.trim_suffix(stripped, ".git")
 	return strings.clone(stripped, context.allocator)
 }
 
@@ -978,32 +971,35 @@ fetch_formula_ruby :: proc(t: Tap, formula_name: string) -> (contents: string, o
 	}
 
 	// Build candidate raw URLs. Order: primary repo Formula/, primary repo root,
-	// homebrew- variant Formula/, homebrew- variant root.
+	// homebrew- variant Formula/, homebrew- variant root. A branch
+	// confirmed only for the other candidate (or unconfirmed)
+	// resolves to HEAD (the remote default), as in fetch_cask_ruby.
+	branch := tap_branch_for_repo(t, repo)
 	candidates := make([dynamic]string, context.temp_allocator)
 	defer delete(candidates)
-	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", repo, t.branch, formula_name))
-	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", repo, t.branch, formula_name))
+	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", repo, branch, formula_name))
+	append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", repo, branch, formula_name))
 
 	if slash := strings.index(t.name, "/"); slash >= 0 {
 		user := t.name[:slash]
 		rest := t.name[slash + 1:]
+		// Same owner rule as tap_cask_ruby_urls: the homebrew- convention
+		// repo is only a candidate when the configured repo belongs to
+		// the tap name's owner.
+		repo_owner := repo
+		if rslash := strings.index(repo, "/"); rslash >= 0 {
+			repo_owner = repo[:rslash]
+		}
 		hb := fmt.tprintf("%s/homebrew-%s", user, rest)
-		if hb != repo {
-			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, t.branch, formula_name))
-			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, t.branch, formula_name))
+		if strings.equal_fold(repo_owner, user) && hb != repo {
+			hb_branch := tap_branch_for_repo(t, hb)
+			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Formula/%s.rb", hb, hb_branch, formula_name))
+			append(&candidates, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", hb, hb_branch, formula_name))
 		}
 	}
 
 	for url in candidates {
-		cmd_args := []string{
-			"curl",
-			"-sfL",
-			"--no-progress-meter",
-			url,
-			"-o", cache_path,
-		}
-		curl_ok := platform.exec_cmd("curl", cmd_args)
-		if !curl_ok {
+		if !http.fetch_to_file(url, cache_path) {
 			continue
 		}
 		data, read_err := os.read_entire_file(cache_path, context.allocator)
@@ -1380,33 +1376,199 @@ tap_cask_cache_path :: proc(t: Tap, cask_name: string) -> string {
 	return fmt.tprintf("%s/%s/Casks/%s.rb", TAPS_CACHE_DIR, t.name, cask_name)
 }
 
-fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
-	if src, found := read_tap_ruby_from_clone(t, "Casks", cask_name); found {
-		return src, true
+// tap_cask_ruby_urls lists raw-GitHub candidate URLs for a tap cask, in
+// try order. A qualified token like projectbluefin/tap/chairlift names
+// the tap, not the repository: the repo follows Homebrew's
+// homebrew-<tap> convention (projectbluefin/homebrew-tap), so the
+// convention variant is tried alongside the literal repo path (an
+// explicit tap URL may already name the real repo). Casks/ first, then
+// the repo root, mirroring fetch_formula_ruby. Temp-allocated.
+// branch/branch_repo carry the confirmed default branch and the
+// repository that supplied it (see derive_branch_from_url): the
+// branch is used only for that repository, HEAD for every other
+// candidate, whose default was never confirmed.
+tap_cask_ruby_urls :: proc(t: Tap, cask_name: string, branch: string, branch_repo: string) -> []string {
+	repo := tap_repo_path(t)
+	if len(repo) == 0 {
+		repo = t.name
 	}
+	repos := make([dynamic]string, context.temp_allocator)
+	append(&repos, repo)
+	if slash := strings.index(t.name, "/"); slash >= 0 {
+		user := t.name[:slash]
+		rest := t.name[slash + 1:]
+		// The homebrew-<tap> convention belongs to the tap name's owner.
+		// When the configured URL names another owner's repo, the
+		// convention repo would be a third, unconfigured source.
+		repo_owner := repo
+		if rslash := strings.index(repo, "/"); rslash >= 0 {
+			repo_owner = repo[:rslash]
+		}
+		hb := fmt.tprintf("%s/%s", user, homebrew_repo_name(rest))
+		if strings.equal_fold(repo_owner, user) && hb != repo {
+			append(&repos, hb)
+		}
+	}
+	urls := make([dynamic]string, context.temp_allocator)
+	for r in repos {
+		use_branch := "HEAD"
+		if len(branch) > 0 && len(branch_repo) > 0 && strings.equal_fold(branch_repo, r) {
+			use_branch = branch
+		}
+		// Each repository's selected branch, then its HEAD (the remote
+		// default, when the branch was derived from a failed probe
+		// or confirmed only for the other candidate), before
+		// advancing to the convention repository: otherwise a
+		// convention-repo definition could win over the primary
+		// repository's own default-branch definition.
+		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/Casks/%s.rb", r, use_branch, cask_name))
+		append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/%s/%s.rb", r, use_branch, cask_name))
+		if use_branch != "HEAD" {
+			append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/HEAD/Casks/%s.rb", r, cask_name))
+			append(&urls, fmt.tprintf("https://raw.githubusercontent.com/%s/HEAD/%s.rb", r, cask_name))
+		}
+	}
+	return urls[:]
+}
 
-	cache_path := tap_cask_cache_path(t, cask_name)
-	data, rerr := os.read_entire_file(cache_path, context.allocator)
-	if rerr == nil && len(data) > 0 {
-		return string(data), true
+// has_cask_header reports whether src carries a real top-level cask
+// header (line-anchored, non-empty token): `cask "<token>" do` or the
+// parenthesized `cask("<token>") do`. A Formula file (`class Foo <
+// Formula` with a class-level url) has no such header, and a stray
+// "cask" word in a desc/comment does not count. Headers embedded in
+// heredoc text or =begin/=end block comments (e.g. an EXAMPLE snippet
+// in a helper file) do not count either.
+@(private)
+has_cask_header :: proc(src: string) -> bool {
+	// Top-level only, with explicit line continuations joined: a
+	// header nested in a helper method declares no cask when the
+	// file loads, and `cask "app" \\` continued onto the next
+	// physical line is still a real header.
+	_, ok := top_level_cask_token(src)
+	return ok
+}
+
+// cask_ruby_valid reports whether src parses as a cask with a download
+// URL — the same bar the API caller applies. Candidate probing must
+// apply it before caching or returning success: a root-level helper
+// Ruby file in an earlier candidate repository would otherwise shadow
+// the real Casks/<name>.rb in a later candidate and be cached, so every
+// later lookup repeats the parse failure. The cask header is required
+// explicitly: parse_ruby_cask falls back to the requested token when
+// no header exists, so a root-level Formula with a url would
+// otherwise validate (and be cached) as a cask. Valid root-level
+// casks carry the header and still pass. The declared token must
+// also match the requested cask_name (see below).
+@(private)
+cask_ruby_valid :: proc(src, cask_name: string) -> bool {
+	if !has_cask_header(src) {
+		return false
 	}
-	// Fallback: try fetching from GitHub via curl
-	url := fmt.tprintf("https://raw.githubusercontent.com/%s/HEAD/Casks/%s.rb", t.name, cask_name)
+	rc, parsed := parse_ruby_cask(src, cask_name)
+	// A candidate declaring a different token (e.g. a root app.rb
+	// declaring cask "other") is not this cask: accepting it would
+	// cache/return "other" under the requested name and shadow the
+	// correct candidate in a later repository. Reject so lookup
+	// continues; a matching root-level cask stays valid.
+	matches := parsed && rc.token == cask_name
+	destroy_ruby_cask(rc)
+	return matches
+}
+
+@(private)
+try_fetch_cask_ruby_url :: proc(t: Tap, cask_name, url: string) -> (string, bool) {
 	tmp_f, terr := os.create_temp_file("", "cask-rb-")
 	if terr != nil {
 		return "", false
 	}
 	tmp_name := strings.clone(os.name(tmp_f), context.allocator)
-	defer {
-		os.close(tmp_f)
-		os.remove(tmp_name)
+	os.close(tmp_f)
+	fetched := http.fetch_to_file(url, tmp_name)
+	fetched_data: []u8
+	ferr: os.Error
+	if fetched {
+		fetched_data, ferr = os.read_entire_file(tmp_name, context.allocator)
 	}
-	_ = platform.exec_cmd("curl", []string{"curl", "-fsL", "-o", tmp_name, url})
-	fetched_data, ferr := os.read_entire_file(tmp_name, context.allocator)
-	if ferr != nil || len(fetched_data) == 0 {
+	_ = os.remove(tmp_name)
+	delete(tmp_name)
+	if !fetched || ferr != nil || len(fetched_data) == 0 {
+		if fetched_data != nil {
+			delete(fetched_data, context.allocator)
+		}
+		return "", false
+	}
+	trimmed := strings.trim_space(string(fetched_data))
+	if len(trimmed) == 0 || trimmed[0] == '<' || !cask_ruby_valid(string(fetched_data), cask_name) {
+		// HTML error page or a non-cask Ruby file (e.g. a root-level
+		// helper): not a cask. Keep probing later candidates instead
+		// of caching it as one.
+		delete(fetched_data, context.allocator)
 		return "", false
 	}
 	_ = os.make_directory_all(fmt.tprintf("%s/%s/Casks", TAPS_CACHE_DIR, t.name), os.perm(0o755))
-	_ = os.write_entire_file(cache_path, fetched_data)
+	_ = os.write_entire_file(tap_cask_cache_path(t, cask_name), fetched_data)
 	return string(fetched_data), true
+}
+
+// tap_confirmed_branch returns the confirmed default branch and the
+// repository that supplied it, or ("HEAD", "") when there is none.
+// In shared mode t.branch is the "main" placeholder assigned when a
+// local clone exists (tap_from_entry never probed the remote
+// default), and in standalone mode an unconfirmed branch is the same
+// "main" fallback from a failed probe: a successful fetch from a
+// non-default main would return the wrong definition and the HEAD
+// retry would never run. HEAD always names the remote default;
+// only a confirmed derived branch is used as-is, and only for the
+// repository whose probe supplied it.
+@(private)
+tap_confirmed_branch :: proc(t: Tap) -> (string, string) {
+	if mode() == .Shared || !t.branch_confirmed || len(t.branch) == 0 {
+		return "HEAD", ""
+	}
+	return t.branch, t.branch_repo
+}
+
+// tap_branch_for_repo picks the ref for one candidate repository in
+// the network fallbacks: the confirmed branch when this repository
+// supplied it, HEAD otherwise.
+tap_branch_for_repo :: proc(t: Tap, repo: string) -> string {
+	branch, branch_repo := tap_confirmed_branch(t)
+	if len(branch_repo) > 0 && strings.equal_fold(branch_repo, repo) {
+		return branch
+	}
+	return "HEAD"
+}
+
+fetch_cask_ruby :: proc(t: Tap, cask_name: string) -> (string, bool) {
+	if src, found := read_tap_ruby_from_clone(t, "Casks", cask_name); found {
+		if cask_ruby_valid(src, cask_name) {
+			return src, true
+		}
+		// A non-cask Ruby file in the clone (e.g. a root-level helper)
+		// must not shadow a real cask in a later candidate repository.
+		delete(src, context.allocator)
+	}
+
+	cache_path := tap_cask_cache_path(t, cask_name)
+	data, rerr := os.read_entire_file(cache_path, context.allocator)
+	if rerr == nil && len(data) > 0 {
+		if cask_ruby_valid(string(data), cask_name) {
+			return string(data), true
+		}
+		// Stale cache entry that is not a cask (cached before candidate
+		// validation): drop it and re-probe instead of returning it
+		// forever.
+		delete(data, context.allocator)
+		_ = os.remove(cache_path)
+	}
+	// Fallback: try fetching from GitHub via the in-process HTTP
+	// client. tap_cask_ruby_urls orders candidates per repository
+	// (selected branch, then HEAD) before the convention repository.
+	branch, branch_repo := tap_confirmed_branch(t)
+	for url in tap_cask_ruby_urls(t, cask_name, branch, branch_repo) {
+		if src, ok := try_fetch_cask_ruby_url(t, cask_name, url); ok {
+			return src, true
+		}
+	}
+	return "", false
 }

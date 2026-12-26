@@ -196,7 +196,7 @@ test_preflight_write_quoted_heredoc_terminator :: proc(t: ^testing.T) {
       Name=Single
       Comment=Version #{version}
     EOS
-    File.write("#{staged_path}/double.desktop", <<"EOS")
+    File.write("#{staged_path}/double.desktop", <<~"EOS")
       [Desktop Entry]
       Name=Double
       Comment=Version #{version}
@@ -766,17 +766,17 @@ end
 test_find_heredoc_terminator_offset_alignment :: proc(t: ^testing.T) {
 	// Leading quote string before << operator to verify byte offset alignment
 	line1 := `"prefix_with_quotes", <<~EOS`
-	term1, ok1 := find_heredoc_terminator(line1)
+	term1, _, ok1 := find_heredoc_terminator(line1)
 	testing.expect(t, ok1, "heredoc should be detected after quoted prefix")
 	testing.expect_value(t, term1, "EOS")
 
 	line2 := `File.write("#{staged_path}/test", <<~'CUSTOM_TERM', overwrite: false)`
-	term2, ok2 := find_heredoc_terminator(line2)
+	term2, _, ok2 := find_heredoc_terminator(line2)
 	testing.expect(t, ok2, "heredoc should be detected with custom terminator")
 	testing.expect_value(t, term2, "CUSTOM_TERM")
 
 	line3 := `x = "string with << inside" + " more"`
-	_, ok3 := find_heredoc_terminator(line3)
+	_, _, ok3 := find_heredoc_terminator(line3)
 	testing.expect(t, !ok3, "quoted << should not be treated as heredoc")
 }
 
@@ -829,4 +829,833 @@ end
 	}
 }
 
+@(test)
+test_heredoc_embedded_fields_not_extracted :: proc(t: ^testing.T) {
+	// A url that only appears inside heredoc text must not be
+	// extracted: the cask has no real download URL.
+	only_fake := `cask "fake-url" do
+  version "1.0.0"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+end
+`
+	c, ok := parse_ruby_cask(only_fake, "fake-url")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, !ok, "heredoc-only url must not parse as a cask download")
+	testing.expect_value(t, c.url, "")
 
+	// A heredoc-embedded url before the real one must not shadow it,
+	// and neither must one inside an =begin/=end block comment.
+	with_real := `cask("real-url") do
+  version "1.0.0"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+=begin
+  url "https://evil.example.com/comment.tar.gz"
+=end
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(with_real, "real-url")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "parse_ruby_cask should succeed")
+	testing.expect_value(t, c2.token, "real-url")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+}
+
+
+
+@(test)
+test_end_marker_data_section_not_scanned :: proc(t: ^testing.T) {
+	// A cask example in the __END__ data section is DATA text, not
+	// a declaration: it must not parse as a download.
+	data_only := "__END__\n" +
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/documentation-example.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(data_only, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, !ok, "cask after __END__ must not parse")
+	testing.expect_value(t, c.url, "")
+
+	// An actual root cask before the marker stays valid, and the
+	// data section cannot shadow its url.
+	with_real := "cask \"real-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/real.tar.gz\"\n" +
+		"end\n" +
+		"__END__\n" +
+		"cask \"real-app\" do\n" +
+		"  url \"https://evil.example.com/fake.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(with_real, "real-app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "root cask before __END__ should parse")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// __END__ inside tracked non-code content (heredoc body, block
+	// comment) is embedded text, not the marker; an indented
+	// __END__ is ordinary code. The real url after all three must
+	// still be found.
+	embedded := "cask \"embedded-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats <<~EOS\n" +
+		"__END__\n" +
+		"  EOS\n" +
+		"=begin\n" +
+		"__END__\n" +
+		"=end\n" +
+		"  x = __END__\n" +
+		"  url \"https://example.com/embedded.tar.gz\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(embedded, "embedded-app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "__END__ in heredoc/comment must not end scanning")
+	testing.expect_value(t, c3.url, "https://example.com/embedded.tar.gz")
+}
+
+@(test)
+test_shift_expression_before_url_not_heredoc :: proc(t: ^testing.T) {
+    // 1<<BITS is a shift, not a heredoc opener: queuing BITS as a
+    // terminator would skip the url line and reject the cask.
+    fixture := `cask "shift-app" do
+  version "1.0.0"
+  bits = 2
+  flags = 1<<bits
+  mask = value<<BITS
+  url "https://example.com/app.tar.gz"
+  caveats <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+end
+`
+    c, ok := parse_ruby_cask(fixture, "shift-app")
+    defer destroy_ruby_cask(c)
+    testing.expect(t, ok, "shift before url must not break parsing")
+    testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+    // The terminator finder makes the same distinction, while real
+    // heredocs (squiggly, spaced bare after a method name) still count.
+    _, _, shift_ok := find_heredoc_terminator("flags = 1<<BITS")
+    testing.expect(t, !shift_ok, "1<<BITS is not a heredoc")
+    term, _, heredoc_ok := find_heredoc_terminator("caveats <<EOS")
+    testing.expect(t, heredoc_ok && term == "EOS", "bare heredoc after method name still detected")
+    term, _, heredoc_ok = find_heredoc_terminator("caveats <<~EOS")
+    testing.expect(t, heredoc_ok && term == "EOS", "squiggly heredoc still detected")
+}
+
+@(test)
+test_heredoc_terminator_trailing_whitespace_is_body :: proc(t: ^testing.T) {
+	// "    EOS " (trailing space) is heredoc body, not the <<~EOS
+	// terminator. Ending the heredoc there would let the =begin
+	// body line open a block comment that swallows the real
+	// terminator and the url after it.
+	fixture := "cask \"trailing-ws\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats <<~EOS\n" +
+		"    EOS \n" +
+		"=begin\n" +
+		"  EOS\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "trailing-ws")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "trailing-whitespace body line must not end heredoc")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// Indentation and a CRLF line ending still terminate.
+	tracker: Ruby_Noncode_Tracker
+	_, opener_is_code := ruby_effective_code_line(&tracker, "  caveats <<~EOS")
+	testing.expect(t, opener_is_code, "opener is code")
+	_, body_is_code := ruby_effective_code_line(&tracker, "    EOS ")
+	testing.expect(t, !body_is_code, "trailing space is body")
+	_, term_is_code := ruby_effective_code_line(&tracker, "\tEOS\r")
+	testing.expect(t, !term_is_code, "indented CRLF terminator")
+	_, url_is_code := ruby_effective_code_line(&tracker, "  url \"https://example.com/app.tar.gz\"")
+	testing.expect(t, url_is_code, "code resumes after terminator")
+}
+
+@(test)
+test_multiline_literal_closing_suffix_keeps_scope :: proc(t: ^testing.T) {
+	// Code after a multiline literal closes (`}; end`) is real code:
+	// discarding the suffix left preflight open, so the postflight
+	// write below was misattributed as a preflight file.
+	fixture := "cask \"suffix-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  preflight do\n" +
+		"    note = %q{\n" +
+		"text\n" +
+		"}; end\n" +
+		"  postflight do\n" +
+		"    File.write(\"post-only.txt\", \"later\")\n" +
+		"  end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "suffix-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "suffix fixture parses")
+	testing.expect_value(t, len(c.preflight_files), 0)
+
+	// Same for top-level scope: a helper method whose closing `end`
+	// shares the literal's closing line must not swallow the real
+	// cask header that follows.
+	helper := "def helper\n" +
+		"  note = %q{\n" +
+		"text\n" +
+		"}; end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found := top_level_cask_token(helper)
+	testing.expect(t, found, "cask header after helper method found")
+	testing.expect_value(t, token, "real-app")
+}
+
+@(test)
+test_top_level_cask_token_continuations :: proc(t: ^testing.T) {
+	// A header split over several continuations is still the
+	// header, token and `do` arriving on later physical lines.
+	multi := "cask \\\n" +
+		"  \"multi-app\" \\\n" +
+		"  do\n" +
+		"end\n"
+	token, found := top_level_cask_token(multi)
+	testing.expect(t, found, "multi-continuation header found")
+	testing.expect_value(t, token, "multi-app")
+
+	// A long continued statement before the header is joined
+	// segment by segment (not rescanned per continuation) and
+	// does not shadow or swallow the header after it.
+	long_b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&long_b, "note = \"start\" \\\n")
+	for _ in 0 ..< 200 {
+		strings.write_string(&long_b, "  + \"a fairly long continued segment\" \\\n")
+	}
+	strings.write_string(&long_b, "  + \"end\"\n")
+	strings.write_string(&long_b, "cask \"after-long\" do\nend\n")
+	token, found = top_level_cask_token(strings.to_string(long_b))
+	testing.expect(t, found, "header after long continued statement found")
+	testing.expect_value(t, token, "after-long")
+
+	// A backslash before a trailing comment still continues: the
+	// comment ends the code segment, leaving the backslash last.
+	commented := "cask \"comment-app\" \\ # trailing comment\n" +
+		"  do\n" +
+		"end\n"
+	token, found = top_level_cask_token(commented)
+	testing.expect(t, found, "header continued past trailing comment found")
+	testing.expect_value(t, token, "comment-app")
+
+	// A backslash inside a comment does not continue, so the
+	// `do` on the next line is its own block opener, not this
+	// header's: the real header after its `end` wins.
+	comment_backslash := "cask \"nope\" # comment \\\n" +
+		"do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(comment_backslash)
+	testing.expect(t, found, "header after comment-backslash line found")
+	testing.expect_value(t, token, "real-app")
+
+	// A comment-only continuation line ends the logical line:
+	// its own trailing backslash is comment text, so the `do`
+	// after it does not complete the header above.
+	comment_only := "cask \"nope\" \\\n" +
+		"# comment \\\n" +
+		"do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(comment_only)
+	testing.expect(t, found, "header after comment-only continuation found")
+	testing.expect_value(t, token, "real-app")
+
+	// A '#' inside a quoted string that spans a continuation is
+	// string content, not a comment: the string, and the logical
+	// line, run on through the next continuation, so the fake
+	// header it absorbs is not a declaration.
+	quoted := "note = \"a \\\n" +
+		"# b\" \\\n" +
+		"cask \"fake\" do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(quoted)
+	testing.expect(t, found, "header after continued quoted string found")
+	testing.expect_value(t, token, "real-app")
+
+	// Same for a regexp literal spanning a continuation.
+	regexp := "pattern = /a \\\n" +
+		"# b/ \\\n" +
+		"cask \"fake\" do\n" +
+		"end\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(regexp)
+	testing.expect(t, found, "header after continued regexp found")
+	testing.expect_value(t, token, "real-app")
+}
+
+@(test)
+test_percent_literal_not_heredoc :: proc(t: ^testing.T) {
+	// Percent-literal content is string text: <<EOS inside %q{...}
+	// must not queue a heredoc that swallows the url line.
+	fixture := `cask "percent-app" do
+  version "1.0.0"
+  caveats %q{Use <<EOS in your shell script}
+  caveats %Q[also <<~EOS here]
+  caveats %(bare <<EOS form)
+  caveats %q{nested {braces} and <<EOS}
+  caveats %q{escaped \} then <<EOS}
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "percent-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "percent literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a percent literal on the same line is
+	// still queued, and its body cannot supply the url.
+	fixture2 := `cask "percent-heredoc" do
+  version "1.0.0"
+  caveats %q{note}, <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "percent-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after percent literal still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// Modulo/format percent is not a literal opener, letter forms
+	// included: `10 %q+1` is modulo by the variable q. Taking %q+
+	// as a literal opener retains '+' as an unmatched delimiter
+	// and hides the following url line from both scanners.
+	fixture3 := `cask "percent-modulo" do
+  version "1.0.0"
+  q = 2
+  unused = 10 %q+1
+  url "https://example.com/app.tar.gz"
+end
+`
+	c3, ok3 := parse_ruby_cask(fixture3, "percent-modulo")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "letter-form modulo must not break parsing")
+	testing.expect_value(t, c3.url, "https://example.com/app.tar.gz")
+
+	testing.expect_value(t, percent_literal_end("x = a % b", 6), -1)
+	testing.expect_value(t, percent_literal_end("x %= 2", 2), -1)
+	testing.expect_value(t, percent_literal_end("x = 10 %(3)", 7), -1)
+	testing.expect_value(t, percent_literal_end("unused = 10 %q+1", 12), -1)
+	testing.expect_value(t, percent_literal_end("x = a) %w[b]", 7), -1)
+	testing.expect(t, percent_literal_end("caveats %q{<<EOS}", 8) > 8, "%q literal recognized")
+}
+
+@(test)
+test_regexp_literal_not_heredoc :: proc(t: ^testing.T) {
+	// <<EOS inside a regexp is literal content, not a heredoc
+	// opener: queuing EOS would skip the url line and reject the
+	// cask. Escaped slashes, character classes, options, and a '#'
+	// inside a regexp must not end the literal or start a comment.
+	fixture := `cask "regexp-app" do
+  version "1.0.0"
+  pattern = /<<EOS/
+  other = /a\/b <<~EOS [#] <<EOS/i
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "regexp-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "regexp literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a regexp on the same line is still
+	// queued, and its body cannot supply the url.
+	fixture2 := `cask "regexp-heredoc" do
+  version "1.0.0"
+  caveats(/x/), <<~EOS
+    url "https://evil.example.com/fake.tar.gz"
+  EOS
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "regexp-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after regexp still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+
+	// Division is not a regexp opener.
+	testing.expect_value(t, regexp_literal_end("x = a / b", 6), -1)
+	testing.expect_value(t, regexp_literal_end("x = 10 / 2", 7), -1)
+	testing.expect_value(t, regexp_literal_end("x = (a + b) / c", 12), -1)
+	testing.expect(t, regexp_literal_end("pattern = /<<EOS/", 10) > 10, "regexp after assignment recognized")
+	testing.expect(t, regexp_literal_end("if /<<EOS/ =~ s", 3) > 3, "regexp after keyword recognized")
+	_, _, regexp_heredoc := find_heredoc_terminator("pattern = /<<EOS/")
+	testing.expect(t, !regexp_heredoc, "regexp <<EOS is not a heredoc in preflight scan")
+}
+
+@(test)
+test_backtick_literal_not_heredoc :: proc(t: ^testing.T) {
+	// <<EOS inside a backtick command literal is shell text, not a
+	// Ruby heredoc opener: queuing EOS would skip the url line and
+	// reject the cask. A '#' inside the literal is not a comment.
+	fixture := "cask \"backtick-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  ignored = `cat <<EOS # shell comment`\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "backtick-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "backtick literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// A real heredoc after a backtick literal on the same line is
+	// still queued, and its body cannot supply the url. A backtick
+	// heredoc delimiter (<<`EOS`) is still a heredoc.
+	fixture2 := "cask \"backtick-heredoc\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats `echo hi`, <<~EOS\n" +
+		"    url \"https://evil.example.com/fake.tar.gz\"\n" +
+		"  EOS\n" +
+		"  url \"https://example.com/real.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(fixture2, "backtick-heredoc")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "real heredoc after backtick literal still tracked")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+	term, _, heredoc_ok := find_heredoc_terminator("caveats <<`EOS`")
+	testing.expect(t, heredoc_ok && term == "EOS", "backtick heredoc delimiter still detected")
+	_, _, backtick_heredoc := find_heredoc_terminator("ignored = `cat <<EOS`")
+	testing.expect(t, !backtick_heredoc, "backtick <<EOS is not a heredoc in preflight scan")
+}
+
+@(test)
+test_preflight_heredoc_exact_termination :: proc(t: ^testing.T) {
+	// The preflight extractor's explicit heredoc consumer uses the
+	// same exact termination as the tracker: "    EOS " (trailing
+	// space) is caveats body, so the body's =begin is not a block
+	// comment and the later preflight write is still extracted.
+	fixture := "cask \"preflight-exact\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  caveats <<~EOS\n" +
+		"    EOS \n" +
+		"=begin\n" +
+		"  EOS\n" +
+		"  preflight do\n" +
+		"    File.write(\"#{staged_path}/note.txt\", <<~NOTE)\n" +
+		"      hello\n" +
+		"    NOTE\n" +
+		"  end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "preflight-exact")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse_ruby_cask should succeed")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+
+	// A bare <<EOS terminator may not be indented; <<~EOS may, but
+	// neither tolerates trailing whitespace.
+	testing.expect(t, !heredoc_line_terminates("  EOS", "EOS", false), "indented bare terminator is body")
+	testing.expect(t, heredoc_line_terminates("EOS", "EOS", false), "bare terminator")
+	testing.expect(t, heredoc_line_terminates("  EOS\r", "EOS", true), "indented squiggly terminator with CRLF")
+	testing.expect(t, !heredoc_line_terminates("  EOS ", "EOS", true), "trailing space is body")
+}
+
+@(test)
+test_multiline_percent_literal_begin_not_block_comment :: proc(t: ^testing.T) {
+	// =begin inside a multiline %q{...} literal is string content,
+	// not a block comment: the url after the literal (shared
+	// tracker) and the later preflight write (preflight consumer)
+	// must both survive.
+	fixture := `cask "percent-begin" do
+  version "1.0.0"
+  caveats %q{
+=begin
+example text
+}
+  url "https://example.com/app.tar.gz"
+  preflight do
+    File.write("#{staged_path}/note.txt", "hello")
+  end
+end
+`
+	c, ok := parse_ruby_cask(fixture, "percent-begin")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "multiline %q literal must not break parsing")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+
+	// A genuine block comment outside a literal is still filtered.
+	fixture2 := `cask "percent-begin2" do
+  version "1.0.0"
+=begin
+  url "https://evil.example.com/comment.tar.gz"
+=end
+  url "https://example.com/real.tar.gz"
+end
+`
+	c2, ok2 := parse_ruby_cask(fixture2, "percent-begin2")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "genuine block comment still filtered")
+	testing.expect_value(t, c2.url, "https://example.com/real.tar.gz")
+}
+
+@(test)
+test_quoted_heredoc_delimiter_with_hyphen :: proc(t: ^testing.T) {
+	// <<~'END-TEXT' is a valid quoted delimiter: the body (with its
+	// =begin line) is heredoc text and the real url follows.
+	fixture := `cask "hyphen-heredoc" do
+  version "1.0.0"
+  caveats <<~'END-TEXT'
+=begin
+  END-TEXT
+  url "https://example.com/app.tar.gz"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "hyphen-heredoc")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "quoted hyphen delimiter must be recognized")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	term, indented, found := find_heredoc_terminator("caveats <<~'END-TEXT'")
+	testing.expect(t, found && indented, "find_heredoc_terminator recognizes quoted hyphen delimiter")
+	testing.expect_value(t, term, "END-TEXT")
+}
+
+@(test)
+test_preflight_consumes_every_queued_heredoc :: proc(t: ^testing.T) {
+	// Two heredocs queued on one line: the preflight consumer must
+	// consume both bodies before directive scanning, or the second
+	// body's =begin opens a block comment swallowing the write.
+	fixture := `cask "two-heredocs" do
+  version "1.0.0"
+  url "https://example.com/app.tar.gz"
+  notes = [<<~ONE, <<~TWO]
+first
+ONE
+=begin
+TWO
+  preflight do
+    File.write("#{staged_path}/note.txt", "hello")
+  end
+end
+`
+	c, ok := parse_ruby_cask(fixture, "two-heredocs")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse_ruby_cask should succeed")
+	testing.expect_value(t, len(c.preflight_files), 1)
+	if len(c.preflight_files) == 1 {
+		testing.expect_value(t, c.preflight_files[0].path, "note.txt")
+	}
+}
+
+@(test)
+test_nine_heredocs_on_one_line_all_tracked :: proc(t: ^testing.T) {
+	// Nine heredocs opened on one line: every terminator must be
+	// queued, in order. Dropping the ninth left its body's =begin
+	// to open a block comment that swallowed the real url after
+	// the ninth terminator.
+	fixture := "cask \"nine-heredocs\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  caveats [<<~H1, <<~H2, <<~H3, <<~H4, <<~H5, <<~H6, <<~H7, <<~H8, <<~H9]\n" +
+		"one\nH1\ntwo\nH2\nthree\nH3\nfour\nH4\nfive\nH5\n" +
+		"six\nH6\nseven\nH7\neight\nH8\n=begin\nH9\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "nine-heredocs")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "ninth heredoc body must not swallow the url")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+
+	// The queue is append-only with a consuming head: a heredoc
+	// opened after earlier ones drained still tracks its own
+	// terminator, not a stale queued one.
+	tracker: Ruby_Noncode_Tracker
+	_, is_code := ruby_effective_code_line(&tracker, "  caveats <<~FIRST")
+	testing.expect(t, is_code, "first opener is code")
+	_, is_code = ruby_effective_code_line(&tracker, "FIRST")
+	testing.expect(t, !is_code, "first terminator is not code")
+	_, is_code = ruby_effective_code_line(&tracker, "  caveats <<~SECOND")
+	testing.expect(t, is_code, "second opener is code")
+	_, is_code = ruby_effective_code_line(&tracker, "FIRST")
+	testing.expect(t, !is_code, "stale terminator does not end second heredoc")
+	_, is_code = ruby_effective_code_line(&tracker, "SECOND")
+	testing.expect(t, !is_code, "second terminator is not code")
+	_, is_code = ruby_effective_code_line(&tracker, "  url \"https://example.com/app.tar.gz\"")
+	testing.expect(t, is_code, "code resumes after second terminator")
+}
+
+@(test)
+test_ruby_cask_directive_before_trailing_end :: proc(t: ^testing.T) {
+	// `url "..."; end` inside on_linux: the directive belongs to the
+	// Linux scope and must not be discarded with the closure (which
+	// used to fall back to the macOS URL).
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/mac.zip\"\n" +
+		"    sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  end\n" +
+		"  on_linux do\n" +
+		"    sha256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"; end\n" +
+		"  on_linux do\n" +
+		"    url \"https://example.com/linux.tar.gz\"; end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse should succeed")
+	testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}
+
+@(test)
+test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing.T) {
+	// Helper methods are not called when the file loads: their
+	// url/sha256 must not overwrite the selected cask's, whether
+	// the helper sits after the cask, before it, or inside it.
+	real_sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	helper_sha :: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	after := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  sha256 \"" + helper_sha + "\"\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(after, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "cask with trailing helper parses")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, real_sha)
+
+	before := "def documentation_example\n" +
+		"  sha256 \"" + helper_sha + "\"\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n" +
+		"cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(before, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "cask with leading helper parses")
+	testing.expect_value(t, c2.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c2.sha256, real_sha)
+
+	inside := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper_url\n" +
+		"    sha256 \"" + helper_sha + "\"\n" +
+		"    url \"https://example.com/example.tar.gz\"\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(inside, "app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "cask with nested helper parses")
+	testing.expect_value(t, c3.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c3.sha256, real_sha)
+
+	// A helper alone supplies no download fields: the cask has
+	// no url of its own, so parsing must fail rather than fall
+	// back to the helper's.
+	only_helper := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  binary \"app\"\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c4, ok4 := parse_ruby_cask(only_helper, "app")
+	defer destroy_ruby_cask(c4)
+	testing.expect(t, !ok4, "helper url does not satisfy a cask without one")
+	testing.expect_value(t, c4.url, "")
+
+	// Platform-block selection is preserved inside the scope:
+	// the on_linux url wins over the top-level one, and a helper
+	// after the cask still cannot overwrite it.
+	platform := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  url \"https://example.com/generic.tar.gz\"\n" +
+		"  on_linux do\n" +
+		"    sha256 \"" + real_sha + "\"\n" +
+		"    url \"https://example.com/linux.tar.gz\"\n" +
+		"  end\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/macos.tar.gz\"\n" +
+		"  end\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c5, ok5 := parse_ruby_cask(platform, "app")
+	defer destroy_ruby_cask(c5)
+	testing.expect(t, ok5, "platform cask with trailing helper parses")
+	testing.expect_value(t, c5.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c5.sha256, real_sha)
+
+	// A multiline literal closing inside a hash: the suffix after
+	// the literal delimiter is the hash-closing `}`, which must
+	// count (stripping it left the helper exclusion open and
+	// discarded the sha256 after the helper).
+	hash_literal := "cask \"app\" do\n" +
+		"  url \"https://example.com/app-linux.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    {\n" +
+		"      note: %q{\n" +
+		"text\n" +
+		"}}\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c6, ok6 := parse_ruby_cask(hash_literal, "app")
+	defer destroy_ruby_cask(c6)
+	testing.expect(t, ok6, "hash-literal helper cask parses")
+	testing.expect_value(t, c6.sha256, real_sha)
+
+	// `end while false` closes the begin block; the postfix
+	// condition is not a new opener cancelling the close (which
+	// likewise discarded the sha256 after the helper).
+	postfix := "cask \"app\" do\n" +
+		"  url \"https://example.com/app-linux.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    begin\n" +
+		"      1\n" +
+		"    end while false\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c7, ok7 := parse_ruby_cask(postfix, "app")
+	defer destroy_ruby_cask(c7)
+	testing.expect(t, ok7, "postfix-while helper cask parses")
+	testing.expect_value(t, c7.sha256, real_sha)
+
+	// An unparenthesized setter (`def value= new_value`): the '='
+	// belongs to the method name, so the definition opens a block
+	// and its `end` must not close the cask before sha256. A
+	// genuine endless definition (`def value = 1`) still has no end.
+	setter := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def value= new_value\n" +
+		"    @value = new_value\n" +
+		"  end\n" +
+		"  def answer = 1\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c8, ok8 := parse_ruby_cask(setter, "app")
+	defer destroy_ruby_cask(c8)
+	testing.expect(t, ok8, "setter helper cask parses")
+	testing.expect_value(t, c8.sha256, real_sha)
+
+	// Assigned loop expressions (`result = while false ... end`,
+	// likewise until) open a block; their `end` must not close the
+	// cask before sha256. A postfix condition on an assignment
+	// does not open one.
+	assigned_loop := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  result = while false\n" +
+		"    1\n" +
+		"  end\n" +
+		"  other = until true\n" +
+		"    2\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9, ok9 := parse_ruby_cask(assigned_loop, "app")
+	defer destroy_ruby_cask(c9)
+	testing.expect(t, ok9, "assigned-loop cask parses")
+	testing.expect_value(t, c9.sha256, real_sha)
+
+	// An unparenthesized default argument (`def helper value = 1`)
+	// is a regular definition requiring `end`, not an endless one:
+	// treating it as endless made the helper's `end` close the
+	// cask and discarded the sha256 after it. A genuine endless
+	// definition (`def answer = 1`, above) still has no end.
+	testing.expect(t, !ruby_def_is_endless("def helper value = 1"), "unparenthesized default is not endless")
+	testing.expect(t, !ruby_def_is_endless("def helper value, other = 1"), "later unparenthesized default is not endless")
+	testing.expect(t, !ruby_def_is_endless("private def helper value = 1"), "modified default def is not endless")
+	testing.expect(t, ruby_def_is_endless("def helper = 1"), "genuine endless def")
+	testing.expect(t, ruby_def_is_endless("def self.helper = 1"), "receiver endless def")
+	testing.expect(t, ruby_def_is_endless("def helper(value = 1) = value"), "parenthesized default endless def")
+	default_arg := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper value = 1\n" +
+		"    value\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c10, ok10 := parse_ruby_cask(default_arg, "app")
+	defer destroy_ruby_cask(c10)
+	testing.expect(t, ok10, "default-arg helper cask parses")
+	testing.expect_value(t, c10.sha256, real_sha)
+
+	// `end` before an expression delimiter (`end, 2`, `end]`)
+	// closes its block; a longer identifier (`ending`) does not.
+	// Missing the delimiter form left helper exclusion open and
+	// discarded the sha256 after the helper.
+	testing.expect_value(t, ruby_block_depth_delta("end, 2"), -1)
+	testing.expect_value(t, ruby_block_depth_delta("end]"), -1)
+	testing.expect_value(t, ruby_block_depth_delta("ending = 1"), 0)
+	end_delim := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    [\n" +
+		"      begin\n" +
+		"        1\n" +
+		"      end, 2\n" +
+		"    ]\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c11, ok11 := parse_ruby_cask(end_delim, "app")
+	defer destroy_ruby_cask(c11)
+	testing.expect(t, ok11, "end-delimiter helper cask parses")
+	testing.expect_value(t, c11.sha256, real_sha)
+
+	// Metadata and artifacts are scoped to the selected cask too:
+	// a helper's version/name/binary must not supply them, while a
+	// legitimate top-level variable the cask references stays in
+	// scope for interpolation. A variable assigned only inside
+	// the helper is not in scope.
+	scoped := "def documentation_example\n" +
+		"  version \"0.0\"\n" +
+		"  name \"Example Only\"\n" +
+		"  binary \"example-only\"\n" +
+		"  channel = \"helper\"\n" +
+		"end\n" +
+		"channel = \"stable\"\n" +
+		"cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  name \"App\"\n" +
+		"  url \"https://example.com/#{channel}/app-#{version}.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"end\n"
+	c12, ok12 := parse_ruby_cask(scoped, "app")
+	defer destroy_ruby_cask(c12)
+	testing.expect(t, ok12, "scoped metadata cask parses")
+	testing.expect_value(t, c12.version, "1.0")
+	testing.expect_value(t, c12.name, "App")
+	testing.expect_value(t, c12.url, "https://example.com/stable/app-1.0.tar.gz")
+	testing.expect_value(t, len(c12.binaries), 1)
+	if len(c12.binaries) == 1 {
+		testing.expect_value(t, c12.binaries[0], "app")
+	}
+}

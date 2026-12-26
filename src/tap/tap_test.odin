@@ -32,10 +32,11 @@ test_derive_branch_non_github_returns_main :: proc(t: ^testing.T) {
         "https://example.com/my-tap",
     }
     for url in non_gh_cases {
-        branch := derive_branch_from_url(url)
+        branch, confirmed, branch_repo := derive_branch_from_url(url)
         defer delete(branch)
-        if branch != "main" {
-            testing.expectf(t, false, "derive_branch_from_url(%q): expected \"main\", got %q", url, branch)
+        defer delete(branch_repo)
+        if branch != "main" || confirmed || branch_repo != "" {
+            testing.expectf(t, false, "derive_branch_from_url(%q): expected unconfirmed \"main\" fallback, got %q confirmed=%v", url, branch, confirmed)
         }
     }
 }
@@ -98,6 +99,53 @@ test_homebrew_repo_name :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_tap_cask_ruby_urls :: proc(t: ^testing.T) {
+    // Qualified tap token: the repository follows the homebrew-<tap>
+    // convention, so both repos are candidates (literal first).
+    urls := tap_cask_ruby_urls(Tap{name = "projectbluefin/tap", url = "https://github.com/projectbluefin/tap"}, "chairlift", "main", "projectbluefin/tap")
+    testing.expect_value(t, len(urls), 6)
+    if len(urls) == 6 {
+        testing.expect_value(t, urls[0], "https://raw.githubusercontent.com/projectbluefin/tap/main/Casks/chairlift.rb")
+        // Primary repo's HEAD before the convention repository.
+        testing.expect_value(t, urls[2], "https://raw.githubusercontent.com/projectbluefin/tap/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls[4], "https://raw.githubusercontent.com/projectbluefin/homebrew-tap/HEAD/Casks/chairlift.rb")
+    }
+    // Explicit convention URL: no duplicate candidate.
+    urls2 := tap_cask_ruby_urls(Tap{name = "ublue-os/tap", url = "https://github.com/ublue-os/homebrew-tap"}, "antigravity-linux", "main", "ublue-os/homebrew-tap")
+    testing.expect_value(t, len(urls2), 4)
+    if len(urls2) == 4 {
+        testing.expect_value(t, urls2[0], "https://raw.githubusercontent.com/ublue-os/homebrew-tap/main/Casks/antigravity-linux.rb")
+    }
+    // URL naming another owner's repo: the tap-name owner's
+    // homebrew- convention repo is not a candidate.
+    urls3 := tap_cask_ruby_urls(Tap{name = "vetted-org/tools", url = "https://github.com/alice/homebrew-tools"}, "chairlift", "main", "alice/homebrew-tools")
+    testing.expect_value(t, len(urls3), 4)
+    if len(urls3) == 4 {
+        testing.expect_value(t, urls3[0], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+    }
+    // GitHub owners are case-insensitive: Alice/tools is alice's repo,
+    // so the convention candidate stays.
+    urls4 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/Alice/tools"}, "chairlift", "main", "Alice/tools")
+    testing.expect_value(t, len(urls4), 6)
+    if len(urls4) == 6 {
+        testing.expect_value(t, urls4[2], "https://raw.githubusercontent.com/Alice/tools/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls4[4], "https://raw.githubusercontent.com/alice/homebrew-tools/HEAD/Casks/chairlift.rb")
+    }
+    // Branch confirmed by the convention repo only (the configured
+    // repo's probe failed): the configured repo must be fetched at
+    // HEAD, never at the convention repo's branch — its own default
+    // may differ, and a stale branch definition would win over the
+    // HEAD retry.
+    urls5 := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/alice/tools"}, "chairlift", "main", "alice/homebrew-tools")
+    testing.expect_value(t, len(urls5), 6)
+    if len(urls5) == 6 {
+        testing.expect_value(t, urls5[0], "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/chairlift.rb")
+        testing.expect_value(t, urls5[2], "https://raw.githubusercontent.com/alice/homebrew-tools/main/Casks/chairlift.rb")
+        testing.expect_value(t, urls5[4], "https://raw.githubusercontent.com/alice/homebrew-tools/HEAD/Casks/chairlift.rb")
+    }
+}
+
+@(test)
 test_tap_clone_url :: proc(t: ^testing.T) {
     // Default: Homebrew-convention URL with the homebrew- prefix.
     testing.expect_value(t, tap_clone_url("gromgit/brewtils", ""), "https://github.com/gromgit/homebrew-brewtils")
@@ -130,6 +178,29 @@ test_mode_detection :: proc(t: ^testing.T) {
     // Create the brew-like Library/Taps dir → shared.
     os.make_directory_all(taps_dir_override, os.perm(0o755))
     testing.expect_value(t, mode(), Tap_Mode.Shared)
+}
+
+@(test)
+test_tap_branch_for_repo :: proc(t: ^testing.T) {
+    sync.mutex_lock(&tap_state_mutex)
+    defer sync.mutex_unlock(&tap_state_mutex)
+    old_override := taps_dir_override
+    defer taps_dir_override = old_override
+    base_dir := temp_test_dir(t, "ubrew-branch-*")
+    defer os.remove_all(base_dir)
+    taps_dir_override = fmt.tprintf("%s/Homebrew/Library/Taps", base_dir)
+    // Standalone: a confirmed derived branch is kept, even "main".
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master", branch_confirmed = true, branch_repo = "alice/tools"}, "alice/tools"), "master")
+    // Confirmed for another repository: HEAD for this one.
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master", branch_confirmed = true, branch_repo = "alice/homebrew-tools"}, "alice/tools"), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main", branch_confirmed = true, branch_repo = "alice/tools"}, "Alice/tools"), "main")
+    // Standalone with failed discovery: the "main" fallback is not
+    // the confirmed default, so HEAD must be used instead.
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main"}, "alice/tools"), "HEAD")
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "master"}, "alice/tools"), "HEAD")
+    // Shared: "main" is an unprobed placeholder; HEAD names the default.
+    os.make_directory_all(taps_dir_override, os.perm(0o755))
+    testing.expect_value(t, tap_branch_for_repo(Tap{branch = "main"}, "alice/tools"), "HEAD")
 }
 
 // ---------------------------------------------------------------------------
@@ -664,4 +735,83 @@ temp_test_dir :: proc(t: ^testing.T, pattern: string) -> string {
         testing.fail_now(t, "make_directory_all failed")
     }
     return name
+}
+
+@(test)
+test_cask_ruby_valid_rejects_helper_file :: proc(t: ^testing.T) {
+    // A root-level helper Ruby file is not a cask: no download URL.
+    helper := "module Helpers\n  def self.greet\n    'hi'\n  end\nend\n"
+    testing.expect(t, !cask_ruby_valid(helper, "app"), "helper file must not validate as cask")
+    // A root-level Formula with a class-level url is not a cask: no
+    // cask "<token>" do header, even though a url is present.
+    formula_src := "class App < Formula\n  desc \"cask-like tool\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  sha256 \"abc\"\nend\n"
+    testing.expect(t, !cask_ruby_valid(formula_src, "app"), "formula file must not validate as cask")
+    // A valid root-level cask still validates.
+    cask_src := "cask \"app\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    testing.expect(t, cask_ruby_valid(cask_src, "app"), "valid cask must validate")
+    // A candidate declaring a different token must not validate for
+    // the requested name, or it would be cached/returned as "app"
+    // and shadow the correct candidate in a later repository.
+    other_src := "cask \"other\" do\n  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/other-1.0.tar.gz\"\n  binary \"other\"\nend\n"
+    testing.expect(t, !cask_ruby_valid(other_src, "app"), "mismatched-token cask must not validate")
+    testing.expect(t, cask_ruby_valid(other_src, "other"), "same cask validates under its declared token")
+}
+
+@(test)
+test_cask_ruby_valid_header_forms_and_noncode :: proc(t: ^testing.T) {
+    body := "  version \"1.0\"\n  sha256 \"abc\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    // Parenthesized declarations are real casks, in either quote style
+    // and with spacing around the parentheses.
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask(\"app\") do\n%s", body), "app"), "parenthesized cask header must validate")
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask('app') do\n%s", body), "app"), "single-quoted parenthesized cask header must validate")
+    testing.expect(t, cask_ruby_valid(fmt.tprintf("cask ( \"app\" ) do\n%s", body), "app"), "spaced parenthesized cask header must validate")
+    // A header-free Formula is still rejected.
+    formula_src := "class App < Formula\n  url \"https://example.com/app-1.0.tar.gz\"\nend\n"
+    testing.expect(t, !cask_ruby_valid(formula_src, "app"), "formula file must not validate as cask")
+    // A fake header inside a heredoc example does not make a helper
+    // file a cask, even though the embedded snippet carries a url.
+    heredoc_helper := "EXAMPLE = <<~RUBY\n  cask \"app\" do\n    url \"https://example.com/app-1.0.tar.gz\"\n  end\nRUBY\n"
+    testing.expect(t, !cask_ruby_valid(heredoc_helper, "app"), "heredoc-embedded cask header must not validate")
+    // Same for a header inside an =begin/=end block comment.
+    comment_helper := "=begin\ncask \"app\" do\n  url \"https://example.com/app-1.0.tar.gz\"\nend\n=end\n"
+    testing.expect(t, !cask_ruby_valid(comment_helper, "app"), "block-comment cask header must not validate")
+    // A real header after a heredoc example still counts.
+    after_heredoc := fmt.tprintf("%scask \"app\" do\n%s", heredoc_helper, body)
+    testing.expect(t, cask_ruby_valid(after_heredoc, "app"), "cask after heredoc example must validate")
+}
+
+@(test)
+test_cask_ruby_valid_continued_and_nested_headers :: proc(t: ^testing.T) {
+    body := "  version \"1.0\"\n  url \"https://example.com/app-1.0.tar.gz\"\n  binary \"app\"\nend\n"
+    // Explicit backslash continuation before `do` is a real header.
+    continued := fmt.tprintf("cask \"app\" \\\n  do\n%s", body)
+    testing.expect(t, cask_ruby_valid(continued, "app"), "continued cask header must validate")
+    // Continuation before the token works too.
+    continued_token := fmt.tprintf("cask \\\n  \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(continued_token, "app"), "header continued before token must validate")
+    // A header nested in a helper method declares no cask when the
+    // file loads: the root candidate must be rejected so lookup
+    // reaches the real Casks/app.rb instead of caching the helper.
+    nested_def := fmt.tprintf("def example_cask\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_def, "app"), "header nested in def must not validate")
+    nested_class := fmt.tprintf("class Helper\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_class, "app"), "header nested in class must not validate")
+    nested_block := fmt.tprintf("tap_helper do\n  cask \"app\" do\n%s  end\nend\n", body)
+    testing.expect(t, !cask_ruby_valid(nested_block, "app"), "header nested in do block must not validate")
+    // A real top-level header after a closed helper still counts,
+    // including after an endless method (no `end` to close it).
+    after_def := fmt.tprintf("def helper\n  1\nend\ncask \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(after_def, "app"), "top-level cask after helper def must validate")
+    after_endless := fmt.tprintf("def helper = 1\ncask \"app\" do\n%s", body)
+    testing.expect(t, cask_ruby_valid(after_endless, "app"), "top-level cask after endless def must validate")
+}
+
+@(test)
+test_tap_repo_path_git_slash :: proc(t: ^testing.T) {
+	// ".git/" must normalize like normalize_git_url: slash first.
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git/"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git"}), "alice/tools")
+	testing.expect_value(t, tap_repo_path(Tap{name = "alice/tools", url = "https://github.com/alice/tools/"}), "alice/tools")
+	urls := tap_cask_ruby_urls(Tap{name = "alice/tools", url = "https://github.com/alice/tools.git/"}, "app", "HEAD", "")
+	testing.expect(t, len(urls) > 0 && urls[0] == "https://raw.githubusercontent.com/alice/tools/HEAD/Casks/app.rb", "cask candidate uses configured repo")
 }

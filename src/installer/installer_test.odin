@@ -7,9 +7,11 @@ package installer
 // unpack created.
 // Run with: odin test src/installer
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "../cask"
 
@@ -149,6 +151,136 @@ test_link_keg_files_handles_dangling_directory_symlink :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_claim_replaceable_link_rechecks_claimed_entry :: proc(t: ^testing.T) {
+	// Repair replacement must claim the destination and re-judge
+	// the entry actually claimed: a competitor's replacement
+	// (another formula, or another version of this formula) is
+	// preserved, only a link still pointing into the failed keg
+	// is cleared, and a non-symlink entry is never deleted.
+	base := test_cellar(t, "claim-repair-link")
+	defer os.remove_all(base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	failed_dir := fmt.tprintf("%s/Cellar/app/2.0/", base)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/prefix/bin", base))
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base), "old")
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), "failed")
+	write_test_file(t, fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base), "bar")
+	dst := fmt.tprintf("%s/prefix/bin/tool", base)
+
+	// Still the failed keg's link: cleared for the snapshot link.
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+	testing.expect(t, !os.exists(dst), "failed keg link cleared")
+
+	// Competitor replaced it with another formula's link between
+	// the ownership read and the claim: preserved untouched.
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	os.symlink(bar_tool, dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "competitor link preserved")
+	_ = os.remove(dst)
+
+	// Another version of the same formula is an external
+	// selection in repair mode, not the failed keg: preserved.
+	old_tool := fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base)
+	os.symlink(old_tool, dst)
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == old_tool, "other-version link preserved in repair")
+	_ = os.remove(dst)
+
+	// A regular file that replaced the link is preserved.
+	write_test_file(t, dst, "mine")
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	testing.expect(t, os.exists(dst), "regular file preserved")
+	_ = os.remove(dst)
+
+	// Confirmed absence is already cleared.
+	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+}
+
+@(test)
+test_link_keg_files_repair_claims_destinations :: proc(t: ^testing.T) {
+	// Repair (snapshot 1.0, failed 2.0): file and directory links
+	// still pointing into the failed keg are replaced from the
+	// snapshot; a destination a competitor already repointed at
+	// another formula is preserved without failing the repair.
+	base := test_cellar(t, "link-repair-claim")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	failed_dir := fmt.tprintf("%s/Cellar/app/2.0/", base)
+	snap_keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", snap_keg))
+	mkdir_p(t, fmt.tprintf("%s/include/app", snap_keg))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/include/app", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", snap_keg), "old tool")
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", snap_keg), "old header")
+	write_test_file(t, fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base), "bar other")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), fmt.tprintf("%s/bin/tool", prefix))
+	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/include/app", base), fmt.tprintf("%s/include/app", prefix))
+
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(snap_keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, failed_dir, &conflicts)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, deleted, 2) // failed file link + failed dir link
+	testing.expect_value(t, linked, 2)
+	target, terr := os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/bin/tool", snap_keg), "snapshot tool link restored")
+	target, terr = os.read_link(fmt.tprintf("%s/include/app/app.h", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/include/app/app.h", snap_keg), "snapshot header link restored")
+
+	// Competitor's destination: bin/tool now points at bar.
+	// Repair must preserve it and still complete.
+	_ = os.remove(fmt.tprintf("%s/bin/tool", prefix))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base)
+	os.symlink(bar_tool, fmt.tprintf("%s/bin/tool", prefix))
+	linked, deleted, failed, conflicts = 0, 0, 0, 0
+	link_keg_files(snap_keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, failed_dir, &conflicts)
+	testing.expect_value(t, failed - conflicts, 0)
+	target, terr = os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "competitor tool link preserved by repair")
+}
+
+@(test)
+test_link_selection_committable_distinguishes_conflicts :: proc(t: ^testing.T) {
+	// Deliberate foreign conflicts are warnings: the selection may
+	// still commit. A non-conflict failure (replacement claim,
+	// uninspectable destination, failed symlink) must not: the
+	// shared-prefix links may still target the old version.
+	testing.expect(t, link_selection_committable(0, 0), "clean pass commits")
+	testing.expect(t, link_selection_committable(2, 2), "conflict-only pass commits")
+	testing.expect(t, !link_selection_committable(1, 0), "claim failure blocks selection")
+	testing.expect(t, !link_selection_committable(3, 2), "mixed failure blocks selection")
+
+	// Integration: a foreign regular file at the destination is a
+	// deliberate conflict (failed == conflicts), not a claim
+	// failure, so link_formula_keg's gate stays open for it.
+	base := test_cellar(t, "link-selection-conflict")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	keg := fmt.tprintf("%s/Cellar/app/2.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", keg), "new tool")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", prefix), "foreign")
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 1)
+	testing.expect(t, link_selection_committable(failed, conflicts), "foreign conflict does not block selection")
+}
+
+@(test)
 test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: ^testing.T) {
 	base := test_cellar(t, "unlink-dir-symlink")
 	defer os.remove_all(base)
@@ -198,6 +330,48 @@ test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: 
 	testing.expect(t, os.exists(fmt.tprintf("%s/include/appstream", prefix)), "foreign directory symlink must not be deleted")
 	testing.expect(t, os.exists(fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar)), "file in foreign directory must not be deleted")
 	testing.expect(t, os.exists(fmt.tprintf("%s/include/appstream_foreign_file", prefix)), "foreign file must not be deleted")
+
+	// 4. Foreign file symlink preservation: claimed removal must
+	// leave a competitor's file link in place (the race the claim
+	// protects against cannot be staged deterministically, but the
+	// foreign-preservation half of the contract can).
+	_ = os.remove(fmt.tprintf("%s/include/appstream", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include/appstream", prefix))
+	os.symlink(fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar), fmt.tprintf("%s/include/appstream/appstream.h", prefix))
+
+	unlinked, failed = 0, 0
+	unlink_keg_files(old_keg, prefix, formula_dir, false, &unlinked, &failed)
+
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, unlinked, 0)
+	foreign_target, foreign_err := os.read_link(fmt.tprintf("%s/include/appstream/appstream.h", prefix), context.temp_allocator)
+	testing.expect(t, foreign_err == nil, "foreign file symlink must not be deleted")
+	testing.expect_value(t, foreign_target, fmt.tprintf("%s/other_keg/include/appstream/foreign.h", cellar))
+}
+
+@(test)
+test_unlink_keg_files_skips_confirmed_non_directory_destination :: proc(t: ^testing.T) {
+	base := test_cellar(t, "unlink-non-dir-dst")
+	defer os.remove_all(base)
+
+	prefix := fmt.tprintf("%s/prefix", base)
+	cellar := fmt.tprintf("%s/Cellar", base)
+	formula_dir := fmt.tprintf("%s/app/1.0/", cellar)
+	old_keg := fmt.tprintf("%s/app/1.0", cellar)
+	mkdir_p(t, fmt.tprintf("%s/include/app", old_keg))
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", old_keg), "/* 1.0 */")
+
+	// A foreign regular file sits where the keg has a directory:
+	// nothing of this keg's can live under it, so traversal skips
+	// it instead of walking in and failing every child inspection.
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	write_test_file(t, fmt.tprintf("%s/include/app", prefix), "foreign")
+
+	unlinked, failed := 0, 0
+	unlink_keg_files(old_keg, prefix, formula_dir, false, &unlinked, &failed)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, unlinked, 0)
+	testing.expect(t, os.is_file(fmt.tprintf("%s/include/app", prefix)), "foreign regular file preserved")
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +383,10 @@ test_cellar :: proc(t: ^testing.T, name: string) -> string {
 	if tmp_dir == "" {
 		tmp_dir = "/tmp"
 	}
+	// Normalize a trailing separator (TMPDIR=/tmp/): fixture paths
+	// built from an unclean root carry /tmp//, which ownership
+	// helpers comparing against cleaned symlink targets reject.
+	tmp_dir = strings.trim_right(tmp_dir, "/")
 	base := fmt.tprintf("%s/ubrew-installer-test-%s", tmp_dir, name)
 	os.remove_all(base)
 	if err := os.make_directory_all(base); err != nil {
@@ -405,4 +583,584 @@ test_clear_desktop_mime_defaults_custom_xdg :: proc(t: ^testing.T) {
 	s4 := string(d4)
 	testing.expect(t, !strings.contains(s4, "app.desktop"), "app.desktop removed from data_kde")
 	delete(d4, context.temp_allocator)
+}
+
+@(test)
+test_promote_staged_keg_restores_existing_keg_on_failed_rename :: proc(t: ^testing.T) {
+	base := test_cellar(t, "promotion-rollback")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	stage := fmt.tprintf("%s/.ubrew_stage_1.0", fmt.tprintf("%s/Cellar/foo", base))
+	mkdir_p(t, keg)
+	marker := fmt.tprintf("%s/old-marker", keg)
+	_ = os.write_entire_file_from_string(marker, "old")
+
+	// Missing stage path forces the second rename to fail after the old keg
+	// has been parked. The old directory and contents must be restored.
+	ok := promote_staged_keg(fmt.tprintf("%s/missing", stage), keg, stage)
+	testing.expect(t, !ok, "promotion should fail when staged source is missing")
+	testing.expect(t, os.is_dir(keg), "previous keg should be restored")
+	testing.expect(t, os.is_file(marker), "previous keg contents should survive")
+}
+
+@(test)
+test_promote_staged_keg_backup_basename_bounded :: proc(t: ^testing.T) {
+	// A stage basename can already fill NAME_MAX (long version):
+	// the backup name must stay within it too, or parking the
+	// existing keg fails with ENAMETOOLONG and replacement of a
+	// long-version keg never succeeds.
+	long_stage := strings.repeat("s", 255, context.temp_allocator)
+	other_stage := strings.concatenate({long_stage[:254], "t"}, context.temp_allocator)
+	backup_name := keg_backup_basename(fmt.tprintf("/rack/%s", long_stage))
+	testing.expectf(t, len(backup_name) <= 255, "backup basename within NAME_MAX (%d bytes)", len(backup_name))
+	testing.expect(t, backup_name != keg_backup_basename(fmt.tprintf("/rack/%s", other_stage)),
+		"long stage names differing only at the tail park distinctly")
+	testing.expect_value(t, keg_backup_basename("/rack/.ubrew_stage_1.0_42_123"),
+		".ubrew-backup-.ubrew_stage_1.0_42_123")
+
+	base := test_cellar(t, "promotion-long-stage")
+	defer os.remove_all(base)
+	rack := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/1.0", rack)
+	stage := fmt.tprintf("%s/%s", rack, long_stage)
+	mkdir_p(t, keg)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/old-marker", keg), "old")
+	mkdir_p(t, fmt.tprintf("%s/keg", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/keg/new-marker", stage), "new")
+	testing.expect(t, promote_staged_keg(fmt.tprintf("%s/keg", stage), keg, stage),
+		"promotion over existing keg succeeds with a NAME_MAX stage")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/new-marker", keg)), "replacement keg promoted")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/old-marker", keg)), "prior keg replaced")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/%s", rack, backup_name)), "backup removed after promotion")
+}
+
+@(test)
+test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: proc(t: ^testing.T) {
+	base := test_cellar(t, "formula-version-collision")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/2026/2026", base)
+	mkdir_p(t, fmt.tprintf("%s/2026/2026/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2026/2026/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "2026", "2026", dest), "formula rack should be selected")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted formula/version keg contains binary")
+}
+
+@(test)
+test_promote_staged_bottle_direct_layout_when_name_matches_version :: proc(t: ^testing.T) {
+	base := test_cellar(t, "formula-version-direct")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/2026/2026", base)
+	// Archive rooted at "<version>/...": stage/2026 is the keg root, not a rack.
+	mkdir_p(t, fmt.tprintf("%s/2026/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2026/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "2026", "2026", dest), "direct stage/<version> layout should be promoted")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted keg keeps bin/tool layout")
+}
+
+@(test)
+test_promote_staged_bottle_normalizes_wrong_named_version_dir :: proc(t: ^testing.T) {
+	base := test_cellar(t, "wrong-named-version")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/foo/1.2.3", base)
+	mkdir_p(t, fmt.tprintf("%s/foo/1.2.3_1/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/foo/1.2.3_1/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "foo", "1.2.3", dest), "single keg-like inner directory should be normalized")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "normalized keg exposes its binary")
+}
+
+@(test)
+test_promote_staged_bottle_rejects_nested_rack_as_keg :: proc(t: ^testing.T) {
+	base := test_cellar(t, "wrapper-rack-layout")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/foo/1.2.3", base)
+	mkdir_p(t, fmt.tprintf("%s/wrapper/foo/1.2.3/bin", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/wrapper/foo/1.2.3/bin/tool", stage), "tool")
+	testing.expect(t, !promote_staged_bottle_keg(stage, "foo", "1.2.3", dest), "a rack holding only version dirs is not a keg root")
+	testing.expect(t, !os.exists(dest), "no keg is promoted from a nested rack")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/wrapper/foo/1.2.3/bin/tool", stage)), "staged contents are left intact for the fallback extraction")
+}
+
+@(test)
+test_holds_only_version_dirs :: proc(t: ^testing.T) {
+	base := test_cellar(t, "holds-only-version-dirs")
+	defer os.remove_all(base)
+	rack := fmt.tprintf("%s/rack", base)
+	mkdir_p(t, fmt.tprintf("%s/1.2.3", rack))
+	mkdir_p(t, fmt.tprintf("%s/v2.0", rack))
+	mkdir_p(t, fmt.tprintf("%s/.hidden", rack))
+	testing.expect(t, holds_only_version_dirs(rack), "version-named dirs (hidden ignored) form a rack")
+
+	mkdir_p(t, fmt.tprintf("%s/bin", rack))
+	testing.expect(t, !holds_only_version_dirs(rack), "a keg-style dir means this is not a rack")
+
+	empty := fmt.tprintf("%s/empty", base)
+	mkdir_p(t, empty)
+	testing.expect(t, !holds_only_version_dirs(empty), "an empty directory is not a rack")
+}
+
+
+@(test)
+test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {
+	base := test_cellar(t, "stage-cleanup")
+	defer os.remove_all(base)
+	owned := []string{".ubrew_stage_1.2_42_123", ".ubrew_stage_1.2_fallback_42_124"}
+	other := []string{".ubrew_stage_1.2_420_123", ".ubrew_stage_1.2_fallback_420_124", ".ubrew_stage_1.2_42_123_extra", ".ubrew_stage_1.2_1_42_123", "1.2"}
+	groups := [][]string{owned, other}
+	for group in groups {
+		for name in group {
+			dir := fmt.tprintf("%s/%s/bin", base, name)
+			mkdir_p(t, dir)
+			testing.expect(t, os.write_entire_file_from_string(fmt.tprintf("%s/tool", dir), "data") == nil)
+		}
+	}
+
+	cleanup_bottle_stages(base, "1.2", "42")
+	for name in owned {
+		testing.expect(t, !os.exists(fmt.tprintf("%s/%s", base, name)), "owned stage and contents removed")
+	}
+	for name in other {
+		testing.expect(t, os.is_file(fmt.tprintf("%s/%s/bin/tool", base, name)), "unrelated contents preserved")
+	}
+}
+
+@(test)
+test_bottle_stage_prefix_bounded_for_long_versions :: proc(t: ^testing.T) {
+	// A 228-byte version fits its keg directory but the stage
+	// basename (prefix + 10-digit timestamp) must stay within
+	// NAME_MAX=255 in both normal and fallback forms, or
+	// extraction fails with ENAMETOOLONG before tar runs.
+	long_version := strings.repeat("1", 228, context.temp_allocator)
+	other_version := strings.concatenate({long_version[:227], "2"}, context.temp_allocator)
+	for fallback in ([2]bool{false, true}) {
+		prefix := bottle_stage_prefix(long_version, "12345", fallback)
+		testing.expectf(t, len(prefix) + 10 <= 255,
+			"stage basename within NAME_MAX (fallback=%v, prefix %d bytes)", fallback, len(prefix))
+		testing.expect(t, prefix != bottle_stage_prefix(other_version, "12345", fallback),
+			"long versions differing only at the tail stage distinctly")
+	}
+	// Short versions keep the readable form cleanup already knows.
+	testing.expect_value(t, bottle_stage_prefix("1.2", "42", false), ".ubrew_stage_1.2_42_")
+	testing.expect_value(t, bottle_stage_prefix("1.2", "42", true), ".ubrew_stage_1.2_fallback_42_")
+	// Cleanup derives the same bounded prefix and removes the stage.
+	base := test_cellar(t, "stage-long-version")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/%s1234567890", base, bottle_stage_prefix(long_version, "12345", true))
+	mkdir_p(t, stage)
+	cleanup_bottle_stages(base, long_version, "12345")
+	testing.expect(t, !os.exists(stage), "long-version stage cleaned up under bounded name")
+}
+
+@(test)
+test_cask_token_safe_rejects_path_only_tokens :: proc(t: ^testing.T) {
+	// Path-only / root-resolving tokens must never reach a Caskroom
+	// join: "/" would select the Caskroom root itself.
+	unsafe := []string{"", "/", ".", "..", "a/", "/a", "a//b", "./a", "a/./b", "a/../b", "a..b"}
+	for token in unsafe {
+		testing.expect(t, !cask_token_safe(token), token)
+	}
+	safe := []string{"chairlift", "projectbluefin/chairlift", "user/tap/name", "1password"}
+	for token in safe {
+		testing.expect(t, cask_token_safe(token), token)
+	}
+}
+
+@(test)
+test_link_keg_files_unreadable_tree_counts_failed :: proc(t: ^testing.T) {
+	// A subtree that cannot be read was not relinked: it must count
+	// as a failure (not a foreign-file conflict), so post-failure
+	// repair retains its recovery payload instead of completing.
+	base := test_cellar(t, "link-unreadable")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(fmt.tprintf("%s/Cellar/app/1.0", base), prefix, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 0)
+	testing.expect_value(t, linked, 0)
+}
+
+@(test)
+test_remove_failed_keg_reports_incomplete_removal :: proc(t: ^testing.T) {
+	// A removable keg is gone and reports complete; a keg whose
+	// removal fails reports incomplete so the caller retains recovery
+	// evidence instead of dropping the ownership marker. The slash
+	// name keeps the marker write out of the real Cellar in this test.
+	base := test_cellar(t, "remove-failed-keg")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/app/1.0", base)
+	mkdir_p(t, keg)
+	write_test_file(t, fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	testing.expect(t, remove_failed_keg(keg, "test/app", "1.0"), "removable keg reports complete")
+	testing.expect(t, !os.exists(keg), "removable keg is gone")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, !remove_failed_keg(fmt.tprintf("%s/1.0", blocker), "test/app", "1.0"), "unremovable keg reports incomplete")
+}
+
+@(test)
+test_relocate_single_file_elf_probe_failure_fails :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	// An ELF-magic file patchelf cannot probe (truncated/invalid, or
+	// patchelf itself unavailable through a parked keg) must fail
+	// relocation: empty probe output is not "no placeholders".
+	base := test_cellar(t, "elf-probe-failure")
+	defer os.remove_all(base)
+	path := fmt.tprintf("%s/bin/tool", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", base))
+	data := []u8{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	_ = os.write_entire_file(path, data)
+	testing.expect(t, !relocate_single_file(path), "failed patchelf probe must fail relocation")
+}
+
+@(test)
+test_relocate_single_file_elf_without_dynamic_skips_patchelf :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	// Static executables and relocatable objects have no PT_DYNAMIC,
+	// hence no RPATH: patchelf --print-rpath exits nonzero on them, so
+	// relocation must skip the probe instead of failing the install.
+	// A header that does carry PT_DYNAMIC still goes through the probe
+	// (and this synthetic one fails it, as a dangling patchelf would).
+	base := test_cellar(t, "elf-no-dynamic")
+	defer os.remove_all(base)
+	mkdir_p(t, fmt.tprintf("%s/bin", base))
+	make_elf :: proc(path: string, phdr_types: []u32) {
+		data := make([dynamic]u8, 0, 64 + 56 * len(phdr_types), context.temp_allocator)
+		append(&data, 0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		for _ in 0 ..< 48 { append(&data, 0) }
+		// e_phoff=64 (offset 32), e_phentsize=56 (54), e_phnum (56).
+		data[32] = 64
+		data[54] = 56
+		data[56] = u8(len(phdr_types))
+		for p_type in phdr_types {
+			append(&data, u8(p_type), 0, 0, 0)
+			for _ in 0 ..< 52 { append(&data, 0) }
+		}
+		_ = os.write_entire_file(path, data[:])
+	}
+	static_path := fmt.tprintf("%s/bin/static-tool", base)
+	make_elf(static_path, []u32{1}) // PT_LOAD only
+	testing.expect(t, relocate_single_file(static_path), "static ELF without PT_DYNAMIC relocates cleanly")
+	reloc_path := fmt.tprintf("%s/bin/part.o", base)
+	make_elf(reloc_path, []u32{})
+	testing.expect(t, relocate_single_file(reloc_path), "relocatable object without program headers relocates cleanly")
+	dynamic_path := fmt.tprintf("%s/bin/dynamic-tool", base)
+	make_elf(dynamic_path, []u32{1, PT_DYNAMIC})
+	testing.expect(t, !relocate_single_file(dynamic_path), "ELF with PT_DYNAMIC still requires a successful patchelf probe")
+
+	// ELF32 gets the same classification: a non-dynamic ELF32 file
+	// must skip the patchelf probe (which fails on it and would
+	// remove the keg), while an ELF32 PT_DYNAMIC still probes.
+	make_elf32 :: proc(path: string, phdr_types: []u32) {
+		data := make([dynamic]u8, 0, 52 + 32 * len(phdr_types), context.temp_allocator)
+		append(&data, 0x7f, 'E', 'L', 'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		for _ in 0 ..< 36 { append(&data, 0) }
+		// e_phoff=52 (offset 28), e_phentsize=32 (42), e_phnum (44).
+		data[28] = 52
+		data[42] = 32
+		data[44] = u8(len(phdr_types))
+		for p_type in phdr_types {
+			append(&data, u8(p_type), 0, 0, 0)
+			for _ in 0 ..< 28 { append(&data, 0) }
+		}
+		_ = os.write_entire_file(path, data[:])
+	}
+	static32_path := fmt.tprintf("%s/bin/static32-tool", base)
+	make_elf32(static32_path, []u32{1}) // PT_LOAD only
+	testing.expect(t, relocate_single_file(static32_path), "static ELF32 without PT_DYNAMIC relocates cleanly")
+	reloc32_path := fmt.tprintf("%s/bin/part32.o", base)
+	make_elf32(reloc32_path, []u32{})
+	testing.expect(t, relocate_single_file(reloc32_path), "ELF32 relocatable object relocates cleanly")
+	dynamic32_path := fmt.tprintf("%s/bin/dynamic32-tool", base)
+	make_elf32(dynamic32_path, []u32{1, PT_DYNAMIC})
+	testing.expect(t, !relocate_single_file(dynamic32_path), "ELF32 with PT_DYNAMIC still requires a successful patchelf probe")
+	found, parsed := elf_program_header_state(static32_path, PT_DYNAMIC)
+	testing.expect(t, parsed && !found, "ELF32 header parses with no PT_DYNAMIC")
+
+	// Interpreter rewriting is host-only: an ELF32 PT_INTERP must not
+	// be reported rewritable (it would get the 64-bit host ld.so),
+	// while PT_DYNAMIC classification above still parses ELF32.
+	interp32_path := fmt.tprintf("%s/bin/interp32-tool", base)
+	make_elf32(interp32_path, []u32{1, PT_INTERP})
+	testing.expect(t, !elf_has_interp(interp32_path), "ELF32 interpreter is preserved, not rewritten")
+	// ELF64 for a foreign e_machine likewise; host e_machine rewrites.
+	interp64_path := fmt.tprintf("%s/bin/interp64-tool", base)
+	make_elf(interp64_path, []u32{1, PT_INTERP})
+	testing.expect(t, !elf_has_interp(interp64_path), "ELF64 with e_machine 0 is not host-compatible")
+	data64, rerr64 := os.read_entire_file(interp64_path, context.temp_allocator)
+	testing.expect(t, rerr64 == nil, "read synthetic ELF64")
+	if rerr64 == nil {
+		when ODIN_ARCH == .arm64 {
+			data64[18] = 183
+		} else {
+			data64[18] = 62
+		}
+		_ = os.write_entire_file(interp64_path, data64)
+		testing.expect(t, elf_has_interp(interp64_path), "host ELF64 PT_INTERP is rewritable")
+	}
+}
+
+@(test)
+test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
+	// Owned-link cleanup must report incompleteness so callers retain
+	// the keg: an uninspectable link path (parent is a regular file)
+	// is unknown, not absent. Owned links are removed; foreign and
+	// absent links are preserved and complete.
+	base := test_cellar(t, "remove-owned-link")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	owned := fmt.tprintf("%s/opt-app", base)
+	_ = os.symlink(keg, owned)
+	testing.expect(t, remove_owned_link(owned, keg), "owned link cleanup complete")
+	testing.expect(t, !os.exists(owned), "owned link removed")
+
+	other_link := fmt.tprintf("%s/opt-other", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/2.0", base), other_link)
+	testing.expect(t, remove_owned_link(other_link, keg), "foreign link preserved complete")
+	if _, lerr := os.read_link(other_link, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "foreign link still present")
+	}
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-missing", base), keg), "absent link complete")
+	// A non-symlink entry at the destination is external state and
+	// is never claimed or removed.
+	regular := fmt.tprintf("%s/opt-regular", base)
+	write_test_file(t, regular, "not a link")
+	testing.expect(t, remove_owned_link(regular, keg), "non-symlink entry preserved complete")
+	testing.expect(t, os.exists(regular), "non-symlink entry still present")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/app", blocker), keg), "uninspectable link is incomplete, not absent")
+
+	// Staging-bin enumeration failure likewise propagates.
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/app", keg), "bin")
+	_, bin_complete := unlink_keg_bin_links(keg, fmt.tprintf("%s/bin", blocker))
+	testing.expect(t, !bin_complete, "uninspectable staging bin link is incomplete")
+	_, empty_complete := unlink_keg_bin_links(fmt.tprintf("%s/Cellar/app/9.9", base), fmt.tprintf("%s/bin", base))
+	testing.expect(t, empty_complete, "keg without bin dir has nothing to clean")
+
+	// A near-NAME_MAX basename must still claim: appending the claim
+	// suffix to the full basename would exceed the filesystem name
+	// limit (ENAMETOOLONG) and strand the owned link.
+	long_name := strings.repeat("a", 240, context.temp_allocator)
+	long_link := fmt.tprintf("%s/%s", base, long_name)
+	_ = os.symlink(keg, long_link)
+	testing.expect(t, remove_owned_link(long_link, keg), "long-basename owned link cleanup complete")
+	testing.expect(t, !os.exists(long_link), "long-basename owned link removed")
+}
+
+@(test)
+test_remove_owned_link_normalizes_absolute_targets :: proc(t: ^testing.T) {
+	// An absolute target spelling through the owned keg but
+	// resolving elsewhere (Cellar/app/1.0/../2.0/...) is foreign:
+	// prefix-matching the uncleaned target would claim and delete
+	// version 2.0's link during 1.0 cleanup. A dangling target that
+	// cleans back inside the keg is still owned.
+	base := test_cellar(t, "remove-owned-link-dotdot")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	write_test_file(t, fmt.tprintf("%s/Cellar/app/2.0/bin/app", base), "bin")
+
+	foreign_link := fmt.tprintf("%s/opt-foreign", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/1.0/../2.0/bin/app", base), foreign_link)
+	testing.expect(t, !link_points_to_keg(foreign_link, keg), "dotdot target into 2.0 is not owned by 1.0")
+	testing.expect(t, remove_owned_link(foreign_link, keg), "foreign dotdot link preserved complete")
+	if _, lerr := os.read_link(foreign_link, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "foreign dotdot link still present")
+	}
+
+	dangling := fmt.tprintf("%s/opt-dangling", base)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/2.0/../1.0/bin/app", base), dangling)
+	testing.expect(t, link_points_to_keg(dangling, keg), "dangling dotdot target into 1.0 is owned")
+	testing.expect(t, remove_owned_link(dangling, keg), "dangling owned link cleanup complete")
+	if _, lerr := os.read_link(dangling, context.temp_allocator); lerr == nil {
+		testing.expect(t, false, "dangling owned link removed")
+	}
+}
+
+@(test)
+test_cask_metadata_caskfile_exists :: proc(t: ^testing.T) {
+	// Font-install rollback keys on this: no caskfile means the
+	// partial install is invisible to installed checks and must be
+	// removed; a landed caskfile (receipt-only failure) keeps it.
+	base := test_cellar(t, "cask-metadata-caskfile")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/font-rolling", base)
+	mkdir_p(t, fmt.tprintf("%s/rolling", cask_dir))
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "no metadata, no caskfile")
+	meta_casks := fmt.tprintf("%s/.metadata/rolling/20260101000000.000/Casks", cask_dir)
+	mkdir_p(t, meta_casks)
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "empty metadata shell is not a caskfile")
+	write_test_file(t, fmt.tprintf("%s/other.json", meta_casks), "{}")
+	testing.expect(t, !cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "another cask's caskfile does not count")
+	write_test_file(t, fmt.tprintf("%s/font-rolling.json", meta_casks), "{}")
+	testing.expect(t, cask_metadata_caskfile_exists(cask_dir, "font-rolling"), "json caskfile counts")
+}
+
+@(test)
+test_dir_entries_state :: proc(t: ^testing.T) {
+	// Font-install rollback removes the whole fonts directory only
+	// on a conclusively empty snapshot. An enumeration failure must
+	// stay Unknown, not fold into Empty, or a metadata failure on
+	// retry could delete a previous install's fonts.
+	base := test_cellar(t, "dir-entries-state")
+	defer os.remove_all(base)
+	fonts_dir := fmt.tprintf("%s/fonts", base)
+	testing.expect(t, dir_entries_state(fonts_dir) == .Empty, "missing directory is conclusively empty")
+
+	mkdir_p(t, fonts_dir)
+	testing.expect(t, dir_entries_state(fonts_dir) == .Empty, "empty directory is empty")
+
+	write_test_file(t, fmt.tprintf("%s/previous.ttf", fonts_dir), "font")
+	testing.expect(t, dir_entries_state(fonts_dir) == .Has_Entries, "directory with a font has entries")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	testing.expect(t, dir_entries_state(fmt.tprintf("%s/fonts", blocker)) == .Unknown, "uninspectable directory is unknown, not empty")
+	testing.expect(t, dir_entries_state(blocker) == .Unknown, "regular file in place of directory is unknown, not empty")
+}
+
+@(test)
+test_cask_lock_excludes_other_processes :: proc(t: ^testing.T) {
+	// Same-token cask installs/removals serialize on the per-cask
+	// lock, so a font install's snapshot/rollback cannot delete
+	// fonts a concurrent install just copied. fcntl locks are
+	// per-process, so exclusion needs a real fork; the child sticks
+	// to async-signal-safe calls on a path prepared before the fork.
+	base := test_cellar(t, "cask-lock")
+	defer os.remove_all(base)
+	fd, ok := acquire_cask_lock_at(base, "font-app")
+	testing.expect(t, ok, "first cask lock must be acquired")
+	if !ok do return
+	lock_path := fmt.tprintf("%s/db/locks/cask-font-app.lock", base)
+	testing.expect(t, os.exists(lock_path), "cask lock file created under db/locks")
+
+	path_cstr := strings.clone_to_cstring(lock_path, context.temp_allocator)
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork must succeed")
+		posix.close(fd)
+		return
+	}
+	if pid == 0 {
+		child_fd := posix.open(path_cstr, {.RDWR}, {})
+		if child_fd == -1 {
+			posix._exit(2)
+		}
+		fl := posix.flock {
+			l_start  = 0,
+			l_len    = 0,
+			l_pid    = 0,
+			l_type   = posix.Lock_Type.WRLCK,
+			l_whence = c.short(0),
+		}
+		// Exit 0 only when the lock is correctly refused.
+		posix._exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
+	}
+	status: c.int
+	if posix.waitpid(pid, &status, nil) != pid {
+		testing.expect(t, false, "waitpid must reap the lock child")
+	} else {
+		testing.expect_value(t, status, c.int(0))
+	}
+
+	posix.close(fd)
+	fd2, ok2 := acquire_cask_lock_at(base, "font-app")
+	testing.expect(t, ok2, "cask lock must be acquirable after release")
+	if ok2 {
+		posix.close(fd2)
+	}
+}
+
+@(test)
+test_cask_lock_key_within_name_max :: proc(t: ^testing.T) {
+	// A 246-byte token passes cask_token_safe, but cask-<token>.lock
+	// is 256 bytes: ENAMETOOLONG at NAME_MAX=255 stopped both install
+	// and removal. The key must bound the basename while distinct
+	// long tokens sharing a prefix keep distinct locks, and short
+	// tokens keep their readable key.
+	testing.expect_value(t, cask_lock_key("font-app"), "font-app")
+	long_a := strings.repeat("a", 246, context.temp_allocator)
+	long_b := strings.concatenate({strings.repeat("a", 245, context.temp_allocator), "b"}, context.temp_allocator)
+	ka := cask_lock_key(long_a)
+	kb := cask_lock_key(long_b)
+	testing.expect(t, ka != kb, "distinct long tokens must not share a cask lock")
+	testing.expect(t, len("cask-") + len(ka) + len(".lock") <= 255, "cask lock basename within NAME_MAX")
+	// The lock is actually acquirable for the 246-byte token.
+	base := test_cellar(t, "cask-lock-long")
+	defer os.remove_all(base)
+	fd, ok := acquire_cask_lock_at(base, long_a)
+	testing.expect(t, ok, "cask lock for 246-byte token must be acquired")
+	if ok {
+		posix.close(fd)
+	}
+}
+
+@(test)
+test_linked_keg_record_state_at :: proc(t: ^testing.T) {
+	// An unreadable or non-symlink linked record is not absent:
+	// repair must preserve external state and keep unknown state
+	// pending instead of deleting or replacing the entry.
+	base := test_cellar(t, "linked-record-state")
+	defer os.remove_all(base)
+	record := fmt.tprintf("%s/linked-app", base)
+	ver, state := linked_keg_record_state_at(record)
+	testing.expect(t, ver == "" && state == .Absent, "missing record is absent")
+
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/1.0", base), record)
+	ver, state = linked_keg_record_state_at(record)
+	testing.expect(t, ver == "1.0" && state == .Symlink, "dangling symlink record version known")
+	_ = os.remove(record)
+
+	write_test_file(t, record, "not a symlink")
+	ver, state = linked_keg_record_state_at(record)
+	testing.expect(t, ver == "" && state == .External, "regular file record is external state")
+
+	blocker := fmt.tprintf("%s/blocker", base)
+	write_test_file(t, blocker, "file, not a directory")
+	ver, state = linked_keg_record_state_at(fmt.tprintf("%s/app", blocker))
+	testing.expect(t, ver == "" && state == .Unknown, "uninspectable record is unknown, not absent")
+}
+
+@(test)
+test_remove_cask_artifact_propagates_failures :: proc(t: ^testing.T) {
+	base := test_cellar(t, "artifact-removal")
+	defer os.remove_all(base)
+	// Confirmed absence is success: already-gone artifacts must not
+	// block uninstall.
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/missing", base)), "missing artifact counts as removed")
+	// A regular file (e.g. a BIN_DIR symlink target entry) removes.
+	file_path := fmt.tprintf("%s/tool", base)
+	_ = os.write_entire_file_from_string(file_path, "x")
+	testing.expect(t, remove_cask_artifact(file_path), "file artifact removed")
+	testing.expect(t, !os.exists(file_path), "file artifact gone")
+	// A non-empty directory removed as a file fails and is reported,
+	// so remove_cask can stop before deleting the Caskroom entry.
+	dir_path := fmt.tprintf("%s/tree", base)
+	mkdir_p(t, dir_path)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/inner", dir_path), "x")
+	testing.expect(t, !remove_cask_artifact(dir_path), "non-empty dir as file removal fails")
+	testing.expect(t, os.is_dir(dir_path), "failed artifact remains for retry")
+	testing.expect(t, remove_cask_artifact(dir_path, true), "tree artifact removed with all=true")
+	// A parent directory replaced by a regular file: the artifact
+	// under it cannot exist (removal fails ENOTDIR, not Not_Exist),
+	// so it counts as absent and the replacement file is preserved.
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "replacement")
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/tool", blocker)), "artifact under non-directory parent counts as absent")
+	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/sub/tool", blocker), true), "tree artifact under non-directory parent counts as absent")
+	testing.expect(t, os.is_file(blocker), "replacement parent file preserved")
 }

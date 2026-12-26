@@ -1,0 +1,1645 @@
+package http
+
+import "core:c"
+import "core:dynlib"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
+
+// In-process HTTP client backed by libcurl, loaded lazily on first network
+// call via core:dynlib (dlopen). Non-network commands (`version`, `list`,
+// `info`, `search`, `autoremove`, etc.) pay zero dynamic-linking overhead and
+// never touch libcurl/OpenSSL/LDAP/SSH shared libraries at startup.
+//
+// C callbacks cannot rely on Odin's implicit `context`, so they use `proc "c"`
+// and carry state explicitly through `outstream: rawptr`. File downloads write
+// directly to a POSIX fd (zero per-chunk heap growth); in-memory fetches write
+// into a caller-provided `[]u8` backing buffer.
+
+// ── Minimal libcurl C ABI (mirrors vendor:curl) ──────────────────────────
+
+CURL  :: struct {}
+CURLM :: struct {}
+
+slist :: struct {
+	data: cstring,
+	next: ^slist,
+}
+
+off_t :: i64
+
+code :: enum c.int {
+	E_OK = 0,
+}
+
+Mcode :: enum c.int {
+	CALL_MULTI_PERFORM = -1,
+	OK                 = 0,
+}
+
+MSG :: enum c.int {
+	NONE = 0,
+	DONE = 1,
+}
+
+Msg :: struct {
+	msg:         MSG,
+	easy_handle: ^CURL,
+	data: struct #raw_union {
+		whatever: rawptr,
+		result:   code,
+	},
+}
+
+OPTTYPE_LONG          :: 0
+OPTTYPE_OBJECTPOINT   :: 10000
+OPTTYPE_FUNCTIONPOINT :: 20000
+OPTTYPE_OFF_T         :: 30000
+
+option :: enum c.int {
+	WRITEDATA       = OPTTYPE_OBJECTPOINT   + 1,
+	URL             = OPTTYPE_OBJECTPOINT   + 2,
+	WRITEFUNCTION   = OPTTYPE_FUNCTIONPOINT + 11,
+	TIMEOUT         = OPTTYPE_LONG          + 13,
+	USERAGENT        = OPTTYPE_OBJECTPOINT   + 18,
+	LOW_SPEED_LIMIT  = OPTTYPE_LONG          + 19,
+	LOW_SPEED_TIME   = OPTTYPE_LONG          + 20,
+	HTTPHEADER       = OPTTYPE_OBJECTPOINT   + 23,
+	HEADERDATA      = OPTTYPE_OBJECTPOINT   + 29,
+	TIMECONDITION    = OPTTYPE_LONG          + 33,
+	NOPROGRESS       = OPTTYPE_LONG          + 43,
+	NOBODY           = OPTTYPE_LONG          + 44,
+	FAILONERROR      = OPTTYPE_LONG          + 45,
+	FOLLOWLOCATION   = OPTTYPE_LONG          + 52,
+	XFERINFODATA     = OPTTYPE_OBJECTPOINT   + 57,
+	CAINFO           = OPTTYPE_OBJECTPOINT   + 65,
+	CAPATH           = OPTTYPE_OBJECTPOINT   + 97,
+	MAXREDIRS        = OPTTYPE_LONG          + 68,
+	CONNECTTIMEOUT   = OPTTYPE_LONG          + 78,
+	HEADERFUNCTION   = OPTTYPE_FUNCTIONPOINT + 79,
+	HTTP_VERSION     = OPTTYPE_LONG          + 84,
+	NOSIGNAL         = OPTTYPE_LONG          + 99,
+	ACCEPT_ENCODING  = OPTTYPE_OBJECTPOINT   + 102,
+	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
+	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
+	PROXY            = OPTTYPE_OBJECTPOINT   + 4,
+	USERPWD          = OPTTYPE_OBJECTPOINT   + 5,
+	PROXYUSERPWD     = OPTTYPE_OBJECTPOINT   + 6,
+	HTTPPROXYTUNNEL  = OPTTYPE_LONG          + 61,
+	PROXYTYPE        = OPTTYPE_LONG          + 101,
+	PROXYAUTH        = OPTTYPE_LONG          + 111,
+	NOPROXY          = OPTTYPE_OBJECTPOINT   + 177,
+	PROXYHEADER      = OPTTYPE_OBJECTPOINT   + 228,
+	PRE_PROXY        = OPTTYPE_OBJECTPOINT   + 262,
+	PROXY_CAINFO     = OPTTYPE_OBJECTPOINT   + 246,
+	PROXY_CAPATH     = OPTTYPE_OBJECTPOINT   + 247,
+	SSLCERT          = OPTTYPE_OBJECTPOINT   + 25,
+	KEYPASSWD        = OPTTYPE_OBJECTPOINT   + 26,
+	SSLCERTTYPE      = OPTTYPE_OBJECTPOINT   + 86,
+	SSLKEY           = OPTTYPE_OBJECTPOINT   + 87,
+	SSLKEYTYPE       = OPTTYPE_OBJECTPOINT   + 88,
+}
+
+INFO_LONG :: 0x200000
+
+INFO :: enum c.int {
+	RESPONSE_CODE   = INFO_LONG + 2,
+	CONDITION_UNMET = INFO_LONG + 35,
+}
+
+HTTP_VERSION_2TLS   :: 4
+TIMECOND_IFMODSINCE :: 1
+CURL_GLOBAL_DEFAULT :: c.long(3)
+MAX_PARALLEL_WINDOW :: 50
+
+// ── Lazy libcurl loader ──────────────────────────────────────────────────
+
+Curl_API :: struct {
+	global_init:         proc "c" (flags: c.long) -> code,
+	easy_init:           proc "c" () -> ^CURL,
+	easy_cleanup:        proc "c" (handle: ^CURL),
+	easy_setopt:         proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code,
+	easy_perform:        proc "c" (handle: ^CURL) -> code,
+	easy_getinfo:        proc "c" (handle: ^CURL, info: INFO, #c_vararg args: ..any) -> code,
+	slist_append:        proc "c" (list: ^slist, str: cstring) -> ^slist,
+	slist_free_all:      proc "c" (list: ^slist),
+	multi_init:          proc "c" () -> ^CURLM,
+	multi_cleanup:       proc "c" (multi: ^CURLM) -> Mcode,
+	multi_add_handle:    proc "c" (multi: ^CURLM, easy: ^CURL) -> Mcode,
+	multi_remove_handle: proc "c" (multi: ^CURLM, easy: ^CURL) -> Mcode,
+	multi_perform:       proc "c" (multi: ^CURLM, running: ^c.int) -> Mcode,
+	multi_poll:          proc "c" (multi: ^CURLM, extra_fds: rawptr, extra_nfds: c.uint, timeout_ms: c.int, ret: ^c.int) -> Mcode,
+	multi_info_read:     proc "c" (multi: ^CURLM, msgs_in_queue: ^c.int) -> ^Msg,
+}
+
+@(private)
+g_curl_mu: sync.Mutex
+@(private)
+g_curl_loaded: bool
+@(private)
+g_curl_ok: bool
+@(private)
+g_curl_lib: dynlib.Library
+@(private)
+g_curl: Curl_API
+
+@(private)
+ensure_curl :: proc() -> (^Curl_API, bool) {
+	sync.guard(&g_curl_mu)
+	if g_curl_loaded {
+		return &g_curl, g_curl_ok
+	}
+	defer { g_curl_loaded = true }
+
+	when ODIN_OS == .Darwin {
+		// ponytail: restrict lookup to trusted system/Homebrew paths; add other trusted absolute prefixes here rather than a bare name that searches the working directory.
+		candidates := []string{"/usr/lib/libcurl.4.dylib", "/opt/homebrew/lib/libcurl.dylib", "/usr/local/lib/libcurl.dylib"}
+	} else {
+		candidates := []string{"libcurl.so.4", "libcurl.so"}
+	}
+
+	lib: dynlib.Library
+	loaded := false
+	for name in candidates {
+		if l, ok := dynlib.load_library(name); ok {
+			lib = l
+			loaded = true
+			break
+		}
+	}
+	if !loaded {
+		fmt.eprintf("Error: failed to load libcurl: %s\n", dynlib.last_error())
+		return nil, false
+	}
+
+	load_sym :: proc(l: dynlib.Library, name: string, $T: typeid) -> (T, bool) {
+		p, ok := dynlib.symbol_address(l, name)
+		if !ok || p == nil {
+			return nil, false
+		}
+		return cast(T)p, true
+	}
+
+	ok: bool
+	if g_curl.global_init, ok         = load_sym(lib, "curl_global_init",         type_of(g_curl.global_init));         !ok do return nil, false
+	if g_curl.easy_init, ok           = load_sym(lib, "curl_easy_init",           type_of(g_curl.easy_init));           !ok do return nil, false
+	if g_curl.easy_cleanup, ok        = load_sym(lib, "curl_easy_cleanup",        type_of(g_curl.easy_cleanup));        !ok do return nil, false
+	if g_curl.easy_setopt, ok         = load_sym(lib, "curl_easy_setopt",         type_of(g_curl.easy_setopt));         !ok do return nil, false
+	if g_curl.easy_perform, ok        = load_sym(lib, "curl_easy_perform",        type_of(g_curl.easy_perform));        !ok do return nil, false
+	if g_curl.easy_getinfo, ok        = load_sym(lib, "curl_easy_getinfo",        type_of(g_curl.easy_getinfo));        !ok do return nil, false
+	if g_curl.slist_append, ok        = load_sym(lib, "curl_slist_append",        type_of(g_curl.slist_append));        !ok do return nil, false
+	if g_curl.slist_free_all, ok      = load_sym(lib, "curl_slist_free_all",      type_of(g_curl.slist_free_all));      !ok do return nil, false
+	if g_curl.multi_init, ok          = load_sym(lib, "curl_multi_init",          type_of(g_curl.multi_init));          !ok do return nil, false
+	if g_curl.multi_cleanup, ok       = load_sym(lib, "curl_multi_cleanup",       type_of(g_curl.multi_cleanup));       !ok do return nil, false
+	if g_curl.multi_add_handle, ok    = load_sym(lib, "curl_multi_add_handle",    type_of(g_curl.multi_add_handle));    !ok do return nil, false
+	if g_curl.multi_remove_handle, ok = load_sym(lib, "curl_multi_remove_handle", type_of(g_curl.multi_remove_handle)); !ok do return nil, false
+	if g_curl.multi_perform, ok       = load_sym(lib, "curl_multi_perform",       type_of(g_curl.multi_perform));       !ok do return nil, false
+	if g_curl.multi_info_read, ok     = load_sym(lib, "curl_multi_info_read",     type_of(g_curl.multi_info_read));     !ok do return nil, false
+	// curl_multi_poll was added in libcurl 7.66.0; keep it optional so older
+	// hosts still support single-file downloads and HEAD requests.
+	if mp, mp_ok := load_sym(lib, "curl_multi_poll", type_of(g_curl.multi_poll)); mp_ok {
+		g_curl.multi_poll = mp
+	}
+
+	if g_curl.global_init(CURL_GLOBAL_DEFAULT) != .E_OK {
+		return nil, false
+	}
+
+	g_curl_lib = lib
+	g_curl_ok = true
+	return &g_curl, true
+}
+
+// ── Streaming callbacks ──────────────────────────────────────────────────
+
+file_sink_state :: struct {
+	fd: posix.FD,
+}
+
+write_to_file_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^file_sink_state)outstream
+	total := size * nitems
+	if total == 0 {
+		return 0
+	}
+	remaining := total
+	ptr := buffer
+	for remaining > 0 {
+		n := posix.write(ss.fd, ptr, c.size_t(remaining))
+		if n < 0 {
+			return 0 // write error: abort transfer
+		}
+		remaining -= uint(n)
+		ptr = ptr[n:]
+	}
+	return total
+}
+
+buffer_sink_state :: struct {
+	buf: []u8,
+	n:   int,
+}
+
+write_to_buffer_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^buffer_sink_state)outstream
+	total := size * nitems
+	if total == 0 {
+		return 0
+	}
+	if ss.n + int(total) > len(ss.buf) {
+		return 0 // buffer too small: abort
+	}
+	copy(ss.buf[ss.n:], buffer[:total])
+	ss.n += int(total)
+	return total
+}
+
+write_discard_cb :: proc "c" (_buffer: [^]byte, size: c.size_t, nitems: c.size_t, _outstream: rawptr) -> c.size_t {
+	return size * nitems
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────
+
+build_headers_slist :: proc(api: ^Curl_API, headers: []string) -> (^slist, bool) {
+	list: ^slist = nil
+	for hdr in headers {
+		cstr, err := strings.clone_to_cstring(hdr, context.allocator)
+		if err != nil {
+			if list != nil do api.slist_free_all(list)
+			return nil, false
+		}
+		next := api.slist_append(list, cstr)
+		delete(cstr, context.allocator)
+		if next == nil {
+			if list != nil do api.slist_free_all(list)
+			return nil, false
+		}
+		list = next
+	}
+	return list, true
+}
+
+// ca_bundle_from_env picks the CA bundle the previous curl-CLI download
+// paths would have used: CURL_CA_BUNDLE is a curl-tool variable libcurl
+// itself ignores, and SSL_CERT_FILE is honoured only by some TLS
+// backends, so both must reach CURLOPT_CAINFO explicitly or downloads
+// behind a custom issuer fail verification after the move in-process.
+// CURL_CA_BUNDLE wins, matching the curl tool. Pure for tests.
+ca_bundle_from_env :: proc(curl_ca_bundle, ssl_cert_file: string) -> string {
+	if len(curl_ca_bundle) > 0 {
+		return curl_ca_bundle
+	}
+	return ssl_cert_file
+}
+
+// ca_path_from_env picks the CA directory to forward as CURLOPT_CAPATH.
+// SSL_CERT_DIR is honoured only by some TLS backends, and setting
+// CAINFO can suppress a backend's default directory lookup, so the
+// directory must be forwarded explicitly alongside any bundle or
+// certificates trusted only through it fail verification. Pure.
+ca_path_from_env :: proc(ssl_cert_dir: string) -> string {
+	return ssl_cert_dir
+}
+
+@(private)
+apply_ca_bundle :: proc(api: ^Curl_API, h: ^CURL) {
+	bundle := ca_bundle_from_env(
+		os.get_env("CURL_CA_BUNDLE", context.temp_allocator),
+		os.get_env("SSL_CERT_FILE", context.temp_allocator),
+	)
+	if len(bundle) > 0 {
+		bundle_c, err := strings.clone_to_cstring(bundle, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, .CAINFO, bundle_c)
+			delete(bundle_c, context.allocator)
+		}
+	}
+	ca_path := ca_path_from_env(os.get_env("SSL_CERT_DIR", context.temp_allocator))
+	if len(ca_path) > 0 {
+		ca_path_c, err := strings.clone_to_cstring(ca_path, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, .CAPATH, ca_path_c)
+			delete(ca_path_c, context.allocator)
+		}
+	}
+}
+
+// Curlrc_Proxy carries the proxy and CA settings a `.curlrc`
+// configured for the curl tool. Libcurl does not read `.curlrc`, so
+// without forwarding these, downloads that previously went through a
+// curlrc-only proxy (the curl subprocess read the file) silently go
+// direct and fail on networks that require that proxy, and a custom
+// issuer named only by cacert/capath (or, for an HTTPS proxy,
+// proxy-cacert/proxy-capath) fails verification. Proxy
+// environment variables need no forwarding: libcurl reads them itself
+// when CURLOPT_PROXY is unset, and an explicit curlrc proxy (even an
+// empty one, which disables proxying) overrides them, matching the
+// curl tool. The same precedence applies to CA settings: an explicit
+// curlrc cacert/capath overrides the env-derived CAINFO/CAPATH from
+// apply_ca_bundle (CURL_CA_BUNDLE is only the curl tool's fallback
+// when no cacert is configured, and it does not read SSL_CERT_FILE /
+// SSL_CERT_DIR at all), so apply_curlrc_proxy runs after
+// apply_ca_bundle at both call sites.
+Curlrc_Proxy :: struct {
+	proxy:           string,
+	has_proxy:       bool,
+	proxy_type:      c.long, // CURLOPT_PROXYTYPE, when has_proxy_type
+	has_proxy_type:  bool,
+	noproxy:         string,
+	has_noproxy:     bool,
+	proxy_user:      string,
+	has_proxy_user:  bool,
+	// Origin credentials (`user`/`-u`), forwarded as
+	// CURLOPT_USERPWD, separate from proxy_user above.
+	user:            string,
+	has_user:        bool,
+	preproxy:        string,
+	has_preproxy:    bool,
+	proxytunnel:     bool,
+	has_proxytunnel: bool,
+	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
+	has_proxy_auth:  bool,
+	proxy_headers:   [dynamic]string,
+	cacert:           string,
+	has_cacert:       bool,
+	capath:           string,
+	has_capath:       bool,
+	proxy_cacert:     string,
+	has_proxy_cacert: bool,
+	proxy_capath:     string,
+	has_proxy_capath: bool,
+	// Client-certificate settings for mutual TLS: cert/key (and
+	// their types) named only in .curlrc must reach the transfer,
+	// as they did when downloads ran the curl tool. key_passwd is
+	// shared by `pass` and the password half of `cert file:pass`,
+	// later option winning, as in the curl tool.
+	cert:            string,
+	has_cert:        bool,
+	cert_type:       string,
+	has_cert_type:   bool,
+	key:             string,
+	has_key:         bool,
+	key_type:        string,
+	has_key_type:    bool,
+	key_passwd:      string,
+	has_key_passwd:  bool,
+}
+
+// CURLAUTH_* / CURLPROXY_* values from curl.h.
+CURLAUTH_BASIC     :: c.long(1 << 0)
+CURLAUTH_DIGEST    :: c.long(1 << 1)
+CURLAUTH_NEGOTIATE :: c.long(1 << 2)
+CURLAUTH_NTLM      :: c.long(1 << 3)
+CURLAUTH_ANY       :: c.long(~u32(0))
+CURLPROXY_HTTP_1_0 :: c.long(1)
+
+// curlrc_unquote decodes a config value: double-quoted values process
+// backslash escapes, single-quoted are literal, unquoted values stop
+// at the first whitespace (curl's tokenization: a trailing comment
+// after an unquoted proxy is not part of the URL). Quoted values keep
+// their spaces. Temp-allocated when decoding changes the bytes.
+@(private)
+curlrc_unquote :: proc(value: string) -> string {
+	v := strings.trim_space(value)
+	if len(v) >= 2 && v[0] == '"' {
+		builder := strings.builder_make(context.temp_allocator)
+		i := 1
+		for i < len(v) && v[i] != '"' {
+			if v[i] == '\\' && i + 1 < len(v) {
+				i += 1
+				switch v[i] {
+				case 'n':
+					strings.write_byte(&builder, '\n')
+				case 't':
+					strings.write_byte(&builder, '\t')
+				case 'r':
+					strings.write_byte(&builder, '\r')
+				case:
+					strings.write_byte(&builder, v[i])
+				}
+			} else {
+				strings.write_byte(&builder, v[i])
+			}
+			i += 1
+		}
+		return strings.to_string(builder)
+	}
+	if len(v) >= 2 && v[0] == '\'' {
+		if end := strings.index_byte(v[1:], '\''); end >= 0 {
+			return v[1:1 + end]
+		}
+		return v[1:]
+	}
+	for i in 0 ..< len(v) {
+		if v[i] == ' ' || v[i] == '\t' {
+			return v[:i]
+		}
+	}
+	return v
+}
+
+// curlrc_option splits one config line into option name and raw
+// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`
+// forms, and whitespace/`=`/`:` separators. ok=false for blank,
+// comment, and unparseable lines.
+@(private)
+curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
+	trimmed := strings.trim_space(line)
+	if len(trimmed) == 0 || trimmed[0] == '#' {
+		return "", "", false
+	}
+	rest := trimmed
+	if strings.has_prefix(rest, "--") {
+		rest = rest[2:]
+	} else if rest[0] == '-' && len(rest) > 1 {
+		// Short option: single letter, value glued or separated.
+		switch rest[1] {
+		case 'x':
+			name = "proxy"
+		case 'U':
+			name = "proxy-user"
+		case 'u':
+			name = "user"
+		case 'p':
+			name = "proxytunnel"
+		case 'K':
+			name = "config"
+		case 'E':
+			name = "cert"
+		case:
+			return "", "", false
+		}
+		return name, strings.trim_space(rest[2:]), true
+	}
+	i := 0
+	for i < len(rest) {
+		b := rest[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		   (b >= '0' && b <= '9') || b == '-' || b == '.' {
+			i += 1
+		} else {
+			break
+		}
+	}
+	if i == 0 {
+		return "", "", false
+	}
+	name = rest[:i]
+	rest = strings.trim_space(rest[i:])
+	if len(rest) > 0 && (rest[0] == '=' || rest[0] == ':') {
+		rest = strings.trim_space(rest[1:])
+	}
+	return name, rest, true
+}
+
+@(private)
+curlrc_bool_value :: proc(value: string, default_value: bool) -> bool {
+	v := strings.to_lower(curlrc_unquote(value), context.temp_allocator)
+	switch v {
+	case "":
+		return default_value
+	case "true", "yes", "on", "1":
+		return true
+	case "false", "no", "off", "0":
+		return false
+	}
+	return default_value
+}
+
+// parse_curlrc_proxy_into folds one config file's proxy and CA
+// options into cfg, in order (later options win, as in the curl
+// tool). Other options are ignored.
+// String fields slice into content or the temp allocator.
+parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
+	for line in strings.split_lines(content, context.temp_allocator) {
+		name, raw_value, ok := curlrc_option(line)
+		if !ok {
+			continue
+		}
+		value := curlrc_unquote(raw_value)
+		switch name {
+		case "proxy":
+			cfg.proxy = value
+			cfg.has_proxy = true
+			cfg.has_proxy_type = false
+		case "proxy1.0":
+			cfg.proxy = value
+			cfg.has_proxy = true
+			cfg.proxy_type = CURLPROXY_HTTP_1_0
+			cfg.has_proxy_type = true
+		case "socks4", "socks4a", "socks5", "socks5-hostname":
+			// SOCKS proxy spellings: translate to the equivalent
+			// proxy URL unless the value already carries a scheme.
+			// libcurl has no socks5-hostname:// scheme; that option
+			// (resolve hostnames at the proxy) is socks5h://.
+			if strings.contains(value, "://") {
+				cfg.proxy = value
+			} else {
+				scheme := "socks5h" if name == "socks5-hostname" else name
+				cfg.proxy = fmt.tprintf("%s://%s", scheme, value)
+			}
+			cfg.has_proxy = true
+			cfg.has_proxy_type = false
+		case "noproxy":
+			cfg.noproxy = value
+			cfg.has_noproxy = true
+		case "proxy-user":
+			cfg.proxy_user = value
+			cfg.has_proxy_user = true
+		case "user":
+			cfg.user = value
+			cfg.has_user = true
+		case "preproxy":
+			cfg.preproxy = value
+			cfg.has_preproxy = true
+		case "proxytunnel":
+			cfg.proxytunnel = curlrc_bool_value(raw_value, true)
+			cfg.has_proxytunnel = true
+		case "no-proxytunnel":
+			cfg.proxytunnel = false
+			cfg.has_proxytunnel = true
+		case "proxy-anyauth":
+			cfg.proxy_auth = CURLAUTH_ANY
+			cfg.has_proxy_auth = true
+		case "proxy-basic":
+			cfg.proxy_auth = CURLAUTH_BASIC
+			cfg.has_proxy_auth = true
+		case "proxy-digest":
+			cfg.proxy_auth = CURLAUTH_DIGEST
+			cfg.has_proxy_auth = true
+		case "proxy-negotiate":
+			cfg.proxy_auth = CURLAUTH_NEGOTIATE
+			cfg.has_proxy_auth = true
+		case "proxy-ntlm":
+			cfg.proxy_auth = CURLAUTH_NTLM
+			cfg.has_proxy_auth = true
+		case "cacert":
+			cfg.cacert = value
+			cfg.has_cacert = true
+		case "capath":
+			cfg.capath = value
+			cfg.has_capath = true
+		case "proxy-cacert":
+			cfg.proxy_cacert = value
+			cfg.has_proxy_cacert = true
+		case "proxy-capath":
+			cfg.proxy_capath = value
+			cfg.has_proxy_capath = true
+		case "cert":
+			// `cert file:password`: the curl tool splits at the
+			// first colon and uses the password as KEYPASSWD; a
+			// later cert without a password keeps an earlier one.
+			if idx := strings.index_byte(value, ':'); idx >= 0 {
+				cfg.cert = value[:idx]
+				cfg.key_passwd = value[idx + 1:]
+				cfg.has_key_passwd = true
+			} else {
+				cfg.cert = value
+			}
+			cfg.has_cert = true
+		case "cert-type":
+			cfg.cert_type = value
+			cfg.has_cert_type = true
+		case "key":
+			cfg.key = value
+			cfg.has_key = true
+		case "key-type":
+			cfg.key_type = value
+			cfg.has_key_type = true
+		case "pass":
+			cfg.key_passwd = value
+			cfg.has_key_passwd = true
+		case "proxy-header":
+			if cfg.proxy_headers.allocator.procedure == nil {
+				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
+			}
+			append(&cfg.proxy_headers, value)
+		}
+	}
+}
+
+// curlrc_include_path returns the file a `config`/`-K` line includes.
+@(private)
+curlrc_include_path :: proc(line: string) -> (string, bool) {
+	name, raw_value, ok := curlrc_option(line)
+	if !ok || name != "config" {
+		return "", false
+	}
+	path := curlrc_unquote(raw_value)
+	return path, len(path) > 0
+}
+
+// load_curlrc_proxy_into reads path and folds its proxy options into
+// cfg, processing `config` includes inline (options after an include
+// override the included file's, as in the curl tool). Depth-bounded
+// so include cycles terminate.
+@(private)
+load_curlrc_proxy_into :: proc(path: string, cfg: ^Curlrc_Proxy, depth: int) {
+	if depth > 8 {
+		return
+	}
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		return
+	}
+	chunk_start := 0
+	content := string(data)
+	lines := strings.split_lines(content, context.temp_allocator)
+	for line, idx in lines {
+		if include, is_include := curlrc_include_path(line); is_include {
+			parse_curlrc_proxy_into(strings.join(lines[chunk_start:idx], "\n", context.temp_allocator), cfg)
+			load_curlrc_proxy_into(include, cfg, depth + 1)
+			chunk_start = idx + 1
+		}
+	}
+	parse_curlrc_proxy_into(strings.join(lines[chunk_start:], "\n", context.temp_allocator), cfg)
+}
+
+// curlrc_candidates lists the config files the curl tool would try,
+// in its search order: $CURL_HOME/.curlrc, then
+// $XDG_CONFIG_HOME/curlrc, then $HOME/.curlrc (with the default XDG
+// location $HOME/.config/curlrc last when XDG_CONFIG_HOME is unset).
+// XDG precedes $HOME/.curlrc: when both exist curl reads the XDG
+// file, so checking HOME first would apply the wrong proxy config.
+@(private)
+curlrc_candidates :: proc(curl_home, xdg, home: string) -> [dynamic]string {
+	candidates := make([dynamic]string, context.temp_allocator)
+	if len(curl_home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.curlrc", curl_home))
+	}
+	if len(xdg) > 0 {
+		append(&candidates, fmt.tprintf("%s/curlrc", xdg))
+	}
+	if len(home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.curlrc", home))
+		if len(xdg) == 0 {
+			append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
+		}
+	}
+	return candidates
+}
+
+@(private)
+curlrc_path :: proc() -> string {
+	candidates := curlrc_candidates(
+		os.get_env("CURL_HOME", context.temp_allocator),
+		os.get_env("XDG_CONFIG_HOME", context.temp_allocator),
+		os.get_env("HOME", context.temp_allocator),
+	)
+	for candidate in candidates {
+		if os.is_file(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// Proxy headers from .curlrc, as a libcurl slist built once and kept
+// for the process lifetime (bounded by the config file): handles
+// borrow it, so it must outlive every transfer.
+@(private)
+g_proxy_header_mu: sync.Mutex
+@(private)
+g_proxy_header_list: ^slist
+@(private)
+g_proxy_header_key: string // joined headers the cached list was built from
+
+@(private)
+proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
+	key := strings.join(headers, "\n", context.temp_allocator)
+	sync.guard(&g_proxy_header_mu)
+	if g_proxy_header_list != nil && g_proxy_header_key == key {
+		return g_proxy_header_list
+	}
+	list, ok := build_headers_slist(api, headers)
+	if !ok {
+		return nil
+	}
+	// A changed config replaces the cache; the old list is left for
+	// the process lifetime rather than freed, since an in-flight
+	// transfer may still borrow it.
+	g_proxy_header_list = list
+	g_proxy_header_key = strings.clone(key, context.allocator)
+	return g_proxy_header_list
+}
+
+// curlrc_ensure_loopback_bypass makes apply_curlrc_proxy merge a
+// loopback entry into any .curlrc noproxy list it forwards. Only
+// the package tests set it (at process startup, before test workers
+// spawn): an explicit CURLOPT_NOPROXY from a developer's .curlrc
+// overrides the no_proxy environment bypass the loopback fixtures
+// rely on, routing fixture requests to a real proxy. Merging (rather
+// than suppressing .curlrc forwarding outright) keeps the proxy and
+// CA settings available to the live tests in the same process.
+// Production never sets it.
+@(private)
+curlrc_ensure_loopback_bypass: bool
+
+// noproxy_with_loopback returns existing with 127.0.0.1 added unless
+// an explicit loopback entry is already listed, or the complete
+// value is "*" — libcurl recognises bypass-all only for the whole
+// value, so "example.com,*" does not bypass anything by itself and
+// still needs the loopback entry.
+@(private)
+noproxy_with_loopback :: proc(existing: string, allocator := context.temp_allocator) -> string {
+	if strings.trim_space(existing) == "*" {
+		return strings.clone(existing, allocator)
+	}
+	rest := existing
+	for len(rest) > 0 {
+		entry: string
+		if idx := strings.index(rest, ","); idx >= 0 {
+			entry = strings.trim_space(rest[:idx])
+			rest = rest[idx + 1:]
+		} else {
+			entry = strings.trim_space(rest)
+			rest = ""
+		}
+		if entry == "127.0.0.1" {
+			return strings.clone(existing, allocator)
+		}
+	}
+	if len(strings.trim_space(existing)) == 0 {
+		return strings.clone("127.0.0.1", allocator)
+	}
+	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
+}
+
+// apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
+// handle. Called for every download path (configure_common and the
+// parallel spawn_slot) after apply_ca_bundle, so an explicit curlrc
+// cacert/capath overrides the env-derived CAINFO/CAPATH (see
+// Curlrc_Proxy). An empty cacert/capath is not forwarded: libcurl
+// treats an empty CAINFO as an error rather than a reset, so an
+// invalid empty config value must not break every download.
+@(private)
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
+	path := curlrc_path()
+	if len(path) == 0 {
+		return
+	}
+	cfg: Curlrc_Proxy
+	load_curlrc_proxy_into(path, &cfg, 0)
+	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
+		value_c, err := strings.clone_to_cstring(value, context.allocator)
+		if err == nil {
+			api.easy_setopt(h, opt, value_c)
+			delete(value_c, context.allocator)
+		}
+	}
+	if cfg.has_proxy {
+		set_string_option(api, h, .PROXY, cfg.proxy)
+	}
+	if cfg.has_proxy_type {
+		api.easy_setopt(h, .PROXYTYPE, cfg.proxy_type)
+	}
+	if cfg.has_noproxy {
+		noproxy := cfg.noproxy
+		if curlrc_ensure_loopback_bypass {
+			noproxy = noproxy_with_loopback(noproxy)
+		}
+		set_string_option(api, h, .NOPROXY, noproxy)
+	}
+	if cfg.has_proxy_user {
+		set_string_option(api, h, .PROXYUSERPWD, cfg.proxy_user)
+	}
+	// Origin credentials: an empty value is not forwarded
+	// (libcurl treats it as an error, not a reset), matching
+	// the CA/client-cert settings below.
+	if cfg.has_user && len(cfg.user) > 0 {
+		set_string_option(api, h, .USERPWD, cfg.user)
+	}
+	if cfg.has_preproxy {
+		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)
+	}
+	if cfg.has_proxytunnel {
+		api.easy_setopt(h, .HTTPPROXYTUNNEL, c.long(1) if cfg.proxytunnel else c.long(0))
+	}
+	if cfg.has_proxy_auth {
+		api.easy_setopt(h, .PROXYAUTH, cfg.proxy_auth)
+	}
+	if cfg.has_cacert && len(cfg.cacert) > 0 {
+		set_string_option(api, h, .CAINFO, cfg.cacert)
+	}
+	if cfg.has_capath && len(cfg.capath) > 0 {
+		set_string_option(api, h, .CAPATH, cfg.capath)
+	}
+	// Proxy CA settings verify an HTTPS proxy itself, separately
+	// from the origin CA above; like cacert/capath, an empty value
+	// is not forwarded (libcurl treats it as an error, not a reset).
+	if cfg.has_proxy_cacert && len(cfg.proxy_cacert) > 0 {
+		set_string_option(api, h, .PROXY_CAINFO, cfg.proxy_cacert)
+	}
+	if cfg.has_proxy_capath && len(cfg.proxy_capath) > 0 {
+		set_string_option(api, h, .PROXY_CAPATH, cfg.proxy_capath)
+	}
+	// Client certificate/key for mutual TLS. Empty values are not
+	// forwarded (libcurl treats them as an error, not a reset),
+	// matching the CA settings above.
+	if cfg.has_cert && len(cfg.cert) > 0 {
+		set_string_option(api, h, .SSLCERT, cfg.cert)
+	}
+	if cfg.has_cert_type && len(cfg.cert_type) > 0 {
+		set_string_option(api, h, .SSLCERTTYPE, cfg.cert_type)
+	}
+	if cfg.has_key && len(cfg.key) > 0 {
+		set_string_option(api, h, .SSLKEY, cfg.key)
+	}
+	if cfg.has_key_type && len(cfg.key_type) > 0 {
+		set_string_option(api, h, .SSLKEYTYPE, cfg.key_type)
+	}
+	if cfg.has_key_passwd && len(cfg.key_passwd) > 0 {
+		set_string_option(api, h, .KEYPASSWD, cfg.key_passwd)
+	}
+	if len(cfg.proxy_headers) > 0 {
+		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {
+			api.easy_setopt(h, .PROXYHEADER, list)
+		}
+	}
+}
+
+configure_common :: proc(
+	api: ^Curl_API,
+	h: ^CURL,
+	url: string,
+	headers: []string,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+	accept_encoding: bool = true,
+) -> (list: ^slist, ok: bool) {
+	url_c, err := strings.clone_to_cstring(url, context.allocator)
+	if err != nil {
+		return nil, false
+	}
+	api.easy_setopt(h, .URL, url_c)
+	delete(url_c, context.allocator)
+
+	apply_ca_bundle(api, h)
+	apply_curlrc_proxy(api, h)
+	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
+	api.easy_setopt(h, .MAXREDIRS, c.long(50))
+	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
+	if accept_encoding {
+		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+	}
+	api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+	api.easy_setopt(h, .NOSIGNAL, c.long(1))
+	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
+	if timeout > 0 {
+		api.easy_setopt(h, .TIMEOUT, timeout)
+	} else {
+		api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
+		api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
+	}
+
+	hdr_ok: bool
+	list, hdr_ok = build_headers_slist(api, headers)
+	if !hdr_ok {
+		return nil, false
+	}
+	if list != nil {
+		api.easy_setopt(h, .HTTPHEADER, list)
+	}
+	return list, true
+}
+
+is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
+	status: c.long
+	if api.easy_getinfo(h, .RESPONSE_CODE, &status) != .E_OK {
+		return true
+	}
+	if status == 0 {
+		// Non-HTTP schemes (e.g. file://) complete easy_perform with .E_OK and no HTTP status.
+		return false
+	}
+	return status < 200 || status >= 400
+}
+
+is_not_modified :: proc(api: ^Curl_API, h: ^CURL) -> bool {
+	status: c.long
+	return api.easy_getinfo(h, .RESPONSE_CODE, &status) == .E_OK && status == 304
+}
+
+// ── Public API ───────────────────────────────────────────────────────────
+
+// progress_state tracks single-download stderr hash-bar output without
+// requiring Odin's implicit context inside libcurl's C callback.
+progress_state :: struct {
+	last_pct: int,
+	printed:  bool,
+}
+
+@(private)
+progress_cb :: proc "c" (clientp: rawptr, dltotal, dlnow, ultotal, ulnow: off_t) -> c.int {
+	if clientp == nil || dltotal <= 0 {
+		return 0
+	}
+	ps := (^progress_state)(clientp)
+	pct := int((dlnow * 100) / dltotal)
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	if ps.printed && pct != 100 && pct < ps.last_pct + 2 {
+		return 0
+	}
+	ps.last_pct = pct
+	ps.printed = true
+
+	BAR_WIDTH :: 40
+	filled := (pct * BAR_WIDTH) / 100
+	buf: [64]u8
+	pos := 0
+	buf[pos] = '\r'; pos += 1
+	buf[pos] = '[';  pos += 1
+	for i in 0 ..< BAR_WIDTH {
+		buf[pos] = '#' if i < filled else ' '
+		pos += 1
+	}
+	buf[pos] = ']'; pos += 1
+	buf[pos] = ' '; pos += 1
+	if pct >= 100 {
+		buf[pos] = '1'; pos += 1
+		buf[pos] = '0'; pos += 1
+		buf[pos] = '0'; pos += 1
+	} else {
+		buf[pos] = ' '; pos += 1
+		buf[pos] = u8('0' + (pct / 10)) if pct >= 10 else ' '
+		pos += 1
+		buf[pos] = u8('0' + (pct % 10)); pos += 1
+	}
+	buf[pos] = '%'; pos += 1
+	_ = posix.write(posix.STDERR_FILENO, raw_data(buf[:pos]), c.size_t(pos))
+	return 0
+}
+
+fetch_to_file :: proc(
+	url, out_path: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+	show_progress: bool = false,
+	accept_encoding: bool = true,
+) -> bool {
+	api, aok := ensure_curl()
+	if !aok {
+		return false
+	}
+
+	// Stage to a unique, exclusively created sibling temp file (O_CREAT|O_EXCL
+	// via os.create_temp_file) and rename only after a successful 2xx/3xx
+	// transfer. Prevents both concurrent `.part` collisions and symlink
+	// truncation attacks in shared temp directories.
+	stage_dir := "."
+	if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
+		stage_dir = out_path[:slash] if slash > 0 else "/"
+	}
+	f, ferr := os.create_temp_file(stage_dir, ".ubrew_dl_*.part")
+	if ferr != nil {
+		return false
+	}
+	part_path := strings.clone(os.name(f), context.allocator)
+	defer delete(part_path, context.allocator)
+	file_closed := false
+	defer if !file_closed {
+		_ = os.close(f)
+	}
+	promoted := false
+	defer if !promoted {
+		_ = os.remove(part_path)
+	}
+
+	ss := file_sink_state{fd = posix.FD(os.fd(f))}
+	h := api.easy_init()
+	if h == nil {
+		return false
+	}
+	defer api.easy_cleanup(h)
+
+	list, ok := configure_common(api, h, url, headers, connect_timeout, timeout, accept_encoding)
+	if !ok {
+		return false
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEDATA, &ss)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+	// Abort 4xx/5xx at the status line instead of transferring the
+	// error body into the staging file only to discard it after the
+	// status check below. fetch_to_file only: fetch_parallel must
+	// keep completed 404s classifiable as .Not_Found, which a
+	// FAILONERROR transfer error would mask as a transport failure.
+	// 304 is below 400, so conditional fetches are unaffected.
+	api.easy_setopt(h, .FAILONERROR, c.long(1))
+
+	ps := progress_state{last_pct = -100}
+	if show_progress {
+		api.easy_setopt(h, .NOPROGRESS, c.long(0))
+		api.easy_setopt(h, .XFERINFODATA, &ps)
+		api.easy_setopt(h, .XFERINFOFUNCTION, progress_cb)
+	}
+
+	perf_code := api.easy_perform(h)
+	if ps.printed {
+		nl := [1]u8{'\n'}
+		_ = posix.write(posix.STDERR_FILENO, raw_data(nl[:]), 1)
+	}
+	if perf_code != .E_OK {
+		return false
+	}
+	if is_http_error(api, h) {
+		return false
+	}
+	if is_not_modified(api, h) {
+		// Caller-supplied conditional headers can yield a 304 with an empty
+		// body; the existing destination stays untouched, as in
+		// fetch_parallel. Remove the staging file explicitly so a cleanup
+		// failure (e.g. the destination directory turned read-only during
+		// the request) is reported instead of discarded by the deferred
+		// cleanup, matching fetch_parallel's aggregate result.
+		if os.close(f) != nil {
+			file_closed = true
+			return false
+		}
+		file_closed = true
+		if os.remove(part_path) != nil {
+			return false
+		}
+		promoted = true // staging file gone; nothing for the defer to drop
+		return true
+	}
+	if os.close(f) != nil {
+		file_closed = true
+		return false
+	}
+	file_closed = true
+	if os.rename(part_path, out_path) != nil {
+		return false
+	}
+	promoted = true
+	return true
+}
+
+fetch_buffer :: proc(
+	url: string,
+	buf: []u8,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+) -> (n: int, ok: bool) {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0, false
+	}
+
+	ss := buffer_sink_state{buf = buf}
+	h := api.easy_init()
+	if h == nil {
+		return 0, false
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0, false
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEDATA, &ss)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_buffer_cb)
+
+	if api.easy_perform(h) != .E_OK {
+		return 0, false
+	}
+	if is_http_error(api, h) {
+		return 0, false
+	}
+	return ss.n, true
+}
+
+head_status :: proc(
+	url: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+) -> c.long {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0
+	}
+
+	h := api.easy_init()
+	if h == nil {
+		return 0
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .WRITEFUNCTION, write_discard_cb)
+	api.easy_setopt(h, .NOBODY, c.long(1))
+
+	if api.easy_perform(h) != .E_OK {
+		return 0
+	}
+	status: c.long
+	if api.easy_getinfo(h, .RESPONSE_CODE, &status) == .E_OK {
+		return status
+	}
+	return 0
+}
+
+// Fetch_Parallel_Outcome classifies one fetch_parallel transfer.
+// Not_Found is a completed HTTP 404: the candidate simply does not
+// exist, which speculative-probe callers must tell apart from a
+// transport failure (Failed: DNS/connect/TLS/timeout, another HTTP
+// error status, or a local staging failure). Error bodies are never
+// promoted to the destination in either case.
+Fetch_Parallel_Outcome :: enum {
+	Failed,
+	Ok,
+	Not_Found,
+}
+
+// fetch_parallel_outcome folds one completed transfer into its
+// per-transfer classification. A local staging failure (promotion,
+// close, or staging-file cleanup) is Failed even when the transfer
+// itself succeeded (304) or completed as a 404: the destination or
+// its staging file was left in an unproven state, so neither Ok nor
+// the speculative-probe Not_Found may be reported for it.
+@(private)
+fetch_parallel_outcome :: proc(transfer_ok, is_not_found, staging_failed: bool) -> Fetch_Parallel_Outcome {
+	if staging_failed {
+		return .Failed
+	}
+	if transfer_ok {
+		return .Ok
+	}
+	if is_not_found {
+		return .Not_Found
+	}
+	return .Failed
+}
+
+fetch_parallel :: proc(
+	urls, out_files: []string,
+	headers: []string = nil,
+	z_files: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+	accept_encoding: bool = true,
+) -> bool {
+	return fetch_parallel_outcomes(urls, out_files, headers, z_files, connect_timeout, timeout, accept_encoding, nil)
+}
+
+// fetch_parallel_outcomes is fetch_parallel plus per-transfer
+// classification: when outcomes is non-nil it must have one entry per
+// URL and is filled for every transfer (Failed unless proven Ok or a
+// completed 404). The bool result keeps fetch_parallel's contract:
+// true only when every transfer succeeded.
+fetch_parallel_outcomes :: proc(
+	urls, out_files: []string,
+	headers: []string = nil,
+	z_files: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+	accept_encoding: bool = true,
+	outcomes: []Fetch_Parallel_Outcome = nil,
+) -> bool {
+	if len(urls) != len(out_files) || len(urls) == 0 {
+		return false
+	}
+	if outcomes != nil && len(outcomes) != len(urls) {
+		return false
+	}
+	for &outcome in outcomes {
+		outcome = .Failed
+	}
+	api, aok := ensure_curl()
+	if !aok {
+		return false
+	}
+
+	multi := api.multi_init()
+	if multi == nil {
+		return false
+	}
+	defer api.multi_cleanup(multi)
+
+	shared_headers, hdr_ok := build_headers_slist(api, headers)
+	if !hdr_ok {
+		return false
+	}
+	defer if shared_headers != nil {
+		api.slist_free_all(shared_headers)
+	}
+
+	// Keep at most MAX_PARALLEL_WINDOW active handles + output fds open at
+	// once (matching curl --parallel's default of 50) so large batches never
+	// exhaust the process file-descriptor limit.
+	Parallel_Slot :: struct {
+		handle:    ^CURL,
+		file:      ^os.File,
+		part_path: string,
+		out_path:  string,
+		sink:      file_sink_state,
+		active:    bool,
+		idx:       int, // index into urls/outcomes
+	}
+	window := min(len(urls), MAX_PARALLEL_WINDOW)
+	slots := make([]Parallel_Slot, window, context.allocator)
+	defer {
+		for &slot in slots {
+			if slot.handle != nil {
+				api.multi_remove_handle(multi, slot.handle)
+				api.easy_cleanup(slot.handle)
+				slot.handle = nil
+			}
+			if slot.file != nil {
+				_ = os.close(slot.file)
+				slot.file = nil
+			}
+			if len(slot.part_path) > 0 {
+				_ = os.remove(slot.part_path)
+				delete(slot.part_path, context.allocator)
+				slot.part_path = ""
+			}
+		}
+		delete(slots, context.allocator)
+	}
+
+	next_idx := 0
+	active_count := 0
+	completed := 0
+	all_ok := true
+
+	spawn_slot :: proc(
+		api: ^Curl_API,
+		multi: ^CURLM,
+		slot: ^Parallel_Slot,
+		url, out_path: string,
+		shared_headers: ^slist,
+		z_file: string,
+		connect_timeout, timeout: c.long,
+		accept_encoding: bool,
+	) -> bool {
+		stage_dir := "."
+		if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
+			stage_dir = out_path[:slash] if slash > 0 else "/"
+		}
+		f, ferr := os.create_temp_file(stage_dir, ".ubrew_dl_*.part")
+		if ferr != nil {
+			return false
+		}
+		part_path := strings.clone(os.name(f), context.allocator)
+		h := api.easy_init()
+		if h == nil {
+			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
+			return false
+		}
+		url_c, err := strings.clone_to_cstring(url, context.allocator)
+		if err != nil {
+			api.easy_cleanup(h)
+			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
+			return false
+		}
+		api.easy_setopt(h, .URL, url_c)
+		delete(url_c, context.allocator)
+
+		slot.file = f
+		slot.part_path = part_path
+		slot.out_path = out_path
+		slot.sink = file_sink_state{fd = posix.FD(os.fd(f))}
+		slot.handle = h
+		slot.active = true
+
+		api.easy_setopt(h, .WRITEDATA, &slot.sink)
+		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
+		apply_ca_bundle(api, h)
+		apply_curlrc_proxy(api, h)
+		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
+		api.easy_setopt(h, .MAXREDIRS, c.long(50))
+		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
+		if accept_encoding {
+			api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
+		}
+		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
+		api.easy_setopt(h, .NOSIGNAL, c.long(1))
+		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
+		if timeout > 0 {
+			api.easy_setopt(h, .TIMEOUT, timeout)
+		} else {
+			api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
+			api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
+		}
+		if shared_headers != nil {
+			api.easy_setopt(h, .HTTPHEADER, shared_headers)
+		}
+		if len(z_file) > 0 {
+			if st, serr := os.stat(z_file, context.temp_allocator); serr == nil {
+				secs := time.to_unix_seconds(st.modification_time)
+				if secs > 0 {
+					api.easy_setopt(h, .TIMECONDITION, c.long(TIMECOND_IFMODSINCE))
+					api.easy_setopt(h, .TIMEVALUE_LARGE, off_t(secs))
+				}
+			}
+		}
+		if api.multi_add_handle(multi, h) != .OK {
+			api.easy_cleanup(h)
+			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
+			slot.handle = nil
+			slot.file = nil
+			slot.part_path = ""
+			slot.out_path = ""
+			slot.active = false
+			return false
+		}
+		return true
+	}
+
+	fill_window := proc(
+		api: ^Curl_API,
+		multi: ^CURLM,
+		slots: []Parallel_Slot,
+		urls, out_files, z_files: []string,
+		shared_headers: ^slist,
+		connect_timeout, timeout: c.long,
+		next_idx: ^int,
+		active_count: ^int,
+		completed: ^int,
+		all_ok: ^bool,
+		accept_encoding: bool,
+	) {
+		for &slot in slots {
+			if slot.active do continue
+			if next_idx^ >= len(urls) do return
+			idx := next_idx^
+			next_idx^ += 1
+			z_file := z_files[idx] if len(z_files) > idx else ""
+			// A spawn failure keeps the pre-filled Failed outcome.
+			slot.idx = idx
+			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, z_file, connect_timeout, timeout, accept_encoding) {
+				active_count^ += 1
+			} else {
+				all_ok^ = false
+				completed^ += 1
+			}
+		}
+	}
+
+	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+
+	running: c.int = 0
+	for completed < len(urls) {
+		mc := api.multi_perform(multi, &running)
+		if mc != .OK && mc != .CALL_MULTI_PERFORM {
+			all_ok = false
+			break
+		}
+		for {
+			queue: c.int = 0
+			msg := api.multi_info_read(multi, &queue)
+			if msg == nil {
+				break
+			}
+			if msg.msg == .DONE {
+				completed += 1
+				curl_ok := msg.data.result == .E_OK
+				transfer_ok := curl_ok
+				status: c.long = 0
+				status_known := false
+				cond_unmet: c.long = 0
+				if transfer_ok && msg.easy_handle != nil {
+					if api.easy_getinfo(msg.easy_handle, .RESPONSE_CODE, &status) != .E_OK {
+						transfer_ok = false
+					} else {
+						status_known = true
+						if status != 0 && (status < 200 || status >= 400) {
+							transfer_ok = false
+						} else {
+							_ = api.easy_getinfo(msg.easy_handle, .CONDITION_UNMET, &cond_unmet)
+						}
+					}
+				} else {
+					transfer_ok = false
+				}
+				is_not_found := curl_ok && status_known && status == 404
+				if !transfer_ok {
+					all_ok = false
+				}
+				for &slot in slots {
+					if slot.active && slot.handle == msg.easy_handle {
+						api.multi_remove_handle(multi, slot.handle)
+						api.easy_cleanup(slot.handle)
+						slot.handle = nil
+						close_err: os.Error = nil
+						staging_failed := false
+						if slot.file != nil {
+							close_err = os.close(slot.file)
+							slot.file = nil
+						}
+						if len(slot.part_path) > 0 {
+							if transfer_ok && close_err == nil {
+								// Promote fresh bytes; on 304 or unmet time condition (e.g. file://)
+								// leave any existing destination untouched.
+								if status == 304 || cond_unmet != 0 {
+									if os.remove(slot.part_path) != nil {
+										staging_failed = true
+										all_ok = false
+									}
+								} else if os.rename(slot.part_path, slot.out_path) != nil {
+									_ = os.remove(slot.part_path)
+									staging_failed = true
+									all_ok = false
+								}
+							} else {
+								// A close failure means the promoted bytes cannot
+								// be trusted; report .Failed for this transfer. A
+								// pure transfer failure (e.g. 404) keeps its own
+								// outcome below, unless the staging file could
+								// not be cleaned up either.
+								if os.remove(slot.part_path) != nil || close_err != nil {
+									staging_failed = true
+								}
+								all_ok = false
+							}
+							delete(slot.part_path, context.allocator)
+							slot.part_path = ""
+							slot.out_path = ""
+						}
+						if outcomes != nil {
+							outcomes[slot.idx] = fetch_parallel_outcome(transfer_ok, is_not_found, staging_failed)
+						}
+						slot.active = false
+						active_count -= 1
+						break
+					}
+				}
+			}
+		}
+		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+		if completed >= len(urls) {
+			break
+		}
+		if running == 0 && active_count == 0 && next_idx >= len(urls) {
+			break
+		}
+		if active_count == 0 && next_idx < len(urls) {
+			// No transfers in flight (stage creation failed for the
+			// whole window): polling an empty multi handle waits the
+			// full timeout per refill. Loop to schedule the rest.
+			continue
+		}
+		if api.multi_poll != nil {
+			numfds: c.int = 0
+			pmc := api.multi_poll(multi, nil, 0, 1000, &numfds)
+			if pmc != .OK {
+				all_ok = false
+				break
+			}
+		} else {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+
+	if completed != len(urls) {
+		all_ok = false
+	}
+	return all_ok
+}
+
+header_sink_state :: struct {
+	content_length: i64,
+	has_length:     bool,
+}
+
+header_cb :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	ss := cast(^header_sink_state)outstream
+	line := buffer[:size * nitems]
+	// Reset stored Content-Length at the start of each HTTP response header
+	// block so a redirect target without Content-Length cannot inherit the
+	// previous hop's value.
+	if len(line) >= 5 && line[0] == 'H' && line[1] == 'T' && line[2] == 'T' && line[3] == 'P' && line[4] == '/' {
+		ss.content_length = 0
+		ss.has_length = false
+		return size * nitems
+	}
+	name_len := 15 // len("content-length:")
+	lit := "content-length:"
+	if len(line) > name_len {
+		ok := true
+		for i in 0..<name_len {
+			ch := line[i]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 32
+			}
+			if ch != lit[i] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			val := line[name_len:]
+			start := 0
+			for start < len(val) && (val[start] == ' ' || val[start] == '\t' || val[start] == '\r' || val[start] == '\n') {
+				start += 1
+			}
+			end := len(val)
+			for end > start && (val[end - 1] == ' ' || val[end - 1] == '\t' || val[end - 1] == '\r' || val[end - 1] == '\n') {
+				end -= 1
+			}
+			val = val[start:end]
+			v: i64 = 0
+			iv := len(val) > 0
+			i := 0
+			neg := false
+			if iv && val[0] == '-' {
+				neg = true
+				i = 1
+			}
+			for i < len(val) {
+				ch := val[i]
+				if ch < '0' || ch > '9' {
+					iv = false
+					break
+				}
+				v = v * 10 + i64(ch - '0')
+				i += 1
+			}
+			if iv {
+				if neg {
+					v = -v
+				}
+				ss.content_length = v
+				ss.has_length = true
+			}
+		}
+	}
+	return size * nitems
+}
+
+head_content_length :: proc(
+	url: string,
+	headers: []string = nil,
+	connect_timeout: c.long = 30,
+	timeout: c.long = 0,
+) -> i64 {
+	api, aok := ensure_curl()
+	if !aok {
+		return 0
+	}
+
+	ss := header_sink_state{}
+
+	h := api.easy_init()
+	if h == nil {
+		return 0
+	}
+	defer api.easy_cleanup(h)
+
+	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	if !cok {
+		return 0
+	}
+	defer if list != nil {
+		api.slist_free_all(list)
+	}
+
+	api.easy_setopt(h, .HEADERDATA, &ss)
+	api.easy_setopt(h, .HEADERFUNCTION, header_cb)
+	api.easy_setopt(h, .WRITEFUNCTION, write_discard_cb)
+	api.easy_setopt(h, .NOBODY, c.long(1))
+
+	if api.easy_perform(h) != .E_OK {
+		return 0
+	}
+	// An error response's Content-Length is the error page's size, not the
+	// artifact's; report unknown (0) like every other failure path here.
+	if is_http_error(api, h) {
+		return 0
+	}
+	if ss.has_length && ss.content_length > 0 {
+		return ss.content_length
+	}
+	return 0
+}

@@ -1,5 +1,6 @@
 package history
 
+import "base:intrinsics"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -48,6 +49,12 @@ Entry :: struct {
 	timestamp:     string,
 	from_version:  string,
 	from_revision: int,
+	// event_id identifies one deferred-history submission attempt
+	// (see submit_pending_deferred_history): recording the same
+	// event_id twice is a no-op, so an acknowledgement write that
+	// fails after the event saved cannot duplicate it on retry.
+	// Empty for ordinary events; absent in older history files.
+	event_id:      string,
 }
 
 has_from_version :: proc(e: Entry) -> bool {
@@ -98,62 +105,88 @@ write_entry_json :: proc(b: ^strings.Builder, e: Entry) {
 		strings.write_string(b, ",\"from_revision\":")
 		fmt.sbprintf(b, "%d", e.from_revision)
 	}
+	if len(e.event_id) > 0 {
+		strings.write_string(b, ",\"event_id\":\"")
+		json_escape(b, e.event_id)
+		strings.write_rune(b, '"')
+	}
 	strings.write_rune(b, '}')
 }
 
+// load is the read-only display form: any failure yields whatever
+// could be read (usually empty). Writers must use load_checked:
+// saving the empty result of a failed load would atomically replace
+// an unreadable or corrupt history.json and erase every earlier
+// entry and event_id.
 load :: proc(allocator := context.allocator) -> (names: [dynamic]string, entries_map: map[string][dynamic]Entry) {
+	names, entries_map, _ = load_checked(allocator)
+	return names, entries_map
+}
+
+// load_checked distinguishes a missing (or empty) history file —
+// legitimately empty history — from a read failure, unparseable
+// JSON, or a structurally invalid document, which report ok=false.
+// The collections are still returned (partial where parsing got
+// that far) for display, but a writer must not save them back over
+// the file it could not faithfully read.
+load_checked :: proc(allocator := context.allocator) -> (names: [dynamic]string, entries_map: map[string][dynamic]Entry, ok: bool) {
 	names = make([dynamic]string, allocator)
 	entries_map = make(map[string][dynamic]Entry, allocator)
 
 	data, rerr := os.read_entire_file(HISTORY_FILE, allocator)
 	if rerr != nil {
-		return
+		return names, entries_map, rerr == .Not_Exist
 	}
 	defer delete(data, allocator)
 
 	content := strings.trim_space(string(data))
-	if len(content) == 0 { return }
+	if len(content) == 0 { return names, entries_map, true }
 
 	val, perr := json.parse(data)
 	if perr != nil {
 		fmt.printf("Warning: failed to parse history.json: %v\n", perr)
-		return
+		return names, entries_map, false
 	}
 	defer json.destroy_value(val)
 
 	root, is_obj := val.(json.Object)
-	if !is_obj { return }
+	if !is_obj { return names, entries_map, false }
 
 	pkgs_val, has_pkgs := root["packages"]
-	if !has_pkgs { return }
+	if !has_pkgs { return names, entries_map, false }
 	pkgs_obj, is_obj2 := pkgs_val.(json.Object)
-	if !is_obj2 { return }
+	if !is_obj2 { return names, entries_map, false }
+
+	ok = true
 
 	for pkg_name, pkg_val in pkgs_obj {
 		pkg_arr, is_arr := pkg_val.(json.Array)
-		if !is_arr { continue }
+		if !is_arr { ok = false; continue }
 		entries := make([dynamic]Entry, allocator)
 		for item in pkg_arr {
 			item_obj, is_obj3 := item.(json.Object)
-			if !is_obj3 { continue }
+			if !is_obj3 { ok = false; continue }
 			e := Entry{from_revision = NO_FROM_REVISION}
-			if v, ok := item_obj["version"]; ok {
-				if s, ok2 := v.(json.String); ok2 { e.version = strings.clone(string(s), allocator) }
+			if v, has := item_obj["version"]; has {
+				if s, ok2 := v.(json.String); ok2 { e.version = strings.clone(string(s), allocator) } else { ok = false }
 			}
-			if v, ok := item_obj["revision"]; ok {
-				if n, ok2 := v.(json.Integer); ok2 { e.revision = int(n) }
+			if v, has := item_obj["revision"]; has {
+				if n, ok2 := v.(json.Integer); ok2 { e.revision = int(n) } else if f, ok3 := v.(json.Float); ok3 { e.revision = int(f) } else { ok = false }
 			}
-			if v, ok := item_obj["action"]; ok {
-				if s, ok2 := v.(json.String); ok2 { e.action = strings.clone(string(s), allocator) }
+			if v, has := item_obj["action"]; has {
+				if s, ok2 := v.(json.String); ok2 { e.action = strings.clone(string(s), allocator) } else { ok = false }
 			}
-			if v, ok := item_obj["timestamp"]; ok {
-				if s, ok2 := v.(json.String); ok2 { e.timestamp = strings.clone(string(s), allocator) }
+			if v, has := item_obj["timestamp"]; has {
+				if s, ok2 := v.(json.String); ok2 { e.timestamp = strings.clone(string(s), allocator) } else { ok = false }
 			}
-			if v, ok := item_obj["from_version"]; ok {
-				if s, ok2 := v.(json.String); ok2 { e.from_version = strings.clone(string(s), allocator) }
+			if v, has := item_obj["from_version"]; has {
+				if s, ok2 := v.(json.String); ok2 { e.from_version = strings.clone(string(s), allocator) } else { ok = false }
 			}
-			if v, ok := item_obj["from_revision"]; ok {
-				if n, ok2 := v.(json.Integer); ok2 { e.from_revision = int(n) }
+			if v, has := item_obj["from_revision"]; has {
+				if n, ok2 := v.(json.Integer); ok2 { e.from_revision = int(n) } else if f, ok3 := v.(json.Float); ok3 { e.from_revision = int(f) } else { ok = false }
+			}
+			if v, has := item_obj["event_id"]; has {
+				if s, ok2 := v.(json.String); ok2 { e.event_id = strings.clone(string(s), allocator) } else { ok = false }
 			}
 			append(&entries, e)
 		}
@@ -161,7 +194,7 @@ load :: proc(allocator := context.allocator) -> (names: [dynamic]string, entries
 		entries_map[cloned_name] = entries
 		append(&names, cloned_name)
 	}
-	return
+	return names, entries_map, ok
 }
 
 save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> bool {
@@ -206,18 +239,50 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	os.make_directory_all(dir, os.perm(0o755))
 
 	output := strings.to_string(b)
-	werr := os.write_entire_file_from_string(HISTORY_FILE, output)
-	if werr != nil {
+	// Atomic replace via a unique sibling temp file, renamed over
+	// HISTORY_FILE while the caller's lock is held: an in-place
+	// truncating write killed mid-write (e.g. a supervised child's
+	// deadline SIGKILL) would leave history.json empty or partial,
+	// and load would drop every earlier entry and event_id. The
+	// temp name is unique per process and save (pid + atomic
+	// sequence) so concurrent savers never share a temp file; a
+	// killed writer leaves at most a stale temp sibling, never a
+	// torn HISTORY_FILE.
+	seq := intrinsics.atomic_add(&save_tmp_counter, i64(1))
+	tmp_path := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), seq)
+	if werr := os.write_entire_file_from_string(tmp_path, output); werr != nil {
+		_ = os.remove(tmp_path)
 		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, werr)
+		return false
+	}
+	if rerr := os.rename(tmp_path, HISTORY_FILE); rerr != nil {
+		_ = os.remove(tmp_path)
+		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, rerr)
 		return false
 	}
 	return true
 }
 
+@(private)
+save_tmp_counter: i64
+
+// record appends one entry and returns whether it was added. A
+// non-empty event_id already present for name is a duplicate
+// submission of the same deferred event: nothing is appended and
+// false is returned, so the caller can treat it as already recorded.
 record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
                name: string, version: string, action: Action,
                from_version: string = NO_FROM_VERSION, from_revision: int = NO_FROM_REVISION,
-               allocator := context.allocator) {
+               allocator := context.allocator, event_id: string = "") -> bool {
+	if len(event_id) > 0 {
+		if existing, ok := entries_map^[name]; ok {
+			for e in existing {
+				if e.event_id == event_id {
+					return false
+				}
+			}
+		}
+	}
 	ts := strings.clone(iso8601_now(), allocator)
 	entry := Entry{
 		version =       strings.clone(version, allocator),
@@ -226,6 +291,7 @@ record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
 		timestamp =     ts,
 		from_version =  strings.clone(from_version, allocator),
 		from_revision = from_revision,
+		event_id =      strings.clone(event_id, allocator),
 	}
 
 	if existing, ok := entries_map^[name]; ok {
@@ -238,22 +304,25 @@ record :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
 		entries_map^[cloned_name] = entries
 		append(names, cloned_name)
 	}
+	return true
 }
 
 record_install :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
-                       name: string, version: string, allocator := context.allocator) {
-	record(names, entries_map, name, version, .Install, allocator = allocator)
+                       name: string, version: string, allocator := context.allocator,
+                       event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Install, allocator = allocator, event_id = event_id)
 }
 
 record_upgrade :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
                        name: string, version: string, from_ver: string, from_rev: int = 0,
-                       allocator := context.allocator) {
-	record(names, entries_map, name, version, .Upgrade, from_ver, from_rev, allocator)
+                       allocator := context.allocator, event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Upgrade, from_ver, from_rev, allocator, event_id)
 }
 
 record_uninstall :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry,
-                         name: string, version: string, allocator := context.allocator) {
-	record(names, entries_map, name, version, .Uninstall, allocator = allocator)
+                         name: string, version: string, allocator := context.allocator,
+                         event_id: string = "") -> bool {
+	return record(names, entries_map, name, version, .Uninstall, allocator = allocator, event_id = event_id)
 }
 
 destroy :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry) {
@@ -264,6 +333,7 @@ destroy :: proc(names: ^[dynamic]string, entries_map: ^map[string][dynamic]Entry
 			delete(e.action)
 			delete(e.from_version)
 			delete(e.timestamp)
+			delete(e.event_id)
 		}
 		delete(entries)
 	}

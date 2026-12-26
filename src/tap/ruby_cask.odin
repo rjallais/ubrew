@@ -127,15 +127,21 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 		c.token = name
 	}
 
-	// 2. Walk the source line-by-line, tracking block depth and skipping
-	//    lines that belong to platform-mismatched blocks or to
-	//    side-effect blocks we don't care about.
+	// 2. Metadata, artifacts, and download fields come only from
+	//    the selected cask's body (selected_cask_source): a helper
+	//    method's version/binary/etc. is never called when the
+	//    file loads and must not supply or overwrite them.
+	//    Local variables are the exception: a legitimate top-level
+	//    variable the cask references is in scope, so they are read
+	//    from ruby_variable_scope_source (whole file minus helper
+	//    and other-cask bodies).
+	selected_src := selected_cask_source(src)
 	//    State for picking the right sha256 when the cask uses an
 	//    arch/os-keyed hash:
-	arch_keys, arch_values := parse_arch_hash(src)
+	arch_keys, arch_values := parse_arch_hash(selected_src)
 	defer delete_dynamic_string_array(arch_keys)
 	defer delete_dynamic_string_array(arch_values)
-	os_keys, os_values := parse_os_hash(src)
+	os_keys, os_values := parse_os_hash(selected_src)
 	defer delete_dynamic_string_array(os_keys)
 	defer delete_dynamic_string_array(os_values)
 
@@ -144,11 +150,11 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if c.version == "" {
 		// extract_cask_string_field returns a heap-allocated string;
 		// assign directly to avoid leaking the original.
-		c.version = extract_cask_string_field(src, "version")
+		c.version = extract_cask_string_field(selected_src, "version")
 	}
-	c.name = extract_cask_string_field(src, "name")
-	c.desc = extract_cask_string_field(src, "desc")
-	c.homepage = extract_cask_string_field(src, "homepage")
+	c.name = extract_cask_string_field(selected_src, "name")
+	c.desc = extract_cask_string_field(selected_src, "desc")
+	c.homepage = extract_cask_string_field(selected_src, "homepage")
 
 	// Extract local Ruby variables.
 	variables := make([dynamic]Ruby_Variable, context.temp_allocator)
@@ -159,10 +165,16 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 		}
 	}
 
-	lines := strings.split(src, "\n", context.temp_allocator)
+	variable_src := ruby_variable_scope_source(src)
+	lines := strings.split(variable_src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -194,7 +206,12 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	local_os_key := os_key_for_host(os_keys[:], os_values[:], host.os)
 
 	// 4 & 5. Extract active cask fields for url and sha256, taking desktop environment into account.
-	url_line, sha256_line := extract_active_cask_fields(src)
+	// Download fields come only from the selected cask's body:
+	// a helper method's url/sha256 (inside or outside the cask
+	// block) is never called when the file loads and must not
+	// supply or overwrite them, in the fallbacks either.
+	download_src := selected_src
+	url_line, sha256_line := extract_active_cask_fields(download_src)
 	defer delete(url_line)
 	defer delete(sha256_line)
 
@@ -202,7 +219,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if len(sha256_line) > 0 {
 		sha256_picked = pick_sha256_for_host(sha256_line, local_arch_key, local_os_key, host)
 	} else {
-		sha256_picked = pick_sha256_for_host(src, local_arch_key, local_os_key, host)
+		sha256_picked = pick_sha256_for_host(download_src, local_arch_key, local_os_key, host)
 	}
 	c.sha256 = sha256_picked
 
@@ -210,7 +227,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if len(url_line) > 0 {
 		url_raw = extract_cask_string_field(url_line, "url")
 	} else {
-		url_raw = extract_cask_string_field(src, "url")
+		url_raw = extract_cask_string_field(download_src, "url")
 	}
 	defer delete(url_raw)
 	if len(url_raw) > 0 {
@@ -218,7 +235,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	}
 
 	// 6. binary and artifact directives.
-	extract_binary_and_artifact_directives(src, &c.binaries, &c.binary_targets, &c.artifact_sources, &c.artifact_targets)
+	extract_binary_and_artifact_directives(selected_src, &c.binaries, &c.binary_targets, &c.artifact_sources, &c.artifact_targets)
 
 	// Interpolate variables in extracted binaries and artifacts.
 	for b, i in c.binaries {
@@ -247,7 +264,10 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	}
 
 	// 7. preflight file generation (File.write and write_file).
-	extract_preflight_file_writes(src, &c.preflight_files, host.os)
+	// Scoped like variables (helper/other-cask bodies removed)
+	// rather than to selected_src alone: the preflight scanner
+	// tracks its own scope stack over the whole cask body.
+	extract_preflight_file_writes(variable_src, &c.preflight_files, host.os)
 	for pf, i in c.preflight_files {
 		if !pf.raw_path {
 			interp_path := interpolate_cask_string(pf.path, c.version, arch_val, variables[:])
@@ -280,8 +300,350 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	return c, true
 }
 
-extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
+// ruby_line_opens_helper_scope reports whether a masked (literals
+// blanked, comment stripped) line opens a helper scope whose body
+// is not cask DSL: a def/class/module, optionally behind a
+// visibility modifier (`private def foo`). Only the first
+// semicolon segment is judged, so a directive sharing the line
+// before a helper definition keeps its own scope.
+@(private)
+ruby_line_opens_helper_scope :: proc(masked: string) -> bool {
+	seg := masked
+	if semi := strings.index_byte(seg, ';'); semi >= 0 {
+		seg = strings.trim_space(seg[:semi])
+	}
+	prefixes := []string{"private ", "protected ", "public ", "private_class_method "}
+	for prefix in prefixes {
+		if strings.has_prefix(seg, prefix) {
+			seg = strings.trim_space(seg[len(prefix):])
+			break
+		}
+	}
+	keywords := []string{"def", "class", "module"}
+	for kw in keywords {
+		if seg == kw || strings.has_prefix(seg, fmt.tprintf("%s ", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s\t", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s(", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s<<", kw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// selected_cask_source returns the source of the cask selected by
+// top_level_cask_token — its header through the matching end —
+// with helper def/class/module bodies removed, so download-field
+// extraction sees only that cask's DSL (platform blocks such as
+// on_linux/on_macos/livecheck are preserved verbatim for the
+// caller's selection logic). Lines before and after the cask,
+// including helper methods whose url/sha256 would otherwise
+// overwrite the real ones, are dropped. Heredoc/block-comment/
+// literal content inside the cask is preserved so the caller's
+// noncode tracking stays in sync. With no top-level cask header
+// the source is returned unchanged (legacy headerless files).
+// Temp-allocated.
+@(private)
+selected_cask_source :: proc(src: string) -> string {
+	selected, found := top_level_cask_token(src)
+	if !found {
+		return src
+	}
 	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	builder := strings.builder_make(context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	depth := 0
+	in_selected := false
+	cask_depth := 0
+	excluded_from := -1 // depth before a helper opener, -1 = not excluded
+	// A header split over backslash continuations is buffered
+	// until its token proves it is the selected cask: a split
+	// header for another token must not be taken as the body.
+	header_pending := false
+	header_token_known := false
+	pending := make([dynamic]string, context.temp_allocator)
+	defer delete(pending)
+	for line in lines {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			if in_selected && excluded_from < 0 {
+				strings.write_string(&builder, line)
+				strings.write_byte(&builder, '\n')
+			}
+			continue
+		}
+		code := code_line
+		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+			code = code[:comment_idx]
+		}
+		trimmed := strings.trim_space(code)
+		// ruby_effective_code_line already excludes a multiline
+		// literal's closing delimiter: the suffix is real code
+		// (`}` closes a hash, `; end` closes a block), so it must
+		// not have another delimiter stripped here.
+		delta_code := code
+		masked := strings.trim_space(strip_quoted_literals(delta_code))
+		delta := ruby_block_depth_delta(masked)
+		if header_pending {
+			if len(trimmed) == 0 {
+				// A comment-only continuation ends the logical
+				// line; this was not the selected header.
+				header_pending = false
+				header_token_known = false
+				clear(&pending)
+				continue
+			}
+			append(&pending, line)
+			if !header_token_known {
+				// First quoted string on a continuation line
+				// is the token (raw slice; cask tokens carry
+				// no escapes).
+				for i in 0 ..< len(trimmed) {
+					if trimmed[i] == '"' || trimmed[i] == '\'' {
+						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+							if trimmed[i + 1:i + 1 + end] != selected {
+								header_pending = false
+								clear(&pending)
+								depth += delta
+								if depth < 0 {
+									depth = 0
+								}
+							} else {
+								header_token_known = true
+							}
+						}
+						break
+					}
+				}
+				if !header_pending {
+					continue
+				}
+			}
+			if delta > 0 {
+				for pending_line in pending {
+					strings.write_string(&builder, pending_line)
+					strings.write_byte(&builder, '\n')
+				}
+				clear(&pending)
+				header_pending = false
+				in_selected = true
+				depth += delta
+				cask_depth = depth
+			} else if !strings.has_suffix(trimmed, "\\") {
+				// Continuation ended without a block opener:
+				// not a header after all.
+				header_pending = false
+				header_token_known = false
+				clear(&pending)
+				depth += delta
+				if depth < 0 {
+					depth = 0
+				}
+			}
+			continue
+		}
+		if !in_selected {
+			if depth == 0 {
+				if token, ok := parse_cask_header_line(trimmed); ok && token == selected {
+					strings.write_string(&builder, line)
+					strings.write_byte(&builder, '\n')
+					depth += delta
+					if delta <= 0 {
+						break // one-line cask block
+					}
+					in_selected = true
+					cask_depth = depth
+					continue
+				}
+				// Split header: `cask "app" \` / `cask \` with
+				// the token and/or `do` on later lines.
+				if strings.has_suffix(trimmed, "\\") &&
+				   (trimmed == "cask \\" || strings.has_prefix(trimmed, "cask ") ||
+				    strings.has_prefix(trimmed, "cask(") || strings.has_prefix(trimmed, "cask\t")) {
+					header_pending = true
+					header_token_known = false
+					clear(&pending)
+					append(&pending, line)
+					if token, ok := parse_cask_header_line(
+						strings.trim_space(trimmed[:len(trimmed) - 1])); ok {
+						header_token_known = token == selected
+						if !header_token_known {
+							header_pending = false
+							clear(&pending)
+						}
+					} else {
+						// Token may already be on this line
+						// (`cask "app" \`): parse_cask_header_line
+						// rejects it only for the missing `do`.
+						for i in 0 ..< len(trimmed) {
+							if trimmed[i] == '"' || trimmed[i] == '\'' {
+								if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+									header_token_known = trimmed[i + 1:i + 1 + end] == selected
+									if !header_token_known {
+										header_pending = false
+										clear(&pending)
+									}
+								}
+								break
+							}
+						}
+					}
+					continue
+				}
+			}
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		// Inside the selected cask.
+		if excluded_from >= 0 {
+			depth += delta
+			if depth <= excluded_from {
+				excluded_from = -1
+			}
+			if depth < cask_depth {
+				break
+			}
+			continue
+		}
+		if ruby_line_opens_helper_scope(masked) {
+			// Helper body: drop it (a one-line or endless def
+			// drops only its own line). Platform blocks are
+			// not helper scopes and stay for the caller.
+			if delta > 0 {
+				excluded_from = depth
+			}
+			depth += delta
+			if depth < cask_depth {
+				break
+			}
+			continue
+		}
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+		depth += delta
+		if depth < cask_depth {
+			break // the cask's matching end
+		}
+	}
+	if !in_selected && strings.builder_len(builder) == 0 {
+		return src
+	}
+	return strings.to_string(builder)
+}
+
+// ruby_variable_scope_source returns src with helper def/class/
+// module bodies and other casks' bodies removed, for local-variable
+// extraction: a top-level variable the selected cask references
+// (`base = "..."` before the cask block) is legitimate scope and
+// stays, in source order, while a variable assigned inside a
+// helper (never called at load) or another cask must not supply
+// interpolation values. With no top-level cask header the source
+// is returned unchanged (legacy headerless files). Temp-allocated.
+@(private)
+ruby_variable_scope_source :: proc(src: string) -> string {
+	selected, found := top_level_cask_token(src)
+	if !found {
+		return src
+	}
+	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	builder := strings.builder_make(context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	depth := 0
+	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
+	exclude_pending := false // split other-cask header, block not yet opened
+	for line in lines {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			if excluded_from < 0 {
+				strings.write_string(&builder, line)
+				strings.write_byte(&builder, '\n')
+			}
+			continue
+		}
+		code := code_line
+		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+			code = code[:comment_idx]
+		}
+		trimmed := strings.trim_space(code)
+		masked := strings.trim_space(strip_quoted_literals(code))
+		delta := ruby_block_depth_delta(masked)
+		if excluded_from >= 0 {
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			if exclude_pending {
+				if delta > 0 {
+					exclude_pending = false
+				} else if !strings.has_suffix(trimmed, "\\") {
+					// Continuation ended without a block
+					// opener: not a header after all.
+					excluded_from = -1
+				}
+			} else if depth <= excluded_from {
+				excluded_from = -1
+			}
+			continue
+		}
+		// Another cask's body at top level is out of scope,
+		// including a header split over backslash continuations
+		// (token on the first line, `do` on a later one).
+		if depth == 0 {
+			if token, ok := parse_cask_header_line(trimmed); ok && token != selected {
+				if delta > 0 {
+					excluded_from = depth
+				}
+				depth += delta
+				continue
+			}
+			if strings.has_suffix(trimmed, "\\") &&
+			   (strings.has_prefix(trimmed, "cask ") || strings.has_prefix(trimmed, "cask(") ||
+			    strings.has_prefix(trimmed, "cask\t")) {
+				for i in 0 ..< len(trimmed) {
+					if trimmed[i] == '"' || trimmed[i] == '\'' {
+						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 &&
+						   trimmed[i + 1:i + 1 + end] != selected {
+							excluded_from = depth
+							exclude_pending = true
+						}
+						break
+					}
+				}
+				if excluded_from >= 0 {
+					depth += delta
+					continue
+				}
+			}
+		}
+		if ruby_line_opens_helper_scope(masked) {
+			if delta > 0 {
+				excluded_from = depth
+			}
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+		depth += delta
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return strings.to_string(builder)
+}
+
+extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
+	// Only the selected cask's body supplies download fields;
+	// helper-method bodies are excluded (see selected_cask_source).
+	lines := strings.split(selected_cask_source(src), "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 
 	is_kde := os.is_file("/usr/bin/plasmashell")
@@ -302,10 +664,33 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	picked_url := ""
 	picked_sha := ""
 
+	noncode: Ruby_Noncode_Tracker
+	// A url/sha256 directive sharing its line with a trailing block
+	// closure (`url "..."; end`) is extracted under the current scope
+	// first; the closure itself is applied before the next line.
+	pending_block_close := false
 	for line in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
+		}
+		if pending_block_close {
+			pending_block_close = false
+			nesting -= 1
+			if nesting < 2 {
+				in_macos = false
+				in_livecheck = false
+				in_linux = false
+			}
+			if in_linux && nesting == 2 {
+				in_kde_cond = false
+				in_gnome_cond = false
+				in_fallback_cond = false
+			}
 		}
 
 		is_block_start := false
@@ -329,19 +714,53 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			continue
 		}
 
-		if trimmed == "end" {
-			nesting -= 1
+		// A closer may share the line with preceding code, e.g. the
+		// `; end` suffix after a multiline literal closes; judge it
+		// on the masked line so a quoted " end" cannot close a block.
+		masked := trimmed
+		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
+			masked = strings.trim_space(masked[:comment_idx])
+		}
+		unquoted_masked := strip_quoted_literals(masked)
+		if is_ruby_block_closer(strings.trim_space(unquoted_masked)) {
+			// Directive before the trailing closure: keep the
+			// directive (under the scope the closure ends) and
+			// defer the closure to the next line. The masked line
+			// is length-preserving, so its `; end` index cuts the
+			// original directive text at the same place.
+			if strings.has_prefix(trimmed, "url ") || strings.has_prefix(trimmed, "sha256 ") {
+				if semi := strings.last_index(unquoted_masked, ";"); semi >= 0 &&
+				   strings.trim_space(unquoted_masked[semi + 1:]) == "end" {
+					trimmed = strings.trim_space(trimmed[:semi])
+					pending_block_close = true
+				} else {
+					nesting -= 1
+					if nesting < 2 {
+						in_macos = false
+						in_livecheck = false
+						in_linux = false
+					}
+					if in_linux && nesting == 2 {
+						in_kde_cond = false
+						in_gnome_cond = false
+						in_fallback_cond = false
+					}
+					continue
+				}
+			} else {
+				nesting -= 1
 			if nesting < 2 {
 				in_macos = false
 				in_livecheck = false
 				in_linux = false
 			}
-			if in_linux && nesting == 2 {
-				in_kde_cond = false
-				in_gnome_cond = false
-				in_fallback_cond = false
+				if in_linux && nesting == 2 {
+					in_kde_cond = false
+					in_gnome_cond = false
+					in_fallback_cond = false
+				}
+				continue
 			}
-			continue
 		}
 
 		if in_linux {
@@ -424,24 +843,750 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	return
 }
 
-// extract_cask_token reads the cask name from `cask "name" do`. Returns ""
-// if not found. Only the FIRST occurrence is used.
-extract_cask_token :: proc(src: string) -> string {
-	idx := strings.index(src, "cask")
-	if idx < 0 {
-		return ""
+// parse_cask_header_line reports whether a trimmed line is a cask
+// declaration header and, if so, returns its token (a slice of the
+// line). Both the bare form (`cask "name" do`, `cask 'name' do`) and
+// the parenthesized form (`cask("name") do`, with optional spacing
+// around the parentheses) are accepted; the token must be non-empty
+// and the header must end in a `do` block opener.
+parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
+	if !strings.has_prefix(trimmed, "cask") {
+		return "", false
 	}
-	// Scan until the first quote.
-	for j := idx + 4; j < len(src); j += 1 {
-		c := src[j]
-		if c == '"' || c == '\'' {
-			val, _ := read_quoted_string(src, j)
-			return val
+	rest := trimmed[len("cask"):]
+	if len(rest) == 0 {
+		return "", false
+	}
+	// `cask` must be a whole word: `casks "name" do` is not a header.
+	if rest[0] != ' ' && rest[0] != '\t' && rest[0] != '(' && rest[0] != '"' && rest[0] != '\'' {
+		return "", false
+	}
+	rest = strings.trim_space(rest)
+	parenthesized := false
+	if len(rest) > 0 && rest[0] == '(' {
+		parenthesized = true
+		rest = strings.trim_space(rest[1:])
+	}
+	if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+		return "", false
+	}
+	quote := rest[0]
+	end := strings.index_byte(rest[1:], quote)
+	if end <= 0 {
+		return "", false // empty or unterminated token
+	}
+	token := rest[1:1 + end]
+	tail := strings.trim_space(rest[1 + end + 1:])
+	if parenthesized {
+		if len(tail) == 0 || tail[0] != ')' {
+			return "", false
 		}
-		if !(c == ' ' || c == '\t' || c == '\n') {
-			// Some other token (e.g. a method call), abort.
-			return ""
+		tail = strings.trim_space(tail[1:])
+	}
+	if tail == "do" || strings.has_prefix(tail, "do ") || strings.has_prefix(tail, "do\t") ||
+	   strings.has_prefix(tail, "do|") || strings.has_prefix(tail, "do#") ||
+	   strings.has_prefix(tail, "do;") {
+		return token, true
+	}
+	return "", false
+}
+
+// ruby_def_is_endless reports whether a masked `def ...` segment is
+// an endless method definition (`def foo = expr`, `def foo(x) = x`),
+// which has no matching `end`. A setter (`def foo=(v)`, `def foo= v`) and operator
+// methods (`def ==(other)`) still open a block. The endless `=` sits
+// at paren depth 0; a parenthesized default argument's `=` is inside
+// the parens, and an unparenthesized default (`def foo value = 1`)
+// is told apart by the bare parameter name before its `=`: endless
+// definitions with parameters require parentheses, so a second bare
+// word between `def` and the `=` makes it a regular definition.
+// ruby_def_has_bare_params reports whether the text before a
+// candidate endless `=` carries an unparenthesized parameter: a
+// second bare word after `def` at paren depth 0 (`def foo value`,
+// `def foo value, other`). A receiver-qualified name is one word
+// (`def self.foo`, `def Foo::Bar.foo`: dot/colon-joined words do
+// not count separately), and parenthesized parameters are inside
+// the parens. Operator/setter names carry no second word.
+@(private)
+ruby_def_has_bare_params :: proc(prefix: string) -> bool {
+	// Start after the `def` keyword (a visibility modifier may
+	// precede it: `private def foo value = 1`).
+	start := -1
+	for i in 0 ..< len(prefix) {
+		if i + 3 <= len(prefix) && prefix[i:i + 3] == "def" {
+			before_ok := i == 0 || prefix[i - 1] == ' ' || prefix[i - 1] == '\t'
+			after_ok := i + 3 == len(prefix) || prefix[i + 3] == ' ' || prefix[i + 3] == '\t'
+			if before_ok && after_ok {
+				start = i + 3
+				break
+			}
 		}
+	}
+	if start < 0 {
+		return false
+	}
+	words := 0
+	depth := 0
+	prev_nonspace := byte(0)
+	i := start
+	for i < len(prefix) {
+		b := prefix[i]
+		switch {
+		case b == '(' || b == '[':
+			depth += 1
+		case b == ')' || b == ']':
+			depth -= 1
+		case depth == 0 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'):
+			// A word joined to the previous one by `.`/`::`
+			// is part of the receiver-qualified method name.
+			if prev_nonspace != '.' && prev_nonspace != ':' {
+				words += 1
+				if words > 1 {
+					return true
+				}
+			}
+			for i < len(prefix) {
+				c := prefix[i]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				   (c >= '0' && c <= '9') || c == '_' || c == '?' || c == '!' {
+					i += 1
+				} else {
+					break
+				}
+			}
+			prev_nonspace = prefix[i - 1]
+			continue
+		}
+		if b != ' ' && b != '\t' {
+			prev_nonspace = b
+		}
+		i += 1
+	}
+	return false
+}
+
+@(private)
+ruby_def_is_endless :: proc(seg: string) -> bool {
+	depth := 0
+	for i in 0 ..< len(seg) {
+		switch seg[i] {
+		case '(', '[':
+			depth += 1
+		case ')', ']':
+			depth -= 1
+		case '=':
+			if depth != 0 {
+				continue
+			}
+			next := seg[i + 1] if i + 1 < len(seg) else byte(0)
+			prev := seg[i - 1] if i > 0 else byte(0)
+			if next == '=' || next == '~' || next == '>' ||
+			   prev == '=' || prev == '!' || prev == '<' || prev == '>' {
+				continue // comparison operator method / expression
+			}
+			if prev != ' ' && prev != '\t' && prev != ')' {
+				// The '=' is glued to the method name, so it
+				// belongs to it: a setter (`def foo=(v)`,
+				// `def foo= v`, `def []= (k, v)`), not an
+				// endless definition. Endless forms separate
+				// the '=' from the name/parameter list
+				// (`def foo = 1`, `def foo(x) = x`,
+				// `def foo(x)= x`).
+				continue
+			}
+			if prev != ')' && ruby_def_has_bare_params(seg[:i]) {
+				// `def foo value = 1`: the '=' assigns a
+				// default to an unparenthesized parameter,
+				// so the definition still requires `end`.
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ruby_assigned_opener reports whether masked segment s contains
+// `= kw` or `(kw` as a whole word: an assigned or parenthesized
+// block expression. Postfix uses (`x = compute while y`) have the
+// keyword after a value, not after '='/'(', and longer identifiers
+// (`= whilex`) fail the word-boundary check.
+@(private)
+ruby_assigned_opener :: proc(s, kw: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] != '=' && s[i] != '(' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j += 1
+		}
+		if j + len(kw) > len(s) || s[j:j + len(kw)] != kw {
+			continue
+		}
+		after := j + len(kw)
+		if after == len(s) || s[after] == ' ' || s[after] == '\t' || s[after] == '(' {
+			return true
+		}
+	}
+	return false
+}
+
+// ruby_block_depth_delta returns the net block-scope change of one
+// masked (literals blanked, comment stripped) logical line: anchored
+// class/module/def/if/unless/case/begin/while/until/for and `do`
+// blocks open, `end` closes, and net `{`/`}` covers brace blocks.
+// Modifier conditionals (`x if y`) are not anchored and do not open.
+// Semicolon-separated segments are judged independently so one-line
+// `def foo; end` nets to zero.
+@(private)
+ruby_block_depth_delta :: proc(masked: string) -> int {
+	delta := 0
+	for seg in strings.split(masked, ";", context.temp_allocator) {
+		s := strings.trim_space(seg)
+		if len(s) == 0 {
+			continue
+		}
+		for i in 0 ..< len(s) {
+			if s[i] == '{' {
+				delta += 1
+			} else if s[i] == '}' {
+				delta -= 1
+			}
+		}
+		if s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
+		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") ||
+		   strings.has_prefix(s, "end,") || strings.has_prefix(s, "end]") ||
+		   strings.has_prefix(s, "end}") {
+			delta -= 1
+			s = strings.trim_space(s[len("end"):])
+			if len(s) == 0 {
+				continue
+			}
+			// `end while/until/if/unless ...` is a postfix
+			// condition on the closed block (begin/end while),
+			// not a new opener cancelling the close. Standalone
+			// openers in later segments still count.
+			postfix := false
+			postfix_keywords := []string{"while", "until", "if", "unless"}
+			for kw in postfix_keywords {
+				if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
+				   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
+				   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+					postfix = true
+					break
+				}
+			}
+			if postfix {
+				continue
+			}
+		} else if strings.has_suffix(s, " end") {
+			delta -= 1 // one-line block: opener below cancels this
+		}
+		opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
+		anchored := ""
+		for kw in opener_keywords {
+			if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
+			   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
+			   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+				anchored = kw
+				break
+			}
+		}
+		if len(anchored) > 0 {
+			if anchored != "def" || !ruby_def_is_endless(s) {
+				delta += 1
+			}
+			continue
+		}
+		if strings.contains(s, " def ") || strings.contains(s, "\tdef ") {
+			// `private def foo` and friends.
+			if !ruby_def_is_endless(s) {
+				delta += 1
+			}
+			continue
+		}
+		assignment_openers := []string{"= if ", "= unless ", "= case ", "= begin", "(if ", "(unless ", "(case "}
+		opened := false
+		for pat in assignment_openers {
+			if strings.contains(s, pat) {
+				delta += 1
+				opened = true
+				break
+			}
+		}
+		if !opened {
+			// Assigned/parenthesized loop expressions
+			// (`result = while false ... end`) open a block
+			// whose `end` must not close the enclosing cask.
+			// The keyword must follow '=' or '(' directly
+			// (modulo spaces), so a postfix condition
+			// (`result = compute while false`) and a variable
+			// named e.g. `whilex` do not count.
+			loop_keywords := []string{"while", "until", "for"}
+			for kw in loop_keywords {
+				if ruby_assigned_opener(s, kw) {
+					delta += 1
+					opened = true
+					break
+				}
+			}
+		}
+		if opened {
+			continue
+		}
+		if is_ruby_block_opener(s) {
+			delta += 1
+		}
+	}
+	return delta
+}
+
+// Ruby_Comment_Scan_State is the resumable equivalent of
+// find_unquoted_comment_index: feeding it the bytes of a logical
+// line in order reports the first unquoted '#' exactly where that
+// whole-line scan would, but the state can be carried across the
+// physical lines of a backslash continuation (and restored to an
+// earlier position, see Ruby_Comment_Snapshot) instead of rescanning
+// the accumulated prefix for every continuation, which made joining
+// a long continued statement quadratic. Quote, percent-literal, and
+// regexp-literal contents are tracked with the same rules as
+// percent_literal_end/regexp_literal_end, including the lookbehind
+// that decides whether '%' or '/' opens a literal at all: the
+// previous non-space byte and, when it ends an identifier/number,
+// that word (capped past the longest expression keyword, since
+// longer words are never keywords). A '%' whose delimiter has not
+// been seen yet is Percent_Pending: the next byte decides, which
+// matters when a continuation backslash is stripped right after
+// '%' or '%q' and the joining space becomes the would-be delimiter
+// (not a literal opener). Likewise a '#' inside a regexp is held
+// pending until the next byte shows whether it opens #{...}
+// interpolation. The zero value is the state at a line start.
+@(private)
+Ruby_Comment_Scan_Kind :: enum {
+	Normal,
+	Quote,
+	Percent,
+	Percent_Pending,
+	Regexp,
+}
+
+@(private)
+Ruby_Comment_Scan_State :: struct {
+	kind:                   Ruby_Comment_Scan_Kind,
+	quote:                  byte, // Quote: the opening quote byte
+	escaped:                bool, // Quote/Percent/Regexp: previous byte was '\'
+	percent_open:           byte,
+	percent_close:          byte,
+	percent_depth:          int,
+	percent_pending_letter: bool, // Percent_Pending: '%q' seen, delimiter next
+	percent_pending_prev:   byte, // prev_nonspace before the pending '%'
+	regexp_in_class:        bool,
+	regexp_class_first:     bool,
+	regexp_interp_depth:    int,
+	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
+	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
+	prev_word_len:          int,  // word ending at prev_nonspace, capped at 7
+	prev_word:              [6]byte,
+	last_byte:              byte,
+}
+
+// Ruby_Comment_Snapshot is the scan state just after the byte at
+// pos in the assembled logical line. Only positions that a
+// continuation truncation can land on are recorded: truncation
+// removes a trailing backslash and the whitespace before it, so it
+// lands after the last non-whitespace byte before that backslash,
+// and repeated truncations (comment-only continuation lines)
+// walk back only over the trailing whitespace/backslash
+// run. The snapshot stack therefore holds the state after the last
+// ordinary byte plus one entry per backslash in the trailing run;
+// any other byte resets it, since truncation can never cross such
+// a byte.
+@(private)
+Ruby_Comment_Snapshot :: struct {
+	pos:   int,
+	state: Ruby_Comment_Scan_State,
+}
+
+@(private)
+ruby_comment_snapshot_record :: proc(stack: ^[dynamic]Ruby_Comment_Snapshot, pos: int, c: byte, state: Ruby_Comment_Scan_State) {
+	switch c {
+	case ' ', '\t', '\r', '\v', '\f':
+		return // whitespace: the trailing run, and its snapshots, continue
+	}
+	if c != '\\' {
+		clear(stack)
+	}
+	append(stack, Ruby_Comment_Snapshot{pos = pos, state = state})
+}
+
+// ruby_comment_scan_regexp_opener reports whether a '/' at the
+// current scan position opens a regexp literal, mirroring
+// regexp_literal_end's lookbehind: after an operand end it is
+// division, after an expression keyword it is a regexp.
+@(private)
+ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool {
+	prev := state.prev_nonspace
+	if prev == 0 {
+		return true
+	}
+	if is_ident_start(prev) || (prev >= '0' && prev <= '9') {
+		if state.prev_word_len > 6 {
+			return false
+		}
+		switch string(state.prev_word[:state.prev_word_len]) {
+		case "return", "if", "elsif", "unless", "while", "until",
+		     "when", "case", "and", "or", "not":
+			return true
+		}
+		return false
+	}
+	switch prev {
+	case ')', ']', '}', '"', '\'', '`', '.':
+		return false
+	}
+	return true
+}
+
+// ruby_comment_scan_byte feeds one byte of a logical line to the
+// comment scanner, returning true when the byte is the '#' that
+// starts an unquoted comment (the byte itself is not consumed into
+// the lookbehind, as it is not part of the code).
+@(private)
+ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool {
+	for {
+		reprocess := false
+		switch state.kind {
+		case .Normal:
+			if c == '#' {
+				return true
+			} else if c == '"' || c == '\'' || c == '`' {
+				state.kind = .Quote
+				state.quote = c
+				state.escaped = false
+			} else if c == '%' {
+				state.kind = .Percent_Pending
+				state.percent_pending_letter = false
+				state.percent_pending_prev = state.prev_nonspace
+			} else if c == '/' && ruby_comment_scan_regexp_opener(state) {
+				state.kind = .Regexp
+				state.escaped = false
+				state.regexp_in_class = false
+				state.regexp_class_first = false
+				state.regexp_interp_depth = 0
+				state.regexp_pending_hash = false
+			}
+		case .Quote:
+			if state.escaped {
+				state.escaped = false
+			} else if c == '\\' {
+				state.escaped = true
+			} else if c == state.quote {
+				state.kind = .Normal
+			}
+		case .Percent:
+			if state.escaped {
+				state.escaped = false
+			} else if c == '\\' {
+				state.escaped = true
+			} else if state.percent_close != state.percent_open && c == state.percent_open {
+				state.percent_depth += 1
+			} else if c == state.percent_close {
+				state.percent_depth -= 1
+				if state.percent_depth <= 0 {
+					state.kind = .Normal
+				}
+			}
+		case .Percent_Pending:
+			letter := false
+			switch c {
+			case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+				letter = true
+			}
+			if letter && !state.percent_pending_letter {
+				state.percent_pending_letter = true
+			} else {
+				// c is the delimiter candidate, judged as in
+				// percent_literal_end: a non-alphanumeric,
+				// non-space delimiter, paired for the bare
+				// form, and not after an operand end (where
+				// '%' is modulo/format). A rejected '%'
+				// leaves c to be scanned as ordinary code:
+				// it may open a quote or start the comment.
+				open := c
+				close := open
+				paired := true
+				switch open {
+				case '(':
+					close = ')'
+				case '[':
+					close = ']'
+				case '{':
+					close = '}'
+				case '<':
+					close = '>'
+				case:
+					paired = false
+				}
+				invalid_open := (open >= 'a' && open <= 'z') ||
+					(open >= 'A' && open <= 'Z') ||
+					(open >= '0' && open <= '9') ||
+					open == ' ' || open == '\t' || open == '_'
+				prev := state.percent_pending_prev
+				operand_end := (prev >= '0' && prev <= '9') ||
+					prev == '"' || prev == '\'' || prev == '`' ||
+					prev == ')' || prev == ']' || prev == '}'
+				if !invalid_open && (paired || state.percent_pending_letter) && !operand_end {
+					state.kind = .Percent
+					state.percent_open = open
+					state.percent_close = close
+					state.percent_depth = 1
+					state.escaped = false
+					state.percent_pending_letter = false
+				} else {
+					state.kind = .Normal
+					state.percent_pending_letter = false
+					reprocess = true
+				}
+			}
+		case .Regexp:
+			interp_open := false
+			if state.regexp_pending_hash {
+				state.regexp_pending_hash = false
+				if c == '{' {
+					state.regexp_interp_depth = 1
+					interp_open = true
+				}
+				// Otherwise not interpolation: scan c as
+				// regexp content below.
+			}
+			if interp_open {
+				// '{' consumed as the interpolation opener.
+			} else if state.escaped {
+				state.escaped = false
+				state.regexp_class_first = false
+			} else if c == '\\' {
+				state.escaped = true
+				state.regexp_class_first = false
+			} else if state.regexp_interp_depth > 0 {
+				if c == '{' {
+					state.regexp_interp_depth += 1
+				} else if c == '}' {
+					state.regexp_interp_depth -= 1
+				}
+			} else if c == '#' {
+				// Interpolation only if '{' follows; either
+				// way the '#' is content, and as a class
+				// member it would clear class_first.
+				state.regexp_pending_hash = true
+				state.regexp_class_first = false
+			} else if state.regexp_in_class {
+				if c == ']' && !state.regexp_class_first {
+					state.regexp_in_class = false
+				} else if !(state.regexp_class_first && c == '^') {
+					state.regexp_class_first = false
+				}
+			} else if c == '[' {
+				state.regexp_in_class = true
+				state.regexp_class_first = true
+			} else if c == '/' {
+				// Trailing option letters need no state:
+				// scanned as ordinary code they are inert
+				// identifier bytes, exactly where
+				// regexp_literal_end's skip would leave
+				// the whole-line scan.
+				state.kind = .Normal
+			}
+		}
+		if !reprocess {
+			break
+		}
+	}
+	// Lookbehind for the next byte: spaces/tabs are skipped by the
+	// literal-opener checks, so they leave prev_nonspace and its
+	// word untouched (but break word adjacency via last_byte).
+	if c == ' ' || c == '\t' {
+		// prev_nonspace/prev_word unchanged
+	} else if is_ident_start(c) || (c >= '0' && c <= '9') {
+		if is_ident_start(state.last_byte) || (state.last_byte >= '0' && state.last_byte <= '9') {
+			if state.prev_word_len < len(state.prev_word) {
+				state.prev_word[state.prev_word_len] = c
+			}
+			if state.prev_word_len < len(state.prev_word) + 1 {
+				state.prev_word_len += 1
+			}
+		} else {
+			state.prev_word[0] = c
+			state.prev_word_len = 1
+		}
+		state.prev_nonspace = c
+	} else {
+		state.prev_nonspace = c
+		state.prev_word_len = 0
+	}
+	state.last_byte = c
+	return false
+}
+
+// top_level_cask_token returns the token of the first cask header
+// declared at Ruby top level, if any. Explicit backslash
+// continuations are joined before validating, so
+//   cask "app" \
+//     do
+// is the header it is in Ruby. Headers inside heredocs, block
+// comments, or percent literals do not count (noncode tracker), and
+// neither does a header nested in a helper method/class/block:
+// loading such a file declares no cask, so a root-level helper must
+// not shadow the real Casks/<name>.rb. The token slices a
+// temp-allocated logical line; clone it to keep it.
+//
+// Continuations are assembled incrementally: each physical line's
+// code segment is comment-scanned once with the carried
+// Ruby_Comment_Scan_State and appended to a builder, instead of
+// rescanning and recopying the accumulated prefix per continuation.
+// The semantics are the joined-line ones: a comment ends the code
+// segment (so a backslash before a comment still continues, and a
+// backslash inside a comment does not), a continuation whose next
+// line is non-code ends the logical line with its trailing
+// backslash kept, and stripping the continuation backslash also
+// strips the whitespace before it, with the scan state restored to
+// that truncated position before the next segment is scanned. The
+// joining space itself is preserved where the joined line would
+// carry it at an edge (an empty left side leaves a leading space,
+// which the header parser rejects; an empty right segment leaves a
+// trailing space, which ends the logical line instead of
+// continuing it), tracked as flags rather than builder bytes so
+// snapshot positions stay in builder coordinates.
+top_level_cask_token :: proc(src: string) -> (string, bool) {
+	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	depth := 0
+	i := 0
+	builder := strings.builder_make(context.temp_allocator)
+	snapshots := make([dynamic]Ruby_Comment_Snapshot, 0, 8, context.temp_allocator)
+	for i < len(lines) {
+		line := lines[i]
+		i += 1
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		strings.builder_reset(&builder)
+		clear(&snapshots)
+		append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
+		state: Ruby_Comment_Scan_State
+		segment := strings.trim_space(code_line)
+		joined := false
+		leading_space := false
+		trailing_space := false
+		for {
+			prefix_len := strings.builder_len(builder)
+			// Scan the joining space and this segment once,
+			// stopping at an unquoted comment. Segment bytes
+			// before the comment are the code segment; the
+			// comment and anything after it never join.
+			comment_idx := -1
+			if prefix_len > 0 {
+				_ = ruby_comment_scan_byte(&state, ' ')
+			}
+			for idx in 0 ..< len(segment) {
+				c := segment[idx]
+				if ruby_comment_scan_byte(&state, c) {
+					comment_idx = idx
+					break
+				}
+				pos := idx + 1
+				if prefix_len > 0 {
+					pos = prefix_len + 1 + idx + 1
+				}
+				ruby_comment_snapshot_record(&snapshots, pos, c, state)
+			}
+			code_part := segment
+			if comment_idx >= 0 {
+				code_part = strings.trim_space(segment[:comment_idx])
+			}
+			if len(code_part) > 0 {
+				if prefix_len > 0 {
+					strings.write_string(&builder, " ")
+				}
+				strings.write_string(&builder, code_part)
+			}
+			leading_space = joined && prefix_len == 0 && len(code_part) > 0 && comment_idx < 0
+			trailing_space = joined && len(code_part) == 0 && comment_idx < 0
+			logical := strings.to_string(builder)
+			if trailing_space || !strings.has_suffix(logical, "\\") || i >= len(lines) {
+				break
+			}
+			next := lines[i]
+			i += 1
+			next_code, next_is_code := ruby_effective_code_line(&noncode, next)
+			if !next_is_code {
+				break
+			}
+			// Join the next segment: drop the continuation
+			// backslash and the whitespace before it, and
+			// restore the scan state at the truncated
+			// position so the next segment is judged as
+			// part of the joined line (a quote, percent, or
+			// regexp literal opened earlier still governs
+			// whether its '#' bytes are comments).
+			trimmed_len := len(strings.trim_space(logical[:len(logical) - 1]))
+			for len(snapshots) > 0 && snapshots[len(snapshots) - 1].pos > trimmed_len {
+				resize(&snapshots, len(snapshots) - 1)
+			}
+			if len(snapshots) > 0 && snapshots[len(snapshots) - 1].pos == trimmed_len {
+				state = snapshots[len(snapshots) - 1].state
+			} else {
+				// trim_space also strips non-ASCII
+				// whitespace, which the snapshot stack
+				// (keyed on ASCII whitespace) cannot
+				// land on: rebuild the state and stack
+				// by rescanning the truncated prefix.
+				state = {}
+				clear(&snapshots)
+				append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
+				prefix := logical[:trimmed_len]
+				for idx in 0 ..< len(prefix) {
+					c := prefix[idx]
+					_ = ruby_comment_scan_byte(&state, c)
+					ruby_comment_snapshot_record(&snapshots, idx + 1, c, state)
+				}
+			}
+			resize(&builder.buf, trimmed_len)
+			segment = strings.trim_space(next_code)
+			joined = true
+		}
+		logical := strings.to_string(builder)
+		if leading_space || trailing_space {
+			logical = fmt.tprintf("%s%s%s",
+				" " if leading_space else "", logical,
+				" " if trailing_space else "")
+		}
+		if len(logical) == 0 {
+			continue
+		}
+		if depth == 0 {
+			if token, ok := parse_cask_header_line(logical); ok {
+				return token, true
+			}
+		}
+		depth += ruby_block_depth_delta(strings.trim_space(strip_quoted_literals(logical)))
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return "", false
+}
+
+// extract_cask_token reads the cask name from the first top-level
+// `cask "name" do` (or `cask("name") do`) header, joining explicit
+// line continuations. Headers inside heredocs, block comments, or
+// nested scopes do not count. Returns "" if not found; the result
+// is heap-allocated.
+extract_cask_token :: proc(src: string) -> string {
+	if token, ok := top_level_cask_token(src); ok {
+		return strings.clone(token, context.allocator)
 	}
 	return ""
 }
@@ -454,8 +1599,13 @@ extract_cask_token :: proc(src: string) -> string {
 extract_cask_string_field :: proc(src, key: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
 		}
@@ -520,8 +1670,13 @@ parse_simple_symbol_hash :: proc(src, key: string) -> ([dynamic]string, [dynamic
 
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if !strings.has_prefix(trimmed, key) {
 			continue
 		}
@@ -702,8 +1857,13 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 	in_sha256 := false
 	stmt := strings.builder_make(context.temp_allocator)
 	defer strings.builder_destroy(&stmt)
+	noncode: Ruby_Noncode_Tracker
 	for line in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if in_sha256 {
 			// Continue appending until we hit a line that doesn't end with
 			// a comma (the statement is finished).
@@ -749,8 +1909,13 @@ extract_binary_and_artifact_directives :: proc(
 ) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
 	for line, idx in lines {
-		trimmed := strings.trim_space(line)
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 {
 			continue
 		}
@@ -798,8 +1963,182 @@ extract_binary_and_artifact_directives :: proc(
 	}
 }
 
+// percent_literal_end returns the index just past a Ruby percent
+// literal starting at s[i] == '%' (%q{...}, %w[...], %(...) etc.), or
+// -1 when the '%' is not a literal opener (modulo, %=, format). Paired
+// delimiters nest; a backslash escapes the next byte. An unterminated
+// literal runs to the end of the line. Letter forms (%q, %Q, %w, %W,
+// %i, %I, %r, %s, %x) need a non-alphanumeric delimiter. The bare
+// %(...) form additionally needs a paired delimiter. Neither form is
+// taken after an operand end (digit, quote, closing bracket), where
+// '%' is the modulo/format operator instead: `10 %q+1` is modulo by
+// the variable q, not a %q+...+ literal, and treating it as one
+// retains '+' as an unmatched delimiter that hides following lines.
+percent_literal_end :: proc(s: string, i: int) -> int {
+	j := i + 1
+	if j >= len(s) {
+		return -1
+	}
+	letter := false
+	switch s[j] {
+	case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+		letter = true
+		j += 1
+		if j >= len(s) {
+			return -1
+		}
+	}
+	open := s[j]
+	if (open >= 'a' && open <= 'z') || (open >= 'A' && open <= 'Z') ||
+	   (open >= '0' && open <= '9') || open == ' ' || open == '\t' || open == '_' {
+		return -1
+	}
+	close: byte
+	switch open {
+	case '(':
+		close = ')'
+	case '[':
+		close = ']'
+	case '{':
+		close = '}'
+	case '<':
+		close = '>'
+	case:
+		if !letter {
+			return -1 // bare % needs a paired delimiter (%=, %/ are operators)
+		}
+		close = open
+	}
+	{
+		// Percent after an operand end is modulo/format, letter
+		// forms included: `10 %(3)`, `10 %q+1`, `"fmt" % (x)`,
+		// `a) % (b)`. After a method name or operator it is a
+		// string: `caveats %(text)`, `caveats %q{text}`.
+		k := i - 1
+		for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+			k -= 1
+		}
+		if k >= 0 {
+			p := s[k]
+			if (p >= '0' && p <= '9') || p == '"' || p == '\'' || p == '`' ||
+			   p == ')' || p == ']' || p == '}' {
+				return -1
+			}
+		}
+	}
+	depth := 1
+	for k := j + 1; k < len(s); k += 1 {
+		c := s[k]
+		if c == '\\' {
+			k += 1 // escaped byte cannot delimit (loop adds one more)
+			continue
+		}
+		if close != open && c == open {
+			depth += 1
+		} else if c == close {
+			depth -= 1
+			if depth == 0 {
+				return k + 1
+			}
+		}
+	}
+	return len(s)
+}
+
+// regexp_literal_end returns the index just past a Ruby regexp
+// literal starting at s[i] == '/', or -1 when the '/' is division.
+// A slash opens a regexp only where an operand is expected: at the
+// start, after an operator/opening delimiter, or after a keyword
+// that takes an expression (return, if, ...). After an operand end
+// (identifier, number, closing bracket, quote) it is division, so
+// `a / b` is never masked. Escapes, character classes, and #{...}
+// interpolation cannot close the literal; trailing option letters
+// are consumed. An unterminated literal runs to the end of the line.
+regexp_literal_end :: proc(s: string, i: int) -> int {
+	k := i - 1
+	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+		k -= 1
+	}
+	if k >= 0 {
+		p := s[k]
+		if is_ident_start(p) || (p >= '0' && p <= '9') {
+			// Operand end unless the word is an expression keyword.
+			start := k
+			for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+				start -= 1
+			}
+			word := s[start + 1:k + 1]
+			keywords := []string{"return", "if", "elsif", "unless", "while", "until", "when", "case", "and", "or", "not"}
+			is_keyword := false
+			for kw in keywords {
+				if word == kw {
+					is_keyword = true
+					break
+				}
+			}
+			if !is_keyword {
+				return -1
+			}
+		} else if p == ')' || p == ']' || p == '}' || p == '"' || p == '\'' || p == '`' || p == '.' {
+			return -1
+		}
+	}
+	in_class := false
+	class_first := false
+	interp_depth := 0
+	for j := i + 1; j < len(s); j += 1 {
+		c := s[j]
+		if c == '\\' {
+			j += 1 // escaped byte cannot delimit (loop adds one more)
+			class_first = false
+			continue
+		}
+		if interp_depth > 0 {
+			if c == '{' {
+				interp_depth += 1
+			} else if c == '}' {
+				interp_depth -= 1
+			}
+			continue
+		}
+		if c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
+			interp_depth = 1
+			j += 1
+			class_first = false
+			continue
+		}
+		if in_class {
+			if c == ']' && !class_first {
+				in_class = false
+			} else if !(class_first && c == '^') {
+				class_first = false
+			}
+			continue
+		}
+		if c == '[' {
+			in_class = true
+			class_first = true
+			continue
+		}
+		if c == '/' {
+			end := j + 1
+			for end < len(s) {
+				o := s[end]
+				if o == 'i' || o == 'm' || o == 'x' || o == 'o' || o == 'u' || o == 'n' || o == 's' || o == 'e' {
+					end += 1
+				} else {
+					break
+				}
+			}
+			return end
+		}
+	}
+	return len(s)
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
-// that is not enclosed within single or double quotes, or -1 if none exists.
+// that is not enclosed within single/double/backtick quotes, a percent
+// literal, or a regexp literal, or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
 	escaped := false
@@ -813,8 +2152,16 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 			} else if c == in_quote {
 				in_quote = 0
 			}
-		} else if c == '"' || c == '\'' {
+		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
+		} else if c == '%' {
+			if end := percent_literal_end(s, i); end > i {
+				i = end - 1
+			}
+		} else if c == '/' {
+			if end := regexp_literal_end(s, i); end > i {
+				i = end - 1
+			}
 		} else if c == '#' {
 			return i
 		}
@@ -822,8 +2169,16 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 	return -1
 }
 
-// strip_quoted_literals replaces characters inside single or double quotes with spaces,
-// preserving string length and token boundaries for outer parsing.
+// strip_quoted_literals replaces characters inside single/double/
+// backtick quotes, percent literals (%q{...} etc.), and regexp
+// literals with spaces, preserving string length and token
+// boundaries for outer parsing. Percent, regexp, and backtick
+// literals must be masked too: `caveats %q{Use <<EOS}`,
+// `pattern = /<<EOS/`, and a backtick command holding <<EOS are
+// literal content, and an unmasked <<EOS would queue a phantom
+// heredoc that swallows the cask's real url line. A heredoc
+// delimiter itself (<<`EOS`) still leaves << visible, and the
+// heredoc scanners read the delimiter from the original text.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
 	bytes := make([]byte, len(s), allocator)
 	in_quote: byte = 0
@@ -844,13 +2199,29 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			} else {
 				bytes[i] = ' '
 			}
-		} else {
-			if c == '"' || c == '\'' {
-				in_quote = c
-				bytes[i] = ' '
+		} else if c == '"' || c == '\'' || c == '`' {
+			in_quote = c
+			bytes[i] = ' '
+		} else if c == '%' {
+			if end := percent_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				i = end - 1
 			} else {
 				bytes[i] = c
 			}
+		} else if c == '/' {
+			if end := regexp_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				i = end - 1
+			} else {
+				bytes[i] = c
+			}
+		} else {
+			bytes[i] = c
 		}
 	}
 	return string(bytes)
@@ -901,43 +2272,417 @@ is_active_os_for_target :: proc(os_scope: string, target_os: string) -> bool {
 	return norm_scope == norm_target
 }
 
-find_heredoc_terminator :: proc(code_part: string) -> (string, bool) {
-	masked := strip_quoted_literals(code_part)
-	idx := strings.index(masked, "<<")
-	if idx < 0 || idx + 2 >= len(code_part) {
-		return "", false
-	}
-	after := code_part[idx + 2:]
-	if len(after) == 0 {
-		return "", false
-	}
-	if after[0] == '~' || after[0] == '-' {
-		after = after[1:]
-	} else if after[0] == ' ' || after[0] == '\t' {
-		// Bare << with trailing space is a bitshift or shovel operator, not a heredoc
-		return "", false
-	}
-	after = strings.trim_space(after)
-	if len(after) == 0 {
-		return "", false
-	}
-	first_ch := after[0]
-	if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"') {
-		return "", false
-	}
-	term_end := 0
-	for term_end < len(after) {
-		ch := after[term_end]
-		if ch == ')' || ch == ',' || ch == ']' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == ';' {
-			break
+// Ruby_Literal_State is an unterminated multiline percent literal
+// carried across lines: its content is literal text, so an embedded
+// =begin line inside e.g. caveats %q{...} must not open a block
+// comment that swallows the rest of the cask. Paired delimiters
+// nest (depth); open == close for non-paired delimiters. Plain
+// quoted strings stay line-scoped, as in the masking helpers: an
+// unterminated quote on one line must not swallow later directives.
+Ruby_Literal_State :: struct {
+	active: bool,
+	open:   byte,
+	close:  byte,
+	depth:  int,
+}
+
+// ruby_literal_continuation scans s as the continuation of the
+// literal in state, updating state. It returns (rest, true) with
+// rest just past the closing delimiter when the literal closes in
+// s, or (len(s), false) when it is still open at end of line.
+ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c == '\\' {
+			i += 1 // escaped byte cannot delimit (loop adds one more)
+			continue
 		}
-		term_end += 1
+		if state.close != state.open && c == state.open {
+			state.depth += 1
+		} else if c == state.close {
+			state.depth -= 1
+			if state.depth <= 0 {
+				return i + 1, true
+			}
+		}
 	}
-	term := after[:term_end]
-	if len(term) >= 2 && ((term[0] == '\'' && term[len(term)-1] == '\'') || (term[0] == '"' && term[len(term)-1] == '"')) {
-		term = term[1:len(term)-1]
+	return len(s), false
+}
+
+// ruby_scan_line_literals scans a code line for a percent literal
+// that does not close on the line, recording it in state so
+// following lines are treated as literal content until it closes.
+// Closed literals and comment text are skipped; percent opener
+// validity is the same test the masking helpers use, so modulo and
+// format percent never open a literal.
+ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
+	for i := 0; i < len(code); i += 1 {
+		c := code[i]
+		if c == '#' {
+			return // comment text cannot open a literal
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			// Skip a closed quoted string so a % inside it is not
+			// taken as a percent opener. An unterminated quote ends
+			// the scan: plain quotes stay line-scoped (see
+			// Ruby_Literal_State).
+			closed := false
+			for j := i + 1; j < len(code); j += 1 {
+				if code[j] == '\\' {
+					j += 1
+					continue
+				}
+				if code[j] == c {
+					i = j
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return
+			}
+			continue
+		}
+		if c == '/' {
+			// Skip a regexp literal so a % inside it is not taken
+			// as a percent opener; division is not a regexp.
+			if end := regexp_literal_end(code, i); end > i {
+				if end >= len(code) {
+					return
+				}
+				i = end - 1
+			}
+			continue
+		}
+		if c != '%' || percent_literal_end(code, i) <= i {
+			continue
+		}
+		j := i + 1
+		if j < len(code) {
+			switch code[j] {
+			case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+				j += 1
+			}
+		}
+		if j >= len(code) {
+			return
+		}
+		open := code[j]
+		close := open
+		switch open {
+		case '(':
+			close = ')'
+		case '[':
+			close = ']'
+		case '{':
+			close = '}'
+		case '<':
+			close = '>'
+		}
+		candidate := Ruby_Literal_State{active = true, open = open, close = close, depth = 1}
+		rest, closed := ruby_literal_continuation(&candidate, code[j + 1:])
+		if !closed {
+			state^ = candidate
+			return
+		}
+		i = j + 1 + rest - 1 // loop adds one more
 	}
-	return term, len(term) > 0
+}
+
+// Ruby_Noncode_Tracker tracks heredoc bodies, =begin/=end block
+// comments, multiline percent literals, and the terminal __END__
+// data section while scanning Ruby source
+// by line, so directive scanners never treat heredoc/comment/
+// literal text as code (e.g. an embedded example `cask "x" do` or
+// `url "..."` must not supply real fields). The zero value is ready
+// to use; feed every line, in order, to ruby_effective_code_line. Queued
+// heredoc terminators are slices of the scanned source, so the
+// source must outlive the scan.
+Ruby_Noncode_Tracker :: struct {
+	// Queued terminators in body order, append-only with
+	// heredoc_head consuming from the front: a line may open any
+	// number of heredocs, and dropping terminators past a fixed
+	// capacity would let later bodies (e.g. a ninth body's
+	// =begin) be scanned as code. Temp-allocated on first queue;
+	// the tracker must not outlive the temp arena.
+	heredoc_terms:    [dynamic]string,
+	heredoc_indented: [dynamic]bool, // <<~/<<- terminators may be indented
+	heredoc_head:     int,
+	heredoc_count:    int,
+	in_block_comment: bool,
+	literal:          Ruby_Literal_State,
+	// in_data_section: a column-zero __END__ marker outside tracked
+	// non-code content ended the program; every later line is DATA
+	// text, never code, so the state is terminal.
+	in_data_section: bool,
+}
+
+// is_ruby_block_comment_begin/end report =begin/=end markers, which
+// Ruby only recognizes at the start of a line.
+is_ruby_block_comment_begin :: proc(line: string) -> bool {
+	return strings.has_prefix(line, "=begin") &&
+		(len(line) == len("=begin") || line[len("=begin")] == ' ' ||
+			line[len("=begin")] == '\t' || line[len("=begin")] == '\r')
+}
+
+is_ruby_block_comment_end :: proc(line: string) -> bool {
+	return strings.has_prefix(line, "=end") &&
+		(len(line) == len("=end") || line[len("=end")] == ' ' ||
+			line[len("=end")] == '\t' || line[len("=end")] == '\r')
+}
+
+// heredoc_line_terminates reports whether line is the exact
+// terminator of a heredoc. Only the line-ending CR and (for
+// <<~/<<-) leading indentation may surround the terminator:
+// trailing whitespace makes the line heredoc body, not the
+// terminator ("    EOS " inside <<~EOS), and trimming it would
+// end the heredoc early. Shared by the noncode tracker and the
+// preflight extractor's explicit heredoc consumer.
+heredoc_line_terminates :: proc(line, term: string, indented: bool) -> bool {
+	candidate := strings.trim_suffix(line, "\r")
+	if indented {
+		candidate = strings.trim_left(candidate, " \t")
+	}
+	return candidate == term
+}
+
+// is_ruby_end_marker reports Ruby's __END__ data-section marker,
+// which Ruby only recognizes as the whole line at column zero
+// (a trailing CR from CRLF source aside): indented, suffixed, or
+// commented forms are ordinary code.
+is_ruby_end_marker :: proc(line: string) -> bool {
+	return strings.trim_suffix(line, "\r") == "__END__"
+}
+
+// ruby_effective_code_line returns the code portion of line, or
+// ("", false) when the line is heredoc body/terminator, block-comment
+// text, multiline percent-literal content, or the __END__ marker /
+// its data section. It updates the tracker
+// for heredocs and literals the line opens. The line that opens a
+// heredoc or literal is code; its body starts on the next line.
+// When a multiline literal closes mid-line, only the suffix after
+// the closing delimiter is code, and that suffix is returned so
+// scope consumers see e.g. the `end` in `}; end` (discarding it left
+// the enclosing block open and misattributed following blocks).
+// Literal contents before the delimiter stay excluded. The suffix
+// can still open a heredoc or another literal, so it is scanned for
+// those before returning.
+ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> (string, bool) {
+	if tracker.in_data_section {
+		return "", false
+	}
+	if tracker.in_block_comment {
+		if is_ruby_block_comment_end(line) {
+			tracker.in_block_comment = false
+		}
+		return "", false
+	}
+	if tracker.heredoc_count > 0 {
+		term := tracker.heredoc_terms[tracker.heredoc_head]
+		if heredoc_line_terminates(line, term, tracker.heredoc_indented[tracker.heredoc_head]) {
+			tracker.heredoc_head += 1
+			tracker.heredoc_count -= 1
+		}
+		return "", false
+	}
+	if tracker.literal.active {
+		rest, closed := ruby_literal_continuation(&tracker.literal, line)
+		if !closed {
+			return "", false
+		}
+		tracker.literal = {}
+		remainder := line[rest:]
+		code := remainder
+		if comment_idx := find_unquoted_comment_index(remainder); comment_idx >= 0 {
+			code = remainder[:comment_idx]
+		}
+		if strings.contains(code, "<<") {
+			queue_heredoc_terminators(tracker, code)
+		}
+		ruby_scan_line_literals(code, &tracker.literal)
+		return remainder, true
+	}
+	if is_ruby_block_comment_begin(line) {
+		tracker.in_block_comment = true
+		return "", false
+	}
+	// Only reached outside tracked non-code content (block comment,
+	// heredoc body, multiline literal all returned above), so a
+	// column-zero __END__ here is Ruby's data-section marker, not
+	// embedded text. Actual code before it stays valid.
+	if is_ruby_end_marker(line) {
+		tracker.in_data_section = true
+		return "", false
+	}
+	// Code line: queue any heredocs it opens (comment text and quoted
+	// literals cannot open one) and record any literal it leaves open.
+	code := line
+	if comment_idx := find_unquoted_comment_index(line); comment_idx >= 0 {
+		code = line[:comment_idx]
+	}
+	if strings.contains(code, "<<") {
+		queue_heredoc_terminators(tracker, code)
+	}
+	ruby_scan_line_literals(code, &tracker.literal)
+	return line, true
+}
+
+// ruby_bare_shift_context reports whether a bare `<<IDENT` at pos is
+// the shift/shovel operator rather than a heredoc opener, from the
+// token before it: a left operand that already ends an expression
+// (`1<<BITS`, `1 <<BITS`, `(mask)<<BITS`, `"a"<<'EOS'`) or an operand
+// glued to the operator (`value<<BITS`, `arr<<item`) makes it an
+// operator. A spaced method name (`caveats <<EOS`, `print <<EOF`)
+// and argument positions (`x = <<EOS`, `foo(<<EOS)`) stay heredocs.
+// The <<~/<<- forms are always heredocs and never reach this check.
+ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
+	j := pos - 1
+	for j >= 0 && (code[j] == ' ' || code[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return false
+	}
+	c := code[j]
+	if (c >= '0' && c <= '9') || c == ')' || c == ']' || c == '}' ||
+	   c == '\'' || c == '"' || c == '`' {
+		return true
+	}
+	// Glued to a preceding identifier/operand: value<<BITS.
+	return j == pos - 1 && (is_ident_start(c) || c == '?' || c == '!')
+}
+
+// queue_heredoc_terminators scans a code line for heredoc openers
+// (`<<EOS`, `<<-EOS`, `<<~'EOS'`, ...) and queues their terminators in
+// order. A bare `<<` followed by whitespace is the shovel/shift
+// operator, not a heredoc.
+queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
+	masked := strip_quoted_literals(code)
+	search_from := 0
+	for search_from < len(masked) {
+		idx := strings.index(masked[search_from:], "<<")
+		if idx < 0 {
+			return
+		}
+		pos := search_from + idx
+		i := pos + 2
+		indented := false
+		if i < len(code) && (code[i] == '~' || code[i] == '-') {
+			indented = true
+			i += 1
+		} else if i < len(code) && (code[i] == ' ' || code[i] == '\t') {
+			search_from = pos + 2
+			continue
+		}
+		if !indented && ruby_bare_shift_context(code, pos) {
+			// Shift/shovel with an identifier operand (1<<BITS):
+			// queuing BITS as a terminator would skip every
+			// following line, including the cask's url.
+			search_from = pos + 2
+			continue
+		}
+		quote: byte = 0
+		if i < len(code) && (code[i] == '\'' || code[i] == '"' || code[i] == '`') {
+			quote = code[i]
+			i += 1
+		}
+		start := i
+		term_end := i
+		if quote != 0 {
+			// A quoted delimiter runs through its closing quote and
+			// may contain hyphens (<<~'END-TEXT'); identifier
+			// scanning would stop at the hyphen and reject the
+			// opener, leaving the body to be scanned as code.
+			end := strings.index_byte(code[start:], quote)
+			if end <= 0 {
+				search_from = pos + 2
+				continue
+			}
+			term_end = start + end
+			i = term_end + 1
+		} else {
+			if i >= len(code) || !is_ident_start(code[i]) {
+				search_from = pos + 2
+				continue
+			}
+			for i < len(code) && (is_ident_start(code[i]) || (code[i] >= '0' && code[i] <= '9')) {
+				i += 1
+			}
+			term_end = i
+		}
+		if tracker.heredoc_terms == nil {
+			tracker.heredoc_terms = make([dynamic]string, 0, 8, context.temp_allocator)
+			tracker.heredoc_indented = make([dynamic]bool, 0, 8, context.temp_allocator)
+		}
+		append(&tracker.heredoc_terms, code[start:term_end])
+		append(&tracker.heredoc_indented, indented)
+		tracker.heredoc_count += 1
+		search_from = i
+	}
+}
+
+find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: bool, ok: bool) {
+	masked := strip_quoted_literals(code_part)
+	search_from := 0
+	for search_from < len(masked) {
+		idx := strings.index(masked[search_from:], "<<")
+		if idx < 0 {
+			return "", false, false
+		}
+		pos := search_from + idx
+		if pos + 2 >= len(code_part) {
+			return "", false, false
+		}
+		after := code_part[pos + 2:]
+		indented = false
+		if after[0] == '~' || after[0] == '-' {
+			indented = true
+			after = after[1:]
+		} else if after[0] == ' ' || after[0] == '\t' {
+			// Bare << with trailing space is a bitshift or shovel
+			// operator, not a heredoc; a later << may still open one.
+			search_from = pos + 2
+			continue
+		}
+		if !indented && ruby_bare_shift_context(code_part, pos) {
+			// Shift/shovel operand (1<<BITS), not a terminator.
+			search_from = pos + 2
+			continue
+		}
+		after = strings.trim_space(after)
+		if len(after) == 0 {
+			return "", false, false
+		}
+		first_ch := after[0]
+		if !((first_ch >= 'a' && first_ch <= 'z') || (first_ch >= 'A' && first_ch <= 'Z') || first_ch == '_' || first_ch == '\'' || first_ch == '"' || first_ch == '`') {
+			search_from = pos + 2
+			continue
+		}
+		if first_ch == '\'' || first_ch == '"' || first_ch == '`' {
+			// Quoted delimiter through its closing quote (hyphens
+			// and spaces included), as in queue_heredoc_terminators.
+			end := strings.index_byte(after[1:], first_ch)
+			if end <= 0 {
+				search_from = pos + 2
+				continue
+			}
+			return after[1:1 + end], indented, true
+		}
+		term_end := 0
+		for term_end < len(after) {
+			ch := after[term_end]
+			if ch == ')' || ch == ',' || ch == ']' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == ';' {
+				break
+			}
+			term_end += 1
+		}
+		term = after[:term_end]
+		if len(term) > 0 {
+			return term, indented, true
+		}
+		search_from = pos + 2
+	}
+	return "", false, false
 }
 
 Scope_Frame :: struct {
@@ -956,11 +2701,23 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 	scope_stack := make([dynamic]Scope_Frame, 0, 16, context.temp_allocator)
 	defer delete(scope_stack)
 
+	// Shared noncode tracker: =begin/=end block comments and
+	// multiline percent literals (a %q{...} body containing =begin is
+	// literal text, not a comment) never reach directive scanning.
+	// Heredoc bodies queued by an opener line are consumed explicitly below
+	// (all of them, in order) so File.write content can be captured;
+	// any queue left by an early continue is consumed by the tracker
+	// itself on the following lines.
+	noncode: Ruby_Noncode_Tracker
 	i := 0
 	for i < len(lines) {
 		line := lines[i]
-		trimmed := strings.trim_space(line)
 		i += 1
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		trimmed := strings.trim_space(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -1095,16 +2852,38 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 			is_write_file = true
 		}
 
-		term, has_heredoc := find_heredoc_terminator(code_part)
-		if has_heredoc {
+		if noncode.heredoc_count > 0 {
+			// Consume every heredoc queued by this line, in body
+			// order, before resuming directive scanning: with
+			// [<<~ONE, <<~TWO] the second body follows the first
+			// terminator, and leaving it queued would let its
+			// "=begin" open a block comment swallowing later
+			// preflight writes. Only the first body is File.write
+			// content; later bodies are discarded.
 			raw_lines := make([dynamic]string, 0, 16, context.temp_allocator)
-			for i < len(lines) {
-				cur_line := lines[i]
-				i += 1
-				if strings.trim_space(cur_line) == term {
-					break
+			first_body := true
+			for noncode.heredoc_count > 0 {
+				term := noncode.heredoc_terms[noncode.heredoc_head]
+				term_indented := noncode.heredoc_indented[noncode.heredoc_head]
+				noncode.heredoc_head += 1
+				noncode.heredoc_count -= 1
+				for i < len(lines) {
+					cur_line := lines[i]
+					i += 1
+					// Exact termination, as in the tracker: a body
+					// line like "    EOS " (trailing space) or an
+					// indented terminator for a bare <<EOS is still
+					// body, and ending early would let a body
+					// "=begin" swallow every later preflight write
+					// as a block comment.
+					if heredoc_line_terminates(cur_line, term, term_indented) {
+						break
+					}
+					if first_body {
+						append(&raw_lines, cur_line)
+					}
 				}
-				append(&raw_lines, cur_line)
+				first_body = false
 			}
 
 			if !is_file_write {

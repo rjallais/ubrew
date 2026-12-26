@@ -3,14 +3,17 @@ package main
 import "core:testing"
 import "core:os"
 import "core:fmt"
+import "core:strings"
+import "core:sync"
 import "installer"
 
 // test_cask_is_installed exercises the cask installation-state predicate
 // against a temporary Caskroom: empty dirs, .metadata-only shells, valid
-// metadata caskfiles, arbitrary stale child dirs, version dirs, and partial
-// installs (version dir present but metadata write incomplete).
+// metadata caskfiles, arbitrary stale child dirs, version dirs, and
+// version dirs beside incomplete metadata (either signal counts).
 @(test)
 test_cask_is_installed :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
 	if tmp_dir == "" {
 		tmp_dir = "/tmp"
@@ -53,14 +56,435 @@ test_cask_is_installed :: proc(t: ^testing.T) {
 	mkdir(fmt.tprintf("%s/ver/3.5.0", root))
 	testing.expect(t, cask_is_installed("ver"), "version dir must count as installed")
 
-	// 6. partial install: version dir plus .metadata without a caskfile -> not installed
+	// 6. version dir plus incomplete .metadata (no caskfile) -> installed:
+	// either signal counts, matching bundle check's listing; otherwise
+	// uninstall reports "not installed" for a real version directory.
 	mkdir(fmt.tprintf("%s/partial/2.0.0", root))
 	mkdir(fmt.tprintf("%s/partial/.metadata", root))
-	testing.expect(t, !cask_is_installed("partial"), "partial install without caskfile must not count as installed")
+	testing.expect(t, cask_is_installed("partial"), "version dir with incomplete metadata must count as installed")
 
-	// 7. .metadata shell + spoofed staged-version Casks/<flat>.json -> not installed
+	// 7. .metadata shell + version dir holding Casks/<flat>.json -> installed
+	// via the version directory alone (case 5), not via the spoofed
+	// caskfile location, which the metadata check never reads.
 	mkdir(fmt.tprintf("%s/spoof/.metadata", root))
 	mkdir(fmt.tprintf("%s/spoof/3.5.0/Casks", root))
 	write_file(fmt.tprintf("%s/spoof/3.5.0/Casks/spoof.json", root), "{}\n")
-	testing.expect(t, !cask_is_installed("spoof"), "metadata-less cask with spoofed version-dir caskfile must not be installed")
+	testing.expect(t, cask_is_installed("spoof"), "version dir must count as installed even with empty metadata")
+
+	// 8. named-version dir with contents but no metadata -> installed:
+	// a font cask that installed its files and then failed to write
+	// metadata must stay removable.
+	mkdir(fmt.tprintf("%s/nightlyfont/nightly", root))
+	write_file(fmt.tprintf("%s/nightlyfont/nightly/font.ttf", root), "font")
+	testing.expect(t, cask_is_installed("nightlyfont"), "non-empty nightly dir must count as installed")
+
+	// 9. "unknown" fallback dir with contents, incomplete metadata
+	// beside it -> installed, same reasoning.
+	mkdir(fmt.tprintf("%s/unknownfont/unknown", root))
+	write_file(fmt.tprintf("%s/unknownfont/unknown/font.ttf", root), "font")
+	mkdir(fmt.tprintf("%s/unknownfont/.metadata", root))
+	testing.expect(t, cask_is_installed("unknownfont"), "non-empty unknown dir must count as installed")
+
+	// 10. empty named-version dir -> not installed (no evidence).
+	mkdir(fmt.tprintf("%s/emptynightly/nightly", root))
+	testing.expect(t, !cask_is_installed("emptynightly"), "empty nightly dir must not be installed")
+
+	// 11. arbitrary stray dir with contents -> still not installed.
+	mkdir(fmt.tprintf("%s/strayfull/whatever", root))
+	write_file(fmt.tprintf("%s/strayfull/whatever/file", root), "x")
+	testing.expect(t, !cask_is_installed("strayfull"), "arbitrary child dir with contents must not count as installed")
+}
+
+@(test)
+test_is_ubrew_owned_receipt_fingerprint :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-keg-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	receipt := fmt.tprintf("%s/INSTALL_RECEIPT.json", base)
+	// ubrew's stripped receipt (no homebrew_version first key) is owned;
+	// reading it must not free the temp-arena buffer through the heap
+	// allocator (that crashed with `free(): invalid pointer`).
+	_ = os.write_entire_file_from_string(receipt, "{\"installed_as_dependency\": false}\n")
+	testing.expect(t, is_ubrew_owned(base), "ubrew receipt owned")
+	_ = os.write_entire_file_from_string(receipt, "{\"homebrew_version\": \"4.6.0\"}\n")
+	testing.expect(t, !is_ubrew_owned(base), "homebrew receipt not owned")
+	_ = os.remove(receipt)
+	testing.expect(t, !is_ubrew_owned(base), "missing receipt not owned")
+}
+
+@(test)
+test_sort_version_strings_numeric_order :: proc(t: ^testing.T) {
+	// Lexicographic order puts "2.0" after "10.0"; consumers take the
+	// last element as latest, so the sort must be version-aware.
+	versions := []string{"10.0", "2.0", "1.11.1_4", "1.11.1", "1a"}
+	sort_version_strings(versions)
+	testing.expect_value(t, versions[0], "1.11.1")
+	testing.expect_value(t, versions[1], "1.11.1_4")
+	testing.expect_value(t, versions[2], "1a")
+	testing.expect_value(t, versions[3], "2.0")
+	testing.expect_value(t, versions[4], "10.0")
+	// Letter-suffixed releases rank between the bare version and the
+	// next numeric one (1.1.1 < 1.1.1a < 1.1.2), and trailing-zero
+	// equivalence stays consistent with that order.
+	testing.expect(t, compare_versions("1.1.1", "1.1.1a") == .LT, "bare before letter suffix")
+	testing.expect(t, compare_versions("1.1.1a", "1.1.2") == .LT, "letter suffix before next release")
+	testing.expect(t, compare_versions("1", "1.0") == .EQ, "trailing zero equivalent")
+	testing.expect(t, compare_versions("1.0a", "1.0") == .GT, "mixed segment newer than release")
+	testing.expect(t, compare_versions("1.0a", "1") == .GT, "mixed segment consistent with EQ tail")
+	// v/V-prefixed version dirs compare by their numeric version:
+	// cleanup must not retain 1.0 and delete v2.0 as older.
+	testing.expect(t, compare_versions("v2.0", "1.0") == .GT, "v-prefixed newer")
+	testing.expect(t, compare_versions("1.0", "V2.0") == .LT, "V-prefixed newer")
+	testing.expect(t, compare_versions("v2.0", "2.0") == .EQ, "prefix alone is not a difference")
+	testing.expect(t, compare_versions("v1.0a", "v1.0") == .GT, "prefix with suffix ordering")
+	// Empty segments count as zero in the exhausted-input branches,
+	// like an explicit trailing ".0"; a non-numeric segment still
+	// ranks above the exhausted side.
+	testing.expect(t, compare_versions("1.", "1") == .EQ, "trailing empty segment is zero")
+	testing.expect(t, compare_versions("1", "1.") == .EQ, "trailing empty segment is zero (reversed)")
+	testing.expect(t, compare_versions("1..0", "1") == .EQ, "inner empty segment is zero")
+	testing.expect(t, compare_versions("1.a", "1") == .GT, "non-numeric tail segment is newer")
+	testing.expect(t, compare_versions("1", "1.a") == .LT, "non-numeric tail segment is newer (reversed)")
+	// Prefixed zero spellings are not trailing zeros: only a bare
+	// digit run counts, else 1.0 == 1.0.0x0 while 1.0.0 < 1.0.0x0
+	// through the segment comparator (non-transitive).
+	testing.expect(t, compare_versions("1.0", "1.0.0x0") == .LT, "0x0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0x0", "1.0") == .GT, "0x0 tail is not zero (reversed)")
+	testing.expect(t, compare_versions("1.0", "1.0.0o0") == .LT, "0o0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0b0", "1.0") == .GT, "0b0 tail is not zero")
+	testing.expect(t, compare_versions("1.0.0", "1.0.0x0") == .LT, "segment order agrees with exhausted side")
+	testing.expect(t, compare_versions("1.0.00", "1.0") == .EQ, "bare zero run still equivalent")
+	// A HEAD keg ranks above any stable release, so latest-keg
+	// selection cannot hide an explicitly requested HEAD keg behind
+	// an older dependency keg (autoremove deletes the whole rack).
+	testing.expect(t, compare_versions("HEAD-abc123", "2.0") == .GT, "HEAD keg newer than stable")
+	testing.expect(t, compare_versions("2.0", "HEAD-abc123") == .LT, "stable older than HEAD keg")
+	testing.expect(t, compare_versions("HEAD", "999.0") == .GT, "bare HEAD newer than stable")
+	testing.expect(t, compare_versions("HEAD-aaa", "HEAD-bbb") == .LT, "HEAD revisions order lexically")
+	testing.expect(t, compare_versions("HEAD-abc", "HEAD-abc") == .EQ, "same HEAD revision equal")
+}
+
+@(test)
+test_rack_any_keg_on_request :: proc(t: ^testing.T) {
+	// Autoremove removes the whole rack: any explicitly requested
+	// keg protects it, even when the selected keg is a dependency.
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	root := fmt.tprintf("%s/ubrew-racktest-%d", tmp_dir, os.get_pid())
+	_ = os.remove_all(root)
+	defer os.remove_all(root)
+	write_receipt :: proc(rack, version: string, on_request: bool) {
+		dir := fmt.tprintf("%s/%s", rack, version)
+		_ = os.make_directory_all(dir, os.perm(0o755))
+		_ = os.write_entire_file_from_string(
+			fmt.tprintf("%s/INSTALL_RECEIPT.json", dir),
+			fmt.tprintf(`{{"installed_on_request": %s}}`, "true" if on_request else "false"),
+		)
+	}
+	rack := fmt.tprintf("%s/foo", root)
+	write_receipt(rack, "2.0", false)
+	testing.expect(t, !rack_any_keg_on_request(rack), "dependency-only rack unprotected")
+	write_receipt(rack, "HEAD-abc123", true)
+	testing.expect(t, rack_any_keg_on_request(rack), "requested HEAD keg protects rack")
+	// A keg with no receipt is the legacy safe case.
+	rack2 := fmt.tprintf("%s/bar", root)
+	write_receipt(rack2, "2.0", false)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", rack2), os.perm(0o755))
+	testing.expect(t, rack_any_keg_on_request(rack2), "receiptless keg protects rack")
+	testing.expect(t, !rack_any_keg_on_request(fmt.tprintf("%s/missing", root)), "missing rack unprotected")
+}
+
+@(test)
+test_keg_selection_candidate_excludes_internal_dirs :: proc(t: ^testing.T) {
+	// link must never select internal backup/staging dirs: opt links
+	// and the linked-keg record would point at a temporary recovery
+	// path that deferred recovery later renames away.
+	testing.expect(t, !keg_selection_candidate(".ubrew_bak_1.0"), "backup dir is not selectable")
+	testing.expect(t, !keg_selection_candidate(".ubrew_stage_1.0_42_123"), "staging dir is not selectable")
+	testing.expect(t, !keg_selection_candidate(""), "empty name is not selectable")
+	testing.expect(t, keg_selection_candidate("1.0"), "real version is selectable")
+	testing.expect(t, keg_selection_candidate("HEAD-abc123"), "HEAD keg is selectable")
+}
+
+@(test)
+test_preserve_patchelf_tool :: proc(t: ^testing.T) {
+	// A forced patchelf switch parks the old keg before relocation;
+	// the preserved copy must stay resolvable via PATH meanwhile and
+	// PATH/temp state must be restored afterwards.
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	rack := fmt.tprintf("%s/ubrew-patchelf-rack-%d/patchelf", tmp_dir, os.get_pid())
+	_ = os.remove_all(fmt.tprintf("%s/ubrew-patchelf-rack-%d", tmp_dir, os.get_pid()))
+	defer os.remove_all(fmt.tprintf("%s/ubrew-patchelf-rack-%d", tmp_dir, os.get_pid()))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0/bin", rack), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/bin/patchelf", rack), "#!/bin/sh\nexit 0\n")
+	_ = os.chmod(fmt.tprintf("%s/1.0/bin/patchelf", rack), os.perm(0o755))
+
+	saved_path, had_path := os.lookup_env_alloc("PATH", context.allocator)
+	defer {
+		if had_path {
+			_ = os.set_env("PATH", saved_path)
+			delete(saved_path, context.allocator)
+		} else {
+			_ = os.unset_env("PATH")
+		}
+	}
+	_ = os.set_env("PATH", "/usr/bin:/bin")
+
+	tmp_parent := fmt.tprintf("%s/ubrew-patchelf-rack-%d/cache-tmp", tmp_dir, os.get_pid())
+	tool, ok := preserve_patchelf_tool(rack, "2.0", tmp_parent)
+	testing.expect(t, ok && tool.active, "old keg patchelf must be preserved")
+	if !tool.active {
+		return
+	}
+	// The copy executes, so it lives under the caller's UBREW_ROOT
+	// cache/tmp parent, not the system temp directory (noexec).
+	testing.expect(t, strings.has_prefix(tool.dir, fmt.tprintf("%s/ubrew-patchelf-", tmp_parent)), "preserved copy under cache/tmp parent")
+	preserved := fmt.tprintf("%s/patchelf", tool.dir)
+	testing.expect(t, os.is_file(preserved), "preserved copy exists outside the parked keg")
+	path_now := os.get_env("PATH", context.temp_allocator)
+	testing.expect(t, strings.has_prefix(path_now, fmt.tprintf("%s:", tool.dir)), "preserved dir leads PATH")
+	testing.expect(t, strings.has_suffix(path_now, ":/usr/bin:/bin"), "original PATH retained behind it")
+	dir := strings.clone(tool.dir, context.temp_allocator)
+	restore_preserved_tool(&tool)
+	testing.expect(t, !tool.active, "restore deactivates")
+	testing.expect(t, os.get_env("PATH", context.temp_allocator) == "/usr/bin:/bin", "PATH restored")
+	testing.expect(t, !os.exists(dir), "temp copy removed on restore")
+
+	// No parkable old keg (target only): nothing to preserve, still ok.
+	tool2, ok2 := preserve_patchelf_tool(rack, "1.0", tmp_parent)
+	testing.expect(t, ok2 && !tool2.active, "target-only rack preserves nothing")
+
+	// Same-version replacement removes the target keg itself, so
+	// include_target preserves it — the only usable copy.
+	tool3, ok3 := preserve_patchelf_tool(rack, "1.0", tmp_parent, true)
+	testing.expect(t, ok3 && tool3.active, "include_target preserves the target keg")
+	if tool3.active {
+		testing.expect(t, os.is_file(fmt.tprintf("%s/patchelf", tool3.dir)), "target copy preserved outside the rack")
+		restore_preserved_tool(&tool3)
+	}
+	testing.expect(t, os.get_env("PATH", context.temp_allocator) == "/usr/bin:/bin", "PATH restored after include_target")
+}
+
+// Conflicting-cask replacement must resolve the old cask's metadata
+// from its recorded tap, not the bare token: bob/tools/app installed
+// the bob-app binary, so removing bare "app" (homebrew/registry
+// metadata, or the offline fallback) would orphan it while
+// alice/tools/app installs over the directory.
+@(test)
+test_cask_removal_metadata_token :: proc(t: ^testing.T) {
+	testing.expect_value(t, cask_removal_metadata_token("bob/tools", "app"), "bob/tools/app")
+	// Registry provenance is the bare owner; its token is user/name.
+	testing.expect_value(t, cask_removal_metadata_token("bob", "app"), "bob/app")
+	// Homebrew casks fetch by bare token.
+	testing.expect_value(t, cask_removal_metadata_token("homebrew/cask", "app"), "app")
+	testing.expect_value(t, cask_removal_metadata_token("", "app"), "app")
+}
+
+@(test)
+test_cask_installed_removal_metadata :: proc(t: ^testing.T) {
+	// Forced upgrade alice/tools/app selecting the registry install
+	// in Caskroom/alice-app: metadata must resolve from the receipt
+	// (tap alice, token alice/app), not the requested token, and
+	// known provenance gates artifact cleanup.
+	meta, base, known := cask_installed_removal_metadata("alice/tools/app", "alice", "alice/app")
+	testing.expect_value(t, meta, "alice/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "recorded tap is known provenance")
+	// Bare recorded token qualified by the recorded tap.
+	meta, base, known = cask_installed_removal_metadata("app", "alice/tools", "app")
+	testing.expect_value(t, meta, "alice/tools/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "tap provenance known")
+	// Recorded tap only: requested basename qualified by the tap.
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "alice", "")
+	testing.expect_value(t, meta, "alice/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, known, "tap-only provenance known")
+	// Homebrew provenance fetches by bare token, still gated.
+	meta, _, known = cask_installed_removal_metadata("app", "homebrew/cask", "app")
+	testing.expect_value(t, meta, "app")
+	testing.expect(t, known, "homebrew provenance known")
+	// Unknown provenance keeps the requested token and the offline
+	// fallback (known=false).
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "", "")
+	testing.expect_value(t, meta, "alice/tools/app")
+	testing.expect_value(t, base, "app")
+	testing.expect(t, !known, "unknown provenance not gated")
+	// Recorded bare token without a tap: fetch the recorded token,
+	// but provenance is not established.
+	meta, base, known = cask_installed_removal_metadata("alice/tools/app", "", "alice-app")
+	testing.expect_value(t, meta, "alice-app")
+	testing.expect_value(t, base, "alice-app")
+	testing.expect(t, !known, "token-only provenance not gated")
+}
+
+@(test)
+test_cask_removal_metadata_matches :: proc(t: ^testing.T) {
+	// The recorded tap's own metadata establishes artifact cleanup.
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "bob/tools", "app", "app", "app"), "own tap")
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "Bob/Tools", "app", "app", "app"), "tap case-insensitive")
+	testing.expect(t, cask_removal_metadata_matches("homebrew/cask", "homebrew/cask", "app", "app", "app"), "homebrew")
+	// Registry metadata for a basename directory: token is
+	// qualified, directory retained as selected.
+	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "app"), "registry owner")
+	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "bob-app"), "registry flattened dir")
+	// A same-named cask from another source does not: neither the
+	// requesting tap, nor a registry suffix match for a homebrew
+	// install, nor a tap that happens to share the registry token.
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "alice/tools", "app", "app", "app"), "other tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("homebrew/cask", "someone", "someone/app", "app", "app"), "registry suffix rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob", "bob/app", "app", "app", "app"), "tap sharing registry token rejected")
+	// Unknown provenance on either side establishes nothing.
+	testing.expect(t, !cask_removal_metadata_matches("", "bob/tools", "app", "app", "app"), "unknown recorded tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "", "app", "app", "app"), "unknown fetched tap rejected")
+	// Same tap, different cask (renamed/aliased upstream): the
+	// installed artifacts are not established.
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "bob/tools", "other", "app", "app"), "different token rejected")
+}
+
+// When artifact cleanup cannot be established, conflicting-cask
+// removal must stop before deleting the old directory, so the
+// replacement does not proceed over orphaned artifacts.
+@(test)
+test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-conflict-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(fmt.tprintf("%s/app/1.0", base), os.perm(0o755))
+
+	old := installer.CASKROOM_DIR
+	defer {
+		installer.CASKROOM_DIR = old
+	}
+	installer.CASKROOM_DIR = base
+
+	// An unsafe recorded tap cannot be resolved to metadata; the
+	// installed directory must survive the refusal.
+	testing.expect(t, !remove_conflicting_cask("app", "app", "../evil"), "unsafe recorded tap refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/app/1.0", base)), "installed dir left in place")
+	// A selected directory that is not an installed cask is not
+	// deleted either (no offline-fallback removal in this path).
+	_ = os.make_directory_all(fmt.tprintf("%s/shell", base), os.perm(0o755))
+	testing.expect(t, !remove_conflicting_cask("shell", "shell", "bob/tools"), "non-installed dir refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/shell", base)), "non-installed dir left in place")
+}
+
+@(test)
+test_get_all_versions_excludes_internal_backup_dirs :: proc(t: ^testing.T) {
+	// A parked backup (.ubrew_bak_<version>) or staging dir beside
+	// real kegs is recovery state, not an installed version:
+	// `list --versions` must not report it, even when it is the
+	// only trace of the old version during a forced switch.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-versions-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dirs := []string{"1.0", "2.0", ".ubrew_bak_1.0", ".ubrew_stage_2.0"}
+	for dir in dirs {
+		_ = os.make_directory_all(fmt.tprintf("%s/foo/%s", base, dir), os.perm(0o755))
+	}
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/foo/3.0", base), "file, not a keg")
+
+	versions := get_all_versions("foo", base)
+	defer {
+		for v in versions {
+			delete(v, context.allocator)
+		}
+		delete(versions)
+	}
+	testing.expect_value(t, len(versions), 2)
+	if len(versions) == 2 {
+		testing.expect_value(t, versions[0], "1.0")
+		testing.expect_value(t, versions[1], "2.0")
+	}
+	latest := get_latest_version("foo", base)
+	testing.expect_value(t, latest, "2.0")
+	delete(latest, context.allocator)
+}
+
+@(test)
+test_cask_installed_fingerprint_detects_replacement :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-fingerprint-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dir := fmt.tprintf("%s/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", dir)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	before := cask_installed_fingerprint(dir)
+	testing.expect_value(t, cask_installed_fingerprint(dir), before)
+	// Concurrent replacement by another tap's same-token cask.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"charlie/tools","token":"app"}}`)
+	testing.expect(t, cask_installed_fingerprint(dir) != before, "receipt change must change fingerprint")
+	// A new version directory is also a different install.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", dir), os.perm(0o755))
+	testing.expect(t, cask_installed_fingerprint(dir) != before, "version change must change fingerprint")
+}
+
+@(test)
+test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Upgrade selects alice/tools/app, then a concurrent process
+	// replaces the directory with bob/tools/app during the
+	// confirmation prompt. Removal carrying the selection-time
+	// directory + fingerprint must abort and leave the
+	// replacement in place, not delete it and reinstall Alice's.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-upgrade-replacement-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dir := fmt.tprintf("%s/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", dir)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+
+	lookup_name, installed_name, fingerprint := cask_upgrade_selection(base, "alice/tools/app")
+	testing.expect_value(t, lookup_name, "alice/tools/app")
+	testing.expect_value(t, installed_name, "app")
+	testing.expect(t, fingerprint != "", "selection captures a fingerprint")
+
+	old := installer.CASKROOM_DIR
+	defer {
+		installer.CASKROOM_DIR = old
+	}
+	installer.CASKROOM_DIR = base
+
+	// Concurrent replacement by another tap's same-token cask.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	testing.expect(t, !remove_cask_installed("alice/tools/app", installed_name, "", true, false, fingerprint),
+		"removal aborts when the selected cask was replaced")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", dir)), "replacement left in place")
 }

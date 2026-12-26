@@ -3,6 +3,8 @@ package history
 // Unit tests for the history package.
 // Run with: odin test src/history
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -150,4 +152,52 @@ test_json_escape_mixed :: proc(t: ^testing.T) {
     json_escape(&b, "tab\there\r\nquote\"and\\back")
     result := strings.to_string(b)
     testing.expect_value(t, result, "tab\\there\\r\\nquote\\\"and\\\\back")
+}
+
+// ---------------------------------------------------------------------------
+// save — atomic replace via unique sibling temp file
+// ---------------------------------------------------------------------------
+
+@(test)
+test_save_replaces_atomically_and_cleans_temp :: proc(t: ^testing.T) {
+    dir := fmt.tprintf("/tmp/ubrew-history-save-test-%d", os.get_pid())
+    _ = os.remove_all(dir)
+    _ = os.make_directory_all(dir, os.perm(0o755))
+    defer _ = os.remove_all(dir)
+    old_file := HISTORY_FILE
+    defer HISTORY_FILE = old_file
+    HISTORY_FILE = fmt.tprintf("%s/history.json", dir)
+
+    names := make([dynamic]string)
+    entries := make(map[string][dynamic]Entry)
+    defer destroy(&names, &entries)
+    record_install(&names, &entries, "foo", "1.0", event_id = "evt-1")
+    testing.expect(t, save(names, entries), "first save succeeds")
+    loaded_names, loaded := load()
+    defer destroy(&loaded_names, &loaded)
+    testing.expect_value(t, len(loaded["foo"]), 1)
+    if len(loaded["foo"]) == 1 {
+        testing.expect_value(t, loaded["foo"][0].event_id, "evt-1")
+    }
+    // No temp sibling is left behind after a successful rename.
+    infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
+    testing.expect(t, rerr == nil, "read history dir")
+    if rerr == nil {
+        defer os.file_info_slice_delete(infos, context.allocator)
+        testing.expect_value(t, len(infos), 1)
+    }
+
+    // A save whose rename cannot land (HISTORY_FILE is now a
+    // directory) fails, cleans its temp file, and leaves the
+    // existing path untouched instead of truncating it.
+    _ = os.remove(HISTORY_FILE)
+    _ = os.make_directory_all(HISTORY_FILE, os.perm(0o755))
+    testing.expect(t, !save(names, entries), "save over a directory fails")
+    testing.expect(t, os.is_dir(HISTORY_FILE), "existing path untouched on failed save")
+    infos2, rerr2 := os.read_directory_by_path(dir, -1, context.allocator)
+    testing.expect(t, rerr2 == nil, "read history dir after failure")
+    if rerr2 == nil {
+        defer os.file_info_slice_delete(infos2, context.allocator)
+        testing.expect_value(t, len(infos2), 1)
+    }
 }

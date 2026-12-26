@@ -1,0 +1,409 @@
+package main
+
+import "core:c"
+import "core:fmt"
+import "core:os"
+import "core:testing"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "installer"
+
+@(test)
+test_restore_opt_snapshot_does_not_replace_existing_link :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-opt-repair-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	opt_dir := fmt.tprintf("%s/opt", base)
+	_ = os.make_directory_all(opt_dir, os.perm(0o755))
+	link := fmt.tprintf("%s/foo", opt_dir)
+	failed_keg := fmt.tprintf("%s/Cellar/foo/2.0", base)
+	old_keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(failed_keg, os.perm(0o755))
+	_ = os.make_directory_all(old_keg, os.perm(0o755))
+	_ = os.symlink("../Cellar/foo/2.0", link)
+
+	// A link that already exists must not be removed/replaced, even when it
+	// points at the failed keg. This prevents a check/remove race from
+	// clobbering another process's link update.
+	restore_opt_snapshot(opt_dir, "foo", "../Cellar/foo/1.0", failed_keg)
+	target, err := os.read_link(link, context.temp_allocator)
+	testing.expect(t, err == nil, "existing opt symlink should remain")
+	testing.expect_value(t, target, "../Cellar/foo/2.0")
+
+	// Restoring a missing link must not depend on a shared scratch path.
+	_ = os.remove(link)
+	scratch := fmt.tprintf("%s/.ubrew-restore-foo/keep", opt_dir)
+	_ = os.make_directory_all(scratch, os.perm(0o755))
+	restore_opt_snapshot(opt_dir, "foo", "../Cellar/foo/1.0", failed_keg, true)
+	target, err = os.read_link(link, context.temp_allocator)
+	testing.expect(t, err == nil, "missing opt link should be restored")
+	testing.expect_value(t, target, "../Cellar/foo/1.0")
+	testing.expect(t, os.is_dir(scratch), "existing scratch entry should remain")
+}
+
+@(test)
+test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parked-keg-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	rack := fmt.tprintf("%s/Cellar/foo", base)
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", rack)
+	orig := fmt.tprintf("%s/1.0", rack)
+	marker := fmt.tprintf("%s.active", bak)
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/parked", bak), transmute([]u8)string("old"))
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+
+	// Wrong owner: untouched.
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "9999"), Parked_Keg_Restore.Not_Owned)
+	testing.expect(t, os.is_dir(bak), "backup retained for wrong owner")
+
+	// Destination recreated by another installer: both kegs preserved.
+	_ = os.make_directory_all(orig, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/recreated", orig), transmute([]u8)string("new"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	testing.expect(t, os.exists(fmt.tprintf("%s/recreated", orig)), "recreated keg must survive rollback")
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", bak)), "parked keg retained on conflict")
+	testing.expect(t, os.exists(marker), "marker retained on conflict")
+
+	// A regular file / dangling symlink at the destination also counts.
+	_ = os.remove_all(orig)
+	_ = os.write_entire_file(orig, transmute([]u8)string("file"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	_ = os.remove(orig)
+	_ = os.symlink("nowhere", orig)
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Occupied)
+	_ = os.remove(orig)
+
+	// Absent destination: restored, marker removed.
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Restored)
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", orig)), "parked keg restored")
+	testing.expect(t, !os.exists(bak), "backup moved")
+	testing.expect(t, !os.exists(marker), "marker removed after restore")
+
+	// Stale marker with no backup (killed between marker write and
+	// park rename): cleaned up, orig keg untouched, not a failure.
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Stale_Cleaned)
+	testing.expect(t, !os.exists(marker), "stale marker removed")
+	testing.expect(t, os.exists(fmt.tprintf("%s/parked", orig)), "orig keg untouched by stale cleanup")
+	// Another attempt's stale marker is left alone.
+	_ = os.write_entire_file(marker, transmute([]u8)string("9999\n"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Not_Owned)
+	testing.expect(t, os.exists(marker), "foreign marker retained")
+}
+
+@(test)
+test_linked_record_repair_allowed :: proc(t: ^testing.T) {
+	testing.expect(t, linked_record_repair_allowed("", "2.0", "1.0"), "absent record may be recreated")
+	testing.expect(t, linked_record_repair_allowed("2.0", "2.0", "1.0"), "failed version may be replaced")
+	testing.expect(t, linked_record_repair_allowed("1.0", "2.0", "1.0"), "old version already selected")
+	testing.expect(t, !linked_record_repair_allowed("3.0", "2.0", "1.0"), "third version is an external selection")
+	testing.expect(t, !linked_record_repair_allowed("3.0", "", ""), "any record is external without snapshot")
+}
+
+@(test)
+test_restore_inspection_errors_retain_recovery :: proc(t: ^testing.T) {
+	// A path through a regular file fails inspection with ENOTDIR,
+	// not Not_Exist: deterministic stand-in for a transient I/O or
+	// permission error, including when tests run as root.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-inspect-repair-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file(blocker, transmute([]u8)string("file"))
+
+	// Parked backup cannot be inspected: Failed, marker retained
+	// (not Stale_Cleaned, which would orphan the backup).
+	marker := fmt.tprintf("%s/.ubrew_bak_1.0.active", base)
+	_ = os.write_entire_file(marker, transmute([]u8)string("4242\n"))
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", blocker)
+	orig := fmt.tprintf("%s/1.0", base)
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Failed)
+	testing.expect(t, os.exists(marker), "marker retained when backup inspection fails")
+
+	// Opt link absent but snapshot target cannot be inspected:
+	// incomplete (false), and no link is created.
+	opt_dir := fmt.tprintf("%s/opt", base)
+	_ = os.make_directory_all(opt_dir, os.perm(0o755))
+	testing.expect(
+		t,
+		!restore_opt_snapshot(opt_dir, "foo", "../blocker/Cellar/foo/1.0", fmt.tprintf("%s/Cellar/foo/2.0", base), true),
+		"uninspectable opt target keeps recovery pending",
+	)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/foo", opt_dir)), "no opt link created on inspection failure")
+	// Confirmed-missing snapshot target remains a deliberate skip.
+	testing.expect(
+		t,
+		restore_opt_snapshot(opt_dir, "foo", "../Cellar/foo/1.0", fmt.tprintf("%s/Cellar/foo/2.0", base), true),
+		"missing opt target is a deliberate skip",
+	)
+	// Opt link path itself cannot be inspected: incomplete.
+	testing.expect(
+		t,
+		!restore_opt_snapshot(fmt.tprintf("%s/opt", blocker), "foo", "../Cellar/foo/1.0", "", true),
+		"uninspectable opt link keeps recovery pending",
+	)
+}
+
+@(test)
+test_read_raw_link_target_conclusive :: proc(t: ^testing.T) {
+	// Snapshot inspection must keep absence and non-symlink entries
+	// (conclusive: nothing to restore) distinct from inspection
+	// failures (inconclusive: snapshot incomplete, mutation gated).
+	tmp, tmp_err := os.create_temp_file("", "ubrew-raw-link-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+
+	// Readable symlink: raw target, conclusive.
+	link := fmt.tprintf("%s/foo", base)
+	_ = os.symlink("../Cellar/foo/1.0", link)
+	target, conclusive := read_raw_link_target(link, context.temp_allocator)
+	testing.expect_value(t, target, "../Cellar/foo/1.0")
+	testing.expect(t, conclusive, "readable symlink is conclusive")
+
+	// Confirmed absence: empty, conclusive.
+	target, conclusive = read_raw_link_target(fmt.tprintf("%s/missing", base), context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, conclusive, "confirmed absence is conclusive")
+
+	// Non-symlink entry: empty, conclusive (external state repair
+	// preserves, not a selection to restore).
+	regular := fmt.tprintf("%s/regular", base)
+	_ = os.write_entire_file(regular, transmute([]u8)string("file"))
+	target, conclusive = read_raw_link_target(regular, context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, conclusive, "non-symlink entry is conclusive")
+
+	// Path through a regular file fails with ENOTDIR, not
+	// Not_Exist: inconclusive, never folded into absence.
+	target, conclusive = read_raw_link_target(fmt.tprintf("%s/foo", regular), context.temp_allocator)
+	testing.expect_value(t, target, "")
+	testing.expect(t, !conclusive, "inspection failure is inconclusive")
+}
+
+@(test)
+test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-selection-gen-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+
+	// No marker yet: generation 0, conclusive (a snapshot taken
+	// now records 0).
+	gen, ok := read_selection_generation(base, "foo")
+	testing.expect(t, ok, "missing marker is conclusive")
+	testing.expect_value(t, gen, i64(0))
+
+	// A standalone unlink bumps it, so the snapshot's generation
+	// no longer matches and repair must skip replay.
+	testing.expect(t, bump_selection_generation(base, "foo"), "bump succeeds")
+	gen, ok = read_selection_generation(base, "foo")
+	testing.expect(t, ok, "bumped marker readable")
+	testing.expect_value(t, gen, i64(1))
+	testing.expect(t, bump_selection_generation(base, "foo"), "second bump succeeds")
+	gen, _ = read_selection_generation(base, "foo")
+	testing.expect_value(t, gen, i64(2))
+
+	// Other formulae are unaffected.
+	gen, ok = read_selection_generation(base, "bar")
+	testing.expect(t, ok && gen == 0, "other formula still at generation 0")
+
+	// A corrupt marker is inconclusive, never folded into 0
+	// (which would let a stale snapshot replay), and bumping
+	// over it fails so the caller refuses to mutate.
+	_ = os.write_entire_file_from_string(selection_generation_path(base, "foo"), "garbage\n")
+	_, ok = read_selection_generation(base, "foo")
+	testing.expect(t, !ok, "corrupt marker is inconclusive")
+	testing.expect(t, !bump_selection_generation(base, "foo"), "bump over corrupt marker fails")
+}
+
+// A parent snapshot taken while another process holds the formula
+// lock (e.g. a standalone unlink between its generation bump and
+// link removal) cannot pair selection links with a consistent
+// generation, so it must come back inspection_failed and never
+// replay. Once the lock is free, the capture succeeds normally.
+@(test)
+test_snapshot_keg_repair_parent_requires_formula_lock :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-parent-snap-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	installer.UBREW_ROOT = base
+	defer installer.UBREW_ROOT = old_root
+
+	name := "ubrew-parent-snap-test"
+	// Create the lock file so the child can open it.
+	fd, acquired, ok := try_acquire_formula_lock(name)
+	testing.expect(t, ok && acquired, "lock initially free")
+	if !acquired do return
+	posix.close(fd)
+	lock_path_cstr := strings.clone_to_cstring(formula_lock_path(name), context.temp_allocator)
+
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK {
+		testing.expect(t, false, "pipe failed")
+		return
+	}
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return
+	}
+	if pid == 0 {
+		// Async-signal-safe calls only post-fork (threaded runner).
+		posix.close(fds[0])
+		child_fd := posix.open(lock_path_cstr, {.RDWR}, {})
+		if child_fd == -1 {
+			posix._exit(2)
+		}
+		fl := lock_flock()
+		if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
+			posix._exit(3)
+		}
+		ready := [1]u8{'r'}
+		_ = posix.write(fds[1], &ready[0], 1)
+		for {
+			posix.pause()
+		}
+	}
+	posix.close(fds[1])
+	ready: [1]u8
+	n := posix.read(fds[0], &ready[0], 1)
+	posix.close(fds[0])
+	testing.expect(t, n == 1, "lock holder child ready")
+
+	snap := snapshot_keg_repair_parent(name, "2.0", "1.0", context.allocator)
+	testing.expect(t, snap.inspection_failed, "snapshot under a held lock must be inspection_failed")
+	destroy_keg_repair_snapshots(&snap, context.allocator)
+
+	posix.kill(pid, .SIGKILL)
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid lock holder")
+
+	snap = snapshot_keg_repair_parent(name, "2.0", "1.0", context.allocator)
+	testing.expect(t, !snap.inspection_failed, "snapshot with a free lock must capture normally")
+	destroy_keg_repair_snapshots(&snap, context.allocator)
+}
+
+@(test)
+test_keg_receipt_keg_only_requires_matching_receipt :: proc(t: ^testing.T) {
+	tmp, tmp_err := os.create_temp_file("", "ubrew-kegonly-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	// Directory alone is not completion evidence.
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "no receipt rejected")
+	receipt := fmt.tprintf("%s/INSTALL_RECEIPT.json", keg)
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":false}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "non-keg-only receipt rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"2.0","keg_only":true}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "version mismatch rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"bar","version":"1.0","keg_only":true}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "name mismatch rejected")
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":true}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "matching keg-only receipt accepted")
+	// Legacy ubrew keg: INSTALL_RECEIPT.json has no keg_only field;
+	// TAB_FORMULA.json carries it.
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0"}`)
+	tab := fmt.tprintf("%s/TAB_FORMULA.json", keg)
+	_ = os.write_entire_file_from_string(tab, `{"name":"foo","version":"1.0","keg_only":true}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "TAB_FORMULA keg-only accepted")
+	// Explicit keg_only=false in either file vetoes the other.
+	_ = os.write_entire_file_from_string(receipt, `{"name":"foo","version":"1.0","keg_only":false}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "explicit false vetoes")
+	// Homebrew receipt: no top-level name/version, version under
+	// source.versions.stable.
+	_ = os.remove(tab)
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":true,"source":{"tap":"homebrew/core","versions":{"stable":"1.0"}}}`)
+	testing.expect(t, keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew keg-only receipt accepted")
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":true,"source":{"tap":"homebrew/core","versions":{"stable":"2.0"}}}`)
+	testing.expect(t, !keg_receipt_keg_only(keg, "foo", "1.0"), "homebrew version mismatch rejected")
+	// Error-bearing classification: a contradiction is a conclusive
+	// Mismatch, but a torn/unparseable receipt is Unknown — recovery
+	// must retain the keg rather than clean up on inconclusive
+	// keg-only evidence.
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Mismatch)
+	_ = os.write_entire_file_from_string(receipt, `{"keg_only":tru`)
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Unknown)
+	_ = os.remove(receipt)
+	testing.expect_value(t, keg_receipt_keg_only_state(keg, "foo", "1.0"), Keg_Selection_State.Mismatch)
+}
+
+@(test)
+test_staging_restore_selected_requires_selection_evidence :: proc(t: ^testing.T) {
+	// Previously unlinked: old keg exists (old_version set) but no
+	// record and no opt links — staging links must not be recreated.
+	unlinked := Keg_Repair_Snapshots{name = "foo", failed_version = "2.0", old_version = "1.0"}
+	testing.expect(t, !staging_restore_selected(unlinked), "unlinked formula has no staging selection")
+	// Linked selection.
+	linked := unlinked
+	linked.old_linked_version = "1.0"
+	testing.expect(t, staging_restore_selected(linked), "linked formula selected")
+	// Keg-only selection: no record, but opt links point at the keg.
+	keg_only := unlinked
+	keg_only.old_prefix_opt_target = "../Cellar/foo/1.0"
+	testing.expect(t, staging_restore_selected(keg_only), "keg-only opt selection")
+	keg_only_hb := unlinked
+	keg_only_hb.old_hb_opt_target = "../Cellar/foo/1.0"
+	testing.expect(t, staging_restore_selected(keg_only_hb), "keg-only hb opt selection")
+}

@@ -1,5 +1,6 @@
 package api
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:encoding/json"
@@ -12,6 +13,7 @@ import "../cask"
 import "../formula"
 import "../kernel"
 import "../platform"
+import "../http"
 import "../tap"
 
 get_registry_path :: proc(allocator := context.temp_allocator) -> string {
@@ -246,10 +248,13 @@ fetch_cached_api_list :: proc(url, cache_path: string) -> (data: []u8, err: os.E
 	temp_file := strings.clone(os.name(temp_f), context.allocator)
 	defer delete(temp_file)
 	defer os.remove(temp_file)
-	defer os.close(temp_f)
+	temp_closed := false
+	defer if !temp_closed do os.close(temp_f)
 
-        dl_args := []string{"curl", "-s", "-f", "-L", "--compressed", url, "-o", temp_file}
-	if !platform.exec_cmd("curl", dl_args) {
+	// Rewind/replace the temp file: close it, then stream the download in.
+	os.close(temp_f)
+	temp_closed = true
+	if !http.fetch_to_file(url, temp_file) {
 		return nil, .EOF
 	}
 
@@ -275,6 +280,119 @@ fetch_cached_api_list :: proc(url, cache_path: string) -> (data: []u8, err: os.E
 	}
 
 	return payload, nil
+}
+
+// json_hex4 parses four hexadecimal digits at offset into a UTF-16 code unit.
+@(private)
+json_hex4 :: proc(s: string, offset: int) -> (u16, bool) {
+	if offset < 0 || offset + 4 > len(s) {
+		return 0, false
+	}
+	val: u32 = 0
+	for i in 0 ..< 4 {
+		c := s[offset + i]
+		d: u32
+		switch {
+		case c >= '0' && c <= '9':
+			d = u32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = u32(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			d = u32(c - 'A' + 10)
+		case:
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return u16(val), true
+}
+
+// json_unescape_string_raw decodes JSON string escapes (including \uXXXX and
+// UTF-16 surrogate pairs) in a raw string literal slice from a JSON document.
+// When no escapes are present it returns the input slice unchanged (no
+// allocation); otherwise the decoded string is allocated with
+// context.temp_allocator and must be cloned by callers that retain it past the
+// current temporary-allocator scope.
+@(private)
+json_unescape_string_raw :: proc(raw: string) -> string {
+	needs_decode := false
+	for i in 0 ..< len(raw) {
+		if raw[i] == '\\' {
+			needs_decode = true
+			break
+		}
+	}
+	if !needs_decode {
+		return raw
+	}
+
+	b := strings.builder_make(context.temp_allocator)
+	i := 0
+	for i < len(raw) {
+		c := raw[i]
+		if c != '\\' {
+			strings.write_byte(&b, c)
+			i += 1
+			continue
+		}
+		i += 1
+		if i >= len(raw) {
+			strings.write_byte(&b, '\\')
+			break
+		}
+		esc := raw[i]
+		i += 1
+		switch esc {
+		case '"':
+			strings.write_byte(&b, '"')
+		case '\\':
+			strings.write_byte(&b, '\\')
+		case '/':
+			strings.write_byte(&b, '/')
+		case 'b':
+			strings.write_byte(&b, 0x08)
+		case 'f':
+			strings.write_byte(&b, 0x0c)
+		case 'n':
+			strings.write_byte(&b, '\n')
+		case 'r':
+			strings.write_byte(&b, '\r')
+		case 't':
+			strings.write_byte(&b, '\t')
+		case 'u':
+			code, ok := json_hex4(raw, i)
+			if !ok {
+				strings.write_byte(&b, '\\')
+				strings.write_byte(&b, 'u')
+				continue
+			}
+			i += 4
+			r := rune(code)
+			if code >= 0xD800 && code <= 0xDBFF {
+				// High surrogate: combine with an immediately following low
+				// surrogate escape when present, else emit U+FFFD.
+				paired := false
+				if i + 6 <= len(raw) && raw[i] == '\\' && raw[i + 1] == 'u' {
+					low, low_ok := json_hex4(raw, i + 2)
+					if low_ok && low >= 0xDC00 && low <= 0xDFFF {
+						i += 6
+						r = rune(0x10000 + (u32(code - 0xD800) << 10) + u32(low - 0xDC00))
+						paired = true
+					}
+				}
+				if !paired {
+					r = rune(0xfffd)
+				}
+			} else if code >= 0xDC00 && code <= 0xDFFF {
+				r = rune(0xfffd)
+			}
+			strings.write_rune(&b, r)
+		case:
+			// Unknown escape: preserve the escaped character literally.
+			strings.write_byte(&b, esc)
+		}
+	}
+	return strings.to_string(b)
 }
 
 json_field_string_raw :: proc(obj, key: string) -> string {
@@ -307,10 +425,12 @@ json_field_string_raw :: proc(obj, key: string) -> string {
 			continue
 		}
 		pos += 1
-		for pos < len(obj) && obj[pos] != '"' {
+		// Skip JSON whitespace only; reject null/numbers/booleans/objects/arrays
+		// instead of scanning forward to a later field's opening quote.
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
 			pos += 1
 		}
-		if pos >= len(obj) {
+		if pos >= len(obj) || obj[pos] != '"' {
 			return ""
 		}
 
@@ -324,11 +444,72 @@ json_field_string_raw :: proc(obj, key: string) -> string {
 			} else if c == '\\' {
 				escaped = true
 			} else if c == '"' {
-				return obj[start:pos]
+				return json_unescape_string_raw(obj[start:pos])
 			}
 			pos += 1
 		}
 
+		return ""
+	}
+}
+
+// json_field_first_string_raw extracts a string value OR the first string
+// element of a JSON array (used for Homebrew cask `name: ["Friendly Editor"]`).
+// Rejects null, numbers, booleans, and objects.
+json_field_first_string_raw :: proc(obj, key: string) -> string {
+	pattern := fmt.tprintf("\"%s\"", key)
+	start_search := 0
+	for {
+		idx := strings.index(obj[start_search:], pattern)
+		if idx < 0 {
+			return ""
+		}
+		idx += start_search
+		if idx > 0 {
+			prev := obj[idx - 1]
+			if prev != '{' && prev != ',' && prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+				start_search = idx + 1
+				continue
+			}
+		}
+		pos := idx + len(pattern)
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+			pos += 1
+		}
+		if pos >= len(obj) || obj[pos] != ':' {
+			start_search = idx + 1
+			continue
+		}
+		pos += 1
+		for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+			pos += 1
+		}
+		if pos >= len(obj) {
+			return ""
+		}
+		if obj[pos] == '[' {
+			pos += 1
+			for pos < len(obj) && (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\r' || obj[pos] == '\n') {
+				pos += 1
+			}
+		}
+		if pos >= len(obj) || obj[pos] != '"' {
+			return ""
+		}
+		start := pos + 1
+		pos = start
+		escaped := false
+		for pos < len(obj) {
+			c := obj[pos]
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				return json_unescape_string_raw(obj[start:pos])
+			}
+			pos += 1
+		}
 		return ""
 	}
 }
@@ -517,7 +698,7 @@ append_api_cask_matches_fast :: proc(data: []u8, out: ^[dynamic]Cask_Search_Resu
 				if token == "" {
 					continue
 				}
-				name := json_field_string_raw(obj, "name")
+				name := json_field_first_string_raw(obj, "name")
 				if name == "" {
 					name = token
 				}
@@ -720,10 +901,14 @@ registry_pick_resolved_asset :: proc(resolved_obj: json.Object) -> (url: string,
 fetch_cask :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
     c, err = fetch_cask_homebrew(token)
     if err == nil {
+        c.tap = strings.clone("homebrew/cask", context.allocator)
         return c, nil
     }
 
-    if c_tap, _, ok := fetch_cask_tap(token); ok {
+    if c_tap, tap_name, ok := fetch_cask_tap(token); ok {
+        // tap_name is cloned by fetch_cask_tap; ownership moves to
+        // the cask (destroy_cask frees it).
+        c_tap.tap = tap_name
         return c_tap, nil
     }
 
@@ -879,7 +1064,13 @@ fetch_cask_tap :: proc(token: string) -> (c: cask.Cask, tap_name: string, ok: bo
 	defer delete(ruby_src)
 
 	rc, parsed := tap.parse_ruby_cask(ruby_src, resolved_cask_name)
-	if !parsed {
+	if !parsed || rc.token != resolved_cask_name {
+		// Never return a cask declaring a different token than the
+		// one requested (fetch_cask_ruby already rejects such
+		// candidates; this keeps the API boundary sound on its own).
+		if parsed {
+			tap.destroy_ruby_cask(rc)
+		}
 		return c, "", false
 	}
 	defer tap.destroy_ruby_cask(rc)
@@ -888,7 +1079,9 @@ fetch_cask_tap :: proc(token: string) -> (c: cask.Cask, tap_name: string, ok: bo
 	if !conv_ok {
 		return c, "", false
 	}
-	return converted, matched.name, true
+	// Clone: matched is destroyed on return, so returning
+	// matched.name directly would dangle.
+	return converted, strings.clone(matched.name, context.allocator), true
 }
 
 
@@ -915,14 +1108,16 @@ fetch_cask_homebrew :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
         temp_file := strings.clone(os.name(temp_f), context.allocator)
         defer delete(temp_file)
         defer os.remove(temp_file)
-        defer os.close(temp_f)
+        temp_closed := false
+        defer if !temp_closed do os.close(temp_f)
 
         if !strings.has_prefix(url, "http://") && !strings.has_prefix(url, "https://") {
             return c, .EOF
         }
 
-        dl_args := []string{"curl", "-s", "-f", "-L", url, "-o", temp_file}
-        if !platform.exec_cmd("curl", dl_args) {
+        os.close(temp_f)
+        temp_closed = true
+        if !http.fetch_to_file(url, temp_file) {
             return c, .EOF
         }
 
@@ -1150,6 +1345,11 @@ fetch_cask_registry :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
         }
 
         c.token = strings.clone(rec_token)
+        // Registry tokens are qualified ("user/name"); the owner
+        // prefix is the provenance recorded in the install receipt.
+        if idx := strings.last_index_byte(rec_token, '/'); idx > 0 {
+            c.tap = strings.clone(rec_token[:idx])
+        }
 
         name := json_string_or_empty(rec_obj, "name")
         if name == "" {
@@ -1227,6 +1427,7 @@ destroy_cask :: proc(c: cask.Cask) {
     delete(c.url)
     delete(c.sha256)
     delete(c.homepage)
+    delete(c.tap)
     for art in c.artifacts {
 	switch a in art {
 	case cask.App_Artifact:
@@ -1260,6 +1461,12 @@ fetch_formula :: proc(name: string) -> (f: formula.Formula, err: json.Error) {
         return f, nil
     }
 
+    // 3rd-party taps: check local tapped repos BEFORE scanning the full
+    // 30+ MB formula.json for oldname/alias matches.
+    if f_tap, _, ok := fetch_formula_tap(name); ok {
+        return f_tap, nil
+    }
+
     // Try to resolve the name as an oldname/alias of a current formula
     // (e.g. "dash" -> "dash-shell"). This requires the cached formula list.
     if canonical, ok := resolve_formula_alias(name); ok {
@@ -1267,12 +1474,6 @@ fetch_formula :: proc(name: string) -> (f: formula.Formula, err: json.Error) {
         if err == nil {
             return f, nil
         }
-    }
-
-    // 3rd-party taps: fetch the Ruby formula directly from a tapped repo.
-    // The name token can be just "formula" (try all taps) or "user/repo/formula".
-    if f_tap, _, ok := fetch_formula_tap(name); ok {
-        return f_tap, nil
     }
 
     // Third-party taps (name contains '/') are not present in the Homebrew formula API.
@@ -1692,14 +1893,16 @@ fetch_formula_homebrew :: proc(name: string) -> (f: formula.Formula, err: json.E
         temp_file := strings.clone(os.name(temp_f), context.allocator)
         defer delete(temp_file)
         defer os.remove(temp_file)
-        defer os.close(temp_f)
+        temp_closed := false
+        defer if !temp_closed do os.close(temp_f)
 
         if !strings.has_prefix(url, "http://") && !strings.has_prefix(url, "https://") {
             return f, .EOF
         }
 
-        dl_args := []string{"curl", "-s", "-f", "-L", url, "-o", temp_file}
-        if !platform.exec_cmd("curl", dl_args) {
+        os.close(temp_f)
+        temp_closed = true
+        if !http.fetch_to_file(url, temp_file) {
             return f, .EOF
         }
 
@@ -1940,11 +2143,208 @@ New_List_Entry :: struct {
     desc: string,
 }
 
-// load_api_name_map parses a formula.json / cask.json array file into a
-// map of name -> description (allocated with context.allocator). Returns an
-// empty map when the file is missing or unparseable; callers pair with
+// json_obj_has_escaped_key reports whether any JSON object key in obj contains
+// a backslash escape (e.g. "\u006eame"). Fast byte scan with zero allocations.
+@(private)
+json_obj_has_escaped_key :: proc(obj: string) -> bool {
+    in_string := false
+    escaped := false
+    for i := 0; i < len(obj); i += 1 {
+        c := obj[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if c == '"' {
+            // Check whether this string is followed by ':' (a member name).
+            start := i + 1
+            has_esc := false
+            j := start
+            e := false
+            for j < len(obj) {
+                ch := obj[j]
+                if e {
+                    e = false
+                } else if ch == '\\' {
+                    has_esc = true
+                    e = true
+                } else if ch == '"' {
+                    break
+                }
+                j += 1
+            }
+            if has_esc && j < len(obj) {
+                k := j + 1
+                for k < len(obj) && (obj[k] == ' ' || obj[k] == '\t' || obj[k] == '\r' || obj[k] == '\n') {
+                    k += 1
+                }
+                if k < len(obj) && obj[k] == ':' {
+                    return true
+                }
+            }
+            i = j
+        }
+    }
+    return false
+}
+
+// extract_api_entry_key_and_desc extracts the entry key and optional desc
+// from a JSON object string. Casks are keyed by `token` (falling back to
+// `name` — string or first array element); formulae are keyed by `name`.
+// String values are JSON-unescaped before return. Falls back to json.parse
+// when any member name contains escape sequences.
+@(private)
+extract_api_entry_key_and_desc :: proc(obj: string, need_desc: bool, is_cask: bool) -> (name: string, desc: string) {
+    if json_obj_has_escaped_key(obj) {
+        val, perr := json.parse(transmute([]u8)obj)
+        if perr != nil {
+            return "", ""
+        }
+        defer json.destroy_value(val)
+        root, is_obj := val.(json.Object)
+        if !is_obj {
+            return "", ""
+        }
+        if is_cask {
+            if tv, has_tok := root["token"]; has_tok {
+                if ts, ok := tv.(json.String); ok && len(ts) > 0 {
+                    name = strings.clone(ts, context.temp_allocator)
+                }
+            }
+        }
+        if name == "" {
+            if nv, has_name := root["name"]; has_name {
+                if ns, ok := nv.(json.String); ok && len(ns) > 0 {
+                    name = strings.clone(ns, context.temp_allocator)
+                } else if arr, is_arr := nv.(json.Array); is_arr && len(arr) > 0 {
+                    if first, ok2 := arr[0].(json.String); ok2 && len(first) > 0 {
+                        name = strings.clone(first, context.temp_allocator)
+                    }
+                }
+            }
+        }
+        if need_desc && name != "" {
+            if dv, has_desc := root["desc"]; has_desc {
+                if ds, ok := dv.(json.String); ok {
+                    desc = strings.clone(ds, context.temp_allocator)
+                }
+            }
+        }
+        return name, desc
+    }
+
+    // Single-pass top-level member scan (depth == 1 only) so nested objects
+    // such as {"requirements":[{"name":"xcode"}],"name":"foo"} can never
+    // shadow root token/name/desc.
+    token_val := ""
+    name_val := ""
+    desc_val := ""
+    obj_depth := 0
+    arr_depth := 0
+    expect_key := false
+    for i := 0; i < len(obj); i += 1 {
+        c := obj[i]
+        switch c {
+        case ' ', '\t', '\r', '\n':
+        case '{':
+            obj_depth += 1
+            if obj_depth == 1 && arr_depth == 0 {
+                expect_key = true
+            }
+        case '}':
+            if obj_depth > 0 do obj_depth -= 1
+            if obj_depth == 0 do expect_key = false
+        case '[':
+            arr_depth += 1
+        case ']':
+            if arr_depth > 0 do arr_depth -= 1
+        case ',':
+            if obj_depth == 1 && arr_depth == 0 {
+                expect_key = true
+            }
+        case '"':
+            // Scan string literal ending quote.
+            kstart := i + 1
+            j := kstart
+            esc := false
+            for j < len(obj) {
+                ch := obj[j]
+                if esc { esc = false }
+                else if ch == '\\' { esc = true }
+                else if ch == '"' { break }
+                j += 1
+            }
+            if j >= len(obj) do break
+            sval := obj[kstart:j]
+            i = j
+            if obj_depth == 1 && arr_depth == 0 && expect_key {
+                expect_key = false
+                if sval == "token" || sval == "name" || (need_desc && sval == "desc") {
+                    p := j + 1
+                    for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                        p += 1
+                    }
+                    if p >= len(obj) || obj[p] != ':' do continue
+                    p += 1
+                    for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                        p += 1
+                    }
+                    if p >= len(obj) do continue
+                    if sval == "name" && obj[p] == '[' {
+                        p += 1
+                        for p < len(obj) && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n') {
+                            p += 1
+                        }
+                    }
+                    if p >= len(obj) || obj[p] != '"' do continue
+                    vstart := p + 1
+                    vp := vstart
+                    vesc := false
+                    for vp < len(obj) {
+                        ch := obj[vp]
+                        if vesc { vesc = false }
+                        else if ch == '\\' { vesc = true }
+                        else if ch == '"' { break }
+                        vp += 1
+                    }
+                    if vp >= len(obj) do break
+                    extracted := obj[vstart:vp]
+                    if sval == "token" {
+                        token_val = extracted
+                    } else if sval == "name" {
+                        name_val = extracted
+                    } else if sval == "desc" {
+                        desc_val = extracted
+                    }
+                    i = vp
+                }
+            }
+        }
+    }
+
+    if is_cask && len(token_val) > 0 {
+        name = json_unescape_string_raw(token_val)
+    } else {
+        name = json_unescape_string_raw(name_val)
+    }
+    if need_desc && name != "" {
+        desc = json_unescape_string_raw(desc_val)
+    }
+    return name, desc
+}
+
+// load_api_name_map scans a formula.json / cask.json array file into a map of
+// key -> "" (only keys are consulted by diff_api_list_new_entries), avoiding
+// full json.parse DOM allocation on 30+ MB API dumps. Formulae are keyed by
+// `name`, casks by `token` (set is_cask for cask.json). Callers pair with
 // destroy_api_name_map.
-load_api_name_map :: proc(path: string) -> map[string]string {
+load_api_name_map :: proc(path: string, is_cask: bool) -> map[string]string {
     m := make(map[string]string, context.allocator)
     if !os.is_file(path) {
         return m
@@ -1955,22 +2355,49 @@ load_api_name_map :: proc(path: string) -> map[string]string {
     }
     defer delete(data, context.allocator)
 
-    val, perr := json.parse(data)
-    if perr != nil {
-        return m
-    }
-    defer json.destroy_value(val)
+    saved_temp := context.temp_allocator
+    scan_arena: runtime.Arena
+    _ = runtime.arena_init(&scan_arena, 0, context.allocator)
+    defer runtime.arena_destroy(&scan_arena)
+    context.temp_allocator = runtime.arena_allocator(&scan_arena)
+    defer context.temp_allocator = saved_temp
 
-    arr, ok := val.(json.Array)
-    if !ok {
-        return m
-    }
-    for item in arr {
-        obj, ok2 := item.(json.Object)
-        if !ok2 do continue
-        name := json_string_or_empty(obj, "name")
-        if name == "" do continue
-        m[strings.clone(name, context.allocator)] = strings.clone(json_string_or_empty(obj, "desc"), context.allocator)
+    text := string(data)
+    depth := 0
+    obj_start := 0
+    in_string := false
+    escaped := false
+    count := 0
+    for i := 0; i < len(text); i += 1 {
+        c := text[i]
+        if in_string {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { in_string = false }
+            continue
+        }
+        if c == '"' { in_string = true; continue }
+        if c == '{' {
+            if depth == 0 { obj_start = i }
+            depth += 1
+            continue
+        }
+        if c == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                obj := text[obj_start:i+1]
+                name, _ := extract_api_entry_key_and_desc(obj, false, is_cask)
+                if name != "" {
+                    if _, exists := m[name]; !exists {
+                        m[strings.clone(name, context.allocator)] = ""
+                    }
+                }
+                count += 1
+                if count & 511 == 0 {
+                    runtime.arena_free_all(&scan_arena)
+                }
+            }
+        }
     }
     return m
 }
@@ -1978,47 +2405,74 @@ load_api_name_map :: proc(path: string) -> map[string]string {
 destroy_api_name_map :: proc(m: map[string]string) {
     for k, v in m {
         delete(k)
-        delete(v)
+        if len(v) > 0 {
+            delete(v)
+        }
     }
     delete(m)
 }
 
-// diff_api_list_new_entries returns entries present in new_path but absent
-// from the old_name_map. Result is a [dynamic]New_List_Entry allocated with
-// the given allocator; each entry's strings are cloned with that allocator.
-diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: string, allocator := context.allocator) -> [dynamic]New_List_Entry {
+// diff_api_list_new_entries scans new_path without building a json.Value DOM
+// and returns entries absent from old_name_map. is_cask selects token-keyed
+// cask entries vs name-keyed formula entries. Strings are cloned with the
+// given allocator.
+diff_api_list_new_entries :: proc(old_name_map: map[string]string, new_path: string, allocator := context.allocator, is_cask := false) -> [dynamic]New_List_Entry {
     result := make([dynamic]New_List_Entry, allocator)
     if !os.is_file(new_path) {
         return result
     }
-    data, rerr := os.read_entire_file(new_path, allocator)
+    data, rerr := os.read_entire_file(new_path, context.allocator)
     if rerr != nil || len(data) == 0 {
         return result
     }
-    defer delete(data, allocator)
+    defer delete(data, context.allocator)
 
-    val, perr := json.parse(data)
-    if perr != nil {
-        return result
-    }
-    defer json.destroy_value(val)
+    saved_temp := context.temp_allocator
+    scan_arena: runtime.Arena
+    _ = runtime.arena_init(&scan_arena, 0, context.allocator)
+    defer runtime.arena_destroy(&scan_arena)
+    context.temp_allocator = runtime.arena_allocator(&scan_arena)
+    defer context.temp_allocator = saved_temp
 
-    arr, ok := val.(json.Array)
-    if !ok {
-        return result
-    }
-    for item in arr {
-        obj, ok2 := item.(json.Object)
-        if !ok2 do continue
-        name := json_string_or_empty(obj, "name")
-        if name == "" do continue
-        if _, exists := old_name_map[name]; exists {
+    text := string(data)
+    depth := 0
+    obj_start := 0
+    in_string := false
+    escaped := false
+    count := 0
+    for i := 0; i < len(text); i += 1 {
+        c := text[i]
+        if in_string {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { in_string = false }
             continue
         }
-        append(&result, New_List_Entry{
-            name = strings.clone(name, allocator),
-            desc = strings.clone(json_string_or_empty(obj, "desc"), allocator),
-        })
+        if c == '"' { in_string = true; continue }
+        if c == '{' {
+            if depth == 0 { obj_start = i }
+            depth += 1
+            continue
+        }
+        if c == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                obj := text[obj_start:i+1]
+                name, desc := extract_api_entry_key_and_desc(obj, true, is_cask)
+                if name != "" {
+                    if _, exists := old_name_map[name]; !exists {
+                        append(&result, New_List_Entry{
+                            name = strings.clone(name, allocator),
+                            desc = strings.clone(desc, allocator),
+                        })
+                    }
+                }
+                count += 1
+                if count & 511 == 0 {
+                    runtime.arena_free_all(&scan_arena)
+                }
+            }
+        }
     }
     return result
 }
@@ -2698,6 +3152,27 @@ synth_tap_listing_from_dir :: proc(dest: string) -> (data: []u8, ok: bool) {
 // The first one that returns a non-empty JSON array is used.
 // In shared mode with a local clone the listing is synthesized from the
 // working tree instead, skipping the network entirely.
+// listing_convention_allowed reports whether the homebrew-<repo>
+// convention candidate (owned by the tap name's owner) may be tried
+// for a tap whose configured URL names configured_owner_repo. The
+// convention repo belongs to the tap name's owner; when the
+// configured URL names another owner's repo, the convention repo is
+// a third, unconfigured source whose listing must not be cached
+// under this tap (same owner rule as tap_cask_ruby_urls /
+// fetch_formula_ruby). An unparseable/absent configured repo keeps
+// the convention fallback.
+@(private)
+listing_convention_allowed :: proc(configured_owner_repo, tap_name_owner: string) -> bool {
+	if len(configured_owner_repo) == 0 {
+		return true
+	}
+	owner := configured_owner_repo
+	if slash := strings.index(owner, "/"); slash >= 0 {
+		owner = owner[:slash]
+	}
+	return strings.equal_fold(owner, tap_name_owner)
+}
+
 fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
 	// Shared mode with a local clone: synthesize the listing from the
 	// working tree — no Contents API round-trip, no cache staleness.
@@ -2738,13 +3213,15 @@ fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
         }
         delete(repo_candidates)
     }
-    if owner_repo := extract_owner_repo_from_github_url(t.url); len(owner_repo) > 0 {
-        append(&repo_candidates, owner_repo)
+    configured_owner_repo := extract_owner_repo_from_github_url(t.url)
+    if len(configured_owner_repo) > 0 {
+        append(&repo_candidates, configured_owner_repo)
     }
 
     // Derive the "homebrew-" variant from t.name (e.g. "pkgxdev/made" ->
     // "pkgxdev/homebrew-made") if it differs from the canonical owner/repo.
-    if slash := strings.index(t.name, "/"); slash >= 0 {
+    if slash := strings.index(t.name, "/"); slash >= 0 &&
+       listing_convention_allowed(configured_owner_repo, t.name[:slash]) {
         user := t.name[:slash]
         repo := t.name[slash + 1:]
         hb := strings.clone(fmt.tprintf("%s/homebrew-%s", user, repo), context.allocator)
@@ -2775,24 +3252,16 @@ fetch_tap_listing_cached :: proc(t: tap.Tap) -> (data: []u8, ok: bool) {
             // The HTML view of /contents/... returns a 200 with an HTML
             // page even for missing files. The Contents API at
             // https://api.github.com/repos/.../contents/... is what we want.
-            api_url := fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, t.branch)
-            curl_args := make([dynamic]string, context.temp_allocator)
-            append(&curl_args, "curl")
-            append(&curl_args, "-sfL")
-            append(&curl_args, "--no-progress-meter")
-            append(&curl_args, "-H")
-            append(&curl_args, "Accept: application/vnd.github+json")
+            api_url := fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, tap.tap_branch_for_repo(t, owner_repo))
             // Optional GitHub token bumps the rate limit from 60/hr (per IP,
             // unauthenticated) to 5000/hr. We only add the header when a
             // token is available via `gh auth token` or $GH_TOKEN.
+            hdrs := make([dynamic]string, context.temp_allocator)
+            append(&hdrs, "Accept: application/vnd.github+json")
             if token := platform.get_gh_token(); len(token) > 0 {
-                append(&curl_args, "-H")
-                append(&curl_args, fmt.tprintf("Authorization: Bearer %s", token))
+                append(&hdrs, fmt.tprintf("Authorization: Bearer %s", token))
             }
-            append(&curl_args, api_url)
-            append(&curl_args, "-o")
-            append(&curl_args, cache_path)
-            curl_ok := platform.exec_cmd("curl", curl_args[:])
+            curl_ok := http.fetch_to_file(api_url, cache_path, hdrs[:])
             if !curl_ok {
                 continue
             }
@@ -2883,40 +3352,27 @@ search_casks :: proc(query: string, limit: int = 25) -> (out: []Cask_Search_Resu
 // on failure (e.g. HTTP 4xx with the -f flag) the file is NOT touched.
 // `headers` is a list of "Name: value" pairs applied to every request.
 //
-// Returns true iff curl exited 0. Use per-file checks (e.g.
+// Returns true iff every transfer succeeded (HTTP error statuses
+// fail and their bodies are not written). Use per-file checks (e.g.
 // verify_tap_cache) to inspect individual outputs.
 fetch_urls_parallel_http2 :: proc(urls, out_files: []string, headers: []string, z_files: []string = nil) -> bool {
-    if len(urls) != len(out_files) || len(urls) == 0 {
-        return false
-    }
-    args := make([dynamic]string, context.temp_allocator)
-    defer delete(args)
-    append(&args, "curl")
-    // No `-f`: with `--parallel`, `-f` causes ALL output files to be
-    // discarded when any single request fails (curl bug/feature). We
-    // want the successful ones to land on disk so verify_tap_cache can
-    // check them; the failed ones will leave behind a JSON error blob
-    // (e.g. "rate limit exceeded") that starts with `{` and is rejected
-    // by verify_tap_cache.
-    append(&args, "-sL")
-    append(&args, "--compressed")
-    append(&args, "--no-progress-meter")
-    append(&args, "--http2")
-    append(&args, "--parallel")
-    for h in headers {
-        append(&args, "-H")
-        append(&args, h)
-    }
-    for i in 0..<len(urls) {
-        if len(z_files) > i && len(z_files[i]) > 0 {
-            append(&args, "-z")
-            append(&args, z_files[i])
-        }
-        append(&args, "-o")
-        append(&args, out_files[i])
-        append(&args, urls[i])
-    }
-    return platform.exec_cmd("curl", args[:])
+	if len(urls) != len(out_files) || len(urls) == 0 {
+		return false
+	}
+	// In-process HTTP/2 multiplexed fetch (libcurl multi). Same semantics:
+	// successful responses land on disk; callers inspect per-file on failure.
+	return http.fetch_parallel(urls, out_files, headers, z_files)
+}
+
+// fetch_urls_parallel_http2_outcomes additionally classifies each
+// transfer (see http.Fetch_Parallel_Outcome) so speculative-probe
+// callers can tell completed 404 candidate misses from transport
+// failures. HTTP error bodies never reach the destination files.
+fetch_urls_parallel_http2_outcomes :: proc(urls, out_files: []string, headers: []string, outcomes: []http.Fetch_Parallel_Outcome) -> bool {
+	if len(urls) != len(out_files) || len(urls) == 0 || len(outcomes) != len(urls) {
+		return false
+	}
+	return http.fetch_parallel_outcomes(urls, out_files, headers, outcomes = outcomes)
 }
 
 // fetch_single_with_etag downloads a single URL to out_file using curl's
@@ -3377,26 +3833,19 @@ refresh_cache_file :: proc(url, cache_path, temp_pattern: string) -> bool {
 		return false
 	}
 	temp_file := strings.clone(os.name(temp_f), context.allocator)
+	os.close(temp_f)
 	defer delete(temp_file)
 	defer os.remove(temp_file)
-	defer os.close(temp_f)
-
-	curl_args := make([dynamic]string, context.temp_allocator)
-	append(&curl_args, "curl")
-	append(&curl_args, "-s")
-	append(&curl_args, "-f")
-	append(&curl_args, "-L")
-	append(&curl_args, "--compressed")
-	append(&curl_args, "--no-progress-meter")
+	z_files := []string{}
 	if os.is_file(cache_path) {
-		append(&curl_args, "-z")
-		append(&curl_args, cache_path)
+		z_files = make([]string, 1, context.temp_allocator)
+		z_files[0] = cache_path
 	}
-	append(&curl_args, url)
-	append(&curl_args, "-o")
-	append(&curl_args, temp_file)
-
-	if !platform.exec_cmd("curl", curl_args[:]) {
+	tmp_urls := make([]string, 1, context.temp_allocator)
+	tmp_out := make([]string, 1, context.temp_allocator)
+	tmp_urls[0] = url
+	tmp_out[0] = temp_file
+	if !http.fetch_parallel(tmp_urls, tmp_out, nil, z_files) {
 		return false
 	}
 
@@ -3415,45 +3864,26 @@ refresh_homebrew_api_lists :: proc() -> bool {
 	temp_f1, terr1 := os.create_temp_file("", "ubrew_formula_list_*.json")
 	if terr1 != nil do return false
 	temp_file1 := strings.clone(os.name(temp_f1), context.allocator)
+	os.close(temp_f1)
 	defer delete(temp_file1)
 	defer os.remove(temp_file1)
-	defer os.close(temp_f1)
 
 	temp_f2, terr2 := os.create_temp_file("", "ubrew_cask_list_*.json")
 	if terr2 != nil do return false
 	temp_file2 := strings.clone(os.name(temp_f2), context.allocator)
+	os.close(temp_f2)
 	defer delete(temp_file2)
 	defer os.remove(temp_file2)
-	defer os.close(temp_f2)
 
-	curl_args := make([dynamic]string, context.temp_allocator)
-	append(&curl_args, "curl")
-	append(&curl_args, "-s")
-	append(&curl_args, "-L")
-	append(&curl_args, "--compressed")
-	append(&curl_args, "--no-progress-meter")
-	append(&curl_args, "--http2")
-	append(&curl_args, "--parallel")
-
-	// First URL: formula.json
+	urls := []string{formula_list_url(), cask_list_url()}
+	out_files := []string{temp_file1, temp_file2}
+	z_files := []string{}
 	if os.is_file(FORMULA_LIST_CACHE) {
-		append(&curl_args, "-z")
-		append(&curl_args, FORMULA_LIST_CACHE)
+		z_files = make([]string, 2, context.temp_allocator)
+		z_files[0] = FORMULA_LIST_CACHE
+		z_files[1] = CASK_LIST_CACHE
 	}
-	append(&curl_args, "-o")
-	append(&curl_args, temp_file1)
-	append(&curl_args, formula_list_url())
-
-	// Second URL: cask.json
-	if os.is_file(CASK_LIST_CACHE) {
-		append(&curl_args, "-z")
-		append(&curl_args, CASK_LIST_CACHE)
-	}
-	append(&curl_args, "-o")
-	append(&curl_args, temp_file2)
-	append(&curl_args, cask_list_url())
-
-	if !platform.exec_cmd("curl", curl_args[:]) {
+	if !http.fetch_parallel(urls, out_files, nil, z_files) {
 		return false
 	}
 
@@ -3482,18 +3912,22 @@ refresh_homebrew_api_lists :: proc() -> bool {
 
 tap_primary_candidates :: proc(t: tap.Tap, allocator := context.allocator) -> []string {
 	out := make([dynamic]string, allocator)
+	configured_owner_repo := ""
 	// Primary: the owner/repo from the explicit URL (if given), otherwise
 	// the tap's own name (e.g. "valkyrie00/bbrew" -> "valkyrie00/bbrew").
 	if len(t.url) > 0 {
-		if owner_repo := extract_owner_repo_from_github_url(t.url); len(owner_repo) > 0 {
-			append(&out, owner_repo)
+		configured_owner_repo = extract_owner_repo_from_github_url(t.url)
+		if len(configured_owner_repo) > 0 {
+			append(&out, configured_owner_repo)
 		}
 	} else if strings.contains(t.name, "/") {
 		append(&out, t.name)
 	}
 	// Secondary: homebrew-<repo> variant (for taps named like
-	// "valkyrie00/bbrew" that are actually at "valkyrie00/homebrew-bbrew").
-	if strings.contains(t.name, "/") {
+	// "valkyrie00/bbrew" that are actually at "valkyrie00/homebrew-bbrew"),
+	// only when its owner matches the configured URL's owner.
+	if strings.contains(t.name, "/") &&
+	   listing_convention_allowed(configured_owner_repo, t.name[:strings.index(t.name, "/")]) {
 		slash := strings.index(t.name, "/")
 		user := t.name[:slash]
 		repo := t.name[slash + 1:]
@@ -3513,7 +3947,7 @@ tap_primary_candidates :: proc(t: tap.Tap, allocator := context.allocator) -> []
 }
 
 tap_api_url :: proc(t: tap.Tap, owner_repo: string, suffix: string) -> string {
-	return fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, t.branch)
+	return fmt.tprintf("https://api.github.com/repos/%s%s?ref=%s", owner_repo, suffix, tap.tap_branch_for_repo(t, owner_repo))
 }
 
 verify_tap_cache :: proc(t: tap.Tap) -> bool {
@@ -3778,49 +4212,52 @@ build_fts_query :: proc(s: string, allocator := context.temp_allocator) -> strin
 build_search_db :: proc() -> bool {
 	if fts.initialize() != .Ok { return false }
 
+	saved_temp := context.temp_allocator
+	loop_arena: runtime.Arena
+	_ = runtime.arena_init(&loop_arena, 0, context.allocator)
+	defer runtime.arena_destroy(&loop_arena)
+	context.temp_allocator = runtime.arena_allocator(&loop_arena)
+	defer context.temp_allocator = saved_temp
+
 	data_f, rerr_f := os.read_entire_file(FORMULA_LIST_CACHE, context.allocator)
 	if rerr_f != nil || len(data_f) == 0 { return false }
-	defer delete(data_f)
-
-	data_c, rerr_c := os.read_entire_file(CASK_LIST_CACHE, context.allocator)
-	if rerr_c != nil || len(data_c) == 0 { return false }
-	defer delete(data_c)
+	f_freed := false
+	defer if !f_freed do delete(data_f)
 
 	os.make_directory_all(API_CACHE_DIR)
 
-	tmp_path := fmt.tprintf("%s.tmp", SEARCH_DB_PATH)
+	tmp_path := fmt.aprintf("%s.tmp", SEARCH_DB_PATH, allocator = context.allocator)
+	defer delete(tmp_path)
 
 	db: ^Connection
-	cpath := strings.clone_to_cstring(tmp_path, context.temp_allocator)
+	cpath := strings.clone_to_cstring(tmp_path, context.allocator)
+	defer delete(cpath)
 	rc := fts.open_v2(cpath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
 	if rc != .Ok { return false }
 	defer fts.close(db)
 
-	fts.exec(db, strings.clone_to_cstring("PRAGMA synchronous=OFF", context.temp_allocator), nil, nil, nil)
-	fts.exec(db, strings.clone_to_cstring("PRAGMA journal_mode=MEMORY", context.temp_allocator), nil, nil, nil)
-	fts.exec(db, strings.clone_to_cstring("PRAGMA cache_size=-64000", context.temp_allocator), nil, nil, nil)
+	fts.exec(db, "PRAGMA synchronous=OFF", nil, nil, nil)
+	fts.exec(db, "PRAGMA journal_mode=MEMORY", nil, nil, nil)
+	fts.exec(db, "PRAGMA cache_size=-16000", nil, nil, nil)
 
-	ddl := strings.clone_to_cstring(
+	ddl: cstring =
 		"DROP TABLE IF EXISTS formulae;" +
 		"CREATE TABLE formulae(name TEXT, desc TEXT, version TEXT, executables TEXT, platform TEXT);" +
 		"DROP TABLE IF EXISTS casks;" +
 		"CREATE TABLE casks(token TEXT, name TEXT, desc TEXT, version TEXT, platform TEXT);" +
 		"DROP TABLE IF EXISTS registry;" +
 		"CREATE TABLE registry(token TEXT, name TEXT, desc TEXT, version TEXT, kind TEXT, platform TEXT);" +
-		// FTS5 virtual tables for full-text search (also dropped when content tables are dropped)
 		"DROP TABLE IF EXISTS formulae_fts;" +
 		"CREATE VIRTUAL TABLE formulae_fts USING fts5(name, desc, version, executables, platform, tokenize='porter unicode61');" +
 		"DROP TABLE IF EXISTS casks_fts;" +
 		"CREATE VIRTUAL TABLE casks_fts USING fts5(token, name, desc, version, platform, tokenize='porter unicode61');" +
 		"DROP TABLE IF EXISTS registry_fts;" +
-		"CREATE VIRTUAL TABLE registry_fts USING fts5(token, name, desc, version, kind, platform, tokenize='porter unicode61');",
-		context.temp_allocator)
+		"CREATE VIRTUAL TABLE registry_fts USING fts5(token, name, desc, version, kind, platform, tokenize='porter unicode61');"
 	rc = fts.exec(db, ddl, nil, nil, nil)
 	if rc != .Ok { return false }
 
 	stmt: ^Statement
-	csql := strings.clone_to_cstring("INSERT INTO formulae(name, desc, version, executables, platform) VALUES(?, ?, ?, ?, ?)")
-	defer delete(csql)
+	csql := cstring("INSERT INTO formulae(name, desc, version, executables, platform) VALUES(?, ?, ?, ?, ?)")
 	rc = fts.prepare_v2(db, csql, -1, &stmt, nil)
 	if rc != .Ok { return false }
 	defer fts.finalize(stmt)
@@ -3832,6 +4269,7 @@ build_search_db :: proc() -> bool {
 	obj_start := 0
 	in_string := false
 	escaped := false
+	f_count := 0
 	for i := 0; i < len(text); i += 1 {
 		c := text[i]
 		if in_string {
@@ -3864,14 +4302,27 @@ build_search_db :: proc() -> bool {
 				_db_bind_text(stmt, 4, execs)
 				_db_bind_text(stmt, 5, plat)
 				if fts.step(stmt) != .Done { return false }
+
+				f_count += 1
+				if f_count & 255 == 0 {
+					runtime.arena_free_all(&loop_arena)
+				}
 			}
 		}
 	}
-	if fts.exec(db, strings.clone_to_cstring("COMMIT", context.temp_allocator), nil, nil, nil) != .Ok { return false }
+	if fts.exec(db, "COMMIT", nil, nil, nil) != .Ok { return false }
+	// Release formula.json buffer before reading cask.json to halve peak RSS.
+	delete(data_f)
+	f_freed = true
+	runtime.arena_free_all(&loop_arena)
+
+	data_c, rerr_c := os.read_entire_file(CASK_LIST_CACHE, context.allocator)
+	if rerr_c != nil || len(data_c) == 0 { return false }
+	c_freed := false
+	defer if !c_freed do delete(data_c)
 
 	cstmt: ^Statement
-	ccsql := strings.clone_to_cstring("INSERT INTO casks(token, name, desc, version, platform) VALUES(?, ?, ?, ?, ?)")
-	defer delete(ccsql)
+	ccsql := cstring("INSERT INTO casks(token, name, desc, version, platform) VALUES(?, ?, ?, ?, ?)")
 	rc = fts.prepare_v2(db, ccsql, -1, &cstmt, nil)
 	if rc != .Ok { return false }
 	defer fts.finalize(cstmt)
@@ -3883,6 +4334,7 @@ build_search_db :: proc() -> bool {
 	obj_start = 0
 	in_string = false
 	escaped = false
+	c_count := 0
 	for i := 0; i < len(text_c); i += 1 {
 		c := text_c[i]
 		if in_string {
@@ -3903,7 +4355,7 @@ build_search_db :: proc() -> bool {
 				obj := text_c[obj_start:i+1]
 				token := json_field_string_raw(obj, "token")
 				if token == "" { continue }
-				name := json_field_string_raw(obj, "name")
+				name := json_field_first_string_raw(obj, "name")
 				if name == "" { name = token }
 				desc := json_field_string_raw(obj, "desc")
 				v := json_field_string_raw(obj, "version")
@@ -3916,10 +4368,18 @@ build_search_db :: proc() -> bool {
 				_db_bind_text(cstmt, 4, v)
 				_db_bind_text(cstmt, 5, plat)
 				if fts.step(cstmt) != .Done { return false }
+
+				c_count += 1
+				if c_count & 255 == 0 {
+					runtime.arena_free_all(&loop_arena)
+				}
 			}
 		}
 	}
-	if fts.exec(db, strings.clone_to_cstring("COMMIT", context.temp_allocator), nil, nil, nil) != .Ok { return false }
+	if fts.exec(db, "COMMIT", nil, nil, nil) != .Ok { return false }
+	delete(data_c)
+	c_freed = true
+	runtime.arena_free_all(&loop_arena)
 
 	// Index upstream registry entries into the DB
 	rstmt: ^Statement
@@ -4436,36 +4896,8 @@ format_bytes_human :: proc(bytes: i64, allocator := context.temp_allocator) -> s
 
 get_remote_content_length :: proc(url: string) -> i64 {
 	if len(url) == 0 do return 0
-	temp_f, terr := os.create_temp_file("", "ubrew_head_*.txt")
-	if terr != nil do return 0
-	temp_file := strings.clone(os.name(temp_f), context.temp_allocator)
-	os.close(temp_f)
-	defer os.remove(temp_file)
-
-	// -L follows redirects (Homebrew bottle URLs on ghcr.io redirect), so the
-	// header dump contains every response in the chain. The first
-	// content-length belongs to the redirect (typically 0) — keep the LAST
-	// match, which is the final response's. -I implies HEAD, so -X HEAD is
-	// redundant.
-	args := []string{"curl", "-sIL", url, "-o", temp_file}
-	if !platform.exec_cmd("curl", args) do return 0
-
-	data, rerr := os.read_entire_file(temp_file, context.temp_allocator)
-	if rerr != nil do return 0
-
-	last: i64 = 0
-	lines := strings.split(string(data), "\n", context.temp_allocator)
-	for line in lines {
-		trimmed := strings.trim_space(line)
-		if strings.has_prefix(strings.to_lower(trimmed, context.temp_allocator), "content-length:") {
-			parts := strings.split(trimmed, ":", context.temp_allocator)
-			if len(parts) == 2 {
-				if val, ok := strconv.parse_int(strings.trim_space(parts[1])); ok {
-					last = i64(val)
-				}
-			}
-		}
-	}
-	return last
+	// In-process HEAD with redirect following (libcurl handles the chain and
+	// keeps the final Content-Length). Replaces shelling out to `curl -sIL`.
+	return http.head_content_length(url)
 }
 

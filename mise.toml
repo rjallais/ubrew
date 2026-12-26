@@ -1,5 +1,5 @@
 [tools]
-odin = "dev-2026-08"
+odin = "dev-2026-12"
 
 [env]
 UBREW_TELEMETRY = "0" # Disable telemetry in development environments
@@ -51,6 +51,15 @@ rm -f "$CACHE/sqlite3-fts5.o"
 """
 outputs = ["src/vendor/odin-sqlite3/libsqlite3-fts5.so", "src/vendor/odin-sqlite3/libsqlite3-fts5.dylib"]
 
+[tasks.curl-libs]
+description = "Create unversioned symlink for host libcurl that vendor:curl links against"
+run = """
+mkdir -p build/_libs
+rm -f build/_libs/libmbed*.so
+p=$(ldconfig -p | grep "libcurl.so" | head -1 | awk '{print $NF}')
+if [ -n "$p" ]; then ln -sf "$p" "build/_libs/libcurl.so"; else echo "WARN: libcurl.so not found"; fi
+"""
+
 [tasks.build]
 description = "Build ubrew with aggressive optimizations for the native CPU (fastest dev build, no LTO)"
 run = '''
@@ -89,9 +98,26 @@ description = "Run integration smoke tests"
 run = "./tests/smoke-test.sh ./ubrew"
 depends = ["build"]
 
+# ODIN_TEST_THREADS=1 for package main (src): its tests override
+# process-global installer roots (UBREW_ROOT/CELLAR_DIR/PREFIX/
+# CASKROOM_DIR), which race under the runner's parallel threads.
 [tasks.test-unit]
-description = "Run Odin unit tests"
-run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/installer"
+description = "Run Odin unit tests (live HTTPS tests excluded; the first run downloads SQLite via build-libsqlite)"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -define:ODIN_TEST_THREADS=1 && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true && odin test src/tap && odin test src/formula && odin test src/history && odin test src/store && odin test src/http && odin test src/installer && odin test src/platform"
+depends = ["build-libsqlite"]
+
+[tasks.test-http-live]
+description = "Run live HTTPS integration tests for src/http (requires network)"
+run = "UBREW_LIVE_TESTS=1 odin test src/http"
+
+[tasks.test-asan]
+description = "Run unit tests under AddressSanitizer"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -define:ODIN_TEST_THREADS=1 -sanitize:address && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:address && odin test src/tap -sanitize:address && odin test src/formula -sanitize:address && odin test src/history -sanitize:address && odin test src/store -sanitize:address && odin test src/http -sanitize:address && odin test src/installer -sanitize:address && odin test src/platform -sanitize:address"
+depends = ["build-libsqlite"]
+
+[tasks.test-tsan]
+description = "Run unit tests under ThreadSanitizer (Linux/macOS)"
+run = "odin test src -define:SQLITE3_CUSTOM_FTS5=true -define:ODIN_TEST_THREADS=1 -sanitize:thread && odin test src/api -define:SQLITE3_CUSTOM_FTS5=true -sanitize:thread && odin test src/tap -sanitize:thread && odin test src/formula -sanitize:thread && odin test src/history -sanitize:thread && odin test src/store -sanitize:thread && odin test src/http -sanitize:thread && odin test src/installer -sanitize:thread && odin test src/platform -sanitize:thread"
 depends = ["build-libsqlite"]
 
 [tasks.bench-install]
@@ -130,3 +156,4 @@ depends = ["build-libsqlite"]
 [tasks.profile-build]
 description = "Show compile-time stage timings for the current build configuration"
 run = "odin build src -out:ubrew -define:SQLITE3_CUSTOM_FTS5=true -o:aggressive -no-bounds-check -no-type-assert -disable-assert -microarch:native -show-timings"
+depends = ["build-libsqlite"]
