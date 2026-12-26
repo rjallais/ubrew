@@ -1095,6 +1095,29 @@ test_top_level_cask_token_continuations :: proc(t: ^testing.T) {
 	token, found = top_level_cask_token(regexp)
 	testing.expect(t, found, "header after continued regexp found")
 	testing.expect_value(t, token, "real-app")
+
+	// A header inside an ordinary multiline quoted string is
+	// string content, not a declaration: a root helper file
+	// holding only such an EXAMPLE must not validate as the
+	// cask (single- and double-quoted alike), and the real
+	// header after the string closes still counts.
+	example_single := "EXAMPLE = '\n" +
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"end\n" +
+		"'\n"
+	_, found = top_level_cask_token(example_single)
+	testing.expect(t, !found, "header inside multiline single-quoted string does not count")
+	example_double := "EXAMPLE = \"\n" +
+		"cask \"app\" do\n" +
+		"end\n" +
+		"\"\n" +
+		"cask \"real-app\" do\n" +
+		"end\n"
+	token, found = top_level_cask_token(example_double)
+	testing.expect(t, found, "header after multiline double-quoted string found")
+	testing.expect_value(t, token, "real-app")
 }
 
 @(test)
@@ -1629,6 +1652,44 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	defer destroy_ruby_cask(c11)
 	testing.expect(t, ok11, "end-delimiter helper cask parses")
 	testing.expect_value(t, c11.sha256, real_sha)
+
+	// An endless method whose body expression opens a block
+	// (`def helper = begin ... end`) has no method-closing `end`,
+	// but the expression's `end` must balance the begin, not
+	// close the cask before sha256. Same for a `do` block body.
+	testing.expect_value(t, ruby_block_depth_delta("def helper = begin"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("def helper = 1"), 0)
+	endless_begin := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper = begin\n" +
+		"    1\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	ce, oke := parse_ruby_cask(endless_begin, "app")
+	defer destroy_ruby_cask(ce)
+	testing.expect(t, oke, "endless-begin helper cask parses")
+	testing.expect_value(t, ce.sha256, real_sha)
+
+	// `result = beginning` assigns a variable whose name starts
+	// with the keyword: it must not open a block (leaving helper
+	// exclusion active and discarding the sha256), while a real
+	// assigned `= begin` expression still does.
+	testing.expect_value(t, ruby_block_depth_delta("result = beginning"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("result = begin"), 1)
+	beginning := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    result = beginning\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	cb, okb := parse_ruby_cask(beginning, "app")
+	defer destroy_ruby_cask(cb)
+	testing.expect(t, okb, "beginning-variable helper cask parses")
+	testing.expect_value(t, cb.sha256, real_sha)
 
 	// Metadata and artifacts are scoped to the selected cask too:
 	// a helper's version/name/binary must not supply them, while a

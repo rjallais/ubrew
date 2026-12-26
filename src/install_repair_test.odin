@@ -256,6 +256,15 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	_, ok = read_selection_generation(base, "foo")
 	testing.expect(t, !ok, "corrupt marker is inconclusive")
 	testing.expect(t, !bump_selection_generation(base, "foo"), "bump over corrupt marker fails")
+
+	// A 250-character formula name fits the marker filename, but
+	// a temp name derived by appending ".tmp-<pid>" to it exceeds
+	// NAME_MAX (255) and the bump fails, refusing link/unlink.
+	// The short temp name in the same directory must succeed.
+	long_name := strings.repeat("a", 250, context.temp_allocator)
+	testing.expect(t, bump_selection_generation(base, long_name), "bump succeeds for 250-char name")
+	gen, ok = read_selection_generation(base, long_name)
+	testing.expect(t, ok && gen == 1, "long-name marker readable after bump")
 }
 
 // A parent snapshot taken while another process holds the formula

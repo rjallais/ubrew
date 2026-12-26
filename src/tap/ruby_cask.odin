@@ -352,7 +352,7 @@ selected_cask_source :: proc(src: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	builder := strings.builder_make(context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
 	in_selected := false
 	cask_depth := 0
@@ -967,6 +967,17 @@ ruby_def_has_bare_params :: proc(prefix: string) -> bool {
 
 @(private)
 ruby_def_is_endless :: proc(seg: string) -> bool {
+	_, ok := ruby_def_endless_expr(seg)
+	return ok
+}
+
+// ruby_def_endless_expr is ruby_def_is_endless plus the endless
+// method's body expression (the text after the endless `=`), so
+// block scopes inside the expression can be counted: the method
+// itself has no closing `end`, but `def helper = begin ... end`
+// still opens a block whose `end` must not close the cask.
+@(private)
+ruby_def_endless_expr :: proc(seg: string) -> (string, bool) {
 	depth := 0
 	for i in 0 ..< len(seg) {
 		switch seg[i] {
@@ -998,12 +1009,12 @@ ruby_def_is_endless :: proc(seg: string) -> bool {
 				// `def foo value = 1`: the '=' assigns a
 				// default to an unparenthesized parameter,
 				// so the definition still requires `end`.
-				return false
+				return "", false
 			}
-			return true
+			return strings.trim_space(seg[i + 1:]), true
 		}
 	}
-	return false
+	return "", false
 }
 
 // ruby_assigned_opener reports whether masked segment s contains
@@ -1030,6 +1041,45 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 		}
 	}
 	return false
+}
+
+// ruby_endless_expr_delta returns the block scopes an endless
+// method's body expression opens on its declaration line: the
+// method needs no `end`, but `def helper = begin`, `= if ...`,
+// or a trailing `do` block each open a scope whose `end` must
+// balance here rather than close the enclosing cask. Brace
+// scopes are not counted: ruby_block_depth_delta already nets
+// the whole segment's braces. A same-line closing `end` is
+// likewise already netted by the caller.
+@(private)
+ruby_endless_expr_delta :: proc(expr: string) -> int {
+	s := strings.trim_space(expr)
+	if len(s) == 0 {
+		return 0
+	}
+	opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
+	for kw in opener_keywords {
+		if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
+		   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
+		   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
+			if kw == "def" {
+				if inner, endless := ruby_def_endless_expr(s); endless {
+					return ruby_endless_expr_delta(inner)
+				}
+			}
+			return 1
+		}
+	}
+	assigned_keywords := []string{"if", "unless", "case", "begin", "while", "until", "for"}
+	for kw in assigned_keywords {
+		if ruby_assigned_opener(s, kw) {
+			return 1
+		}
+	}
+	if is_ruby_block_opener(s) {
+		return 1
+	}
+	return 0
 }
 
 // ruby_block_depth_delta returns the net block-scope change of one
@@ -1094,42 +1144,45 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			}
 		}
 		if len(anchored) > 0 {
-			if anchored != "def" || !ruby_def_is_endless(s) {
+			if anchored == "def" {
+				if expr, endless := ruby_def_endless_expr(s); endless {
+					// No method-closing `end`, but blocks
+					// inside the body expression
+					// (`def helper = begin`) still open
+					// scopes their `end` must balance.
+					delta += ruby_endless_expr_delta(expr)
+				} else {
+					delta += 1
+				}
+			} else {
 				delta += 1
 			}
 			continue
 		}
 		if strings.contains(s, " def ") || strings.contains(s, "\tdef ") {
 			// `private def foo` and friends.
-			if !ruby_def_is_endless(s) {
+			if expr, endless := ruby_def_endless_expr(s); endless {
+				delta += ruby_endless_expr_delta(expr)
+			} else {
 				delta += 1
 			}
 			continue
 		}
-		assignment_openers := []string{"= if ", "= unless ", "= case ", "= begin", "(if ", "(unless ", "(case "}
+		// Assigned/parenthesized block expressions
+		// (`result = begin ... end`, `result = while false
+		// ... end`) open a block whose `end` must not close
+		// the enclosing cask. The keyword must follow '=' or
+		// '(' directly (modulo spaces) as a whole word, so a
+		// postfix condition (`result = compute while false`)
+		// and a longer identifier (`result = beginning`) do
+		// not count.
 		opened := false
-		for pat in assignment_openers {
-			if strings.contains(s, pat) {
+		assigned_keywords := []string{"if", "unless", "case", "begin", "while", "until", "for"}
+		for kw in assigned_keywords {
+			if ruby_assigned_opener(s, kw) {
 				delta += 1
 				opened = true
 				break
-			}
-		}
-		if !opened {
-			// Assigned/parenthesized loop expressions
-			// (`result = while false ... end`) open a block
-			// whose `end` must not close the enclosing cask.
-			// The keyword must follow '=' or '(' directly
-			// (modulo spaces), so a postfix condition
-			// (`result = compute while false`) and a variable
-			// named e.g. `whilex` do not count.
-			loop_keywords := []string{"while", "until", "for"}
-			for kw in loop_keywords {
-				if ruby_assigned_opener(s, kw) {
-					delta += 1
-					opened = true
-					break
-				}
 			}
 		}
 		if opened {
@@ -1460,7 +1513,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 top_level_cask_token :: proc(src: string) -> (string, bool) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
 	i := 0
 	builder := strings.builder_make(context.temp_allocator)
@@ -2272,13 +2325,14 @@ is_active_os_for_target :: proc(os_scope: string, target_os: string) -> bool {
 	return norm_scope == norm_target
 }
 
-// Ruby_Literal_State is an unterminated multiline percent literal
-// carried across lines: its content is literal text, so an embedded
+// Ruby_Literal_State is an unterminated multiline literal carried
+// across lines: its content is literal text, so an embedded
 // =begin line inside e.g. caveats %q{...} must not open a block
-// comment that swallows the rest of the cask. Paired delimiters
-// nest (depth); open == close for non-paired delimiters. Plain
-// quoted strings stay line-scoped, as in the masking helpers: an
-// unterminated quote on one line must not swallow later directives.
+// comment that swallows the rest of the cask, and a cask header
+// inside an ordinary multiline quoted string (EXAMPLE = '...')
+// must not validate as a real header or supply fields. Paired
+// percent delimiters nest (depth); open == close for non-paired
+// delimiters and for plain single/double/backtick quotes.
 Ruby_Literal_State :: struct {
 	active: bool,
 	open:   byte,
@@ -2310,12 +2364,13 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 }
 
 // ruby_scan_line_literals scans a code line for a percent literal
-// that does not close on the line, recording it in state so
-// following lines are treated as literal content until it closes.
+// or plain quoted string that does not close on the line,
+// recording it in state so following lines are treated as literal
+// content until it closes.
 // Closed literals and comment text are skipped; percent opener
 // validity is the same test the masking helpers use, so modulo and
 // format percent never open a literal.
-ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
+ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_quotes := false) {
 	for i := 0; i < len(code); i += 1 {
 		c := code[i]
 		if c == '#' {
@@ -2323,9 +2378,18 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
 		}
 		if c == '"' || c == '\'' || c == '`' {
 			// Skip a closed quoted string so a % inside it is not
-			// taken as a percent opener. An unterminated quote ends
-			// the scan: plain quotes stay line-scoped (see
-			// Ruby_Literal_State).
+			// taken as a percent opener. An unterminated quote
+			// opens a multiline string: record it so following
+			// lines are literal content until the closing quote
+			// (a fake cask header inside EXAMPLE = '...' must
+			// not validate). A character literal (?' / ?") is
+			// not a string opener.
+			if i > 0 && code[i - 1] == '?' &&
+			   (i == 1 || code[i - 2] == ' ' || code[i - 2] == '\t' ||
+			    code[i - 2] == '(' || code[i - 2] == '[' || code[i - 2] == ',' ||
+			    code[i - 2] == '=' || code[i - 2] == ':') {
+				continue
+			}
 			closed := false
 			for j := i + 1; j < len(code); j += 1 {
 				if code[j] == '\\' {
@@ -2339,6 +2403,9 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State) {
 				}
 			}
 			if !closed {
+				if track_quotes {
+					state^ = Ruby_Literal_State{active = true, open = c, close = c, depth = 1}
+				}
 				return
 			}
 			continue
@@ -2411,6 +2478,13 @@ Ruby_Noncode_Tracker :: struct {
 	heredoc_count:    int,
 	in_block_comment: bool,
 	literal:          Ruby_Literal_State,
+	// track_quotes: carry ordinary single/double/backtick quote
+	// state across lines, so a header or field inside a multiline
+	// string is not treated as code. Set by header validation and
+	// selected-cask scoping; left off where permissive recovery
+	// from a malformed unterminated quote matters more (preflight
+	// and variable extraction keep quotes line-scoped there).
+	track_quotes:     bool,
 	// in_data_section: a column-zero __END__ marker outside tracked
 	// non-code content ended the program; every later line is DATA
 	// text, never code, so the state is terminal.
@@ -2499,7 +2573,7 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		if strings.contains(code, "<<") {
 			queue_heredoc_terminators(tracker, code)
 		}
-		ruby_scan_line_literals(code, &tracker.literal)
+		ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes)
 		return remainder, true
 	}
 	if is_ruby_block_comment_begin(line) {
@@ -2523,7 +2597,7 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 	if strings.contains(code, "<<") {
 		queue_heredoc_terminators(tracker, code)
 	}
-	ruby_scan_line_literals(code, &tracker.literal)
+	ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes)
 	return line, true
 }
 

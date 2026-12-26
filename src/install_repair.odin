@@ -83,13 +83,31 @@ bump_selection_generation :: proc(root, name: string) -> bool {
 		return false
 	}
 	path := selection_generation_path(root, name)
+	dir := "."
 	if idx := strings.last_index_byte(path, '/'); idx > 0 {
-		if merr := os.make_directory_all(path[:idx], os.perm(0o755)); merr != nil && merr != .Exist {
+		dir = path[:idx]
+		if merr := os.make_directory_all(dir, os.perm(0o755)); merr != nil && merr != .Exist {
 			return false
 		}
 	}
-	tmp := fmt.tprintf("%s.tmp-%d", path, os.get_pid())
-	if werr := os.write_entire_file_from_string(tmp, fmt.tprintf("%d\n", gen + 1)); werr != nil {
+	// Short exclusively-created temp name in the marker directory:
+	// appending a suffix to the marker path overflows NAME_MAX for
+	// a near-limit formula name (250 chars + ".tmp-<pid>"), which
+	// made link/unlink refuse the operation. Rename stays atomic
+	// within the same directory.
+	tmp_file, terr := os.create_temp_file(dir, ".ubrew-gen-*.tmp")
+	if terr != nil {
+		return false
+	}
+	tmp := strings.clone(os.name(tmp_file), context.temp_allocator)
+	content := fmt.tprintf("%d\n", gen + 1)
+	n, werr := os.write(tmp_file, transmute([]u8)content)
+	if werr != nil || n != len(content) {
+		_ = os.close(tmp_file)
+		_ = os.remove(tmp)
+		return false
+	}
+	if cerr := os.close(tmp_file); cerr != nil {
 		_ = os.remove(tmp)
 		return false
 	}

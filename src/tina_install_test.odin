@@ -26,8 +26,11 @@ import "platform"
 
 // installer_globals_test_mutex serializes every test that rebinds
 // the process-wide installer path globals (UBREW_ROOT, CELLAR_DIR,
-// PREFIX, HOMEBREW_PREFIX, CASKROOM_DIR) or drives the global
-// deferred-recovery queue (queue/drain/consume). The odin test
+// PREFIX, HOMEBREW_PREFIX, CASKROOM_DIR), drives the global
+// deferred-recovery queue (queue/drain/consume), or persists a
+// deferred-recovery payload (advancing deferred_recovery_tmp_counter,
+// whose next value the evidence-write-failure fixture predicts to
+// block that temp path). The odin test
 // runner executes tests across threads (CI does not set
 // ODIN_TEST_THREADS=1), so two such tests running concurrently
 // see each other's temp roots: recovery then inspects/persists
@@ -458,6 +461,7 @@ test_opt_links_point_to_keg_in :: proc(t: ^testing.T) {
 
 @(test)
 test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-extract-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return
@@ -595,6 +599,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 
 @(test)
 test_deferred_recovery_long_formula_name :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
 	// A formula name near NAME_MAX must still persist: the final
 	// basename `<name>-<pid>.json` and especially the temp
 	// basename overflowed 255 bytes, so the child aborted before
@@ -960,6 +965,119 @@ test_consume_deferred_recovery_records_pending_history_once :: proc(t: ^testing.
 	names2, entries2 := history.load(context.allocator)
 	defer history.destroy(&names2, &entries2)
 	testing.expect_value(t, len(entries2["foo"]), 2)
+}
+
+@(test)
+test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// A supervised child that completes cleanly leaves a
+	// history-only payload (pending flags + removal facts,
+	// target_committed, attempt_mutated=false) until the parent
+	// acknowledges. If the supervisor dies before batch-end
+	// history — and even if its result-report temp file is gone —
+	// the next consume records the forced-removal Uninstall and
+	// the Install exactly once. A parent that does submit (same
+	// event IDs) acks the payload away with no duplicates. An
+	// uninstall in the window drains the obligation first, so
+	// history stays in operation order: Install, then Uninstall.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-history-obligation-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	seed :: proc(base, name: string, pid: i64) {
+		keg := fmt.tprintf("%s/Cellar/%s/1.0", base, name)
+		_ = os.make_directory_all(keg, os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{\"source\":\"ubrew\"}")
+		payload := Deferred_Recovery_Payload{
+			pid = pid,
+			name = name,
+			version = "1.0",
+			old_version = "0.9",
+			force = true,
+			attempt_mutated = false,
+			snapshot_name = name,
+			snapshot_failed_version = "1.0",
+			snapshot_old_version = "0.9",
+			target_committed = true,
+			result_file = fmt.tprintf("%s/gone-report-%s", base, name),
+			report_parent_pending = true,
+			history_install_pending = true,
+			history_uninstall_pending = true,
+			removed_version = "0.9",
+			removed_ubrew_owned = true,
+		}
+		_ = persist_deferred_recovery(base, payload)
+	}
+
+	// Supervisor-death replay, report absent: payload facts alone
+	// settle Uninstall 0.9 + Install 1.0 (prior removed), once.
+	seed(base, "foo", 4242)
+	testing.expect(t, has_pending_deferred_recovery("foo"), "clean-success obligation is discoverable")
+	testing.expect(t, consume_deferred_recovery("foo"), "consume replays obligation")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "committed keg preserved")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "obligation retired after replay")
+
+	// Parent submits with the deferred event IDs, then acks:
+	// payload gone, a later consume records nothing more.
+	seed(base, "bar", 4243)
+	writer: History_Writer
+	event_base := deferred_history_event_id("bar", 4243, fmt.tprintf("%s/gone-report-bar", base))
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "bar", version = "0.9", event_id = fmt.tprintf("%s:uninstall", event_base)}), "parent Uninstall submits")
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Install, name = "bar", version = "1.0", event_id = fmt.tprintf("%s:install", event_base)}), "parent Install submits")
+	ack_deferred_history_payload("bar", 4243)
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "ack retires obligation payload")
+	testing.expect(t, consume_deferred_recovery("bar"), "consume after ack is a no-op")
+
+	// Uninstall during the window: drains the obligation first,
+	// so entries are Install then Uninstall (append order), and
+	// the keg is removed.
+	seed(base, "baz", 4244)
+	testing.expect(t, remove_formula("baz", false), "uninstall succeeds after draining obligation")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/baz", base)), "keg removed")
+
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	replay_names := []string{"foo", "bar"}
+	for name in replay_names {
+		es := entries[name]
+		testing.expect_value(t, len(es), 2)
+		if len(es) == 2 {
+			testing.expect(t, es[0].action == "uninstall" && es[0].version == "0.9", "forced-removal Uninstall recorded")
+			testing.expect(t, es[1].action == "install" && es[1].version == "1.0", "Install recorded exactly once")
+		}
+	}
+	baz := entries["baz"]
+	testing.expect_value(t, len(baz), 3)
+	if len(baz) == 3 {
+		testing.expect(t, baz[0].action == "uninstall" && baz[0].version == "0.9", "forced-removal Uninstall first")
+		testing.expect(t, baz[1].action == "install" && baz[1].version == "1.0", "Install before later Uninstall")
+		testing.expect(t, baz[2].action == "uninstall" && baz[2].version == "1.0", "uninstall of installed keg last")
+	}
 }
 
 @(test)

@@ -170,6 +170,62 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	if include, is_include := curlrc_include_path("config = /etc/extra.curlrc # comment"); true {
 		testing.expect(t, is_include && include == "/etc/extra.curlrc", "unquoted include path stops at whitespace")
 	}
+	// Origin auth method must reach CURLOPT_HTTPAUTH (107):
+	// USERPWD alone defaults to Basic, so a Digest-only origin
+	// configured with `digest` in .curlrc would reject the
+	// transfer. Later options win; none configured keeps the
+	// libcurl Basic default (nothing forwarded).
+	testing.expect_value(t, int(option.HTTPAUTH), 107)
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:secret\ndigest\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_DIGEST, "curlrc digest parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("digest\nbasic\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_BASIC, "later basic wins over digest")
+	cfg = {}
+	parse_curlrc_proxy_into("anyauth\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_ANY, "curlrc anyauth parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("negotiate\nntlm\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_NTLM, "later ntlm wins over negotiate")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_http_auth, "no auth method means Basic default stands")
+	// Protocol restrictions must reach PROTOCOLS_STR (10318) /
+	// REDIR_PROTOCOLS_STR (10319), expanded from the curl-tool
+	// modifier syntax libcurl itself rejects: dropping an
+	// HTTPS-only .curlrc policy lets HTTP sources and redirects
+	// proceed and sends forwarded USERPWD in cleartext.
+	testing.expect_value(t, int(option.PROTOCOLS_STR), 10318)
+	testing.expect_value(t, int(option.REDIR_PROTOCOLS_STR), 10319)
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"=https\"\nproto-redir = \"=https\"\n", &cfg)
+	testing.expect(t, cfg.has_proto && cfg.proto == "https", "proto =https expands to https only")
+	testing.expect(t, cfg.has_proto_redir && cfg.proto_redir == "https", "proto-redir =https expands to https only")
+	cfg = {}
+	parse_curlrc_proxy_into("proto-redir = \"-http\"\n", &cfg)
+	testing.expect(t, cfg.has_proto_redir && cfg.proto_redir == "ftp,ftps,https", "proto-redir -http drops http from redirect defaults")
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"-http,-ftp\"\n", &cfg)
+	testing.expect(
+		t,
+		cfg.has_proto && !strings.contains(cfg.proto, "http,") && strings.contains(cfg.proto, "https"),
+		"proto -http,-ftp keeps https, drops http/ftp",
+	)
+	// Each occurrence restarts from the default set, as in the
+	// curl tool: a later -ftp re-allows http an earlier =https
+	// had excluded.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"=https\"\nproto = \"-ftp\"\n", &cfg)
+	testing.expect(t, cfg.has_proto && strings.contains(cfg.proto, "http,"), "later proto occurrence restarts from defaults")
+	// Nothing allowed expands empty; apply refuses the transfer
+	// instead of forwarding a list libcurl rejects.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"-all\"\n", &cfg)
+	testing.expect(t, cfg.has_proto && cfg.proto == "", "proto -all expands to empty allowed set")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proto && !cfg.has_proto_redir, "no proto options means no restriction forwarded")
 }
 
 @(test)

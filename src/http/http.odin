@@ -101,6 +101,9 @@ option :: enum c.int {
 	SSLCERTTYPE      = OPTTYPE_OBJECTPOINT   + 86,
 	SSLKEY           = OPTTYPE_OBJECTPOINT   + 87,
 	SSLKEYTYPE       = OPTTYPE_OBJECTPOINT   + 88,
+	HTTPAUTH         = OPTTYPE_LONG          + 107,
+	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
+	REDIR_PROTOCOLS_STR = OPTTYPE_OBJECTPOINT + 319,
 }
 
 INFO_LONG :: 0x200000
@@ -356,6 +359,23 @@ Curlrc_Proxy :: struct {
 	// CURLOPT_USERPWD, separate from proxy_user above.
 	user:            string,
 	has_user:        bool,
+	// Origin authentication method (`basic`/`digest`/`negotiate`/
+	// `ntlm`/`anyauth`), forwarded as CURLOPT_HTTPAUTH. Without
+	// it, USERPWD defaults to Basic, so a Digest-only origin
+	// configured in .curlrc rejects the transfer.
+	http_auth:       c.long,
+	has_http_auth:   bool,
+	// Protocol restrictions (`proto`/`proto-redir`), expanded to
+	// the explicit comma-separated list CURLOPT_PROTOCOLS_STR /
+	// CURLOPT_REDIR_PROTOCOLS_STR accept (libcurl rejects the
+	// curl-tool `=https`/`-http` modifier syntax). Without
+	// forwarding, an HTTPS-only .curlrc policy is silently
+	// dropped and HTTP sources/redirects proceed, sending any
+	// forwarded USERPWD in cleartext.
+	proto:           string,
+	has_proto:       bool,
+	proto_redir:     string,
+	has_proto_redir: bool,
 	preproxy:        string,
 	has_preproxy:    bool,
 	proxytunnel:     bool,
@@ -393,6 +413,7 @@ CURLAUTH_BASIC     :: c.long(1 << 0)
 CURLAUTH_DIGEST    :: c.long(1 << 1)
 CURLAUTH_NEGOTIATE :: c.long(1 << 2)
 CURLAUTH_NTLM      :: c.long(1 << 3)
+CURLAUTH_NTLM_WB   :: c.long(1 << 5)
 CURLAUTH_ANY       :: c.long(~u32(0))
 CURLPROXY_HTTP_1_0 :: c.long(1)
 
@@ -509,6 +530,86 @@ curlrc_bool_value :: proc(value: string, default_value: bool) -> bool {
 	return default_value
 }
 
+// curlrc_all_protocols is the protocol universe the curl tool
+// expands `proto` against (its default allowed set), in the order
+// it emits. `proto-redir` defaults to the http/https/ftp/ftps
+// subset libcurl allows on redirects.
+@(private)
+curlrc_all_protocols := [30]string{
+	"dict", "file", "ftp", "ftps", "gopher", "gophers", "http",
+	"https", "imap", "imaps", "ldap", "ldaps", "mqtt", "pop3",
+	"pop3s", "rtmp", "rtmpe", "rtmps", "rtmpt", "rtmpte",
+	"rtmpts", "rtsp", "scp", "sftp", "smb", "smbs", "smtp",
+	"smtps", "telnet", "tftp",
+}
+
+// curlrc_expand_protocols expands one `proto`/`proto-redir` value
+// the way the curl tool does, returning the explicit list libcurl's
+// PROTOCOLS_STR options accept. Each occurrence starts from the
+// default set (all protocols, or the redirect subset): a plain or
+// `+name` entry enables, `-name` disables, `=name` first clears
+// the set (so `=https` allows only HTTPS), and `all` names the
+// whole universe. Unknown names are ignored, as in the tool. An
+// empty result means nothing is allowed; the caller must refuse
+// the transfer rather than forward an empty list libcurl rejects.
+// Temp-allocated.
+@(private)
+curlrc_expand_protocols :: proc(value: string, redir: bool) -> string {
+	universe := curlrc_all_protocols[:]
+	allowed := make(map[string]bool, context.temp_allocator)
+	for proto in universe {
+		if !redir || proto == "http" || proto == "https" || proto == "ftp" || proto == "ftps" {
+			allowed[proto] = true
+		}
+	}
+	for entry in strings.split(value, ",", context.temp_allocator) {
+		name := strings.to_lower(strings.trim_space(entry), context.temp_allocator)
+		if len(name) == 0 {
+			continue
+		}
+		op := byte('+')
+		if name[0] == '+' || name[0] == '-' || name[0] == '=' {
+			op = name[0]
+			name = name[1:]
+		}
+		if op == '=' {
+			clear(&allowed)
+		}
+		if name == "all" {
+			for proto in universe {
+				if op == '-' {
+					delete_key(&allowed, proto)
+				} else {
+					allowed[proto] = true
+				}
+			}
+			continue
+		}
+		known := false
+		for proto in universe {
+			if proto == name {
+				known = true
+				break
+			}
+		}
+		if !known {
+			continue
+		}
+		if op == '-' {
+			delete_key(&allowed, name)
+		} else {
+			allowed[name] = true
+		}
+	}
+	parts := make([dynamic]string, context.temp_allocator)
+	for proto in universe {
+		if allowed[proto] {
+			append(&parts, proto)
+		}
+	}
+	return strings.join(parts[:], ",", context.temp_allocator)
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -552,6 +653,30 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "user":
 			cfg.user = value
 			cfg.has_user = true
+		case "basic":
+			cfg.http_auth = CURLAUTH_BASIC
+			cfg.has_http_auth = true
+		case "digest":
+			cfg.http_auth = CURLAUTH_DIGEST
+			cfg.has_http_auth = true
+		case "negotiate":
+			cfg.http_auth = CURLAUTH_NEGOTIATE
+			cfg.has_http_auth = true
+		case "ntlm":
+			cfg.http_auth = CURLAUTH_NTLM
+			cfg.has_http_auth = true
+		case "ntlm-wb":
+			cfg.http_auth = CURLAUTH_NTLM_WB
+			cfg.has_http_auth = true
+		case "anyauth":
+			cfg.http_auth = CURLAUTH_ANY
+			cfg.has_http_auth = true
+		case "proto":
+			cfg.proto = curlrc_expand_protocols(value, false)
+			cfg.has_proto = true
+		case "proto-redir":
+			cfg.proto_redir = curlrc_expand_protocols(value, true)
+			cfg.has_proto_redir = true
 		case "preproxy":
 			cfg.preproxy = value
 			cfg.has_preproxy = true
@@ -775,11 +900,15 @@ noproxy_with_loopback :: proc(existing: string, allocator := context.temp_alloca
 // Curlrc_Proxy). An empty cacert/capath is not forwarded: libcurl
 // treats an empty CAINFO as an error rather than a reset, so an
 // invalid empty config value must not break every download.
+// Returns false only when a configured protocol restriction cannot
+// be applied (empty allowed set, or libcurl rejects the list): the
+// caller must refuse the transfer rather than proceed without the
+// restriction the user configured.
 @(private)
-apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> bool {
 	path := curlrc_path()
 	if len(path) == 0 {
-		return
+		return true
 	}
 	cfg: Curlrc_Proxy
 	load_curlrc_proxy_into(path, &cfg, 0)
@@ -811,6 +940,52 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 	// the CA/client-cert settings below.
 	if cfg.has_user && len(cfg.user) > 0 {
 		set_string_option(api, h, .USERPWD, cfg.user)
+	}
+	if cfg.has_http_auth {
+		api.easy_setopt(h, .HTTPAUTH, cfg.http_auth)
+	}
+	// Protocol restrictions fail closed: an empty allowed set
+	// (e.g. `proto = "-all"`) or a list libcurl rejects must not
+	// degrade to an unrestricted transfer. A libcurl built
+	// without some named protocol rejects the whole list, so
+	// retry with only the schemes ubrew can actually fetch
+	// before giving up.
+	set_protocols :: proc(api: ^Curl_API, h: ^CURL, opt: option, expanded: string) -> bool {
+		if len(expanded) == 0 {
+			return false
+		}
+		expanded_c, err := strings.clone_to_cstring(expanded, context.allocator)
+		if err != nil {
+			return false
+		}
+		rc := api.easy_setopt(h, opt, expanded_c)
+		delete(expanded_c, context.allocator)
+		if rc == .E_OK {
+			return true
+		}
+		subset := make([dynamic]string, context.temp_allocator)
+		for proto in strings.split(expanded, ",", context.temp_allocator) {
+			switch proto {
+			case "http", "https", "ftp", "ftps", "file":
+				append(&subset, proto)
+			}
+		}
+		if len(subset) == 0 {
+			return false
+		}
+		subset_c, serr := strings.clone_to_cstring(strings.join(subset[:], ",", context.temp_allocator), context.allocator)
+		if serr != nil {
+			return false
+		}
+		rc = api.easy_setopt(h, opt, subset_c)
+		delete(subset_c, context.allocator)
+		return rc == .E_OK
+	}
+	if cfg.has_proto && !set_protocols(api, h, .PROTOCOLS_STR, cfg.proto) {
+		return false
+	}
+	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, cfg.proto_redir) {
+		return false
 	}
 	if cfg.has_preproxy {
 		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)
@@ -859,6 +1034,7 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) {
 			api.easy_setopt(h, .PROXYHEADER, list)
 		}
 	}
+	return true
 }
 
 configure_common :: proc(
@@ -878,7 +1054,9 @@ configure_common :: proc(
 	delete(url_c, context.allocator)
 
 	apply_ca_bundle(api, h)
-	apply_curlrc_proxy(api, h)
+	if !apply_curlrc_proxy(api, h) {
+		return nil, false
+	}
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 	api.easy_setopt(h, .MAXREDIRS, c.long(50))
 	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
@@ -1334,7 +1512,21 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
-		apply_curlrc_proxy(api, h)
+		if !apply_curlrc_proxy(api, h) {
+			// A configured protocol restriction could not be
+			// applied; refuse this transfer instead of running
+			// it unrestricted.
+			api.easy_cleanup(h)
+			_ = os.close(f)
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
+			slot.handle = nil
+			slot.file = nil
+			slot.part_path = ""
+			slot.out_path = ""
+			slot.active = false
+			return false
+		}
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
 		api.easy_setopt(h, .MAXREDIRS, c.long(50))
 		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))

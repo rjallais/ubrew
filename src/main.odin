@@ -3495,7 +3495,42 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	return installer.remove_cask_locked(c, cleanup_name)
 }
 
+// remove_formula removes a formula under its install lock, first
+// consuming any deferred recovery / pending-history obligation for
+// it. A supervised install that completed while its parent had
+// not yet recorded history (batch still running, or supervisor
+// dead) leaves that obligation in the child's payload; recording
+// the Install/Upgrade (and any forced-removal Uninstall) here,
+// before this removal's own Uninstall, keeps history in operation
+// order — otherwise the parent's later batch-end append would
+// land after this Uninstall and display as the newest event for
+// a keg that is already gone. Consume failure (unreadable report,
+// incomplete recovery, history write failure) refuses the
+// removal rather than recording around the obligation. Holding
+// the lock also serializes removal against a still-running
+// install child, which previously raced it lock-free. Callers
+// already holding the lock (the install kernel) use
+// remove_formula_locked directly.
 remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
+    if !package_name_safe(name) {
+        fmt.printf("ubrew: refusing to remove unsafe formula name: %s\n", name)
+        return false
+    }
+    lock_fd, lock_ok := acquire_formula_lock(name)
+    if !lock_ok {
+        fmt.eprintf("Error: could not acquire install lock for %s; leaving it in place\n", name)
+        return false
+    }
+    defer posix.close(lock_fd)
+    if !consume_deferred_recovery(name) {
+        fmt.eprintf("Error: deferred recovery for %s could not complete; leaving it in place\n", name)
+        return false
+    }
+    return remove_formula_locked(name, missing_ok, record_history)
+}
+
+@(private)
+remove_formula_locked :: proc(name: string, missing_ok: bool, record_history := true) -> bool {
     if !package_name_safe(name) {
         fmt.printf("ubrew: refusing to remove unsafe formula name: %s\n", name)
         return false
@@ -3659,14 +3694,14 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // is set only by the successful-commit update below; pre-mutation
 // and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false) -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false) -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
         version = version,
         old_version = old_version,
         force = force,
-        attempt_mutated = true,
+        attempt_mutated = attempt_mutated,
         snapshot_name = snap.name,
         snapshot_failed_version = snap.failed_version,
         snapshot_old_linked_version = snap.old_linked_version,
@@ -3678,11 +3713,47 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_inspection_failed = snap.inspection_failed,
         snapshot_selection_generation = snap.selection_generation,
         result_file = result_file,
+        history_install_pending = history_install_pending,
+        history_uninstall_pending = history_uninstall_pending,
+        removed_version = removed_version,
+        removed_ubrew_owned = removed_ubrew_owned,
         // The report temp file belongs to the supervising parent,
         // which has not read it yet when this payload is written:
         // a competing recovery consumer must not delete it.
         report_parent_pending = len(result_file) > 0,
     })
+}
+
+// retire_standalone_recovery ends a clean attempt's payload.
+// Standalone attempts delete it (history was recorded in-process).
+// A supervised child (--no-history) instead rewrites it as a
+// history-only obligation — attempt_mutated=false so consume does
+// not replay the repair snapshot over a later selection change,
+// pending flags and removal facts carried durably — and retains
+// it until the parent acknowledges by submitting the history
+// (batch-end ack) or a later consume/uninstall settles it. That
+// keeps a clean completion discoverable for replay when the
+// supervisor dies (SIGKILL) before its batch-end history loop:
+// without it the payload was deleted, the result report became an
+// undiscoverable temp file, and a retry skipped the installed keg
+// with no Install/Upgrade (or forced-removal Uninstall) recorded.
+// If the rewrite fails, the earlier both-pending payload stays:
+// submit_pending_deferred_history gates Install on commitment
+// evidence, so retaining it cannot record a spurious Install.
+@(private)
+retire_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, rep: ^Install_Kernel_Report, supervised, target_committed, install_pending: bool) {
+    if !supervised {
+        remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
+        return
+    }
+    removed_version := rep.removed_version if rep.removed_existing else ""
+    if !persist_standalone_recovery(name, version, old_version, force, snap,
+        target_committed = target_committed, result_file = rep.result_file,
+        history_install_pending = install_pending, history_uninstall_pending = true,
+        attempt_mutated = false, removed_version = removed_version,
+        removed_ubrew_owned = rep.removed_ubrew_owned) {
+        fmt.eprintf("Warning: could not persist pending-history obligation for %s; retaining recovery payload for replay\n", name)
+    }
 }
 
 // cleanup_kernel_failed_attempt removes a failed attempt's target keg.
@@ -4016,7 +4087,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // otherwise leaves no payload for the next install to
                 // repair links/record from. Abort before mutating if
                 // the evidence cannot be persisted.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
@@ -4038,7 +4109,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                         preserved_tool = tool
                     }
                 }
-                if !remove_formula(f.name, true, record_history && caller_report == nil) {
+                if !remove_formula_locked(f.name, true, record_history && caller_report == nil) {
                     fmt.eprintf("Error: failed to remove existing %s before reinstall\n", f.name)
                     return .Failed
                 }
@@ -4174,7 +4245,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     }
                 }
                 if parkable {
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
                         return .Failed
                     }
@@ -4212,7 +4283,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     if restored {
                         rep.rollback = true
                     }
-                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                     }
                     return .Failed
@@ -4279,7 +4350,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
@@ -4298,7 +4369,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // this child already observed superseded under the
                 // lock. Abort before mutating if it cannot persist.
                 // Removed again on success / clean rollback below.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
                     restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
                     if restored {
@@ -4320,12 +4391,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 } else if !incomplete && recovery_persisted_before_mutation {
                     // Nothing mutated and backups are restored: the
-                    // pre-mutation payload must not replay later.
-                    remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+                    // pre-mutation payload must not replay later
+                    // (supervised: history obligation only).
+                    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, !record_history, false, false)
                 }
                 return .Failed
             }
@@ -4377,7 +4449,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // the surviving payload retry cleanup on the next install.
         retained_evidence_persisted := false
         if target_retained {
-            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = true)
+            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = true, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
             if !retained_evidence_persisted {
                 fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving link selection unrestored for recovery\n", f.name)
                 cleanup_complete = false
@@ -4406,17 +4478,19 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // not land.
             retain_target_marker = target_retained && len(target_marker) > 0
             persisted := retained_evidence_persisted ||
-                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = target_retained)
+                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, target_retained = target_retained, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
                 retain_target_marker = len(target_marker) > 0
             }
         } else if recovery_persisted_before_mutation {
-            // Clean rollback: the pre-mutation payload has served
-            // its purpose. Leaving it would let the next install
-            // replay this snapshot as deferred recovery, reversing
-            // any selection change (e.g. an unlink) made meanwhile.
-            remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+            // Clean rollback: retire the pre-mutation payload so
+            // the next install cannot replay this snapshot as
+            // deferred recovery, reversing any selection change
+            // (e.g. an unlink) made meanwhile. A supervised child
+            // retains only the history obligation (a proven
+            // forced removal's Uninstall) for the parent to ack.
+            retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, !record_history, false, false)
         }
         return .Failed
     }
@@ -4516,17 +4590,17 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // removal, recovery's signal-based committed branch
         // (receipt + linked record + opt links at the target, no
         // old_version required) still preserves the completed keg.
-        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file) {
+        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_install_pending = !record_history, history_uninstall_pending = !record_history, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
         }
     }
     _ = persist_committed_evidence(rep, f.version)
     if recovery_persisted_before_mutation {
-        // Replacement committed; the pre-mutation payload has served
-        // its purpose. (A kill before this line is still safe: the
-        // payload now carries target_committed and the report
-        // reference, so the next consume preserves the keg.)
-        remove_deferred_recovery_file(installer.UBREW_ROOT, f.name, posix.pid_t(os.get_pid()))
+        // Replacement committed; retire the pre-mutation payload.
+        // Standalone deletes it; a supervised child rewrites it as
+        // the durable pending-history obligation the parent
+        // acknowledges at batch end (see retire_standalone_recovery).
+        retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, !record_history, true, true)
     }
     return .Success
 }
@@ -9025,6 +9099,27 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	for pkg in upgrades {
 		fmt.printf("==> Upgrading %s to version %s\n", pkg.name, pkg.new_version)
 		if pkg.is_cask {
+			// Validate the replacement against this host before
+			// removing anything: install_cask_by_token's own host
+			// check only runs while a cask is still installed, so
+			// after removal an incompatible replacement (e.g. a
+			// qualified alice/tools/app whose new release is a
+			// .dmg on Linux) is rejected by install_cask_locked
+			// with the working installation already gone. A
+			// metadata fetch failure likewise leaves it in place.
+			replacement, rerr := api.fetch_cask(pkg.lookup_name)
+			if rerr != nil {
+				fmt.printf("Error: could not resolve replacement metadata for %s; leaving installed cask in place\n", pkg.name)
+				failed = true
+				continue
+			}
+			host_supported := installer.cask_host_supported(replacement)
+			api.destroy_cask(replacement)
+			if !host_supported {
+				fmt.printf("Error: %s is not supported on this host; leaving installed cask in place\n", pkg.lookup_name)
+				failed = true
+				continue
+			}
 			// Remove exactly the directory selected for upgrade,
 			// revalidating its receipt provenance/entries: the
 			// bare name could now resolve to a concurrent
