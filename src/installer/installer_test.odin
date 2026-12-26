@@ -574,6 +574,37 @@ test_promote_staged_keg_restores_existing_keg_on_failed_rename :: proc(t: ^testi
 }
 
 @(test)
+test_promote_staged_keg_backup_basename_bounded :: proc(t: ^testing.T) {
+	// A stage basename can already fill NAME_MAX (long version):
+	// the backup name must stay within it too, or parking the
+	// existing keg fails with ENAMETOOLONG and replacement of a
+	// long-version keg never succeeds.
+	long_stage := strings.repeat("s", 255, context.temp_allocator)
+	other_stage := strings.concatenate({long_stage[:254], "t"}, context.temp_allocator)
+	backup_name := keg_backup_basename(fmt.tprintf("/rack/%s", long_stage))
+	testing.expectf(t, len(backup_name) <= 255, "backup basename within NAME_MAX (%d bytes)", len(backup_name))
+	testing.expect(t, backup_name != keg_backup_basename(fmt.tprintf("/rack/%s", other_stage)),
+		"long stage names differing only at the tail park distinctly")
+	testing.expect_value(t, keg_backup_basename("/rack/.ubrew_stage_1.0_42_123"),
+		".ubrew-backup-.ubrew_stage_1.0_42_123")
+
+	base := test_cellar(t, "promotion-long-stage")
+	defer os.remove_all(base)
+	rack := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/1.0", rack)
+	stage := fmt.tprintf("%s/%s", rack, long_stage)
+	mkdir_p(t, keg)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/old-marker", keg), "old")
+	mkdir_p(t, fmt.tprintf("%s/keg", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/keg/new-marker", stage), "new")
+	testing.expect(t, promote_staged_keg(fmt.tprintf("%s/keg", stage), keg, stage),
+		"promotion over existing keg succeeds with a NAME_MAX stage")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/new-marker", keg)), "replacement keg promoted")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/old-marker", keg)), "prior keg replaced")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/%s", rack, backup_name)), "backup removed after promotion")
+}
+
+@(test)
 test_promote_staged_bottle_prefers_formula_rack_when_name_matches_version :: proc(t: ^testing.T) {
 	base := test_cellar(t, "formula-version-collision")
 	defer os.remove_all(base)

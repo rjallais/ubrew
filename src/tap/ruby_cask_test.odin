@@ -1417,3 +1417,95 @@ test_ruby_cask_directive_before_trailing_end :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
 	testing.expect_value(t, c.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 }
+
+@(test)
+test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing.T) {
+	// Helper methods are not called when the file loads: their
+	// url/sha256 must not overwrite the selected cask's, whether
+	// the helper sits after the cask, before it, or inside it.
+	real_sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	helper_sha :: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	after := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  sha256 \"" + helper_sha + "\"\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(after, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "cask with trailing helper parses")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, real_sha)
+
+	before := "def documentation_example\n" +
+		"  sha256 \"" + helper_sha + "\"\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n" +
+		"cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(before, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "cask with leading helper parses")
+	testing.expect_value(t, c2.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c2.sha256, real_sha)
+
+	inside := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper_url\n" +
+		"    sha256 \"" + helper_sha + "\"\n" +
+		"    url \"https://example.com/example.tar.gz\"\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(inside, "app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "cask with nested helper parses")
+	testing.expect_value(t, c3.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c3.sha256, real_sha)
+
+	// A helper alone supplies no download fields: the cask has
+	// no url of its own, so parsing must fail rather than fall
+	// back to the helper's.
+	only_helper := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  binary \"app\"\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c4, ok4 := parse_ruby_cask(only_helper, "app")
+	defer destroy_ruby_cask(c4)
+	testing.expect(t, !ok4, "helper url does not satisfy a cask without one")
+	testing.expect_value(t, c4.url, "")
+
+	// Platform-block selection is preserved inside the scope:
+	// the on_linux url wins over the top-level one, and a helper
+	// after the cask still cannot overwrite it.
+	platform := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  url \"https://example.com/generic.tar.gz\"\n" +
+		"  on_linux do\n" +
+		"    sha256 \"" + real_sha + "\"\n" +
+		"    url \"https://example.com/linux.tar.gz\"\n" +
+		"  end\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/macos.tar.gz\"\n" +
+		"  end\n" +
+		"end\n" +
+		"def documentation_example\n" +
+		"  url \"https://example.com/example.tar.gz\"\n" +
+		"end\n"
+	c5, ok5 := parse_ruby_cask(platform, "app")
+	defer destroy_ruby_cask(c5)
+	testing.expect(t, ok5, "platform cask with trailing helper parses")
+	testing.expect_value(t, c5.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c5.sha256, real_sha)
+}

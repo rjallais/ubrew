@@ -726,6 +726,28 @@ normalize_unpacked_keg_dir :: proc(formula_cellar_dir: string, version: string, 
 	}
 }
 
+// keg_backup_basename names the parked prior keg beside its
+// destination. It is bounded within NAME_MAX (255) independently
+// of the stage basename: bottle_stage_prefix already spends the
+// full budget on the stage name, so prefixing it verbatim would
+// overflow for long versions and the backup rename would fail
+// with ENAMETOOLONG. A long stage name is keyed by a truncated
+// head plus a hash of the whole name, so distinct stages still
+// park under distinct backups (and the caller's no-clobber check
+// refuses rather than overwriting if one already exists).
+// Temp-allocated.
+@(private)
+keg_backup_basename :: proc(stage_dir: string) -> string {
+	base := os.base(stage_dir)
+	if len(".ubrew-backup-") + len(base) <= 255 {
+		return fmt.tprintf(".ubrew-backup-%s", base)
+	}
+	digest := hash.hash_bytes(hash.Algorithm.SHA256, transmute([]u8)base, context.temp_allocator)
+	encoded, _ := hex.encode(digest[:8], context.temp_allocator)
+	head := 255 - len(".ubrew-backup-") - 1 - len(encoded)
+	return fmt.tprintf(".ubrew-backup-%s-%s", base[:head], string(encoded))
+}
+
 // promote_staged_keg preserves an existing keg until the replacement rename
 // succeeds. The backup stays beside the destination so rename remains on the
 // same filesystem; a failed promotion restores the previous directory.
@@ -733,7 +755,7 @@ promote_staged_keg :: proc(stage_path, keg_path, stage_dir: string) -> bool {
 	if !ensure_dir(dir_name(keg_path)) {
 		return false
 	}
-	backup := fmt.tprintf("%s/.ubrew-backup-%s", dir_name(keg_path), os.base(stage_dir))
+	backup := fmt.tprintf("%s/%s", dir_name(keg_path), keg_backup_basename(stage_dir))
 	if os.exists(backup) {
 		fmt.eprintf("Warning: refusing bottle promotion with existing backup %s\n", backup)
 		return false

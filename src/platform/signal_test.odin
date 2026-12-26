@@ -182,3 +182,70 @@ test_cancellation_handler_captures_and_forwards :: proc(t: ^testing.T) {
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "cancellation captured, forwarded, restored (status %d)", status)
 }
+
+@(test)
+test_forward_cancellation_prunes_auto_reaped_child :: proc(t: ^testing.T) {
+	// Under an inherited SIGCHLD=SIG_IGN a finished child
+	// auto-reaps but stays registered until a reap pass: forwarding
+	// must prune it without signalling its (possibly reused)
+	// process group, while a still-running child still receives
+	// the forwarded signal. Forked because the disposition and
+	// registry are process-wide and tests run in parallel.
+	register_active_child_pid(posix.getpid())
+	unregister_active_child_pid(posix.getpid())
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN)
+		short, fork_ok := exec_cmd_async("sleep", []string{"sleep", "0"})
+		if !fork_ok {
+			posix._exit(2)
+		}
+		// Wait until the leader is auto-reaped (ownership lost)
+		// while still registered: no reap pass runs here.
+		lost := false
+		for _ in 0 ..< 500 {
+			if peek_child_exit(short) == .Lost {
+				lost = true
+				break
+			}
+			ts := posix.timespec{tv_sec = 0, tv_nsec = 10_000_000}
+			_ = posix.nanosleep(&ts, nil)
+		}
+		if !lost || len(active_child_pids) != 1 {
+			posix._exit(3)
+		}
+		forward_cancellation_to_children(.SIGTERM)
+		if len(active_child_pids) != 0 {
+			posix._exit(4) // auto-reaped registration not pruned
+		}
+		// A running leader is still forwarded to.
+		long, long_ok := exec_cmd_async("sleep", []string{"sleep", "30"})
+		if !long_ok {
+			posix._exit(5)
+		}
+		forward_cancellation_to_children(.SIGTERM)
+		lost = false
+		for _ in 0 ..< 500 {
+			if peek_child_exit(long) == .Lost {
+				lost = true
+				break
+			}
+			ts := posix.timespec{tv_sec = 0, tv_nsec = 10_000_000}
+			_ = posix.nanosleep(&ts, nil)
+		}
+		if !lost {
+			_ = posix.killpg(long, .SIGKILL)
+			posix._exit(6) // running child never received SIGTERM
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0,
+		"forwarding prunes auto-reaped child, still signals running child (status %d)", status)
+}

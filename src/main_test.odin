@@ -408,3 +408,43 @@ test_cask_installed_fingerprint_detects_replacement :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(fmt.tprintf("%s/2.0", dir), os.perm(0o755))
 	testing.expect(t, cask_installed_fingerprint(dir) != before, "version change must change fingerprint")
 }
+
+@(test)
+test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Upgrade selects alice/tools/app, then a concurrent process
+	// replaces the directory with bob/tools/app during the
+	// confirmation prompt. Removal carrying the selection-time
+	// directory + fingerprint must abort and leave the
+	// replacement in place, not delete it and reinstall Alice's.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-upgrade-replacement-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dir := fmt.tprintf("%s/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", dir)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+
+	lookup_name, installed_name, fingerprint := cask_upgrade_selection(base, "alice/tools/app")
+	testing.expect_value(t, lookup_name, "alice/tools/app")
+	testing.expect_value(t, installed_name, "app")
+	testing.expect(t, fingerprint != "", "selection captures a fingerprint")
+
+	old := installer.CASKROOM_DIR
+	defer {
+		installer.CASKROOM_DIR = old
+	}
+	installer.CASKROOM_DIR = base
+
+	// Concurrent replacement by another tap's same-token cask.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	testing.expect(t, !remove_cask_installed("alice/tools/app", installed_name, "", true, false, fingerprint),
+		"removal aborts when the selected cask was replaced")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", dir)), "replacement left in place")
+}

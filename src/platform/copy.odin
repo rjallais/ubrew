@@ -303,15 +303,29 @@ reset_active_child_registry_after_fork :: proc() {
 // Called from normal (non-handler) context by a supervisor that noticed
 // cancellation_requested: the registry mutex is not async-signal-safe,
 // so the handler itself only records the signal (below).
+//
+// Ownership is revalidated per PID before signalling: a child
+// auto-reaped under an inherited SIGCHLD=SIG_IGN stays registered
+// until a reap pass unregisters it (ECHILD), and forwarding can
+// run before that pass (a spawn wave that notices cancellation,
+// the legacy loop head). Its process-group ID may already have
+// been reused by an unrelated group, so a .Lost peek prunes the
+// registration without signalling. A running leader owns its
+// group and an exited-but-unreaped leader's zombie reserves the
+// group ID, so both are safe to signal group-only; the numeric
+// PID itself is never signalled here.
 forward_cancellation_to_children :: proc(sig: posix.Signal) {
 	sync.mutex_lock(&active_child_pids_mu)
 	defer sync.mutex_unlock(&active_child_pids_mu)
-	for pid in active_child_pids {
-		if pid > 0 {
-			// Group only: a registered PID may already have been reaped and
-			// reused, so never signal the numeric PID here.
-			_ = posix.killpg(pid, sig)
+	i := 0
+	for i < len(active_child_pids) {
+		pid := active_child_pids[i]
+		if pid <= 0 || peek_child_exit(pid) == .Lost {
+			unordered_remove(&active_child_pids, i)
+			continue
 		}
+		_ = posix.killpg(pid, sig)
+		i += 1
 	}
 }
 

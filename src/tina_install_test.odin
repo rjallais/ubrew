@@ -1340,6 +1340,132 @@ test_queue_unreadable_payload_publishes_supplement :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_queue_deferred_recovery_preserves_child_old_version :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// The child's payload carries its lock-time prior version.
+	// Queueing with the parent's pre-batch snapshot must not
+	// overwrite it: recovery's commitment check keys the parked
+	// backup off old_version, and the parent's backup may still
+	// be present after the child's was deleted.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-child-old-version-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	sync.mutex_lock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		destroy_deferred_entry(&entry)
+	}
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	defer {
+		sync.mutex_lock(&deferred_install_reap_mu)
+		for &entry in deferred_install_reaps {
+			destroy_deferred_entry(&entry)
+		}
+		deferred_install_reaps = nil
+		sync.mutex_unlock(&deferred_install_reap_mu)
+	}
+
+	child := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.5",
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+	}
+	testing.expect(t, persist_deferred_recovery(base, child), "persist child payload")
+	queue_deferred_recovery(
+		4242, "foo", "2.0", "0.9", false, true,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "2.0"},
+	)
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "queued payload loads")
+	if loaded_ok {
+		testing.expect_value(t, loaded.old_version, "1.5")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+
+	// A fresh child install records old_version="" under its
+	// lock; the parent's stale snapshot must not refill it, in
+	// the queued payload or through a supplement merge.
+	child.old_version = ""
+	testing.expect(t, persist_deferred_recovery(base, child), "persist fresh child payload")
+	queue_deferred_recovery(
+		4242, "foo", "2.0", "0.9", false, true,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "2.0"},
+	)
+	loaded, loaded_ok, _ = load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "queued fresh payload loads")
+	if loaded_ok {
+		testing.expect_value(t, loaded.old_version, "")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	dst := Deferred_Recovery_Payload{old_version = ""}
+	merge_deferred_supplement(&dst, Deferred_Recovery_Payload{old_version = "0.9"})
+	testing.expect_value(t, dst.old_version, "")
+}
+
+@(test)
+test_submit_pending_deferred_history_recovery_committed_target :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("pending-recovery-committed")
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.remove_all(root)
+	}
+	// Commitment proven by this recovery pass (rec.committed_target)
+	// with no committed_version in the report and no retained
+	// target_committed: the Install is still owed.
+	report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.9",
+		prior_version = "0.9",
+	}
+	submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true,
+		Marker_Recovery{committed_target = true}, "deferred:foo:9:report", false)
+	// A removed target is never committed, whatever recovery proved
+	// before removing it.
+	submit_pending_deferred_history("bar", "1.0", "0.9", true, true, report, true,
+		Marker_Recovery{committed_target = true, removed_target = true}, "deferred:bar:9:report", false)
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo := entries["foo"]
+	testing.expect_value(t, len(foo), 2)
+	if len(foo) == 2 {
+		testing.expect(t, foo[1].action == "install" && foo[1].version == "1.0",
+			"recovery-proven commitment records Install")
+	}
+	bar := entries["bar"]
+	testing.expect_value(t, len(bar), 1)
+	if len(bar) == 1 {
+		testing.expect(t, bar[0].action == "uninstall", "removed target records only Uninstall")
+	}
+}
+
+@(test)
 test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-recovery-*")

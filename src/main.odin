@@ -1138,6 +1138,29 @@ cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []str
 	return get_all_versions_cask(base, caskroom_dir)
 }
 
+// cask_upgrade_selection captures the installed cask an upgrade
+// selected: its metadata lookup identity, its exact Caskroom
+// directory name, and a fingerprint of its receipt provenance and
+// top-level entries at selection time. The upgrade record carries
+// all three through the confirmation prompt; removal revalidates
+// the fingerprint (see remove_cask_installed) so a concurrent
+// replacement of the directory is not removed and then replaced
+// by the originally selected cask. Temp-allocated.
+cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name, installed_name, fingerprint: string) {
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return entry_name, "", ""
+	}
+	installed_name = dir
+	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+		installed_name = dir[idx + 1:]
+	}
+	fingerprint = cask_installed_fingerprint(dir)
+	recorded_tap, recorded_name := cask_receipt_source(dir)
+	lookup_name, _, _ = cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
+	return lookup_name, installed_name, fingerprint
+}
+
 // cask_upgrade_lookup_token resolves the metadata identity of the
 // cask actually installed for entry_name, from its receipt
 // provenance. A supported installed form need not be fetchable under
@@ -1149,13 +1172,8 @@ cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []str
 // and reinstall. Unknown provenance keeps the requested name.
 // Temp-allocated.
 cask_upgrade_lookup_token :: proc(caskroom_dir, entry_name: string) -> string {
-	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
-	if len(dir) == 0 {
-		return entry_name
-	}
-	recorded_tap, recorded_name := cask_receipt_source(dir)
-	metadata_name, _, _ := cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
-	return metadata_name
+	lookup_name, _, _ := cask_upgrade_selection(caskroom_dir, entry_name)
+	return lookup_name
 }
 
 // cask_entry_latest_installed_version returns the newest installed
@@ -3314,7 +3332,12 @@ remove_conflicting_cask :: proc(installed_name, basename, recorded_tap: string) 
 // basename, installed_name its exact Caskroom directory, and
 // recorded_tap its receipt provenance; the offline fallback (delete
 // the directory without artifact cleanup) is then disabled.
-remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool) -> bool {
+// expected_fingerprint, when given, is the selected directory's
+// fingerprint from selection time (cask_upgrade_selection): the
+// removal aborts if the directory's receipt provenance or entries
+// no longer match it, checked before metadata resolution and
+// again under the removal lock.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "") -> bool {
 	if !installer.cask_token_safe(cask_token) ||
 	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
@@ -3357,6 +3380,10 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	}
 
 	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if expected_fingerprint != "" && installed_fingerprint != expected_fingerprint {
+		fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
+		return false
+	}
 
 	if !require_artifact_cleanup {
 		// Resolve metadata from the selected directory's recorded
@@ -3423,7 +3450,9 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 			return false
 		}
 		defer posix.close(lock_fd)
-		if cask_installed_fingerprint(caskroom_cask_dir) != installed_fingerprint {
+		current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+		if current_fingerprint != installed_fingerprint ||
+		   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
 			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
 			return false
 		}
@@ -3457,7 +3486,9 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		return false
 	}
 	defer posix.close(lock_fd)
-	if cask_installed_fingerprint(caskroom_cask_dir) != installed_fingerprint {
+	current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if current_fingerprint != installed_fingerprint ||
+	   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
 		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
 		return false
 	}
@@ -6872,6 +6903,11 @@ Upgrade_Item :: struct {
  	old_version: string,
  	new_version: string,
  	is_cask: bool,
+ 	// Casks only: the exact Caskroom directory selected for
+ 	// upgrade and its selection-time fingerprint, revalidated
+ 	// at removal so a concurrent replacement is not deleted.
+ 	cask_installed_name: string,
+ 	cask_fingerprint: string,
  }
  
  Order :: enum {
@@ -8637,6 +8673,10 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 		lookup_name: string, // resolved metadata identity (casks)
 		is_cask: bool,
 		current_version: string,
+		// Casks only: selected Caskroom directory + fingerprint
+		// (see cask_upgrade_selection).
+		cask_installed_name: string,
+		cask_fingerprint: string,
 	}
 
 	targets := make([dynamic]Upgrade_Target, context.temp_allocator)
@@ -8705,7 +8745,8 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 				append(&targets, Upgrade_Target{name = name, lookup_name = name, is_cask = false, current_version = formula_ver})
 			}
 			if found_cask {
-				append(&targets, Upgrade_Target{name = name, lookup_name = cask_upgrade_lookup_token(installer.CASKROOM_DIR, name), is_cask = true, current_version = cask_ver})
+				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, name)
+				append(&targets, Upgrade_Target{name = name, lookup_name = lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
 			}
 		}
 	} else {
@@ -8729,7 +8770,8 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					fmt.printf("==> Skipping pinned cask %s\n", c.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = c.name, lookup_name = cask_upgrade_lookup_token(installer.CASKROOM_DIR, c.name), is_cask = true, current_version = c.version})
+				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, c.name)
+				append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = c.version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
 			}
 		}
 	}
@@ -8803,6 +8845,8 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			delete(pkg.lookup_name)
 			delete(pkg.old_version)
 			delete(pkg.new_version)
+			delete(pkg.cask_installed_name)
+			delete(pkg.cask_fingerprint)
 		}
 	}
 
@@ -8846,6 +8890,8 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					old_version = strings.clone(t.current_version, context.allocator),
 					new_version = strings.clone(latest_ver, context.allocator),
 					is_cask = true,
+					cask_installed_name = strings.clone(t.cask_installed_name, context.allocator),
+					cask_fingerprint = strings.clone(t.cask_fingerprint, context.allocator),
 				})
 			}
 			api.destroy_cask(c)
@@ -8924,7 +8970,13 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	for pkg in upgrades {
 		fmt.printf("==> Upgrading %s to version %s\n", pkg.name, pkg.new_version)
 		if pkg.is_cask {
-			if !remove_cask_by_token(pkg.name, true) {
+			// Remove exactly the directory selected for upgrade,
+			// revalidating its receipt provenance/entries: the
+			// bare name could now resolve to a concurrent
+			// replacement from another tap, which must not be
+			// deleted before reinstalling the selected cask.
+			if pkg.cask_installed_name == "" ||
+			   !remove_cask_installed(pkg.name, pkg.cask_installed_name, "", true, false, pkg.cask_fingerprint) {
 				fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
 				failed = true
 				continue

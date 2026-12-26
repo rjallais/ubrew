@@ -733,10 +733,12 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 		delete(dst.version, context.allocator)
 		dst.version = strings.clone(src.version, context.allocator)
 	}
-	if len(dst.old_version) == 0 && len(src.old_version) > 0 {
-		delete(dst.old_version, context.allocator)
-		dst.old_version = strings.clone(src.old_version, context.allocator)
-	}
+	// old_version is deliberately not filled from the supplement:
+	// dst is the child's payload, whose lock-time prior version is
+	// authoritative even when empty (a fresh install). The
+	// supplement carries the parent's pre-batch snapshot, and
+	// substituting it would make the commitment check look for a
+	// parked backup this attempt never created.
 }
 
 // has_pending_deferred_recovery reports whether persisted recovery
@@ -872,7 +874,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 		}
 	}
 	if install_pending {
-		if len(version) > 0 && (report.committed_version == version || target_committed) && !rec.removed_target {
+		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
 			prior_version := report.prior_version
 			removed_prior := report.removed_existing && len(prior_version) > 0 &&
 				report.removed_version == prior_version
@@ -1478,6 +1480,12 @@ queue_deferred_recovery :: proc(
 	// parent's weaker view. An unreadable existing payload is
 	// retained untouched for the same reason.
 	effective_snapshot := snapshot
+	// The child's payload, when present, carries the lock-time
+	// prior version; the caller's old_version is the parent's
+	// pre-batch snapshot and must not overwrite it in the queued
+	// payload (recovery's commitment check keys the parked backup
+	// off this value). Set from existing below when it loads.
+	effective_old_version := old_version
 	effective_mutated := attempt_mutated
 	effective_retained := target_retained
 	effective_committed := target_committed
@@ -1572,6 +1580,7 @@ queue_deferred_recovery :: proc(
 	// manually after the persist and entry clone below (a defer in
 	// this scope would run before those uses).
 	if existing_ok {
+		effective_old_version = existing.old_version
 		effective_retained = effective_retained || existing.target_retained
 		effective_committed = effective_committed || existing.target_committed
 		effective_mutated = effective_mutated || existing.attempt_mutated
@@ -1605,7 +1614,7 @@ queue_deferred_recovery :: proc(
 		pid = i64(pid),
 		name = name,
 		version = version,
-		old_version = old_version,
+		old_version = effective_old_version,
 		force = force,
 		attempt_mutated = effective_mutated,
 		snapshot_name = effective_snapshot.name,
@@ -1712,7 +1721,7 @@ queue_deferred_recovery :: proc(
 			}
 			entry.has_recovery = true
 			entry.recovery_persisted = persisted
-			entry.old_version = strings.clone(old_version, context.allocator)
+			entry.old_version = strings.clone(effective_old_version, context.allocator)
 			entry.force = force
 			entry.attempt_mutated = effective_mutated
 			entry.target_retained = entry.target_retained || effective_retained
@@ -1741,7 +1750,7 @@ queue_deferred_recovery :: proc(
 		has_recovery = true,
 		recovery_persisted = persisted,
 		child_reaped = true,
-		old_version = strings.clone(old_version, context.allocator),
+		old_version = strings.clone(effective_old_version, context.allocator),
 		force = force,
 		attempt_mutated = effective_mutated,
 		target_retained = effective_retained,
@@ -2582,6 +2591,7 @@ drain_deferred_install_reaps :: proc() {
 				}
 				continue
 			}
+			child_payload_merged := false
 			if entry.has_recovery {
 				// The persisted payload may carry evidence this
 				// entry could not see when it was queued (it was
@@ -2610,6 +2620,14 @@ drain_deferred_install_reaps :: proc() {
 					continue
 				}
 				if existing_ok {
+					child_payload_merged = true
+					// Lock-time prior version from the child's
+					// payload, even when empty (fresh): the
+					// entry may carry the parent's pre-batch
+					// snapshot, whose parked backup this
+					// attempt never created.
+					delete(entry.old_version, context.allocator)
+					entry.old_version = strings.clone(existing.old_version, context.allocator)
 					entry.target_retained = entry.target_retained || existing.target_retained
 					entry.target_committed = entry.target_committed || existing.target_committed
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
@@ -2686,7 +2704,7 @@ drain_deferred_install_reaps :: proc() {
 				if len(entry.result_file) == 0 && len(src.result_file) > 0 {
 					entry.result_file = strings.clone(src.result_file, context.allocator)
 				}
-				if len(entry.old_version) == 0 && len(src.old_version) > 0 {
+				if !child_payload_merged && len(entry.old_version) == 0 && len(src.old_version) > 0 {
 					delete(entry.old_version, context.allocator)
 					entry.old_version = strings.clone(src.old_version, context.allocator)
 				}
@@ -3886,7 +3904,18 @@ run_parallel_install_tina :: proc(
 					}
 					rec.incomplete = true
 				} else {
-					// Same pre-link-removal evidence gate as
+					// The child's payload carries its lock-time
+				// prior version; recovery's commitment check
+				// keys the parked backup off it, so it must
+				// not use the parent's pre-batch snapshot
+				// (jobs[i].old_version, kept for batch history
+				// identity below). A surviving child backup
+				// still takes the rollback Present branch.
+					child_old_version := jobs[i].old_version
+					if existing_ok {
+						child_old_version = existing.old_version
+					}
+				// Same pre-link-removal evidence gate as
 					// consume/drain: queueing below can fail to
 					// persist, so retained evidence must be
 					// durable before links are removed. The
@@ -3896,7 +3925,7 @@ run_parallel_install_tina :: proc(
 						pid = i64(jobs[i].child_pid),
 						name = jobs[i].name,
 						version = jobs[i].version,
-						old_version = jobs[i].old_version,
+						old_version = child_old_version,
 						force = jobs[i].force,
 						attempt_mutated = (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete,
 						snapshot_name = effective_snapshot.name,
@@ -3916,7 +3945,7 @@ run_parallel_install_tina :: proc(
 						history_uninstall_settled = history_uninstall_settled,
 					}
 					rec = recover_marker_owned_kegs(
-						jobs[i].name, jobs[i].version, jobs[i].old_version,
+						jobs[i].name, jobs[i].version, child_old_version,
 						expected_pid, child_target_retained,
 						child_target_committed,
 						&evidence_payload,

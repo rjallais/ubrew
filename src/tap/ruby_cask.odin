@@ -199,7 +199,12 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	local_os_key := os_key_for_host(os_keys[:], os_values[:], host.os)
 
 	// 4 & 5. Extract active cask fields for url and sha256, taking desktop environment into account.
-	url_line, sha256_line := extract_active_cask_fields(src)
+	// Download fields come only from the selected cask's body:
+	// a helper method's url/sha256 (inside or outside the cask
+	// block) is never called when the file loads and must not
+	// supply or overwrite them, in the fallbacks either.
+	download_src := selected_cask_source(src)
+	url_line, sha256_line := extract_active_cask_fields(download_src)
 	defer delete(url_line)
 	defer delete(sha256_line)
 
@@ -207,7 +212,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if len(sha256_line) > 0 {
 		sha256_picked = pick_sha256_for_host(sha256_line, local_arch_key, local_os_key, host)
 	} else {
-		sha256_picked = pick_sha256_for_host(src, local_arch_key, local_os_key, host)
+		sha256_picked = pick_sha256_for_host(download_src, local_arch_key, local_os_key, host)
 	}
 	c.sha256 = sha256_picked
 
@@ -215,7 +220,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	if len(url_line) > 0 {
 		url_raw = extract_cask_string_field(url_line, "url")
 	} else {
-		url_raw = extract_cask_string_field(src, "url")
+		url_raw = extract_cask_string_field(download_src, "url")
 	}
 	defer delete(url_raw)
 	if len(url_raw) > 0 {
@@ -285,8 +290,257 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 	return c, true
 }
 
-extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
+// ruby_line_opens_helper_scope reports whether a masked (literals
+// blanked, comment stripped) line opens a helper scope whose body
+// is not cask DSL: a def/class/module, optionally behind a
+// visibility modifier (`private def foo`). Only the first
+// semicolon segment is judged, so a directive sharing the line
+// before a helper definition keeps its own scope.
+@(private)
+ruby_line_opens_helper_scope :: proc(masked: string) -> bool {
+	seg := masked
+	if semi := strings.index_byte(seg, ';'); semi >= 0 {
+		seg = strings.trim_space(seg[:semi])
+	}
+	prefixes := []string{"private ", "protected ", "public ", "private_class_method "}
+	for prefix in prefixes {
+		if strings.has_prefix(seg, prefix) {
+			seg = strings.trim_space(seg[len(prefix):])
+			break
+		}
+	}
+	keywords := []string{"def", "class", "module"}
+	for kw in keywords {
+		if seg == kw || strings.has_prefix(seg, fmt.tprintf("%s ", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s\t", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s(", kw)) ||
+		   strings.has_prefix(seg, fmt.tprintf("%s<<", kw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// selected_cask_source returns the source of the cask selected by
+// top_level_cask_token — its header through the matching end —
+// with helper def/class/module bodies removed, so download-field
+// extraction sees only that cask's DSL (platform blocks such as
+// on_linux/on_macos/livecheck are preserved verbatim for the
+// caller's selection logic). Lines before and after the cask,
+// including helper methods whose url/sha256 would otherwise
+// overwrite the real ones, are dropped. Heredoc/block-comment/
+// literal content inside the cask is preserved so the caller's
+// noncode tracking stays in sync. With no top-level cask header
+// the source is returned unchanged (legacy headerless files).
+// Temp-allocated.
+@(private)
+selected_cask_source :: proc(src: string) -> string {
+	selected, found := top_level_cask_token(src)
+	if !found {
+		return src
+	}
 	lines := strings.split(src, "\n", context.temp_allocator)
+	defer delete(lines, context.temp_allocator)
+	builder := strings.builder_make(context.temp_allocator)
+	noncode: Ruby_Noncode_Tracker
+	depth := 0
+	in_selected := false
+	cask_depth := 0
+	excluded_from := -1 // depth before a helper opener, -1 = not excluded
+	// A header split over backslash continuations is buffered
+	// until its token proves it is the selected cask: a split
+	// header for another token must not be taken as the body.
+	header_pending := false
+	header_token_known := false
+	pending := make([dynamic]string, context.temp_allocator)
+	defer delete(pending)
+	for line in lines {
+		literal_before := noncode.literal
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			if in_selected && excluded_from < 0 {
+				strings.write_string(&builder, line)
+				strings.write_byte(&builder, '\n')
+			}
+			continue
+		}
+		code := code_line
+		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+			code = code[:comment_idx]
+		}
+		trimmed := strings.trim_space(code)
+		delta_code := code
+		if literal_before.active && !noncode.literal.active {
+			// code_line is the suffix after a multiline literal
+			// closed: its leading delimiter closes the literal,
+			// not a block (`}; end` ends one block, not two).
+			for i in 0 ..< len(delta_code) {
+				if delta_code[i] == ' ' || delta_code[i] == '\t' {
+					continue
+				}
+				if delta_code[i] == literal_before.close {
+					delta_code = strings.concatenate(
+						{delta_code[:i], delta_code[i + 1:]}, context.temp_allocator)
+				}
+				break
+			}
+		}
+		masked := strings.trim_space(strip_quoted_literals(delta_code))
+		delta := ruby_block_depth_delta(masked)
+		if header_pending {
+			if len(trimmed) == 0 {
+				// A comment-only continuation ends the logical
+				// line; this was not the selected header.
+				header_pending = false
+				header_token_known = false
+				clear(&pending)
+				continue
+			}
+			append(&pending, line)
+			if !header_token_known {
+				// First quoted string on a continuation line
+				// is the token (raw slice; cask tokens carry
+				// no escapes).
+				for i in 0 ..< len(trimmed) {
+					if trimmed[i] == '"' || trimmed[i] == '\'' {
+						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+							if trimmed[i + 1:i + 1 + end] != selected {
+								header_pending = false
+								clear(&pending)
+								depth += delta
+								if depth < 0 {
+									depth = 0
+								}
+							} else {
+								header_token_known = true
+							}
+						}
+						break
+					}
+				}
+				if !header_pending {
+					continue
+				}
+			}
+			if delta > 0 {
+				for pending_line in pending {
+					strings.write_string(&builder, pending_line)
+					strings.write_byte(&builder, '\n')
+				}
+				clear(&pending)
+				header_pending = false
+				in_selected = true
+				depth += delta
+				cask_depth = depth
+			} else if !strings.has_suffix(trimmed, "\\") {
+				// Continuation ended without a block opener:
+				// not a header after all.
+				header_pending = false
+				header_token_known = false
+				clear(&pending)
+				depth += delta
+				if depth < 0 {
+					depth = 0
+				}
+			}
+			continue
+		}
+		if !in_selected {
+			if depth == 0 {
+				if token, ok := parse_cask_header_line(trimmed); ok && token == selected {
+					strings.write_string(&builder, line)
+					strings.write_byte(&builder, '\n')
+					depth += delta
+					if delta <= 0 {
+						break // one-line cask block
+					}
+					in_selected = true
+					cask_depth = depth
+					continue
+				}
+				// Split header: `cask "app" \` / `cask \` with
+				// the token and/or `do` on later lines.
+				if strings.has_suffix(trimmed, "\\") &&
+				   (trimmed == "cask \\" || strings.has_prefix(trimmed, "cask ") ||
+				    strings.has_prefix(trimmed, "cask(") || strings.has_prefix(trimmed, "cask\t")) {
+					header_pending = true
+					header_token_known = false
+					clear(&pending)
+					append(&pending, line)
+					if token, ok := parse_cask_header_line(
+						strings.trim_space(trimmed[:len(trimmed) - 1])); ok {
+						header_token_known = token == selected
+						if !header_token_known {
+							header_pending = false
+							clear(&pending)
+						}
+					} else {
+						// Token may already be on this line
+						// (`cask "app" \`): parse_cask_header_line
+						// rejects it only for the missing `do`.
+						for i in 0 ..< len(trimmed) {
+							if trimmed[i] == '"' || trimmed[i] == '\'' {
+								if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+									header_token_known = trimmed[i + 1:i + 1 + end] == selected
+									if !header_token_known {
+										header_pending = false
+										clear(&pending)
+									}
+								}
+								break
+							}
+						}
+					}
+					continue
+				}
+			}
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		// Inside the selected cask.
+		if excluded_from >= 0 {
+			depth += delta
+			if depth <= excluded_from {
+				excluded_from = -1
+			}
+			if depth < cask_depth {
+				break
+			}
+			continue
+		}
+		if ruby_line_opens_helper_scope(masked) {
+			// Helper body: drop it (a one-line or endless def
+			// drops only its own line). Platform blocks are
+			// not helper scopes and stay for the caller.
+			if delta > 0 {
+				excluded_from = depth
+			}
+			depth += delta
+			if depth < cask_depth {
+				break
+			}
+			continue
+		}
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+		depth += delta
+		if depth < cask_depth {
+			break // the cask's matching end
+		}
+	}
+	if !in_selected && strings.builder_len(builder) == 0 {
+		return src
+	}
+	return strings.to_string(builder)
+}
+
+extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
+	// Only the selected cask's body supplies download fields;
+	// helper-method bodies are excluded (see selected_cask_source).
+	lines := strings.split(selected_cask_source(src), "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 
 	is_kde := os.is_file("/usr/bin/plasmashell")
