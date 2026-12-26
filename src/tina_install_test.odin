@@ -37,7 +37,13 @@ import "platform"
 // under the wrong base and the evidence gate blocks or the keg
 // is simply not there. Same pattern as hist_test_mutex in
 // history_writer_test.odin. Guard first, before any defer, so the
-// globals are restored before the lock is released.
+// globals are restored before the lock is released. Every test
+// holding this mutex must also hold hist_test_mutex (in that
+// order): recovery consume/drain submits pending history through
+// the process-wide history.HISTORY_FILE, so an installer-only test
+// running beside a history test writes its foo/bar entries into
+// that test's temp history file (and vice versa), corrupting both
+// sides' entry counts under CI's parallel runner.
 @(private)
 installer_globals_test_mutex: sync.Mutex
 
@@ -387,6 +393,7 @@ test_run_parallel_install_tina_empty :: proc(t: ^testing.T) {
 	// unguarded it could consume a parallel recovery test's entry
 	// and run its recovery outside the queue mutex.
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	ok, backend_available := run_parallel_install_tina(nil, nil, nil, nil, false)
 	testing.expect(t, ok, "empty batch must succeed without booting")
 	testing.expect(t, backend_available, "empty batch must not report an unavailable backend")
@@ -530,6 +537,7 @@ test_opt_links_point_to_keg_in :: proc(t: ^testing.T) {
 @(test)
 test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-extract-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return
@@ -668,6 +676,7 @@ test_deferred_recovery_payload_persist_load :: proc(t: ^testing.T) {
 @(test)
 test_deferred_recovery_long_formula_name :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// A formula name near NAME_MAX must still persist: the final
 	// basename `<name>-<pid>.json` and especially the temp
 	// basename overflowed 255 bytes, so the child aborted before
@@ -881,6 +890,7 @@ test_deferred_recovery_markers_owned_scans_all_parked_backups :: proc(t: ^testin
 @(test)
 test_consume_deferred_recovery_retained_unreadable_report :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// A retained report the parent could not read may carry the
 	// only committed evidence for a fresh install (empty
 	// old_version). While it stays unreadable, consume must retain
@@ -1151,6 +1161,7 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 @(test)
 test_ack_deferred_history_payload_binds_attempt_identity :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Retirement is bound to the attempt's report identity, not
 	// formula+PID alone: a newer attempt that reused the PID
 	// keeps its main payload and supplements when the older
@@ -1708,6 +1719,7 @@ test_deferred_supplement_preserves_lock_busy_history :: proc(t: ^testing.T) {
 @(test)
 test_queue_unreadable_payload_publishes_supplement :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Existing payload unreadable (a directory at its path: read
 	// fails with neither Not_Exist nor a parse error): queueing
 	// retains it untouched but must publish the parent's pending
@@ -1782,6 +1794,7 @@ test_queue_unreadable_payload_publishes_supplement :: proc(t: ^testing.T) {
 @(test)
 test_queue_deferred_recovery_preserves_child_old_version :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// The child's payload carries its lock-time prior version.
 	// Queueing with the parent's pre-batch snapshot must not
 	// overwrite it: recovery's commitment check keys the parked
@@ -1908,6 +1921,7 @@ test_submit_pending_deferred_history_recovery_committed_target :: proc(t: ^testi
 @(test)
 test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-recovery-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return
@@ -2316,6 +2330,7 @@ test_install_cleanup_kill_active_lost_never_signals_group :: proc(t: ^testing.T)
 @(test)
 test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// A keg with bin -> libexec/bin stages PREFIX/bin/tool via
 	// link_keg_bin, but unlink_keg_files skips the top-level bin
 	// symlink: recovery must clean staging-bin links separately
@@ -2394,6 +2409,7 @@ test_recover_marker_owned_keg_cleans_staging_bin_links :: proc(t: ^testing.T) {
 @(test)
 test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Incomplete cleanup that removed links and retained the
 	// target must persist target_retained (and mutation evidence)
 	// on the payload, in both consume and drain, even though
@@ -2554,6 +2570,7 @@ test_incomplete_recovery_persists_retained_target_evidence :: proc(t: ^testing.T
 @(test)
 test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Retained-target evidence must be durable before recovery
 	// removes any links. If the evidence write fails (recovery
 	// write failing), consume and drain must leave the
@@ -2695,6 +2712,7 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 @(test)
 test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// A completed forced replacement (receipt + linked record +
 	// opt link at the target, owned marker, parked backup already
 	// deleted) must survive a transient parked-backup inspection
@@ -2768,6 +2786,7 @@ test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.
 @(test)
 test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Reset the global queue: its backing array was allocated
 	// under a previous test's tracking allocator and freed when
 	// that test ended, so appending into the dangling capacity
@@ -2895,6 +2914,7 @@ test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^tes
 @(test)
 test_inspection_only_recovery_does_not_persist_retained_target :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Two-pass consumer: a completed forced replacement (old keg and
 	// parked backup already gone) whose opt link cannot be inspected
 	// on the first pass must not persist target_retained — that flag

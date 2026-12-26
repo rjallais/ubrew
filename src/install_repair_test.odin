@@ -275,6 +275,7 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 @(test)
 test_snapshot_keg_repair_parent_requires_formula_lock :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-parent-snap-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return

@@ -15,6 +15,7 @@ import "history"
 @(test)
 test_cask_is_installed :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
 	if tmp_dir == "" {
 		tmp_dir = "/tmp"
@@ -360,6 +361,7 @@ test_cask_removal_metadata_matches :: proc(t: ^testing.T) {
 @(test)
 test_remove_conflicting_cask_leaves_dir_when_cleanup_unestablished :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	tmp, tmp_err := os.create_temp_file("", "ubrew-conflict-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
 	if tmp_err != nil do return
@@ -453,6 +455,7 @@ test_cask_installed_fingerprint_detects_replacement :: proc(t: ^testing.T) {
 @(test)
 test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Upgrade selects alice/tools/app, then a concurrent process
 	// replaces the directory with bob/tools/app during the
 	// confirmation prompt. Removal carrying the selection-time
@@ -512,6 +515,11 @@ test_autoremove_pending_candidates_drops_failed :: proc(t: ^testing.T) {
 @(test)
 test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
+	// This test also rebinds history.HISTORY_FILE, so it must hold
+	// hist_test_mutex too (same lock order as the tina_install
+	// tests): without it, parallel history tests rebind
+	// HISTORY_FILE mid-test and both sides read each other's file.
+	sync.guard(&hist_test_mutex)
 	// A previous install's unsettled history must not keep the
 	// keg in service when history is unwritable: removal
 	// proceeds, and its Uninstall queues behind the pending
