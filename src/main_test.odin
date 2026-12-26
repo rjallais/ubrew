@@ -577,7 +577,13 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 	testing.expect(t, deferred_history_only("foo"), "seeded payload is history-only")
 
 	// History unwritable (db dir read-only; the deferred-recovery
-	// subdir stays writable for the queued Uninstall).
+	// subdir stays writable for the queued Uninstall). Pre-create
+	// db/locks too: remove_formula must still acquire the formula
+	// lock, and a read-only db cannot create the lock directory —
+	// as root this is invisible (chmod does not bind), but on a
+	// non-root CI runner the lock acquisition fails and removal
+	// is refused before history is even attempted.
+	_ = os.make_directory_all(fmt.tprintf("%s/db/locks", base), os.perm(0o755))
 	_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o555))
 	testing.expect(t, remove_formula("foo", false), "history-only failure does not block keg removal")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo", base)), "keg removed despite unwritable history")

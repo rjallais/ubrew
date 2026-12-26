@@ -288,8 +288,23 @@ test_snapshot_keg_repair_parent_requires_formula_lock :: proc(t: ^testing.T) {
 		delete(base, context.allocator)
 	}
 	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
 	installer.UBREW_ROOT = base
-	defer installer.UBREW_ROOT = old_root
+	// Rebind the prefix globals too: snapshot inspects opt links
+	// under PREFIX/HOMEBREW_PREFIX, and leaving them at the host
+	// defaults makes the free-lock capture depend on whether
+	// /opt/ubrew is traversable by the test user.
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
 
 	name := "ubrew-parent-snap-test"
 	// Create the lock file so the child can open it.
