@@ -1805,13 +1805,16 @@ run_bundle :: proc(args: []string) {
 		}
 
 		uninstalled_any := false
+		removal_failed := false
 
 		// 1. Casks
 		for c in installed_casks {
 			if !(c.name in kept_casks) {
 				if force_opt && !dry_run_opt {
 					fmt.printf("Uninstalling cask %s...\n", c.name)
-					remove_cask_by_token(c.name, true)
+					if !remove_cask_by_token(c.name, true) {
+						removal_failed = true
+					}
 				} else {
 					fmt.printf("Would uninstall cask %s\n", c.name)
 				}
@@ -1824,7 +1827,13 @@ run_bundle :: proc(args: []string) {
 			if !(f.name in kept_formulae) {
 				if force_opt && !dry_run_opt {
 					fmt.printf("Uninstalling formula %s...\n", f.name)
-					remove_formula(f.name, true)
+					// A refused removal (e.g. deferred recovery
+					// could not complete) must not exit
+					// successfully while retaining a formula
+					// selected for removal.
+					if !remove_formula(f.name, true) {
+						removal_failed = true
+					}
 				} else {
 					fmt.printf("Would uninstall formula %s\n", f.name)
 				}
@@ -1837,12 +1846,17 @@ run_bundle :: proc(args: []string) {
 			if !(t.name in kept_taps) {
 				if force_opt && !dry_run_opt {
 					fmt.printf("Untapping %s...\n", t.name)
-					tap.tap_remove(t.name)
+					if !tap.tap_remove(t.name) {
+						removal_failed = true
+					}
 				} else {
 					fmt.printf("Would untap %s\n", t.name)
 				}
 				uninstalled_any = true
 			}
+		}
+		if removal_failed {
+			os.exit(1)
 		}
 		return
 	}
@@ -4032,8 +4046,15 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
 // supervised children leave it false because the parent ack /
 // replay still settles from the surviving payload and report.
 @(private)
-retire_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, rep: ^Install_Kernel_Report, retain_obligation, target_committed, install_pending: bool, surface_history_failure := false) {
-    if !retain_obligation {
+retire_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, rep: ^Install_Kernel_Report, retain_obligation, target_committed, install_pending: bool, surface_history_failure := false, parked_cleanup_pending := false) {
+    // parked_cleanup_pending retains the payload even when no
+    // history obligation is owed: a parked old keg whose removal
+    // (or restoration) failed after the new keg committed must
+    // stay reachable by consume_deferred_recovery, which retries
+    // it from the surviving marker, instead of stranding hidden
+    // once the recorder acknowledges the history. It invents no
+    // history flags of its own.
+    if !retain_obligation && !parked_cleanup_pending {
         remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
         return
     }
@@ -4047,7 +4068,7 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
     removed_version := rep.removed_version if rep.removed_existing else ""
     if persist_standalone_recovery(name, version, old_version, force, snap,
         target_committed = target_committed, result_file = rep.result_file, history_event_id = rep.history_event_id,
-        history_install_pending = install_pending, history_uninstall_pending = true,
+        history_install_pending = install_pending, history_uninstall_pending = retain_obligation,
         attempt_mutated = false, removed_version = removed_version,
         removed_ubrew_owned = rep.removed_ubrew_owned) {
         rep.history_obligation_retained = true
@@ -4879,6 +4900,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // Replacement succeeded: unlink symlinks scoped to each old keg (trailing
     // slash enforces a directory boundary so 1.2 never matches 1.20), then
     // delete the parked backup directories.
+    parked_cleanup_pending := false
     for b in old_backups {
         unlinked, failed := 0, 0
         // Trailing slash on each spelling enforces the directory
@@ -4903,22 +4925,31 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // parked keg would leave them dangling at a removed
             // version. Restore the old keg to its original path (the
             // surviving links resolve again) instead. A later forced
-            // install retries the cleanup. No deferred-recovery
-            // payload: that machinery rolls back a failed attempt,
-            // and this install succeeded.
+            // install retries the cleanup. If the restoration
+            // itself cannot finish, the payload is retained
+            // below so consume_deferred_recovery retries it
+            // from the surviving marker instead of stranding
+            // the hidden backup once history is acknowledged.
             fmt.eprintf("Warning: could not remove all links for old keg %s; restoring it instead of deleting\n", b.orig_path)
             switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, owner_pid) {
             case .Restored, .Stale_Cleaned:
             case .Restored_Marker_Pending, .Occupied, .Failed, .Not_Owned:
-                fmt.eprintf("Warning: old keg retained at %s with marker %s for manual recovery\n", b.bak_path, b.marker_path)
+                parked_cleanup_pending = true
+                fmt.eprintf("Warning: old keg retained at %s with marker %s for recovery\n", b.bak_path, b.marker_path)
             }
             continue
         }
         bak_owned := is_ubrew_owned(b.bak_path)
         if rerr := os.remove_all(b.bak_path); rerr != nil {
             // Keep the marker: without it the parked keg is orphaned
-            // (recovery cannot prove ownership).
-            fmt.eprintf("Warning: failed to remove parked keg %s: %v; marker retained\n", b.bak_path, rerr)
+            // (recovery cannot prove ownership). Retain the payload
+            // below so the supervised ack cannot delete the only
+            // retry record while the backup and marker remain; the
+            // old keg is never restored over the committed new keg
+            // (its original version path is distinct, and recovery
+            // preserves the committed target).
+            parked_cleanup_pending = true
+            fmt.eprintf("Warning: failed to remove parked keg %s: %v; marker retained for recovery\n", b.bak_path, rerr)
         } else {
             // Install already completed: preserve the outcome even if the
             // early report write fails; the final write/exit code carries
@@ -4928,7 +4959,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 bak_version = bak_version[idx + 1:]
             }
             _ = mark_removed_version(rep, bak_version, bak_owned)
-            _ = os.remove(b.marker_path)
+            if merr := os.remove(b.marker_path); merr != nil && merr != .Not_Exist {
+                parked_cleanup_pending = true
+            }
         }
     }
 
@@ -4981,7 +5014,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // acknowledges under the formula lock (see
     // retire_standalone_recovery). Unconditional: an attempt that
     // persisted nothing before mutation still owes the obligation.
-    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, true, record_history)
+    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending)
     return .Success
 }
 

@@ -335,6 +335,9 @@ tap_ssh_command_transform :: proc(command, variant: string) -> string {
 // the variant, so Git's own probing decides.
 @(private)
 tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
+	// is_assignment judges a decoded word, for env's own
+	// arguments: env parses NAME=value itself, so a quoted
+	// 'NAME=value' behind env is still an assignment to env.
 	is_assignment :: proc(word: string) -> bool {
 		eq := strings.index_byte(word, '=')
 		if eq <= 0 {
@@ -348,6 +351,25 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 		}
 		return true
 	}
+	// is_shell_assignment judges the raw word: a shell
+	// assignment needs an unquoted name immediately followed
+	// by an unquoted '='. Decoding first would discard that
+	// distinction and skip a quoted executable ('NAME=value'
+	// -i key) as an assignment, selecting -i as the program.
+	// The value may be quoted or expand (NAME='a b',
+	// NAME="$HOME"); only name and '=' must be bare.
+	is_shell_assignment :: proc(word: string) -> bool {
+		if len(word) == 0 || !(word[0] == '_' || word[0] >= 'a' && word[0] <= 'z' ||
+		   word[0] >= 'A' && word[0] <= 'Z') {
+			return false
+		}
+		i := 1
+		for i < len(word) && (word[i] == '_' || word[i] >= 'a' && word[i] <= 'z' ||
+		    word[i] >= 'A' && word[i] <= 'Z' || word[i] >= '0' && word[i] <= '9') {
+			i += 1
+		}
+		return i < len(word) && word[i] == '='
+	}
 	basename :: proc(word: string) -> string {
 		program := strings.to_lower(word, context.temp_allocator)
 		if idx := strings.last_index_byte(program, '/'); idx >= 0 {
@@ -359,14 +381,20 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 		return program
 	}
 	i := 0
+	// Shell assignments are recognized only in leading command
+	// position. Behind env/command/exec an assignment-shaped
+	// word is the program itself (exec NAME=value tries to run
+	// it), except env's own arguments, judged in env_loop.
+	at_command_start := true
 	prefix_loop: for i < len(words) {
 		word := tap_shell_decode(words[i])
-		if is_assignment(word) {
+		if at_command_start && is_shell_assignment(words[i]) {
 			// An assignment value may expand; it cannot change
 			// which program follows.
 			i += 1
 			continue
 		}
+		at_command_start = false
 		if tap_shell_word_expandable(words[i]) {
 			return i if syntactic else -1
 		}

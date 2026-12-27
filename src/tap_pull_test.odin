@@ -944,6 +944,19 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform("FOO=bar ssh -o BatchMode=no", ""), "FOO=bar ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("command ssh", ""), "command ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("exec ssh -o BatchMode=no", ""), "exec ssh -o BatchMode=yes")
+	// A quoted assignment-shaped executable stays the program:
+	// decoding 'NAME=value' and judging the decoded word skipped
+	// it as a shell assignment and selected -i, breaking the
+	// identity operand. Only an unquoted name+'=' in leading
+	// position is a shell assignment; env's own arguments keep
+	// the decoded rule (env parses 'NAME=value' itself), and an
+	// assignment-shaped word behind exec is the program exec
+	// tries to run.
+	testing.expect_value(t, tap_ssh_command_transform(`'NAME=value' -i "$REVIEW_KEY"`, "ssh"), `'NAME=value' -o BatchMode=yes -i "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`"NAME=value" -i key`, "ssh"), `"NAME=value" -i key -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform("NAME='a b' ssh", ""), "NAME='a b' ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("env 'NAME=value' ssh", ""), "env 'NAME=value' ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("exec NAME=value -i key", "ssh"), "exec NAME=value -i key -o BatchMode=yes")
 	// exec does not end prefix unwrapping: a transparent prefix
 	// behind it (`exec env FOO=bar ssh`, also after `exec --`) is
 	// still a wrapper, so the option lands on ssh, never on env

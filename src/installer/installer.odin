@@ -1497,7 +1497,12 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 						deleted^ += 1
 					case .Preserved:
 						if len(repair_failed_dir) == 0 {
+							// Count it as the foreign conflict it is (as if
+							// present at inspection), not a fatal failure:
+							// appearing between inspection and claiming
+							// must not fail the install.
 							failed^ += 1 // competitor's link won; not linked
+							if conflicts != nil { conflicts^ += 1 }
 						}
 						return // repair: preserve the replacement
 					case .Failed:
@@ -1606,7 +1611,10 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 								deleted^ += 1
 							case .Preserved:
 								if len(repair_failed_dir) == 0 {
+									// As in link_one: preserved competitor entry
+									// is a foreign conflict, not a fatal failure.
 									failed^ += 1 // competitor's link won; not linked
+									if conflicts != nil { conflicts^ += 1 }
 								}
 								continue // repair: preserve the replacement
 							case .Failed:

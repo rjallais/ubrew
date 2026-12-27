@@ -1244,6 +1244,23 @@ test_ack_deferred_history_payload_binds_attempt_identity :: proc(t: ^testing.T) 
 	testing.expect(t, os.exists(deferred_recovery_path(base, "qux", 4245)), "ack without identity retains payload")
 	testing.expect_value(t, supplement_count(base, "qux"), 1)
 
+	// Surviving attempt markers (a parked backup whose removal
+	// failed after the new keg committed) keep the payload even
+	// when the ack identity matches: deleting it would strand
+	// the hidden backup with no consume retry. Once the marker
+	// is gone, the same ack retires the records.
+	seed(base, "parked", fmt.tprintf("%s/ubrew_inst_result_old", base), 4246)
+	_ = os.make_directory_all(fmt.tprintf("%s/Cellar/parked/.ubrew_bak_0.9", base), os.perm(0o755))
+	marker := fmt.tprintf("%s/Cellar/parked/.ubrew_bak_0.9.active", base)
+	_ = os.write_entire_file_from_string(marker, "4246\n")
+	ack_deferred_history_payload("parked", 4246, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "parked", 4246)), "parked-backup payload retained by ack")
+	testing.expect_value(t, supplement_count(base, "parked"), 1)
+	_ = os.remove(marker)
+	ack_deferred_history_payload("parked", 4246, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "parked", 4246)), "payload acked once markers are gone")
+	testing.expect_value(t, supplement_count(base, "parked"), 0)
+
 	// Identity helpers: basename comparison, empty never
 	// matches and is never a proven mismatch.
 	testing.expect(t, deferred_attempt_report_matches("/a/report-1", "/b/report-1"), "same basename matches")
@@ -2965,6 +2982,13 @@ test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^tes
 	}
 	install_settled, uninstall_settled := submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{}, "deferred:foo:1:report", false)
 	testing.expect(t, !install_settled && !uninstall_settled, "unwritable history leaves both flags unsettled for retention")
+	// A target recovery already removed owes no Install, so that
+	// decision settles even while the Uninstall cannot persist:
+	// retaining install_pending would let the retry (target now
+	// absent, removed_target false) record an Install for the
+	// deleted keg once the Uninstall succeeds.
+	install_settled, uninstall_settled = submit_pending_deferred_history("foo", "1.0", "0.9", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:foo:1:report", true)
+	testing.expect(t, install_settled && !uninstall_settled, "removed target settles unowed Install despite failed Uninstall")
 }
 
 @(test)

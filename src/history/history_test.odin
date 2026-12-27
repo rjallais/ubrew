@@ -173,6 +173,15 @@ test_save_replaces_atomically_and_cleans_temp :: proc(t: ^testing.T) {
     defer destroy(&names, &entries)
     record_install(&names, &entries, "foo", "1.0", event_id = "evt-1")
     testing.expect(t, save(names, entries), "first save succeeds")
+    // A newly created history is never group/world-writable:
+    // the create mode is 0644 (before umask), not
+    // Permissions_Default_File's 0666.
+    if fi, serr := os.stat(HISTORY_FILE, context.temp_allocator); serr == nil {
+        testing.expect(t, transmute(u32)fi.mode & 0o022 == 0, "new history file is not group/world-writable")
+        os.file_info_delete(fi, context.temp_allocator)
+    } else {
+        testing.expect(t, false, "stat new history")
+    }
     loaded_names, loaded := load()
     defer destroy(&loaded_names, &loaded)
     testing.expect_value(t, len(loaded["foo"]), 1)

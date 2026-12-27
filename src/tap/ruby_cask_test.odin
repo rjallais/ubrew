@@ -1609,10 +1609,10 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 
 	// A postfix conditional on a literal assignment
 	// (`value = "x" if true`) opens nothing: the masked literal
-	// blanks to spaces, and treating the gap as plain whitespace
-	// made it an assigned `if` whose phantom scope kept helper
-	// exclusion active past the helper's `end`, dropping the
-	// sha256 after it. A genuine assigned `if` still opens.
+	// leaves an operand placeholder, so it cannot read as an
+	// assigned `if` whose phantom scope kept helper exclusion
+	// active past the helper's `end`, dropping the sha256 after
+	// it. A genuine assigned `if` still opens.
 	postfix_literal := "cask \"app\" do\n" +
 		"  url \"https://example.com/app.tar.gz\"\n" +
 		"  binary \"app\"\n" +
@@ -1628,6 +1628,81 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	defer destroy_ruby_cask(c9b)
 	testing.expect(t, ok9b, "postfix-literal helper cask parses")
 	testing.expect_value(t, c9b.sha256, real_sha)
+
+	// Real whitespace before an assigned block is not a masked
+	// literal: `value =   begin` (three spaces) opens the begin
+	// scope, whose first `end` closes it and whose helper `end`
+	// must not close the cask before sha256. The placeholder
+	// keeps the postfix-literal reading above intact.
+	testing.expect(t, strings.contains(strip_quoted_literals(`value = "x" if true`), "0 if"), "masked literal leaves operand placeholder")
+	spaced_begin := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    value =   begin\n" +
+		"      1\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9c, ok9c := parse_ruby_cask(spaced_begin, "app")
+	defer destroy_ruby_cask(c9c)
+	testing.expect(t, ok9c, "spaced assigned-begin helper cask parses")
+	testing.expect_value(t, c9c.sha256, real_sha)
+
+	// Division after a completed literal is not a regexp opener:
+	// `quotient = /a/ / 2; end` and the character-literal form
+	// `quotient = ?/ / 2; end` keep the helper's closing `end`
+	// (masking and comment scanning alike), so the sha256 after
+	// the helper survives.
+	testing.expect(t, strings.contains(strip_quoted_literals("quotient = /a/ / 2; end"), "/ 2; end"), "division after regexp stays visible")
+	testing.expect(t, strings.contains(strip_quoted_literals("quotient = ?/ / 2; end"), "/ 2; end"), "division after character literal stays visible")
+	testing.expect_value(t, find_unquoted_comment_index("quotient = /a/ / 2 # note"), 19)
+	testing.expect_value(t, find_unquoted_comment_index("quotient = ?/ / 2 # note"), 18)
+	division_exprs := []string{"quotient = /a/ / 2; end", "quotient = ?/ / 2; end"}
+	for expr in division_exprs {
+		// The resumable comment scanner agrees: the trailing
+		// '#' is a comment, not regexp content.
+		state: Ruby_Comment_Scan_State
+		comment_at := -1
+		line := strings.concatenate([]string{expr, " # note"})
+		for idx := 0; idx < len(line); idx += 1 {
+			if ruby_comment_scan_byte(&state, line[idx]) {
+				comment_at = idx
+				break
+			}
+		}
+		testing.expect_value(t, comment_at, len(expr) + 1)
+		division := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n    ",
+			expr,
+			"\n  sha256 \"",
+			real_sha,
+			"\"\nend\n",
+		})
+		cd, okd := parse_ruby_cask(division, "app")
+		testing.expect(t, okd, "division-after-literal helper cask parses")
+		testing.expect_value(t, cd.sha256, real_sha)
+		destroy_ruby_cask(cd)
+	}
+
+	// `cask("app")do`: the closing parenthesis bounds the `do`,
+	// so the header opens the cask body instead of selecting
+	// only the header line and losing url/sha256.
+	testing.expect(t, ruby_has_do_token(`cask("app")do`), "do after closing parenthesis counts")
+	do_count, _ := ruby_do_token_counts(`cask("app")do`)
+	testing.expect_value(t, do_count, 1)
+	paren_do := "cask(\"app\")do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9d, ok9d := parse_ruby_cask(paren_do, "app")
+	defer destroy_ruby_cask(c9d)
+	testing.expect(t, ok9d, "paren-do cask parses")
+	testing.expect_value(t, c9d.sha256, real_sha)
 
 	// An unparenthesized default argument (`def helper value = 1`)
 	// is a regular definition requiring `end`, not an endless one:
@@ -1946,8 +2021,9 @@ test_ruby_cask_scope_tracking_regressions :: proc(t: ^testing.T) {
 	// inside a helper must not add a depth level that its `end`
 	// then leaves open, discarding the sha256. Real hash/block
 	// braces (ternary branches, predicate-method blocks) stay.
-	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?{")), "")
-	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?\\{")), "")
+	// Masked to the operand placeholder, with no brace scope.
+	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?{")), "0")
+	testing.expect_value(t, strings.trim_space(strip_quoted_literals("?\\{")), "0")
 	testing.expect(t, strings.contains(strip_quoted_literals("x = cond ? {a: 1} : {}"), "{"), "ternary hash braces preserved")
 	testing.expect(t, strings.contains(strip_quoted_literals("items.any?{ |x| x }"), "{"), "predicate block brace preserved")
 	testing.expect(t, strings.contains(strip_quoted_literals("x = {a: 1}"), "{"), "hash brace preserved")

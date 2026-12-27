@@ -254,8 +254,11 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	// the temp file's permissions govern, so a hand-restricted
 	// 0600 history would otherwise widen to the default 0644
 	// (before umask) after the next save. A new file keeps the
-	// default mode.
-	perm := os.Permissions_Default_File
+	// previous write_entire_file default of 0644 (before umask),
+	// not Permissions_Default_File's 0666: with a permissive
+	// umask the broader mode would make a newly created history
+	// group- or world-writable.
+	perm := os.perm(0o644)
 	existing_mode: os.Permissions
 	has_existing_mode := false
 	if fi, serr := os.stat(HISTORY_FILE, context.temp_allocator); serr == nil {

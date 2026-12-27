@@ -790,6 +790,20 @@ ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t, result_file
 		return
 	}
 	defer posix.close(lock_fd)
+	// Surviving attempt markers mean keg recovery is still owed
+	// even though both history events settled: e.g. the parked
+	// old keg's removal failed after the new keg committed, so
+	// its backup and marker remain for consume_deferred_recovery
+	// to retry. Deleting the (history-only) payload here would
+	// strand that hidden backup with no automatic retry, unlike
+	// the standalone path whose payload stays on disk. Leave
+	// every record in place; the next consume settles the
+	// already-recorded history by event-ID deduplication and
+	// applies the marker recovery. Unknown marker state is
+	// likewise retained, never treated as absence.
+	if owned, unknown := deferred_recovery_markers_owned(name, pid); owned || unknown {
+		return
+	}
 	main_path := deferred_recovery_path(installer.UBREW_ROOT, name, pid)
 	if payload, ok, _ := load_deferred_recovery(main_path, name); ok {
 		if posix.pid_t(payload.pid) == pid &&
@@ -1258,8 +1272,14 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// keeps no state between calls, so submitting Install/Upgrade
 	// after a failed Uninstall would let it persist ahead of the
 	// retried Uninstall. install_settled stays false meanwhile,
-	// keeping the payload and report pending for the retry.
-	if install_pending && uninstall_settled {
+	// keeping the payload and report pending for the retry. The
+	// exception is a target recovery already removed: its Install
+	// is unowed regardless of the Uninstall, so settle that
+	// decision now — otherwise the retained payload (still
+	// carrying target_committed) retries after the target is
+	// absent, removed_target reads false, and the Install for the
+	// deleted keg submits once the Uninstall succeeds.
+	if install_pending && (rec.removed_target || uninstall_settled) {
 		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
 			prior_version := report.prior_version if present else old_version
 			removed_prior := removed_existing && len(prior_version) > 0 &&
@@ -1630,6 +1650,15 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 				// settle the Install as not owed.
 				if rec.committed_target && !rec.removed_target {
 					payload.target_committed = true
+					payload.target_retained = false
+				}
+				if rec.removed_target {
+					// As in the incomplete branch above and
+					// the drain: committed evidence for the
+					// removed keg must not carry over to a
+					// recreated keg (or resurrect its
+					// Install on the retry).
+					payload.target_committed = false
 					payload.target_retained = false
 				}
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)

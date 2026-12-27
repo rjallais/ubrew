@@ -1046,12 +1046,11 @@ ruby_def_endless_parts :: proc(seg: string) -> (string, string, bool) {
 // `= kw` or `(kw` as a whole word: an assigned or parenthesized
 // block expression. Postfix uses (`x = compute while y`) have the
 // keyword after a value, not after '='/'(', and longer identifiers
-// (`= whilex`) fail the word-boundary check. The keyword must sit
-// within two whitespace bytes of the '='/'(': a masked literal is
-// blanked to spaces, so a wider gap is a literal operand between
-// them (`value = "x" if true` is a postfix conditional on the
-// literal, not an assigned `if`), matching the gap rule in
-// ruby_nested_expr_opener_count_excluding.
+// (`= whilex`) fail the word-boundary check. Any amount of real
+// whitespace may separate them (`value =   begin`): a masked
+// literal leaves an operand placeholder (see
+// strip_quoted_literals), so `value = "x" if true` still reads as
+// a postfix conditional on the literal, not an assigned `if`.
 @(private)
 ruby_assigned_opener :: proc(s, kw: string) -> bool {
 	for i in 0 ..< len(s) {
@@ -1061,9 +1060,6 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 		j := i + 1
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
 			j += 1
-		}
-		if j - (i + 1) > 2 {
-			continue // masked literal operand intervenes
 		}
 		if j + len(kw) > len(s) || s[j:j + len(kw)] != kw {
 			continue
@@ -1086,11 +1082,12 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 // precedes it), nor are postfix/modifier keywords (`compute
 // while false`, `compute if true`: the keyword follows a value,
 // not an expression opener), labels or symbols (`begin:`,
-// `:begin`), or method names after `.`. The keyword must sit
-// within two whitespace bytes of the preceding token: a masked
-// literal is blanked to spaces, so a wider gap is a literal
-// between the token and a modifier keyword (`x = "a" if true`),
-// not an expression opener.
+// `:begin`), or method names after `.`. Any amount of real
+// whitespace may separate the keyword from the preceding token
+// (`value =   begin`, `return   begin`): a masked literal
+// leaves an operand placeholder (see strip_quoted_literals),
+// so a modifier keyword after a literal (`x = "a" if true`)
+// still follows that operand, not an expression opener.
 @(private)
 ruby_nested_expr_opener_count :: proc(s: string) -> int {
 	return ruby_nested_expr_opener_count_excluding(s, -1)
@@ -1144,8 +1141,8 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 		for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
 			j -= 1
 		}
-		if j < 0 || start - j > 3 {
-			continue // anchored opener, or a masked literal intervenes
+		if j < 0 {
+			continue // anchored opener, counted by the caller
 		}
 		prev := s[j]
 		// A keyword glued to a heredoc opener (`<<begin`,
@@ -1243,7 +1240,11 @@ ruby_do_token_counts :: proc(s: string) -> (int, bool) {
 		if s[i] != 'd' || s[i + 1] != 'o' {
 			continue
 		}
-		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';'
+		// `cask("app")do` / `foo(1)do |x|`: a closing
+		// parenthesis is a token boundary in Ruby, so `do`
+		// glued to it still opens the block.
+		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';' ||
+			s[i - 1] == ')'
 		after := i + 2
 		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
 			s[after] == '|' || s[after] == ';'
@@ -1538,6 +1539,7 @@ Ruby_Comment_Scan_State :: struct {
 	percent_depth:          int,
 	percent_pending_letter: bool, // Percent_Pending: '%q' seen, delimiter next
 	percent_pending_prev:   byte, // prev_nonspace before the pending '%'
+	percent_pending_literal: bool, // pending '%' followed a completed literal
 	regexp_in_class:        bool,
 	regexp_class_first:     bool,
 	regexp_interp_depth:    int,
@@ -1548,6 +1550,13 @@ Ruby_Comment_Scan_State :: struct {
 	prev_word:              [6]byte,
 	last_byte:              byte,
 	last_byte_2:            byte, // byte before last_byte (bang-method check)
+	// prev_literal_operand: the previous non-space token is a
+	// completed literal (regexp/character/quote/percent), so a
+	// following '/' is division, '%' modulo, and '?' ternary,
+	// even when the literal's closing delimiter ('/' in
+	// `/a/ / 2` or `?/ / 2`) reads as an opener context to the
+	// prev_nonspace lookbehind alone.
+	prev_literal_operand:   bool,
 }
 
 // Ruby_Comment_Snapshot is the scan state just after the byte at
@@ -1616,6 +1625,10 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 	is_hex := proc(c: byte) -> bool {
 		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 	}
+	// literal_completed_at_byte: this byte was a literal's final
+	// byte, so the next non-space byte follows a completed
+	// operand (see prev_literal_operand).
+	literal_completed_at_byte := false
 	for {
 		reprocess := false
 		switch state.kind {
@@ -1630,7 +1643,9 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.kind = .Percent_Pending
 				state.percent_pending_letter = false
 				state.percent_pending_prev = state.prev_nonspace
-			} else if c == '/' && ruby_comment_scan_regexp_opener(state) {
+				state.percent_pending_literal = state.prev_literal_operand
+			} else if c == '/' && !state.prev_literal_operand &&
+			   ruby_comment_scan_regexp_opener(state) {
 				state.kind = .Regexp
 				state.escaped = false
 				state.regexp_in_class = false
@@ -1651,7 +1666,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 					(is_ident_start(state.last_byte_2) ||
 					 (state.last_byte_2 >= '0' && state.last_byte_2 <= '9') ||
 					 state.last_byte_2 == '?' || state.last_byte_2 == '!')
-				if !operand_end && !bang_method {
+				if !operand_end && !bang_method && !state.prev_literal_operand {
 					state.kind = .Char_Pending
 				}
 			}
@@ -1667,6 +1682,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.kind = .Char_Escape
 			} else {
 				state.kind = .Normal // single-byte literal consumed
+				literal_completed_at_byte = true
 			}
 		case .Char_Escape:
 			switch {
@@ -1682,6 +1698,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.char_remaining = 2
 			case:
 				state.kind = .Normal // single escaped byte consumed
+				literal_completed_at_byte = true
 			}
 		case .Char_Escape_Prefix:
 			if c == '-' {
@@ -1689,6 +1706,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			} else {
 				// `?\C` alone was the whole literal; c is code.
 				state.kind = .Normal
+				state.prev_literal_operand = true
 				reprocess = true
 			}
 		case .Char_Prefix_Body:
@@ -1709,20 +1727,24 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.char_remaining = 3
 			} else {
 				state.kind = .Normal
+				state.prev_literal_operand = true
 				reprocess = true
 			}
 		case .Char_Unicode_Brace:
 			if c == '}' {
 				state.kind = .Normal
+				literal_completed_at_byte = true
 			}
 		case .Char_Hex:
 			if is_hex(c) && state.char_remaining > 0 {
 				state.char_remaining -= 1
 				if state.char_remaining == 0 {
 					state.kind = .Normal
+					literal_completed_at_byte = true
 				}
 			} else {
 				state.kind = .Normal
+				state.prev_literal_operand = true
 				reprocess = true
 			}
 		case .Char_Octal:
@@ -1730,9 +1752,11 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.char_remaining -= 1
 				if state.char_remaining == 0 {
 					state.kind = .Normal
+					literal_completed_at_byte = true
 				}
 			} else {
 				state.kind = .Normal
+				state.prev_literal_operand = true
 				reprocess = true
 			}
 		case .Quote:
@@ -1742,6 +1766,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.escaped = true
 			} else if c == state.quote {
 				state.kind = .Normal
+				literal_completed_at_byte = true
 			}
 		case .Percent:
 			if state.escaped {
@@ -1754,6 +1779,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.percent_depth -= 1
 				if state.percent_depth <= 0 {
 					state.kind = .Normal
+					literal_completed_at_byte = true
 				}
 			}
 		case .Percent_Pending:
@@ -1794,7 +1820,8 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				prev := state.percent_pending_prev
 				operand_end := (prev >= '0' && prev <= '9') ||
 					prev == '"' || prev == '\'' || prev == '`' ||
-					prev == ')' || prev == ']' || prev == '}'
+					prev == ')' || prev == ']' || prev == '}' ||
+					state.percent_pending_literal
 				if !invalid_open && (paired || state.percent_pending_letter) && !operand_end {
 					state.kind = .Percent
 					state.percent_open = open
@@ -1855,11 +1882,23 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				// regexp_literal_end's skip would leave
 				// the whole-line scan.
 				state.kind = .Normal
+				literal_completed_at_byte = true
 			}
 		}
 		if !reprocess {
 			break
 		}
+	}
+	// Completed-literal context for the next byte: set when this
+	// byte finished a literal, preserved across spaces/tabs in
+	// Normal state, cleared by any other byte (an operator, a
+	// keyword, a new literal's interior, regexp option letters).
+	if literal_completed_at_byte {
+		state.prev_literal_operand = true
+	} else if (c == ' ' || c == '\t') && state.kind == .Normal {
+		// preserve prev_literal_operand across whitespace
+	} else {
+		state.prev_literal_operand = false
 	}
 	// Lookbehind for the next byte: spaces/tabs are skipped by the
 	// literal-opener checks, so they leave prev_nonspace and its
@@ -2682,6 +2721,30 @@ ruby_char_literal_end :: proc(s: string, i: int) -> int {
 	return j + 1
 }
 
+// ruby_after_completed_literal reports whether the token before
+// s[i] is a literal that ended at last_literal_end (exclusive):
+// the previous non-space byte lies inside that literal, so an
+// operator-looking byte at i (`/`, `%`, a ternary `?`) follows a
+// completed operand. The lookbehinds in regexp_literal_end /
+// percent_literal_end / ruby_char_literal_end judge only that
+// previous byte, which for `/a/ / 2`, `?/ / 2`, or `%q/a/ % 2`
+// is the literal's own closing delimiter and reads as an opener
+// context; tracking the completed literal separately keeps the
+// division/modulo/ternary reading. An intervening operator or
+// keyword (`/a/ + /b/`, `/a/ if /b/`) sits at or past
+// last_literal_end and does not trigger the guard.
+@(private)
+ruby_after_completed_literal :: proc(s: string, i, last_literal_end: int) -> bool {
+	if last_literal_end <= 0 {
+		return false
+	}
+	j := i - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	return j >= 0 && j < last_literal_end
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
 // that is not enclosed within single/double/backtick quotes, a percent
 // literal, a regexp literal, or a character literal (`?#`, `?'`),
@@ -2689,6 +2752,7 @@ ruby_char_literal_end :: proc(s: string, i: int) -> int {
 find_unquoted_comment_index :: proc(s: string) -> int {
 	in_quote: byte = 0
 	escaped := false
+	last_literal_end := -1
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if in_quote != 0 {
@@ -2698,19 +2762,23 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 				escaped = true
 			} else if c == in_quote {
 				in_quote = 0
+				last_literal_end = i + 1
 			}
-		} else if c == '?' {
+		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
+				last_literal_end = end
 				i = end - 1
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
-		} else if c == '%' {
+		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := percent_literal_end(s, i); end > i {
+				last_literal_end = end
 				i = end - 1
 			}
-		} else if c == '/' {
+		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := regexp_literal_end(s, i); end > i {
+				last_literal_end = end
 				i = end - 1
 			}
 		} else if c == '#' {
@@ -2724,7 +2792,14 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 // backtick quotes, percent literals (%q{...} etc.), regexp
 // literals, and character literals (`?{`, `?\{`) with spaces,
 // preserving string length and token boundaries for outer
-// parsing. Percent, regexp, and backtick literals must be
+// parsing. The literal's final byte becomes a `0` operand
+// placeholder instead of a space: the masked text must keep
+// telling a literal operand apart from real whitespace, or
+// `value =   begin` (three real spaces) reads like a masked
+// literal intervening before a modifier keyword and the assigned
+// block is missed, while `value = "x" if true` must keep its
+// postfix reading. With the placeholder the latter masks to
+// `value =    0 if true` and the former stays visibly spaced. Percent, regexp, and backtick literals must be
 // masked too: `caveats %q{Use <<EOS}`, `pattern = /<<EOS/`, and
 // a backtick command holding <<EOS are literal content, and an
 // unmasked <<EOS would queue a phantom heredoc that swallows the
@@ -2737,6 +2812,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 	bytes := make([]byte, len(s), allocator)
 	in_quote: byte = 0
 	escaped := false
+	last_literal_end := -1
 
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -2749,15 +2825,18 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 				bytes[i] = ' '
 			} else if c == in_quote {
 				in_quote = 0
-				bytes[i] = ' '
+				bytes[i] = '0' // operand placeholder (see above)
+				last_literal_end = i + 1
 			} else {
 				bytes[i] = ' '
 			}
-		} else if c == '?' {
+		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
+				bytes[end - 1] = '0'
+				last_literal_end = end
 				i = end - 1
 			} else {
 				bytes[i] = c
@@ -2765,20 +2844,24 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 		} else if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
 			bytes[i] = ' '
-		} else if c == '%' {
+		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := percent_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
+				bytes[end - 1] = '0'
+				last_literal_end = end
 				i = end - 1
 			} else {
 				bytes[i] = c
 			}
-		} else if c == '/' {
+		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := regexp_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
+				bytes[end - 1] = '0'
+				last_literal_end = end
 				i = end - 1
 			} else {
 				bytes[i] = c
@@ -2787,22 +2870,30 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			bytes[i] = c
 		}
 	}
+	if in_quote != 0 && len(bytes) > 0 {
+		// Unterminated on this line: the literal operand still
+		// occupies the tail, so keep its placeholder.
+		bytes[len(bytes) - 1] = '0'
+	}
 	return string(bytes)
 }
 
 // ruby_has_do_token reports whether s carries a standalone `do`
-// keyword: bounded before by the start of the line or Ruby
+// keyword: bounded before by the start of the line, Ruby
 // whitespace (space or tab, so a tab-separated header such as
-// `cask "app"\tdo` counts) and after by the end of the line,
-// whitespace, a block-parameter `|`, or `;`. A longer identifier
-// merely containing the letters (`undo`, `dodo`) does not count.
+// `cask "app"\tdo` counts), `;`, or a closing parenthesis
+// (`cask("app")do` is a header Ruby accepts, and the `do` opens
+// its block) and after by the end of the line, whitespace, a
+// block-parameter `|`, or `;`. A longer identifier merely
+// containing the letters (`undo`, `dodo`) does not count.
 @(private)
 ruby_has_do_token :: proc(s: string) -> bool {
 	for i in 0 ..< len(s) - 1 {
 		if s[i] != 'd' || s[i + 1] != 'o' {
 			continue
 		}
-		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';'
+		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';' ||
+			s[i - 1] == ')'
 		after := i + 2
 		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
 			s[after] == '|' || s[after] == ';'
@@ -2987,16 +3078,18 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 // validity is the same test the masking helpers use, so modulo and
 // format percent never open a literal.
 ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_quotes := false) {
-	// End index of the last closed regexp on this line: a slash
-	// directly after it is division (`/a/ / 2`), which the
-	// lookbehind in regexp_literal_end cannot tell from an opener.
-	last_regexp_end := -1
+	// End index of the last completed literal on this line
+	// (regexp, character, quoted, or percent): a slash directly
+	// after it is division (`/a/ / 2`, `?/ / 2`), which the
+	// lookbehind in regexp_literal_end cannot tell from an
+	// opener, and a `%`/`?` there is modulo/ternary likewise.
+	last_literal_end := -1
 	for i := 0; i < len(code); i += 1 {
 		c := code[i]
 		if c == '#' {
 			return // comment text cannot open a literal
 		}
-		if c == '?' {
+		if c == '?' && !ruby_after_completed_literal(code, i, last_literal_end) {
 			// Skip a complete character literal (`?/`, `?'`,
 			// `?%`, `?\u{...}`) so its delimiter byte is not
 			// taken as a regexp/quote/percent opener: `?/`
@@ -3006,6 +3099,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			// falls through (`cond ? /re/ : x` still scans
 			// the regexp).
 			if end := ruby_char_literal_end(code, i); end > i {
+				last_literal_end = end
 				i = end - 1 // loop adds one more
 				continue
 			}
@@ -3032,6 +3126,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 				}
 				if code[j] == c {
 					i = j
+					last_literal_end = j + 1
 					closed = true
 					break
 				}
@@ -3054,12 +3149,8 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			// cannot distinguish that from a regexp closing
 			// exactly at end of line, so the continuation scan
 			// decides.
-			prev := i - 1
-			for prev >= 0 && (code[prev] == ' ' || code[prev] == '\t') {
-				prev -= 1
-			}
-			if prev >= 0 && prev < last_regexp_end {
-				continue // division after a regexp operand
+			if ruby_after_completed_literal(code, i, last_literal_end) {
+				continue // division after a literal operand
 			}
 			if end := regexp_literal_end(code, i); end > i {
 				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true}
@@ -3068,12 +3159,13 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 					state^ = candidate
 					return
 				}
-				last_regexp_end = i + 1 + rest
-				i = last_regexp_end - 1 // loop adds one more
+				last_literal_end = i + 1 + rest
+				i = last_literal_end - 1 // loop adds one more
 			}
 			continue
 		}
-		if c != '%' || percent_literal_end(code, i) <= i {
+		if c != '%' || ruby_after_completed_literal(code, i, last_literal_end) ||
+		   percent_literal_end(code, i) <= i {
 			continue
 		}
 		j := i + 1
@@ -3104,7 +3196,8 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			state^ = candidate
 			return
 		}
-		i = j + 1 + rest - 1 // loop adds one more
+		last_literal_end = j + 1 + rest
+		i = last_literal_end - 1 // loop adds one more
 	}
 }
 
