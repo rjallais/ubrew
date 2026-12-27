@@ -357,11 +357,13 @@ selected_cask_source :: proc(src: string) -> string {
 	in_selected := false
 	cask_depth := 0
 	excluded_from := -1 // depth before a helper opener, -1 = not excluded
-	// A header split over backslash continuations is buffered
-	// until its token proves it is the selected cask: a split
-	// header for another token must not be taken as the body.
+	// A header split over backslash continuations or inside
+	// unmatched parentheses is buffered until its token proves
+	// it is the selected cask: a split header for another token
+	// must not be taken as the body.
 	header_pending := false
 	header_token_known := false
+	header_paren_depth := 0
 	pending := make([dynamic]string, context.temp_allocator)
 	defer delete(pending)
 	for line in lines {
@@ -374,7 +376,7 @@ selected_cask_source :: proc(src: string) -> string {
 			continue
 		}
 		code := code_line
-		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+		if comment_idx := find_unquoted_comment_index(code, noncode.line_locals); comment_idx >= 0 {
 			code = code[:comment_idx]
 		}
 		trimmed := strings.trim_space(code)
@@ -383,10 +385,16 @@ selected_cask_source :: proc(src: string) -> string {
 		// (`}` closes a hash, `; end` closes a block), so it must
 		// not have another delimiter stripped here.
 		delta_code := code
-		masked := strings.trim_space(strip_quoted_literals(delta_code))
+		masked := strings.trim_space(strip_quoted_literals(delta_code, context.temp_allocator, noncode.line_locals))
 		delta := ruby_block_depth_delta(masked)
 		if header_pending {
 			if len(trimmed) == 0 {
+				if header_paren_depth > 0 {
+					// Blank/comment-only lines inside the
+					// header parentheses are part of it.
+					append(&pending, line)
+					continue
+				}
 				// A comment-only continuation ends the logical
 				// line; this was not the selected header.
 				header_pending = false
@@ -394,6 +402,7 @@ selected_cask_source :: proc(src: string) -> string {
 				clear(&pending)
 				continue
 			}
+			header_paren_depth += ruby_masked_paren_delta(masked)
 			append(&pending, line)
 			if !header_token_known {
 				// First quoted string on a continuation line
@@ -404,6 +413,7 @@ selected_cask_source :: proc(src: string) -> string {
 						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
 							if trimmed[i + 1:i + 1 + end] != selected {
 								header_pending = false
+								header_paren_depth = 0
 								clear(&pending)
 								depth += delta
 								if depth < 0 {
@@ -420,21 +430,23 @@ selected_cask_source :: proc(src: string) -> string {
 					continue
 				}
 			}
-			if delta > 0 {
+			if delta > 0 && header_token_known {
 				for pending_line in pending {
 					strings.write_string(&builder, pending_line)
 					strings.write_byte(&builder, '\n')
 				}
 				clear(&pending)
 				header_pending = false
+				header_paren_depth = 0
 				in_selected = true
 				depth += delta
 				cask_depth = depth
-			} else if !strings.has_suffix(trimmed, "\\") {
+			} else if !strings.has_suffix(trimmed, "\\") && header_paren_depth <= 0 {
 				// Continuation ended without a block opener:
 				// not a header after all.
 				header_pending = false
 				header_token_known = false
+				header_paren_depth = 0
 				clear(&pending)
 				depth += delta
 				if depth < 0 {
@@ -457,19 +469,28 @@ selected_cask_source :: proc(src: string) -> string {
 					continue
 				}
 				// Split header: `cask "app" \` / `cask \` with
-				// the token and/or `do` on later lines.
-				if strings.has_suffix(trimmed, "\\") &&
+				// the token and/or `do` on later lines, or a
+				// parenthesized header whose parens are still
+				// unmatched (`cask(` / `cask("app"`).
+				paren_depth := ruby_cask_header_paren_depth(trimmed, noncode.line_locals)
+				if (strings.has_suffix(trimmed, "\\") &&
 				   (trimmed == "cask \\" || strings.has_prefix(trimmed, "cask ") ||
-				    strings.has_prefix(trimmed, "cask(") || strings.has_prefix(trimmed, "cask\t")) {
+				    strings.has_prefix(trimmed, "cask(") || strings.has_prefix(trimmed, "cask\t"))) ||
+				   paren_depth > 0 {
 					header_pending = true
 					header_token_known = false
+					header_paren_depth = paren_depth
 					clear(&pending)
 					append(&pending, line)
-					if token, ok := parse_cask_header_line(
-						strings.trim_space(trimmed[:len(trimmed) - 1])); ok {
+					header_line := trimmed
+					if strings.has_suffix(header_line, "\\") {
+						header_line = strings.trim_space(header_line[:len(header_line) - 1])
+					}
+					if token, ok := parse_cask_header_line(header_line); ok {
 						header_token_known = token == selected
 						if !header_token_known {
 							header_pending = false
+							header_paren_depth = 0
 							clear(&pending)
 						}
 					} else {
@@ -482,6 +503,7 @@ selected_cask_source :: proc(src: string) -> string {
 									header_token_known = trimmed[i + 1:i + 1 + end] == selected
 									if !header_token_known {
 										header_pending = false
+										header_paren_depth = 0
 										clear(&pending)
 									}
 								}
@@ -562,6 +584,8 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	depth := 0
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
 	exclude_pending := false // split other-cask header, block not yet opened
+	exclude_paren_depth := 0
+	exclude_token_known := false
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -572,24 +596,46 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			continue
 		}
 		code := code_line
-		if comment_idx := find_unquoted_comment_index(code); comment_idx >= 0 {
+		if comment_idx := find_unquoted_comment_index(code, noncode.line_locals); comment_idx >= 0 {
 			code = code[:comment_idx]
 		}
 		trimmed := strings.trim_space(code)
-		masked := strings.trim_space(strip_quoted_literals(code))
+		masked := strings.trim_space(strip_quoted_literals(code, context.temp_allocator, noncode.line_locals))
 		delta := ruby_block_depth_delta(masked)
+		if excluded_from >= 0 && exclude_pending && !exclude_token_known {
+			// A parenthesized header whose token had not arrived
+			// when exclusion started: the first quoted string
+			// decides whether this is another cask at all.
+			for i in 0 ..< len(trimmed) {
+				if trimmed[i] == '"' || trimmed[i] == '\'' {
+					if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+						if trimmed[i + 1:i + 1 + end] == selected {
+							excluded_from = -1
+							exclude_pending = false
+							exclude_paren_depth = 0
+						} else {
+							exclude_token_known = true
+						}
+					}
+					break
+				}
+			}
+		}
 		if excluded_from >= 0 {
 			depth += delta
 			if depth < 0 {
 				depth = 0
 			}
 			if exclude_pending {
+				exclude_paren_depth += ruby_masked_paren_delta(masked)
 				if delta > 0 {
 					exclude_pending = false
-				} else if !strings.has_suffix(trimmed, "\\") {
+					exclude_paren_depth = 0
+				} else if !strings.has_suffix(trimmed, "\\") && exclude_paren_depth <= 0 {
 					// Continuation ended without a block
 					// opener: not a header after all.
 					excluded_from = -1
+					exclude_pending = false
 				}
 			} else if depth <= excluded_from {
 				excluded_from = -1
@@ -598,7 +644,8 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		}
 		// Another cask's body at top level is out of scope,
 		// including a header split over backslash continuations
-		// (token on the first line, `do` on a later one).
+		// or inside unmatched parentheses (token and/or `do` on
+		// later lines).
 		if depth == 0 {
 			if token, ok := parse_cask_header_line(trimmed); ok && token != selected {
 				if delta > 0 {
@@ -607,18 +654,32 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 				depth += delta
 				continue
 			}
-			if strings.has_suffix(trimmed, "\\") &&
+			paren_depth := ruby_cask_header_paren_depth(trimmed, noncode.line_locals)
+			if (strings.has_suffix(trimmed, "\\") &&
 			   (strings.has_prefix(trimmed, "cask ") || strings.has_prefix(trimmed, "cask(") ||
-			    strings.has_prefix(trimmed, "cask\t")) {
+			    strings.has_prefix(trimmed, "cask\t"))) || paren_depth > 0 {
+				token_seen := false
 				for i in 0 ..< len(trimmed) {
 					if trimmed[i] == '"' || trimmed[i] == '\'' {
-						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 &&
-						   trimmed[i + 1:i + 1 + end] != selected {
-							excluded_from = depth
-							exclude_pending = true
+						if end := strings.index_byte(trimmed[i + 1:], trimmed[i]); end > 0 {
+							token_seen = true
+							if trimmed[i + 1:i + 1 + end] != selected {
+								excluded_from = depth
+								exclude_pending = true
+								exclude_paren_depth = paren_depth
+								exclude_token_known = true
+							}
 						}
 						break
 					}
+				}
+				if !token_seen && paren_depth > 0 {
+					// Token on a later line: exclude
+					// tentatively until it decides.
+					excluded_from = depth
+					exclude_pending = true
+					exclude_paren_depth = paren_depth
+					exclude_token_known = false
 				}
 				if excluded_from >= 0 {
 					depth += delta
@@ -705,10 +766,10 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		// must not add a nesting level that then misattributes
 		// the following platform blocks.
 		masked := trimmed
-		if comment_idx := find_unquoted_comment_index(masked); comment_idx >= 0 {
+		if comment_idx := find_unquoted_comment_index(masked, noncode.line_locals); comment_idx >= 0 {
 			masked = strings.trim_space(masked[:comment_idx])
 		}
-		unquoted_masked := strip_quoted_literals(masked)
+		unquoted_masked := strip_quoted_literals(masked, context.temp_allocator, noncode.line_locals)
 		is_block_start := false
 		if ruby_has_do_token(unquoted_masked) {
 			is_block_start = true
@@ -903,6 +964,47 @@ parse_cask_header_line :: proc(trimmed: string) -> (string, bool) {
 		return token, true
 	}
 	return "", false
+}
+
+// ruby_cask_header_paren_depth returns how many parentheses a
+// parenthesized cask header candidate leaves unmatched: `cask(` and
+// `cask("app"` return 1, so the logical line continues on the next
+// physical line without a backslash, as Ruby allows. A balanced
+// header, a bare header, and non-headers return 0. Parentheses
+// inside the token literal do not count (masked text).
+@(private)
+ruby_cask_header_paren_depth :: proc(s: string, locals: []string = nil) -> int {
+	trimmed := strings.trim_space(s)
+	if !strings.has_prefix(trimmed, "cask") {
+		return 0
+	}
+	rest := trimmed[len("cask"):]
+	if len(rest) == 0 ||
+	   (rest[0] != ' ' && rest[0] != '\t' && rest[0] != '(' &&
+	    rest[0] != '"' && rest[0] != '\'') {
+		return 0
+	}
+	rest = strings.trim_space(rest)
+	if len(rest) == 0 || rest[0] != '(' {
+		return 0
+	}
+	masked := strip_quoted_literals(trimmed, context.temp_allocator, locals)
+	return max(0, ruby_masked_paren_delta(masked))
+}
+
+// ruby_masked_paren_delta returns the net '(' minus ')' count of
+// masked text.
+@(private)
+ruby_masked_paren_delta :: proc(masked: string) -> int {
+	delta := 0
+	for i in 0 ..< len(masked) {
+		if masked[i] == '(' {
+			delta += 1
+		} else if masked[i] == ')' {
+			delta -= 1
+		}
+	}
+	return delta
 }
 
 // ruby_def_is_endless reports whether a masked `def ...` segment is
@@ -1227,6 +1329,29 @@ ruby_word_token_start :: proc(s, word: string) -> int {
 	return -1
 }
 
+// ruby_do_boundary_before reports whether the `do` at s[i] is
+// bounded before by a token boundary: the start of the text,
+// whitespace, `;`, a closing parenthesis (`cask("app")do`), or a
+// completed literal. Masking leaves a standalone `0` placeholder
+// for a literal, so `cask "app"do` masks to `cask      0do` and
+// the placeholder is the boundary; a digit glued to an identifier
+// (`foo0do`) is part of that identifier and bounds nothing, as do
+// the letters of a longer identifier (`undo`, `dodo`).
+@(private)
+ruby_do_boundary_before :: proc(s: string, i: int) -> bool {
+	if i == 0 {
+		return true
+	}
+	switch s[i - 1] {
+	case ' ', '\t', ';', ')':
+		return true
+	case '0':
+		return i == 1 || !(is_ident_start(s[i - 2]) ||
+			(s[i - 2] >= '0' && s[i - 2] <= '9'))
+	}
+	return false
+}
+
 // ruby_do_token_counts returns how many standalone `do` tokens s
 // carries (same boundaries as ruby_has_do_token) and whether any
 // of them is not followed by block parameters: a `do` without
@@ -1240,11 +1365,7 @@ ruby_do_token_counts :: proc(s: string) -> (int, bool) {
 		if s[i] != 'd' || s[i + 1] != 'o' {
 			continue
 		}
-		// `cask("app")do` / `foo(1)do |x|`: a closing
-		// parenthesis is a token boundary in Ruby, so `do`
-		// glued to it still opens the block.
-		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';' ||
-			s[i - 1] == ')'
+		before_ok := ruby_do_boundary_before(s, i)
 		after := i + 2
 		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
 			s[after] == '|' || s[after] == ';'
@@ -1527,8 +1648,9 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 // percent_literal_end/regexp_literal_end, including the lookbehind
 // that decides whether '%' or '/' opens a literal at all: the
 // previous non-space byte and, when it ends an identifier/number,
-// that word (capped past the longest expression keyword, since
-// longer words are never keywords). A '%' whose delimiter has not
+// that word (kept whole so it can be checked against the known
+// locals: a '%' after a local is modulo, not a literal opener).
+// A '%' whose delimiter has not
 // been seen yet is Percent_Pending: the next byte decides, which
 // matters when a continuation backslash is stripped right after
 // '%' or '%q' and the joining space becomes the would-be delimiter
@@ -1568,6 +1690,7 @@ Ruby_Comment_Scan_State :: struct {
 	percent_pending_letter: bool, // Percent_Pending: '%q' seen, delimiter next
 	percent_pending_prev:   byte, // prev_nonspace before the pending '%'
 	percent_pending_literal: bool, // pending '%' followed a completed literal
+	percent_pending_local:   bool, // pending '%' followed a known local (modulo)
 	regexp_in_class:        bool,
 	regexp_class_first:     bool,
 	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
@@ -1582,8 +1705,18 @@ Ruby_Comment_Scan_State :: struct {
 	stack_count:            int,
 	char_remaining:         int,  // Char_Hex/Char_Octal: digits still allowed
 	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
-	prev_word_len:          int,  // word ending at prev_nonspace, capped at 7
-	prev_word:              [6]byte,
+	prev_word_len:          int,  // word ending at prev_nonspace, capped past the buffer
+	prev_word:              [128]byte,
+	prev_word_before:       byte, // prev_nonspace before prev_word started
+	// locals/history: locals in scope at the logical line's start
+	// (seeded by the caller from the tracker) and the bytes fed so
+	// far, so a '%' after a local assigned earlier in the logical
+	// line (`total = 10; unused = total %q+1 # note`) is modulo
+	// and the '#' still starts the comment, exactly as
+	// percent_literal_end judges it. Snapshot restore truncates
+	// history with the state.
+	locals:                 []string,
+	history:                [dynamic]byte,
 	last_byte:              byte,
 	last_byte_2:            byte, // byte before last_byte (bang-method check)
 	// prev_literal_operand: the previous non-space token is a
@@ -1652,6 +1785,43 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 	return true
 }
 
+// ruby_comment_percent_local_operand reports whether the word
+// before a '%' at the current scan position is a known local
+// variable, making the '%' modulo rather than a literal opener:
+// in the seeded locals, or assigned earlier in the logical line
+// (the history prefix before the operand).
+@(private)
+ruby_comment_percent_local_operand :: proc(state: ^Ruby_Comment_Scan_State) -> bool {
+	if state.prev_word_len == 0 || state.prev_word_len > len(state.prev_word) {
+		return false
+	}
+	name := string(state.prev_word[:state.prev_word_len])
+	if name[0] >= 'A' && name[0] <= 'Z' {
+		return false
+	}
+	switch state.prev_word_before {
+	case '.', '@', '$', ':':
+		return false
+	}
+	if ruby_is_keyword(name) {
+		return false
+	}
+	if ruby_locals_contains(state.locals, name) {
+		return true
+	}
+	// History prefix before the operand word (skipping the spaces
+	// between it and the '%').
+	end := len(state.history)
+	for end > 0 && (state.history[end - 1] == ' ' || state.history[end - 1] == '\t') {
+		end -= 1
+	}
+	end -= len(name)
+	if end < 0 {
+		return false
+	}
+	return ruby_prefix_has_local(string(state.history[:end]), name, state.locals)
+}
+
 // ruby_comment_stack_scan_byte feeds one byte to the top
 // interpolation frame of the comment scanner, returning whether
 // the byte must be reprocessed by the frame below (a rejected
@@ -1705,6 +1875,7 @@ ruby_comment_stack_scan_byte :: proc(
 					kind = 'P',
 					prev_nonspace = state.prev_nonspace,
 					prev_literal = state.prev_literal_operand,
+					pending_local = ruby_comment_percent_local_operand(state),
 				},
 			)
 		case c == '/':
@@ -1831,7 +2002,7 @@ ruby_comment_stack_scan_byte :: proc(
 		operand_end := (prev >= '0' && prev <= '9') ||
 			prev == '"' || prev == '\'' || prev == '`' ||
 			prev == ')' || prev == ']' || prev == '}' ||
-			f.prev_literal
+			f.prev_literal || f.pending_local
 		if !invalid_open && (paired || f.pending_letter) && !operand_end {
 			letter_byte := f.letter if f.pending_letter else byte(0)
 			f.kind = 'p'
@@ -1972,6 +2143,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.percent_letter = 0
 				state.percent_pending_prev = state.prev_nonspace
 				state.percent_pending_literal = state.prev_literal_operand
+				state.percent_pending_local = ruby_comment_percent_local_operand(state)
 			} else if c == '/' && !state.prev_literal_operand &&
 			   ruby_comment_scan_regexp_opener(state) {
 				state.kind = .Regexp
@@ -2177,7 +2349,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				operand_end := (prev >= '0' && prev <= '9') ||
 					prev == '"' || prev == '\'' || prev == '`' ||
 					prev == ')' || prev == ']' || prev == '}' ||
-					state.percent_pending_literal
+					state.percent_pending_literal || state.percent_pending_local
 				if !invalid_open && (paired || state.percent_pending_letter) && !operand_end {
 					state.kind = .Percent
 					state.percent_open = open
@@ -2270,6 +2442,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.prev_word_len += 1
 			}
 		} else {
+			state.prev_word_before = state.prev_nonspace
 			state.prev_word[0] = c
 			state.prev_word_len = 1
 		}
@@ -2280,15 +2453,24 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 	}
 	state.last_byte_2 = state.last_byte
 	state.last_byte = c
+	if state.history == nil {
+		state.history = make([dynamic]byte, 0, 64, context.temp_allocator)
+	}
+	append(&state.history, c)
 	return false
 }
 
 // top_level_cask_token returns the token of the first cask header
 // declared at Ruby top level, if any. Explicit backslash
-// continuations are joined before validating, so
+// continuations and implicit continuations inside a parenthesized
+// header's unmatched parentheses are joined before validating, so
 //   cask "app" \
 //     do
-// is the header it is in Ruby. Headers inside heredocs, block
+// and
+//   cask(
+//     "app"
+//   ) do
+// are the headers they are in Ruby. Headers inside heredocs, block
 // comments, or percent literals do not count (noncode tracker), and
 // neither does a header nested in a helper method/class/block:
 // loading such a file declares no cask, so a root-level helper must
@@ -2331,6 +2513,7 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 		clear(&snapshots)
 		append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
 		state: Ruby_Comment_Scan_State
+		state.locals = noncode.line_locals
 		segment := strings.trim_space(code_line)
 		joined := false
 		leading_space := false
@@ -2370,7 +2553,13 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 			leading_space = joined && prefix_len == 0 && len(code_part) > 0 && comment_idx < 0
 			trailing_space = joined && len(code_part) == 0 && comment_idx < 0
 			logical := strings.to_string(builder)
-			if trailing_space || !strings.has_suffix(logical, "\\") || i >= len(lines) {
+			backslash_cont := !trailing_space && strings.has_suffix(logical, "\\")
+			// A parenthesized header with unmatched parens
+			// continues implicitly, blank and comment-only
+			// lines included, until the parens balance and
+			// the assembled header can be validated.
+			header_parens := ruby_cask_header_paren_depth(logical, state.locals)
+			if i >= len(lines) || (!backslash_cont && header_parens <= 0) {
 				break
 			}
 			next := lines[i]
@@ -2378,6 +2567,11 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 			next_code, next_is_code := ruby_effective_code_line(&noncode, next)
 			if !next_is_code {
 				break
+			}
+			if !backslash_cont {
+				segment = strings.trim_space(next_code)
+				joined = true
+				continue
 			}
 			// Join the next segment: drop the continuation
 			// backslash and the whitespace before it, and
@@ -2398,7 +2592,9 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 				// (keyed on ASCII whitespace) cannot
 				// land on: rebuild the state and stack
 				// by rescanning the truncated prefix.
+				saved_locals := state.locals
 				state = {}
+				state.locals = saved_locals
 				clear(&snapshots)
 				append(&snapshots, Ruby_Comment_Snapshot{pos = 0})
 				prefix := logical[:trimmed_len]
@@ -2426,7 +2622,7 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 				return token, true
 			}
 		}
-		depth += ruby_block_depth_delta(strings.trim_space(strip_quoted_literals(logical)))
+		depth += ruby_block_depth_delta(strings.trim_space(strip_quoted_literals(logical, context.temp_allocator, noncode.line_locals)))
 		if depth < 0 {
 			depth = 0
 		}
@@ -2842,12 +3038,12 @@ ruby_percent_interpolating :: proc(letter: byte) -> bool {
 // to a plain quote scan rather than recursing without bound on
 // pathological input.
 @(private)
-ruby_quoted_literal_end :: proc(s: string, i: int) -> (int, bool) {
-	return ruby_quoted_literal_end_depth(s, i, 0)
+ruby_quoted_literal_end :: proc(s: string, i: int, locals: []string = nil) -> (int, bool) {
+	return ruby_quoted_literal_end_depth(s, i, 0, locals)
 }
 
 @(private)
-ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
+ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> (int, bool) {
 	quote := s[i]
 	interpolating := quote != '\'' && depth < 64
 	for j := i + 1; j < len(s); {
@@ -2857,7 +3053,7 @@ ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 			continue
 		}
 		if interpolating && c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
-			end, _ := ruby_interp_end_depth(s, j, depth + 1)
+			end, _ := ruby_interp_end_depth(s, j, depth + 1, locals)
 			j = end
 			continue
 		}
@@ -2878,12 +3074,12 @@ ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 // while real braces balance. An unterminated interpolation runs
 // to the end of s.
 @(private)
-ruby_interp_end :: proc(s: string, i: int) -> (int, bool) {
-	return ruby_interp_end_depth(s, i, 0)
+ruby_interp_end :: proc(s: string, i: int, locals: []string = nil) -> (int, bool) {
+	return ruby_interp_end_depth(s, i, 0, locals)
 }
 
 @(private)
-ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
+ruby_interp_end_depth :: proc(s: string, i, depth: int, locals: []string) -> (int, bool) {
 	brace_depth := 1
 	// A '/', '%', or '?' right after a completed literal is
 	// division/modulo/ternary, not a literal opener
@@ -2893,7 +3089,7 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 		c := s[j]
 		switch {
 		case c == '"' || c == '\'' || c == '`':
-			end, _ := ruby_quoted_literal_end_depth(s, j, depth + 1)
+			end, _ := ruby_quoted_literal_end_depth(s, j, depth + 1, locals)
 			last_literal_end = end
 			j = end
 		case c == '?' && !ruby_after_completed_literal(s, j, last_literal_end):
@@ -2904,14 +3100,14 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 				j += 1
 			}
 		case c == '%' && !ruby_after_completed_literal(s, j, last_literal_end):
-			if end := percent_literal_end_depth(s, j, depth + 1); end > j {
+			if end := percent_literal_end_depth(s, j, depth + 1, locals); end > j {
 				last_literal_end = end
 				j = end
 			} else {
 				j += 1
 			}
 		case c == '/' && !ruby_after_completed_literal(s, j, last_literal_end):
-			if end := regexp_literal_end_depth(s, j, depth + 1); end > j {
+			if end := regexp_literal_end_depth(s, j, depth + 1, locals); end > j {
 				last_literal_end = end
 				j = end
 			} else {
@@ -2933,6 +3129,765 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 	return len(s), false
 }
 
+// Local-variable tracking shared by the percent-literal and
+// heredoc scanners. Ruby resolves two ambiguities from its local
+// table: `total %q+1` is modulo when `total` is a local but a
+// string argument when it is a method call (`caveats %q{text}`),
+// and `args << "--flag"` is a shovel when `args` is a local but a
+// heredoc when it is a method call (`caveats <<EOS`). An identifier
+// therefore counts as an operand only when it names a known local:
+// assigned earlier in the same scope (tracked across lines by
+// Ruby_Noncode_Tracker, and within a line by the prefix scan in
+// ruby_prefix_has_local). Entries carry their position so the
+// tracker can distribute a line's assignments between the scope
+// the line opens and the enclosing one.
+@(private)
+Ruby_Local_Entry :: struct {
+	name: string,
+	pos:  int, // -1 for locals known before the scanned text
+}
+
+@(private)
+Ruby_Local_Set :: struct {
+	entries:      [dynamic]Ruby_Local_Entry,
+	visible_from: int, // entries before this are hidden by a hard scope
+}
+
+@(private)
+ruby_local_set_seed :: proc(set: ^Ruby_Local_Set, known: []string) {
+	set.entries = make([dynamic]Ruby_Local_Entry, 0, len(known) + 8, context.temp_allocator)
+	for name in known {
+		append(&set.entries, Ruby_Local_Entry{name = name, pos = -1})
+	}
+	set.visible_from = 0
+}
+
+@(private)
+ruby_local_set_contains :: proc(set: ^Ruby_Local_Set, name: string) -> bool {
+	for entry in set.entries[set.visible_from:] {
+		if entry.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+ruby_local_set_add :: proc(set: ^Ruby_Local_Set, name: string, pos: int) {
+	if len(name) == 0 || ruby_is_keyword(name) || ruby_local_set_contains(set, name) {
+		return
+	}
+	append(&set.entries, Ruby_Local_Entry{
+		name = strings.clone(name, context.temp_allocator),
+		pos  = pos,
+	})
+}
+
+@(private)
+ruby_locals_contains :: proc(locals: []string, name: string) -> bool {
+	for local in locals {
+		if local == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+ruby_is_keyword :: proc(name: string) -> bool {
+	switch name {
+	case "alias", "and", "begin", "BEGIN", "break", "case", "class", "def",
+	     "defined", "do", "else", "elsif", "end", "END", "ensure", "false",
+	     "for", "if", "in", "module", "next", "nil", "not", "or", "redo",
+	     "rescue", "retry", "return", "self", "super", "then", "true",
+	     "undef", "unless", "until", "when", "while", "yield":
+		return true
+	}
+	return false
+}
+
+// ruby_local_operand_before returns the identifier word ending
+// before pos (modulo spaces/tabs) when it could be a local-variable
+// reference: a lowercase/underscore name not glued to a receiver,
+// sigil, or symbol colon (`obj.total`, `@total`, `:total` are not
+// local references). A trailing `?`/`!` makes it a method call.
+@(private)
+ruby_local_operand_before :: proc(s: string, pos: int) -> (string, int, bool) {
+	k := pos - 1
+	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+		k -= 1
+	}
+	if k < 0 || !(is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+		return "", -1, false
+	}
+	start := k
+	for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+		start -= 1
+	}
+	start += 1
+	if s[start] >= 'A' && s[start] <= 'Z' {
+		return "", -1, false // constant, not a local
+	}
+	if start > 0 {
+		switch s[start - 1] {
+		case '.', '@', '$', ':':
+			return "", -1, false
+		}
+	}
+	name := s[start:k + 1]
+	if ruby_is_keyword(name) {
+		return "", -1, false
+	}
+	return name, start, true
+}
+
+// ruby_record_param_list records the parameter names of a def,
+// block, or lambda parameter list (masked text; defaults are
+// ignored past the first `=`/`:` of each parameter). Destructured
+// parameters recurse into their parentheses.
+@(private)
+ruby_record_param_list :: proc(list: string, base_pos: int, set: ^Ruby_Local_Set) {
+	depth := 0
+	seg_start := 0
+	record_segment :: proc(seg: string, seg_pos: int, set: ^Ruby_Local_Set) {
+		trimmed := strings.trim_space(seg)
+		if len(trimmed) == 0 || trimmed == "..." {
+			return
+		}
+		offset := seg_pos + (len(seg) - len(strings.trim_left(seg, " \t")))
+		if trimmed[0] == '(' {
+			// Destructured parameter: names inside the parens.
+			end := strings.last_index_byte(trimmed, ')')
+			if end > 0 {
+				ruby_record_param_list(trimmed[1:end], offset + 1, set)
+			}
+			return
+		}
+		rest := trimmed
+		rest_pos := offset
+		for len(rest) > 0 && (rest[0] == '*' || rest[0] == '&') {
+			rest = rest[1:]
+			rest_pos += 1
+		}
+		rest = strings.trim_left(rest, " \t")
+		if len(rest) == 0 || !is_ident_start(rest[0]) {
+			return
+		}
+		end := 0
+		for end < len(rest) && (is_ident_start(rest[end]) || (rest[end] >= '0' && rest[end] <= '9')) {
+			end += 1
+		}
+		ruby_local_set_add(set, rest[:end], rest_pos)
+	}
+	for i in 0 ..< len(list) {
+		switch list[i] {
+		case '(', '[', '{':
+			depth += 1
+		case ')', ']', '}':
+			depth -= 1
+		case ',', ';':
+			if depth == 0 {
+				record_segment(list[seg_start:i], base_pos + seg_start, set)
+				seg_start = i + 1
+			}
+		}
+	}
+	record_segment(list[seg_start:], base_pos + seg_start, set)
+}
+
+// ruby_masked_matching_paren returns the index of the `)` matching
+// the `(` at open in masked text, or len(s) when unbalanced.
+@(private)
+ruby_masked_matching_paren :: proc(s: string, open: int) -> int {
+	depth := 0
+	for i := open; i < len(s); i += 1 {
+		switch s[i] {
+		case '(':
+			depth += 1
+		case ')':
+			depth -= 1
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(s)
+}
+
+@(private)
+Ruby_Local_Scan_Frame :: struct {
+	depth_before:     int,
+	base_len:         int, // entries added from here belong to the frame
+	prev_visible_from: int,
+	truncate:         bool, // hard/block scope: its locals die at the close
+	endless:          bool, // endless def: scope ends at the segment end
+}
+
+@(private)
+Ruby_Local_Scan_Result :: struct {
+	opener_pos:  int, // first hard/block opener in the text, -1 if none
+	opener_hard: bool,
+}
+
+// ruby_scan_local_assignments records the locals masked code s
+// brings into scope: assignments (plain, operator, and multiple),
+// def/block/lambda parameters, `for` variables, and `rescue =>`
+// bindings. Scope frames opened and closed inside s truncate
+// their locals at the close (a helper's locals do not leak past
+// its `end`), and a hard scope (def/class/module) hides outer
+// locals while it is open; frames still open at the end of s leave
+// their entries for the caller (the tracker) to keep. The result
+// reports the first hard/block opener so the tracker can tell
+// assignments before it (enclosing scope) from those after.
+@(private)
+ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Local_Scan_Result {
+	result := Ruby_Local_Scan_Result{opener_pos = -1}
+	frames := make([dynamic]Ruby_Local_Scan_Frame, 0, 8, context.temp_allocator)
+	depth := 0
+	statement_start := true
+	segment_primary := "" // first opener keyword of the ;-segment
+	prev_word := ""
+	prev_char := byte(0) // last non-space byte before the cursor
+
+	push_frame :: proc(
+		frames: ^[dynamic]Ruby_Local_Scan_Frame,
+		set: ^Ruby_Local_Set,
+		depth: int,
+		truncate, hard: bool,
+	) {
+		append(frames, Ruby_Local_Scan_Frame{
+			depth_before      = depth,
+			base_len          = len(set.entries),
+			prev_visible_from = set.visible_from,
+			truncate          = truncate,
+		})
+		if hard {
+			set.visible_from = len(set.entries)
+		}
+	}
+	pop_frames :: proc(
+		frames: ^[dynamic]Ruby_Local_Scan_Frame,
+		set: ^Ruby_Local_Set,
+		depth: int,
+	) {
+		for len(frames) > 0 && frames[len(frames) - 1].depth_before >= depth {
+			frame := frames[len(frames) - 1]
+			resize(frames, len(frames) - 1)
+			if frame.truncate {
+				resize(&set.entries, frame.base_len)
+			}
+			set.visible_from = frame.prev_visible_from
+		}
+	}
+
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == '#' {
+			break // comment text assigns nothing
+		}
+		if c == ' ' || c == '\t' || c == '\r' {
+			i += 1
+			continue
+		}
+		if c == ';' {
+			// An endless def's scope ends with its segment:
+			// locals bound in its body do not leak past it.
+			for len(frames) > 0 && frames[len(frames) - 1].endless {
+				frame := frames[len(frames) - 1]
+				resize(&frames, len(frames) - 1)
+				resize(&set.entries, frame.base_len)
+				set.visible_from = frame.prev_visible_from
+				depth = frame.depth_before
+			}
+			statement_start = true
+			segment_primary = ""
+			prev_word = ""
+			prev_char = c
+			i += 1
+			continue
+		}
+		if c == '{' {
+			// A brace after a value/method name is a block; after
+			// an operator or keyword it is a hash. Only a block
+			// scopes its locals.
+			is_block := prev_char == ')' || prev_char == ']' || prev_char == '?' ||
+				prev_char == '!' || prev_char == '0' ||
+				(len(prev_word) > 0 && !ruby_is_keyword(prev_word))
+			if is_block && result.opener_pos < 0 {
+				result.opener_pos = i
+				result.opener_hard = false
+			}
+			push_frame(&frames, set, depth, is_block, false)
+			depth += 1
+			statement_start = true
+			prev_word = ""
+			prev_char = c
+			i += 1
+			// Block parameters: `{ |args| ... }`.
+			j := i
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			if is_block && j < len(s) && s[j] == '|' &&
+			   !(j + 1 < len(s) && s[j + 1] == '|') {
+				if end := strings.index_byte(s[j + 1:], '|'); end >= 0 {
+					ruby_record_param_list(s[j + 1:j + 1 + end], j + 1, set)
+					i = j + 1 + end + 1
+					prev_char = '|'
+				}
+			}
+			continue
+		}
+		if c == '}' {
+			depth -= 1
+			pop_frames(&frames, set, depth)
+			statement_start = false
+			prev_word = ""
+			prev_char = c
+			i += 1
+			continue
+		}
+		if c == '-' && i + 1 < len(s) && s[i + 1] == '>' {
+			// Lambda parameters: `->(args) { }`, `-> args { }`.
+			j := i + 2
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			if j < len(s) && s[j] == '(' {
+				end := ruby_masked_matching_paren(s, j)
+				ruby_record_param_list(s[j + 1:end], j + 1, set)
+				i = end + 1 if end < len(s) else len(s)
+			} else if j < len(s) && is_ident_start(s[j]) {
+				end := j
+				for end < len(s) && (is_ident_start(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+					end += 1
+				}
+				ruby_local_set_add(set, s[j:end], j)
+				i = end
+			} else {
+				i += 2
+			}
+			statement_start = false
+			prev_word = ""
+			prev_char = ')'
+			continue
+		}
+		if !is_ident_start(c) {
+			if c == '(' && statement_start {
+				if end, ok := ruby_try_multiple_assignment(s, i, set); ok {
+					i = end
+					statement_start = false
+					prev_word = ""
+					prev_char = '='
+					continue
+				}
+			}
+			if c == '(' || c == '[' || c == ',' || c == '=' {
+				statement_start = c != ','
+			} else if c != '.' && c != ':' {
+				statement_start = false
+			}
+			prev_word = ""
+			prev_char = c
+			i += 1
+			continue
+		}
+		// Identifier or keyword token.
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		word := s[start:i]
+		suffix := byte(0)
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+			suffix = s[i]
+			i += 1
+		}
+		glued_prev := start > 0 && prev_char != 0 &&
+			(s[start - 1] == '.' || s[start - 1] == '@' ||
+			 s[start - 1] == '$' || s[start - 1] == ':')
+		// A label (`total: 1`) names a key; `::` is a constant path.
+		is_label := suffix == 0 && i < len(s) && s[i] == ':' &&
+			!(i + 1 < len(s) && s[i + 1] == ':')
+		if glued_prev || is_label {
+			statement_start = false
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		}
+		switch word {
+		case "def", "class", "module":
+			if suffix != 0 {
+				break
+			}
+			if result.opener_pos < 0 {
+				result.opener_pos = start
+				result.opener_hard = true
+			}
+			push_frame(&frames, set, depth, true, true)
+			depth += 1
+			if len(segment_primary) == 0 {
+				segment_primary = word
+			}
+			if word == "def" {
+				// Skip the method name (receiver-qualified and
+				// operator/setter forms included), then record
+				// its parameters as locals of the new scope.
+				j := i
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				// Receiver: `self.`, `Foo::Bar.`, `obj.`
+				for {
+					k := j
+					for k < len(s) && (is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+						k += 1
+					}
+					if k + 1 < len(s) && s[k] == ':' && s[k + 1] == ':' {
+						j = k + 2
+						continue
+					}
+					if k < len(s) && s[k] == '.' && k > j {
+						j = k + 1
+						continue
+					}
+					break
+				}
+				// Method name token.
+				for j < len(s) && (is_ident_start(s[j]) || (s[j] >= '0' && s[j] <= '9')) {
+					j += 1
+				}
+				for j < len(s) && strings.contains_rune("?!<>=[]+-*/%&|^~`", rune(s[j])) {
+					j += 1
+				}
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				if j < len(s) && s[j] == '(' {
+					end := ruby_masked_matching_paren(s, j)
+					ruby_record_param_list(s[j + 1:end], j + 1, set)
+					i = end + 1 if end < len(s) else len(s)
+				} else if j < len(s) && s[j] != ';' && s[j] != '=' {
+					// Bare parameters run to the segment end;
+					// an endless `=` was excluded above, so
+					// `=` here assigns a default.
+					end := j
+					for end < len(s) && s[end] != ';' {
+						end += 1
+					}
+					ruby_record_param_list(s[j:end], j, set)
+					i = end
+				} else {
+					i = j
+				}
+			}
+			if word == "def" {
+				j := i
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				if j < len(s) && s[j] == '=' &&
+				   !(j + 1 < len(s) && (s[j + 1] == '=' || s[j + 1] == '~' || s[j + 1] == '>')) {
+					frames[len(frames) - 1].endless = true
+				}
+			}
+			statement_start = true
+			prev_word = word
+			prev_char = s[i - 1] if i > start else c
+			continue
+		case "do":
+			// A while/until/for separator `do` opens no block;
+			// `do |x|` always does.
+			j := i
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			has_params := j < len(s) && s[j] == '|' &&
+				!(j + 1 < len(s) && s[j + 1] == '|')
+			separator := !has_params &&
+				(segment_primary == "while" || segment_primary == "until" ||
+				 segment_primary == "for")
+			if !separator {
+				if result.opener_pos < 0 {
+					result.opener_pos = start
+					result.opener_hard = false
+				}
+				push_frame(&frames, set, depth, true, false)
+				depth += 1
+				if has_params {
+					if end := strings.index_byte(s[j + 1:], '|'); end >= 0 {
+						ruby_record_param_list(s[j + 1:j + 1 + end], j + 1, set)
+						i = j + 1 + end + 1
+					}
+				}
+			}
+			statement_start = true
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		case "if", "unless", "while", "until", "case", "begin", "for":
+			// `return if true` / `yield while true` are modifier
+			// guards, not block expressions.
+			modifier_guard := (prev_word == "return" || prev_word == "yield") &&
+				(word == "if" || word == "unless" ||
+				 word == "while" || word == "until")
+			expr_position := !modifier_guard && (statement_start || prev_char == '=' ||
+				prev_char == '(' || prev_char == '[' || prev_char == '{' ||
+				prev_char == ',' || prev_char == '|' || prev_char == '&' ||
+				prev_char == '!' || prev_char == '?' || prev_char == ':' ||
+				prev_word == "then" || prev_word == "do" || prev_word == "else" ||
+				prev_word == "elsif" || prev_word == "when" || prev_word == "return" ||
+				prev_word == "yield" || prev_word == "and" || prev_word == "or" ||
+				prev_word == "not" || prev_word == "in" || prev_word == "rescue" ||
+				prev_word == "ensure")
+			if expr_position && suffix == 0 {
+				push_frame(&frames, set, depth, false, false)
+				depth += 1
+				if len(segment_primary) == 0 {
+					segment_primary = word
+				}
+				if word == "for" {
+					// `for a, b in ...`: the variables are
+					// locals of the enclosing scope.
+					j := i
+					for j < len(s) {
+						for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == ',' ||
+						                   s[j] == '(' || s[j] == ')' || s[j] == '*') {
+							j += 1
+						}
+						if j >= len(s) || !is_ident_start(s[j]) {
+							break
+						}
+						end := j
+						for end < len(s) && (is_ident_start(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+							end += 1
+						}
+						if s[j:end] == "in" {
+							j = end
+							break
+						}
+						ruby_local_set_add(set, s[j:end], j)
+						j = end
+					}
+					i = j
+				}
+			}
+			statement_start = word == "begin" || word == "else"
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		case "end":
+			if suffix == 0 {
+				depth -= 1
+				pop_frames(&frames, set, depth)
+			}
+			statement_start = false
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		case "then", "else", "elsif", "when", "rescue", "ensure":
+			if word == "rescue" {
+				// `rescue => e` binds e.
+				j := i
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				if j + 1 < len(s) && s[j] == '=' && s[j + 1] == '>' {
+					j += 2
+					for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+						j += 1
+					}
+					if j < len(s) && is_ident_start(s[j]) {
+						end := j
+						for end < len(s) && (is_ident_start(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+							end += 1
+						}
+						ruby_local_set_add(set, s[j:end], j)
+						i = end
+					}
+				}
+			}
+			statement_start = true
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		}
+		if ruby_is_keyword(word) || suffix != 0 {
+			statement_start = false
+			prev_word = word
+			prev_char = s[i - 1]
+			continue
+		}
+		// Multiple assignment at a statement start:
+		// `a, (b, c), *d = ...` binds every name on the left.
+		if statement_start {
+			if end, ok := ruby_try_multiple_assignment(s, start, set); ok {
+				i = end
+				statement_start = false
+				prev_word = ""
+				prev_char = '='
+				continue
+			}
+		}
+		// Plain or operator assignment: `total = 1`, `total += 1`,
+		// `total ||= 1` (but not `==`, `=~`, `=>`, `>=`).
+		j := i
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j += 1
+		}
+		assigned := false
+		if j < len(s) && s[j] == '=' {
+			next := s[j + 1] if j + 1 < len(s) else byte(0)
+			assigned = next != '=' && next != '~' && next != '>'
+		} else if j + 1 < len(s) && s[j + 1] == '=' {
+			switch s[j] {
+			case '+', '-', '*', '/', '%', '|', '&', '^':
+				assigned = true
+			case '<', '>':
+				assigned = j + 2 < len(s) && s[j + 2] == '='
+			}
+		} else if j + 2 < len(s) && s[j + 2] == '=' {
+			// `||=`, `&&=`, `**=`, `<<=`, `>>=`
+			assigned = (s[j] == '|' && s[j + 1] == '|') ||
+				(s[j] == '&' && s[j + 1] == '&') ||
+				(s[j] == '*' && s[j + 1] == '*') ||
+				(s[j] == '<' && s[j + 1] == '<') ||
+				(s[j] == '>' && s[j + 1] == '>')
+		}
+		if assigned {
+			ruby_local_set_add(set, word, start)
+		}
+		statement_start = false
+		prev_word = word
+		prev_char = s[i - 1]
+	}
+	return result
+}
+
+// ruby_try_multiple_assignment parses a multiple-assignment left
+// side at s[start] (`a, b = ...`, `a, (b, c) = ...`, `*a = ...`),
+// recording its names and returning the index just past the `=`
+// when the shape matches. A lone name is left to the plain
+// assignment check, so a method argument list (`foo(a, b)`) binds
+// nothing here.
+@(private)
+ruby_try_multiple_assignment :: proc(s: string, start: int, set: ^Ruby_Local_Set) -> (int, bool) {
+	if s[start] == '(' {
+		// Parenthesized left side: `(a, b) = ...`.
+		end := ruby_masked_matching_paren(s, start)
+		if end >= len(s) {
+			return start, false
+		}
+		j := end + 1
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j += 1
+		}
+		if j >= len(s) || s[j] != '=' ||
+		   (j + 1 < len(s) && (s[j + 1] == '=' || s[j + 1] == '~' || s[j + 1] == '>')) {
+			return start, false
+		}
+		ruby_record_param_list(s[start + 1:end], start + 1, set)
+		return j + 1, true
+	}
+	names := make([dynamic]Ruby_Local_Entry, 0, 4, context.temp_allocator)
+	i := start
+	commas := 0
+	for {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i += 1
+		}
+		if i < len(s) && s[i] == '*' {
+			i += 1
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i += 1
+			}
+		}
+		if i < len(s) && s[i] == '(' {
+			end := ruby_masked_matching_paren(s, i)
+			if end >= len(s) {
+				return start, false
+			}
+			inner: Ruby_Local_Set
+			ruby_local_set_seed(&inner, nil)
+			ruby_record_param_list(s[i + 1:end], i + 1, &inner)
+			for entry in inner.entries {
+				append(&names, entry)
+			}
+			i = end + 1
+		} else if i < len(s) && is_ident_start(s[i]) {
+			end := i
+			for end < len(s) && (is_ident_start(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+				end += 1
+			}
+			if ruby_is_keyword(s[i:end]) {
+				return start, false
+			}
+			append(&names, Ruby_Local_Entry{name = s[i:end], pos = i})
+			i = end
+		} else {
+			return start, false
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i += 1
+		}
+		if i < len(s) && s[i] == ',' {
+			commas += 1
+			i += 1
+			// A trailing comma (`a, = ...`) ends the list.
+			j := i
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			if j < len(s) && s[j] == '=' {
+				i = j
+				break
+			}
+			continue
+		}
+		break
+	}
+	if commas == 0 {
+		return start, false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i += 1
+	}
+	if i >= len(s) || s[i] != '=' ||
+	   (i + 1 < len(s) && (s[i + 1] == '=' || s[i + 1] == '~' || s[i + 1] == '>')) {
+		return start, false
+	}
+	for entry in names {
+		ruby_local_set_add(set, entry.name, entry.pos)
+	}
+	return i + 1, true
+}
+
+// ruby_prefix_has_local reports whether name is a known local at
+// the end of prefix: either in locals (assigned on earlier lines,
+// tracked by the caller) or brought into scope by prefix itself
+// (`q = 2; total = 10; unused = total %q+1`). The prefix is masked
+// first so assignments inside literals do not count; masking a
+// percent literal there re-enters this check on a shorter prefix.
+@(private)
+ruby_prefix_has_local :: proc(prefix, name: string, locals: []string) -> bool {
+	if ruby_locals_contains(locals, name) {
+		return true
+	}
+	// Quick reject: with no assignment, parameter list, or `for`
+	// in the prefix, nothing can have bound the name. This keeps
+	// the common `caveats %q{...}` check from masking the line.
+	if !strings.contains(prefix, "=") && !strings.contains(prefix, "|") &&
+	   !strings.contains(prefix, "for ") && !strings.contains(prefix, "for\t") {
+		return false
+	}
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, locals)
+	masked := strip_quoted_literals(prefix, context.temp_allocator, locals)
+	_ = ruby_scan_local_assignments(masked, &set)
+	return ruby_local_set_contains(&set, name)
+}
+
 // percent_literal_end returns the index just past a Ruby percent
 // literal starting at s[i] == '%' (%q{...}, %w[...], %(...) etc.), or
 // -1 when the '%' is not a literal opener (modulo, %=, format). Paired
@@ -2944,12 +3899,15 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
 // '%' is the modulo/format operator instead: `10 %q+1` is modulo by
 // the variable q, not a %q+...+ literal, and treating it as one
 // retains '+' as an unmatched delimiter that hides following lines.
-percent_literal_end :: proc(s: string, i: int) -> int {
-	return percent_literal_end_depth(s, i, 0)
+// An identifier operand counts only when it names a known local
+// (locals, assigned on earlier lines, or an assignment earlier in
+// s): `total %q+1` is modulo, `caveats %q{text}` is a literal.
+percent_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
+	return percent_literal_end_depth(s, i, 0, locals)
 }
 
 @(private)
-percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
+percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> int {
 	j := i + 1
 	if j >= len(s) {
 		return -1
@@ -2990,7 +3948,11 @@ percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 		// Percent after an operand end is modulo/format, letter
 		// forms included: `10 %(3)`, `10 %q+1`, `"fmt" % (x)`,
 		// `a) % (b)`. After a method name or operator it is a
-		// string: `caveats %(text)`, `caveats %q{text}`.
+		// string: `caveats %(text)`, `caveats %q{text}`. An
+		// identifier is an operand only when it is a known
+		// local: `total %q+1` after `total = 10` is modulo by
+		// q, and taking %q+ as a literal opener would hide the
+		// following lines (including a sha256) inside it.
 		k := i - 1
 		for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 			k -= 1
@@ -2999,6 +3961,10 @@ percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 			p := s[k]
 			if (p >= '0' && p <= '9') || p == '"' || p == '\'' || p == '`' ||
 			   p == ')' || p == ']' || p == '}' {
+				return -1
+			}
+			if name, start, ok := ruby_local_operand_before(s, i); ok &&
+			   ruby_prefix_has_local(s[:start], name, locals) {
 				return -1
 			}
 		}
@@ -3016,7 +3982,7 @@ percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 			// nested string (%Q{#{helper("}")}}) is content,
 			// not this literal's close, and the body's own
 			// braces do not nest the delimiter depth.
-			end, _ := ruby_interp_end_depth(s, k, depth + 1)
+			end, _ := ruby_interp_end_depth(s, k, depth + 1, locals)
 			k = end - 1 // loop adds one more
 			continue
 		}
@@ -3041,12 +4007,12 @@ percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 // `a / b` is never masked. Escapes, character classes, and #{...}
 // interpolation cannot close the literal; trailing option letters
 // are consumed. An unterminated literal runs to the end of the line.
-regexp_literal_end :: proc(s: string, i: int) -> int {
-	return regexp_literal_end_depth(s, i, 0)
+regexp_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
+	return regexp_literal_end_depth(s, i, 0, locals)
 }
 
 @(private)
-regexp_literal_end_depth :: proc(s: string, i, depth: int) -> int {
+regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> int {
 	k := i - 1
 	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 		k -= 1
@@ -3088,7 +4054,7 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 			// Interpolation body is code: a slash or brace
 			// inside a nested string (/#{helper("}")}/) is
 			// content, not this literal's close.
-			end, _ := ruby_interp_end_depth(s, j, depth + 1)
+			end, _ := ruby_interp_end_depth(s, j, depth + 1, locals)
 			j = end - 1 // loop adds one more
 			class_first = false
 			continue
@@ -3236,7 +4202,7 @@ ruby_after_completed_literal :: proc(s: string, i, last_literal_end: int) -> boo
 // that is not enclosed within single/double/backtick quotes, a percent
 // literal, a regexp literal, or a character literal (`?#`, `?'`),
 // or -1 if none exists.
-find_unquoted_comment_index :: proc(s: string) -> int {
+find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 	last_literal_end := -1
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -3249,16 +4215,16 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 			// Skip the whole literal, interpolation and nested
 			// strings included: a '#' inside a nested string
 			// ("#{helper("#")}") is content, not a comment.
-			end, _ := ruby_quoted_literal_end(s, i)
+			end, _ := ruby_quoted_literal_end(s, i, locals)
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := percent_literal_end(s, i); end > i {
+			if end := percent_literal_end(s, i, locals); end > i {
 				last_literal_end = end
 				i = end - 1
 			}
 		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := regexp_literal_end(s, i); end > i {
+			if end := regexp_literal_end(s, i, locals); end > i {
 				last_literal_end = end
 				i = end - 1
 			}
@@ -3289,7 +4255,7 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 // or predicate `?` stays visible. A heredoc delimiter itself
 // (<<`EOS`) still leaves << visible, and the heredoc scanners
 // read the delimiter from the original text.
-strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
+strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, locals: []string = nil) -> string {
 	bytes := make([]byte, len(s), allocator)
 	last_literal_end := -1
 
@@ -3315,7 +4281,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			// hash/block braces outside literals stay visible.
 			// An unterminated literal masks to the end of the
 			// line, its placeholder on the final byte.
-			end, _ := ruby_quoted_literal_end(s, i)
+			end, _ := ruby_quoted_literal_end(s, i, locals)
 			for k := i; k < end; k += 1 {
 				bytes[k] = ' '
 			}
@@ -3323,7 +4289,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := percent_literal_end(s, i); end > i {
+			if end := percent_literal_end(s, i, locals); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -3334,7 +4300,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 				bytes[i] = c
 			}
 		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := regexp_literal_end(s, i); end > i {
+			if end := regexp_literal_end(s, i, locals); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -3352,21 +4318,19 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 }
 
 // ruby_has_do_token reports whether s carries a standalone `do`
-// keyword: bounded before by the start of the line, Ruby
-// whitespace (space or tab, so a tab-separated header such as
-// `cask "app"\tdo` counts), `;`, or a closing parenthesis
-// (`cask("app")do` is a header Ruby accepts, and the `do` opens
-// its block) and after by the end of the line, whitespace, a
-// block-parameter `|`, or `;`. A longer identifier merely
-// containing the letters (`undo`, `dodo`) does not count.
+// keyword: bounded before as in ruby_do_boundary_before (so both
+// `cask("app")do` and the masked `cask "app"do`, whose token
+// literal leaves a `0` placeholder glued to the `do`, count) and
+// after by the end of the line, whitespace, a block-parameter
+// `|`, or `;`. A longer identifier merely containing the letters
+// (`undo`, `dodo`) does not count.
 @(private)
 ruby_has_do_token :: proc(s: string) -> bool {
 	for i in 0 ..< len(s) - 1 {
 		if s[i] != 'd' || s[i + 1] != 'o' {
 			continue
 		}
-		before_ok := i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ';' ||
-			s[i - 1] == ')'
+		before_ok := ruby_do_boundary_before(s, i)
 		after := i + 2
 		after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
 			s[after] == '|' || s[after] == ';'
@@ -3475,6 +4439,10 @@ Ruby_Literal_State :: struct {
 	interpolating: bool,
 	stack:         [32]Ruby_Interp_Frame,
 	stack_count:   int,
+	// locals: local variables in scope where the literal opened,
+	// so a `%` after one inside interpolation
+	// ("#{total %q+1}") is modulo, not a nested literal opener.
+	locals: []string,
 }
 
 // Ruby_Interp_Frame is one level of interpolation nesting inside
@@ -3499,6 +4467,7 @@ Ruby_Interp_Frame :: struct {
 	letter:         byte,
 	prev_nonspace:  byte,
 	prev_literal:   bool,
+	pending_local:  bool, // '%' followed a known local (modulo)
 	char_remaining: int,
 }
 
@@ -3591,7 +4560,7 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 				return end
 			}
 		case c == '%' && !after_literal:
-			if percent_literal_end(s, i) > i {
+			if percent_literal_end(s, i, state.locals) > i {
 				letter, open, close, body_start := ruby_percent_opener(s, i)
 				_ = ruby_interp_stack_push(
 					&state.stack,
@@ -3607,7 +4576,7 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 				return body_start
 			}
 		case c == '/' && !after_literal:
-			if regexp_literal_end(s, i) > i {
+			if regexp_literal_end(s, i, state.locals) > i {
 				_ = ruby_interp_stack_push(
 					&state.stack,
 					&state.stack_count,
@@ -3791,8 +4760,12 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 // content until it closes.
 // Closed literals and comment text are skipped; percent opener
 // validity is the same test the masking helpers use, so modulo and
-// format percent never open a literal.
-ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_quotes := false) {
+// format percent never open a literal. locals are the local
+// variables in scope at the line start (assigned on earlier
+// lines): `total %q+1` after `total = 10` is modulo and must not
+// open literal state that hides the following sha256, while
+// `caveats %q{text}` still opens its literal.
+ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_quotes := false, locals: []string = nil) {
 	// End index of the last completed literal on this line
 	// (regexp, character, quoted, or percent): a slash directly
 	// after it is division (`/a/ / 2`, `?/ / 2`), which the
@@ -3845,6 +4818,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 				depth         = 1,
 				quoted        = true,
 				interpolating = c != '\'',
+				locals        = locals,
 			}
 			rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 			if !closed {
@@ -3870,8 +4844,8 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			if ruby_after_completed_literal(code, i, last_literal_end) {
 				continue // division after a literal operand
 			}
-			if end := regexp_literal_end(code, i); end > i {
-				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true}
+			if end := regexp_literal_end(code, i, locals); end > i {
+				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
 				rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 				if !closed {
 					state^ = candidate
@@ -3883,7 +4857,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			continue
 		}
 		if c != '%' || ruby_after_completed_literal(code, i, last_literal_end) ||
-		   percent_literal_end(code, i) <= i {
+		   percent_literal_end(code, i, locals) <= i {
 			continue
 		}
 		letter, open, close, body_start := ruby_percent_opener(code, i)
@@ -3894,6 +4868,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			close         = close,
 			depth         = 1,
 			interpolating = ruby_percent_interpolating(letter),
+			locals        = locals,
 		}
 		rest, closed := ruby_literal_continuation(&candidate, code[j + 1:])
 		if !closed {
@@ -3940,6 +4915,121 @@ Ruby_Noncode_Tracker :: struct {
 	// non-code content ended the program; every later line is DATA
 	// text, never code, so the state is terminal.
 	in_data_section: bool,
+	// Local-variable scopes, for the percent/heredoc ambiguity
+	// (see Ruby_Local_Set): frames nest with block depth, a hard
+	// frame (def/class/module) hides outer locals, and a block
+	// frame's locals die at its `end`. line_locals is the visible
+	// set at the start of the current line, before that line's
+	// own assignments are recorded, so consumers masking the line
+	// judge its `%`/`<<` by the locals Ruby had in scope there.
+	// Temp-allocated; the tracker must not outlive the temp arena.
+	local_frames: [dynamic]Ruby_Local_Frame,
+	local_depth:  int,
+	line_locals:  []string,
+}
+
+@(private)
+Ruby_Local_Frame :: struct {
+	names: [dynamic]string,
+	depth: int, // block depth before the opener; pops at or below it
+	hard:  bool,
+}
+
+// ruby_tracker_visible_locals flattens the locals visible in the
+// innermost scope: frames from the top down to and including the
+// first hard frame. Temp-allocated.
+@(private)
+ruby_tracker_visible_locals :: proc(tracker: ^Ruby_Noncode_Tracker) -> []string {
+	names := make([dynamic]string, 0, 8, context.temp_allocator)
+	for idx := len(tracker.local_frames) - 1; idx >= 0; idx -= 1 {
+		frame := tracker.local_frames[idx]
+		for name in frame.names {
+			append(&names, name)
+		}
+		if frame.hard {
+			break
+		}
+	}
+	return names[:]
+}
+
+// ruby_tracker_begin_line initializes local tracking on first use
+// and snapshots the visible locals for the line about to be fed.
+@(private)
+ruby_tracker_begin_line :: proc(tracker: ^Ruby_Noncode_Tracker) {
+	if tracker.local_frames == nil {
+		tracker.local_frames = make([dynamic]Ruby_Local_Frame, 0, 4, context.temp_allocator)
+		append(&tracker.local_frames, Ruby_Local_Frame{
+			names = make([dynamic]string, 0, 8, context.temp_allocator),
+			depth = -1,
+			hard  = true,
+		})
+	}
+	tracker.line_locals = ruby_tracker_visible_locals(tracker)
+}
+
+@(private)
+ruby_tracker_frame_add :: proc(frame: ^Ruby_Local_Frame, name: string) {
+	if ruby_locals_contains(frame.names[:], name) {
+		return
+	}
+	append(&frame.names, strings.clone(name, context.temp_allocator))
+}
+
+// ruby_tracker_record_line records the locals a code line brings
+// into scope, segment by segment: a segment opening a hard or
+// block scope pushes a frame (assignments before the opener stay
+// in the enclosing scope, parameters and later assignments belong
+// to the new one), and frames pop when the block depth returns to
+// their opener's depth. A scope opened and closed within one
+// segment (endless def, one-line block) keeps nothing.
+@(private)
+ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
+	masked := strip_quoted_literals(code, context.temp_allocator, tracker.line_locals)
+	for seg in strings.split(masked, ";", context.temp_allocator) {
+		if len(strings.trim_space(seg)) == 0 {
+			continue
+		}
+		delta := ruby_block_depth_delta(strings.trim_space(seg))
+		set: Ruby_Local_Set
+		ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
+		result := ruby_scan_local_assignments(seg, &set)
+		pushed := result.opener_pos >= 0 && delta > 0
+		if pushed {
+			append(&tracker.local_frames, Ruby_Local_Frame{
+				names = make([dynamic]string, 0, 4, context.temp_allocator),
+				depth = tracker.local_depth,
+				hard  = result.opener_hard,
+			})
+		}
+		for entry in set.entries {
+			if entry.pos < 0 {
+				continue // known before this segment
+			}
+			switch {
+			case pushed && entry.pos < result.opener_pos:
+				ruby_tracker_frame_add(
+					&tracker.local_frames[len(tracker.local_frames) - 2], entry.name)
+			case pushed:
+				ruby_tracker_frame_add(
+					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+			case result.opener_pos >= 0 && entry.pos >= result.opener_pos:
+				// Bound inside a scope that does not outlive
+				// the segment (endless def, closed block).
+			case:
+				ruby_tracker_frame_add(
+					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+			}
+		}
+		tracker.local_depth += delta
+		if tracker.local_depth < 0 {
+			tracker.local_depth = 0
+		}
+		for len(tracker.local_frames) > 1 &&
+		    tracker.local_frames[len(tracker.local_frames) - 1].depth >= tracker.local_depth {
+			resize(&tracker.local_frames, len(tracker.local_frames) - 1)
+		}
+	}
 }
 
 // is_ruby_block_comment_begin/end report =begin/=end markers, which
@@ -3995,6 +5085,7 @@ is_ruby_end_marker :: proc(line: string) -> bool {
 // can still open a heredoc or another literal, so it is scanned for
 // those before returning.
 ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -> (string, bool) {
+	ruby_tracker_begin_line(tracker)
 	if tracker.in_data_section {
 		return "", false
 	}
@@ -4020,7 +5111,7 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		tracker.literal = {}
 		remainder := line[rest:]
 		code := remainder
-		if comment_idx := find_unquoted_comment_index(remainder); comment_idx >= 0 {
+		if comment_idx := find_unquoted_comment_index(remainder, tracker.line_locals); comment_idx >= 0 {
 			code = remainder[:comment_idx]
 		}
 		if len(strings.trim_space(code)) > 0 {
@@ -4041,7 +5132,8 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		if strings.contains(code, "<<") {
 			queue_heredoc_terminators(tracker, code)
 		}
-		ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes)
+		ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes, tracker.line_locals)
+		ruby_tracker_record_line(tracker, code)
 		return remainder, true
 	}
 	if is_ruby_block_comment_begin(line) {
@@ -4059,13 +5151,14 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 	// Code line: queue any heredocs it opens (comment text and quoted
 	// literals cannot open one) and record any literal it leaves open.
 	code := line
-	if comment_idx := find_unquoted_comment_index(line); comment_idx >= 0 {
+	if comment_idx := find_unquoted_comment_index(line, tracker.line_locals); comment_idx >= 0 {
 		code = line[:comment_idx]
 	}
 	if strings.contains(code, "<<") {
 		queue_heredoc_terminators(tracker, code)
 	}
-	ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes)
+	ruby_scan_line_literals(code, &tracker.literal, tracker.track_quotes, tracker.line_locals)
+	ruby_tracker_record_line(tracker, code)
 	return line, true
 }
 
@@ -4074,12 +5167,15 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 // token before it: a left operand that already ends an expression
 // (`1<<BITS`, `1 <<BITS`, `(mask)<<BITS`, `"a"<<'EOS'`) or an operand
 // glued to the operator (`value<<BITS`, `arr<<item`) makes it an
-// operator. A spaced method name (`caveats <<EOS`, `print <<EOF`)
+// operator. A spaced identifier is an operand only when it is a
+// known local (`args << "--flag"` after `args = []` appends, and
+// queuing --flag as a terminator would skip the following
+// sha256); a spaced method name (`caveats <<EOS`, `print <<EOF`)
 // and argument positions (`x = <<EOS`, `foo(<<EOS)`) stay heredocs.
 // The <<~/<<- forms are always heredocs and never reach this check.
 // A singleton-class declaration (`class <<self`) is likewise not a
 // heredoc: `self` must never be queued as a terminator.
-ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
+ruby_bare_shift_context :: proc(code: string, pos: int, locals: []string = nil) -> bool {
 	j := pos - 1
 	for j >= 0 && (code[j] == ' ' || code[j] == '\t') {
 		j -= 1
@@ -4107,6 +5203,11 @@ ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
 	   c == '\'' || c == '"' || c == '`' {
 		return true
 	}
+	// Spaced local-variable operand: `args << "--flag"`.
+	if name, start, ok := ruby_local_operand_before(code, pos); ok &&
+	   ruby_prefix_has_local(code[:start], name, locals) {
+		return true
+	}
 	// Glued to a preceding identifier/operand: value<<BITS.
 	return j == pos - 1 && (is_ident_start(c) || c == '?' || c == '!')
 }
@@ -4116,7 +5217,7 @@ ruby_bare_shift_context :: proc(code: string, pos: int) -> bool {
 // order. A bare `<<` followed by whitespace is the shovel/shift
 // operator, not a heredoc.
 queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
-	masked := strip_quoted_literals(code)
+	masked := strip_quoted_literals(code, context.temp_allocator, tracker.line_locals)
 	search_from := 0
 	for search_from < len(masked) {
 		idx := strings.index(masked[search_from:], "<<")
@@ -4133,7 +5234,7 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 			search_from = pos + 2
 			continue
 		}
-		if !indented && ruby_bare_shift_context(code, pos) {
+		if !indented && ruby_bare_shift_context(code, pos, tracker.line_locals) {
 			// Shift/shovel with an identifier operand (1<<BITS):
 			// queuing BITS as a terminator would skip every
 			// following line, including the cask's url.
@@ -4180,8 +5281,8 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 	}
 }
 
-find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: bool, ok: bool) {
-	masked := strip_quoted_literals(code_part)
+find_heredoc_terminator :: proc(code_part: string, locals: []string = nil) -> (term: string, indented: bool, ok: bool) {
+	masked := strip_quoted_literals(code_part, context.temp_allocator, locals)
 	search_from := 0
 	for search_from < len(masked) {
 		idx := strings.index(masked[search_from:], "<<")
@@ -4203,7 +5304,7 @@ find_heredoc_terminator :: proc(code_part: string) -> (term: string, indented: b
 			search_from = pos + 2
 			continue
 		}
-		if !indented && ruby_bare_shift_context(code_part, pos) {
+		if !indented && ruby_bare_shift_context(code_part, pos, locals) {
 			// Shift/shovel operand (1<<BITS), not a terminator.
 			search_from = pos + 2
 			continue
@@ -4282,14 +5383,14 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 		}
 
 		code_part := trimmed
-		if comment_idx := find_unquoted_comment_index(trimmed); comment_idx >= 0 {
+		if comment_idx := find_unquoted_comment_index(trimmed, noncode.line_locals); comment_idx >= 0 {
 			code_part = strings.trim_space(trimmed[:comment_idx])
 		}
 		if len(code_part) == 0 {
 			continue
 		}
 
-		unquoted := strings.trim_space(strip_quoted_literals(code_part))
+		unquoted := strings.trim_space(strip_quoted_literals(code_part, context.temp_allocator, noncode.line_locals))
 
 		closes_block := is_ruby_block_closer(unquoted)
 		opens_block := is_ruby_block_opener(unquoted)

@@ -108,6 +108,11 @@ option :: enum c.int {
 	PROXY_PINNEDPUBLICKEY = OPTTYPE_OBJECTPOINT + 263,
 	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
 	REDIR_PROTOCOLS_STR = OPTTYPE_OBJECTPOINT + 319,
+	// Legacy protocol-mask options, deprecated in 7.85 in favour
+	// of the _STR forms above but the only restriction older
+	// libcurl (e.g. Ubuntu 22.04's 7.81) accepts.
+	PROTOCOLS        = OPTTYPE_LONG          + 181,
+	REDIR_PROTOCOLS  = OPTTYPE_LONG          + 182,
 }
 
 INFO_LONG :: 0x200000
@@ -649,6 +654,59 @@ curlrc_expand_protocols :: proc(value: string, redir: bool) -> string {
 	return strings.join(parts[:], ",", context.temp_allocator)
 }
 
+// curlrc_protocol_mask maps an expanded protocol list to the
+// legacy CURLOPT_PROTOCOLS / CURLOPT_REDIR_PROTOCOLS bitmask
+// (CURLPROTO_*), for libcurl older than 7.85, which rejects the
+// _STR options. Every name curlrc_expand_protocols can emit has a
+// bit; ok=false for an empty list or any name without one, so the
+// caller refuses rather than forward a weaker restriction than
+// configured. Pure for tests.
+@(private)
+curlrc_protocol_mask :: proc(expanded: string) -> (mask: c.long, ok: bool) {
+	if len(expanded) == 0 {
+		return 0, false
+	}
+	for proto in strings.split(expanded, ",", context.temp_allocator) {
+		bit: c.long
+		switch proto {
+		case "http":    bit = 1 << 0
+		case "https":   bit = 1 << 1
+		case "ftp":     bit = 1 << 2
+		case "ftps":    bit = 1 << 3
+		case "scp":     bit = 1 << 4
+		case "sftp":    bit = 1 << 5
+		case "telnet":  bit = 1 << 6
+		case "ldap":    bit = 1 << 7
+		case "ldaps":   bit = 1 << 8
+		case "dict":    bit = 1 << 9
+		case "file":    bit = 1 << 10
+		case "tftp":    bit = 1 << 11
+		case "imap":    bit = 1 << 12
+		case "imaps":   bit = 1 << 13
+		case "pop3":    bit = 1 << 14
+		case "pop3s":   bit = 1 << 15
+		case "smtp":    bit = 1 << 16
+		case "smtps":   bit = 1 << 17
+		case "rtsp":    bit = 1 << 18
+		case "rtmp":    bit = 1 << 19
+		case "rtmpt":   bit = 1 << 20
+		case "rtmpe":   bit = 1 << 21
+		case "rtmpte":  bit = 1 << 22
+		case "rtmps":   bit = 1 << 23
+		case "rtmpts":  bit = 1 << 24
+		case "gopher":  bit = 1 << 25
+		case "smb":     bit = 1 << 26
+		case "smbs":    bit = 1 << 27
+		case "mqtt":    bit = 1 << 28
+		case "gophers": bit = 1 << 29
+		case:
+			return 0, false
+		}
+		mask |= bit
+	}
+	return mask, mask != 0
+}
+
 // select_proxy_auth folds one proxy-auth option into cfg using
 // the curl tool's selection precedence (see the proxy-* cases in
 // parse_curlrc_proxy_into): a lower-precedence method never
@@ -1098,11 +1156,19 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 	}
 	// Protocol restrictions fail closed: an empty allowed set
 	// (e.g. `proto = "-all"`) or a list libcurl rejects must not
-	// degrade to an unrestricted transfer. A libcurl built
-	// without some named protocol rejects the whole list, so
-	// retry with only the schemes ubrew can actually fetch
+	// degrade to an unrestricted transfer. The _STR options need
+	// libcurl 7.85; the loader accepts older libcurl.so.4 (e.g.
+	// Ubuntu 22.04's 7.81), which rejects them as unknown, so on
+	// rejection fall back to the legacy protocol-mask option
+	// carrying the same restriction. A libcurl built without
+	// some named protocol also rejects the whole _STR list; the
+	// mask still restricts to the same set (transfers in an
+	// unbuilt protocol fail at perform), so it covers that too.
+	// Only when the set has no mask representation (or the mask
+	// itself is rejected) retry with only the schemes ubrew can
+	// actually fetch — a stricter subset, never a weaker one —
 	// before giving up.
-	set_protocols :: proc(api: ^Curl_API, h: ^CURL, opt: option, expanded: string) -> bool {
+	set_protocols :: proc(api: ^Curl_API, h: ^CURL, str_opt, mask_opt: option, expanded: string) -> bool {
 		if len(expanded) == 0 {
 			return false
 		}
@@ -1110,10 +1176,15 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 		if err != nil {
 			return false
 		}
-		rc := api.easy_setopt(h, opt, expanded_c)
+		rc := api.easy_setopt(h, str_opt, expanded_c)
 		delete(expanded_c, context.allocator)
 		if rc == .E_OK {
 			return true
+		}
+		if mask, mask_ok := curlrc_protocol_mask(expanded); mask_ok {
+			if api.easy_setopt(h, mask_opt, mask) == .E_OK {
+				return true
+			}
 		}
 		subset := make([dynamic]string, context.temp_allocator)
 		for proto in strings.split(expanded, ",", context.temp_allocator) {
@@ -1129,14 +1200,14 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 		if serr != nil {
 			return false
 		}
-		rc = api.easy_setopt(h, opt, subset_c)
+		rc = api.easy_setopt(h, str_opt, subset_c)
 		delete(subset_c, context.allocator)
 		return rc == .E_OK
 	}
-	if cfg.has_proto && !set_protocols(api, h, .PROTOCOLS_STR, cfg.proto) {
+	if cfg.has_proto && !set_protocols(api, h, .PROTOCOLS_STR, .PROTOCOLS, cfg.proto) {
 		return false
 	}
-	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, cfg.proto_redir) {
+	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, .REDIR_PROTOCOLS, cfg.proto_redir) {
 		return false
 	}
 	if cfg.has_preproxy {

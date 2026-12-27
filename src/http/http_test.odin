@@ -1,6 +1,8 @@
 package http
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:c"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -291,11 +293,28 @@ fake_netrc_seen: bool
 fake_netrc_file_seen: bool
 @(private)
 fake_proxy_pin_seen: bool
+// Simulates pre-7.85 libcurl: PROTOCOLS_STR/REDIR_PROTOCOLS_STR
+// are unknown options, the legacy mask options are accepted and
+// their values captured. Guarded by fake_setopt_mutex like the
+// rest of the fake state.
+@(private)
+fake_reject_protocol_str: bool
+@(private)
+fake_protocols_mask: c.long
+@(private)
+fake_redir_protocols_mask: c.long
+@(private)
+fake_protocols_mask_seen: bool
+@(private)
+fake_redir_protocols_mask_seen: bool
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
 	if fake_reject_enabled && opt == fake_rejected_option {
 		return code(4) // CURLE_NOT_BUILT_IN
+	}
+	if fake_reject_protocol_str && (opt == .PROTOCOLS_STR || opt == .REDIR_PROTOCOLS_STR) {
+		return code(48) // CURLE_UNKNOWN_OPTION
 	}
 	if opt == .NETRC {
 		fake_netrc_seen = true
@@ -303,6 +322,18 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_netrc_file_seen = true
 	} else if opt == .PROXY_PINNEDPUBLICKEY {
 		fake_proxy_pin_seen = true
+	} else if opt == .PROTOCOLS || opt == .REDIR_PROTOCOLS {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		mask := intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		if opt == .PROTOCOLS {
+			fake_protocols_mask_seen = true
+			fake_protocols_mask = mask
+		} else {
+			fake_redir_protocols_mask_seen = true
+			fake_redir_protocols_mask = mask
+		}
 	}
 	return .E_OK
 }
@@ -342,6 +373,71 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_rejected_option = .PROXY_PINNEDPUBLICKEY
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_PINNEDPUBLICKEY must refuse the transfer")
 	fake_reject_enabled = false
+}
+
+@(test)
+test_apply_curlrc_config_protocol_mask_fallback :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	// PROTOCOLS_STR/REDIR_PROTOCOLS_STR (10318/10319) need
+	// libcurl 7.85; older libcurl.so.4 (Ubuntu 22.04's 7.81)
+	// rejects them, so the same restriction must reach the
+	// legacy mask options PROTOCOLS/REDIR_PROTOCOLS (181/182)
+	// instead of refusing every transfer. apply_curlrc_config
+	// is the shared path for single (configure_common) and
+	// parallel (spawn_slot) transfers.
+	testing.expect_value(t, int(option.PROTOCOLS), 181)
+	testing.expect_value(t, int(option.REDIR_PROTOCOLS), 182)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("proto = \"=https\"\nproto-redir = \"-http\"\n", &cfg)
+	fake_reject_enabled = false
+	fake_reject_protocol_str = true
+	fake_protocols_mask_seen = false
+	fake_redir_protocols_mask_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "pre-7.85 libcurl accepts mask fallback")
+	testing.expect(t, fake_protocols_mask_seen, "PROTOCOLS mask forwarded")
+	testing.expect_value(t, fake_protocols_mask, c.long(1 << 1)) // https only
+	testing.expect(t, fake_redir_protocols_mask_seen, "REDIR_PROTOCOLS mask forwarded")
+	// ftp | ftps | https, http dropped from redirect defaults.
+	testing.expect_value(t, fake_redir_protocols_mask, c.long((1 << 2) | (1 << 3) | (1 << 1)))
+	// The full default set maps too (proto = -http keeps every
+	// other protocol, including ones outside the fetch subset):
+	// the mask must not silently narrow the configured set.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"-http\"\n", &cfg)
+	fake_protocols_mask_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "full-set mask fallback applies")
+	if mask, ok := curlrc_protocol_mask(cfg.proto); true {
+		testing.expect(t, ok, "expanded default set is representable")
+		testing.expect_value(t, fake_protocols_mask, mask)
+		testing.expect(t, mask & (1 << 0) == 0, "http bit clear")
+		testing.expect(t, mask & (1 << 5) != 0, "sftp bit kept")
+		testing.expect(t, mask & (1 << 29) != 0, "gophers bit kept")
+	}
+	// Empty and unrepresentable sets refuse rather than weaken:
+	// no mask is forwarded for them.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"-all\"\n", &cfg)
+	fake_protocols_mask_seen = false
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "empty allowed set refuses")
+	testing.expect(t, !fake_protocols_mask_seen, "no mask forwarded for empty set")
+	cfg = {proto = "ipfs", has_proto = true}
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "unrepresentable protocol refuses")
+	testing.expect(t, !fake_protocols_mask_seen, "no mask forwarded for unrepresentable set")
+	if _, ok := curlrc_protocol_mask(""); true {
+		testing.expect(t, !ok, "empty list has no mask")
+	}
+	if _, ok := curlrc_protocol_mask("https,ipfs"); true {
+		testing.expect(t, !ok, "unknown name has no mask")
+	}
+	// Modern libcurl: _STR accepted, no mask fallback needed.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"=https\"\n", &cfg)
+	fake_reject_protocol_str = false
+	fake_protocols_mask_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "modern libcurl accepts _STR")
+	testing.expect(t, !fake_protocols_mask_seen, "no mask fallback when _STR works")
 }
 
 @(test)

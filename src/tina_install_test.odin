@@ -2965,6 +2965,257 @@ test_successful_child_unreadable_report_defers_history :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_installed_unknown_removal_defers_history :: proc(t: ^testing.T) {
+	// Exit 9 (installed, report write failed, owned removal): the
+	// status proves the removal but cannot name it, so both
+	// events defer to the payload's durable facts instead of the
+	// batch recording Install and acking the payload away.
+	testing.expect(t, installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 4242, "foo"),
+		"installed + unnamed owned removal defers both events")
+	// A corroborated early report names the removal: batch end
+	// records Uninstall + Install itself, nothing defers.
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "0.9", 4242, "foo"),
+		"named removal records at batch end")
+	// Foreign removal owes no Uninstall; no removal owes nothing.
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, false, "", 4242, "foo"),
+		"foreign removal does not defer")
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, false, false, "", 4242, "foo"),
+		"no removal does not defer")
+	// Without a protocol failure the readable report names the
+	// facts; a failed child queues through the recovery path.
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, false, true, true, "", 4242, "foo"),
+		"readable report does not defer")
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Failed, true, true, true, "", 4242, "foo"),
+		"failed child uses recovery path")
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 0, "foo"),
+		"no child pid cannot queue")
+	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 4242, "tap/foo"),
+		"qualified name cannot queue")
+}
+
+// Exit-9 batch end, end to end at the queue seam: the child
+// committed a forced replacement, every report write failed
+// (empty report), and its durable payload carries the removal
+// facts with both history events pending. The parent queues with
+// no removal facts of its own; queueing must preserve the
+// payload's facts and pending flags (not settle Install ahead of
+// the unnamed Uninstall), and the deferred consumer then records
+// Uninstall before Install, exactly once.
+@(test)
+test_installed_unknown_removal_queue_preserves_payload_history :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-unknown-removal-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	sync.mutex_lock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		destroy_deferred_entry(&entry)
+	}
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	defer {
+		sync.mutex_lock(&deferred_install_reap_mu)
+		for &entry in deferred_install_reaps {
+			destroy_deferred_entry(&entry)
+		}
+		deferred_install_reaps = nil
+		sync.mutex_unlock(&deferred_install_reap_mu)
+	}
+
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{\"source\":\"ubrew\"}")
+	report_path := fmt.tprintf("%s/report", base)
+	_ = os.write_entire_file_from_string(report_path, "")
+	child := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		old_version = "0.9",
+		force = true,
+		attempt_mutated = false,
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_old_version = "0.9",
+		target_committed = true,
+		result_file = report_path,
+		report_parent_pending = true,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		removed_version = "0.9",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, child), "persist child payload with removal facts")
+
+	// Parent batch end for exit 9: no corroborated removal facts,
+	// both events pending, target committed.
+	queue_deferred_recovery(
+		4242, "foo", "1.0", "0.9", true, false,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "1.0", old_version = "0.9"},
+		false, false, true,
+		result_file = report_path,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		removed_version = "",
+		removed_ubrew_owned = false,
+		attempt_result_file = report_path,
+	)
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "queued payload survives batch end (no ack)")
+	if loaded_ok {
+		testing.expect(t, loaded.history_install_pending && loaded.history_uninstall_pending,
+			"both events still pending after queueing")
+		testing.expect_value(t, loaded.removed_version, "0.9")
+		testing.expect(t, loaded.removed_ubrew_owned, "payload removal ownership preserved")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	testing.expect(t, !os.exists(history.HISTORY_FILE), "no Install recorded ahead of the unnamed Uninstall")
+
+	testing.expect(t, consume_deferred_recovery("foo"), "deferred consumer settles both events")
+	testing.expect(t, os.is_dir(keg), "committed keg preserved")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload retired after settlement")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 2)
+	if len(foo_entries) == 2 {
+		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "0.9",
+			"recovered Uninstall recorded first")
+		testing.expect(t, foo_entries[1].action == "install" && foo_entries[1].version == "1.0",
+			"Install recorded after Uninstall")
+	}
+}
+
+// queue_deferred_recovery's lock ownership: a lock it acquires is
+// released when it returns (not leaked), and a caller-owned lock
+// (lock_held=true) is never closed by queueing — closing any
+// descriptor for the file would drop the caller's fcntl lock.
+// fcntl locks are per-process, so exclusion is probed from a
+// forked child using only async-signal-safe calls on a path
+// prepared before the fork.
+@(test)
+test_queue_deferred_recovery_lock_ownership :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-queue-lock-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	sync.mutex_lock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		destroy_deferred_entry(&entry)
+	}
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	defer {
+		sync.mutex_lock(&deferred_install_reap_mu)
+		for &entry in deferred_install_reaps {
+			destroy_deferred_entry(&entry)
+		}
+		deferred_install_reaps = nil
+		sync.mutex_unlock(&deferred_install_reap_mu)
+	}
+
+	// lock_refused_in_child reports whether a forked child is
+	// refused the lock at path (another process — this one —
+	// holds it). Exit 0 = refused, 1 = acquired, 2 = open failed.
+	lock_refused_in_child :: proc(path: string) -> bool {
+		path_cstr := strings.clone_to_cstring(path, context.temp_allocator)
+		pid := posix.fork()
+		if pid < 0 {
+			return false
+		}
+		if pid == 0 {
+			child_fd := posix.open(path_cstr, {.RDWR}, {})
+			if child_fd == -1 {
+				posix._exit(2)
+			}
+			fl := posix.flock {
+				l_start  = 0,
+				l_len    = 0,
+				l_pid    = 0,
+				l_type   = posix.Lock_Type.WRLCK,
+				l_whence = c.short(0),
+			}
+			posix._exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
+		}
+		status: c.int
+		if posix.waitpid(pid, &status, nil) != pid {
+			return false
+		}
+		return status == 0
+	}
+
+	// Acquired by queueing: released on return.
+	queue_deferred_recovery(
+		4242, "foo", "1.0", "0.9", false, true,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "1.0"},
+	)
+	testing.expect(t, !lock_refused_in_child(formula_lock_path("foo")),
+		"queue-acquired formula lock released on return")
+
+	// Caller-owned: queueing must not close the caller's lock.
+	lock_fd, lock_acquired, lock_ok := try_acquire_formula_lock("bar")
+	testing.expect(t, lock_ok && lock_acquired, "caller formula lock acquired")
+	if !lock_acquired do return
+	defer posix.close(lock_fd)
+	queue_deferred_recovery(
+		4243, "bar", "1.0", "0.9", false, true,
+		Keg_Repair_Snapshots{name = "bar", failed_version = "1.0"},
+		lock_held = true,
+	)
+	testing.expect(t, lock_refused_in_child(formula_lock_path("bar")),
+		"caller-owned formula lock still held after queueing")
+}
+
+@(test)
 test_submit_pending_deferred_history_reports_persistence_failure :: proc(t: ^testing.T) {
 	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("pending-save-failure")

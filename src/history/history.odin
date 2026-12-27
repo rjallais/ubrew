@@ -7,6 +7,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import "../platform"
 
@@ -248,8 +249,6 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	// sequence) so concurrent savers never share a temp file; a
 	// killed writer leaves at most a stale temp sibling, never a
 	// torn HISTORY_FILE.
-	seq := intrinsics.atomic_add(&save_tmp_counter, i64(1))
-	tmp_path := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), seq)
 	// Preserve an existing HISTORY_FILE's mode: the rename makes
 	// the temp file's permissions govern, so a hand-restricted
 	// 0600 history would otherwise widen to the default 0644
@@ -267,19 +266,61 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 		perm = fi.mode
 		os.file_info_delete(fi, context.temp_allocator)
 	}
-	if werr := os.write_entire_file_from_string(tmp_path, output, perm); werr != nil {
-		_ = os.remove(tmp_path)
-		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, werr)
-		return false
-	}
-	// Creation mode is still subject to umask; chmod the temp
-	// file to the exact existing mode before publishing it.
-	if has_existing_mode {
-		if cerr := os.chmod(tmp_path, existing_mode); cerr != nil {
-			_ = os.remove(tmp_path)
-			fmt.printf("Warning: failed to preserve history file mode for %s: %v\n", HISTORY_FILE, cerr)
+	// Create the temp file exclusively (O_CREAT|O_EXCL): a stale
+	// sibling from a killed save can collide with this name after
+	// a restart reuses the PID and sequence, and a truncating open
+	// would write the new history under the stale file's possibly
+	// broader mode until a later chmod. On collision, retry with
+	// the next sequence name, leaving the stale file untouched.
+	tmp_path: string
+	tmp_file: ^os.File
+	for attempt := 0; attempt < 128; attempt += 1 {
+		seq := intrinsics.atomic_add(&save_tmp_counter, i64(1))
+		candidate := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), seq)
+		f, oerr := os.open(candidate, os.O_WRONLY | os.O_CREATE | os.O_EXCL, perm)
+		if oerr == nil {
+			tmp_path = candidate
+			tmp_file = f
+			break
+		}
+		if oerr != .Exist {
+			fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, oerr)
 			return false
 		}
+	}
+	if tmp_file == nil {
+		fmt.printf("Warning: failed to write history to %s: no free temporary file name\n", HISTORY_FILE)
+		return false
+	}
+	// Establish the intended permissions before writing any
+	// content: creation mode is still subject to umask, so fchmod
+	// the exclusively created file to the exact existing mode
+	// first. (A new history keeps its 0644-before-umask creation
+	// mode, as before.) fchmod on the open descriptor, not the
+	// path, so the mode lands on the file just created.
+	if has_existing_mode {
+		if posix.fchmod(posix.FD(os.fd(tmp_file)), transmute(posix.mode_t)transmute(u32)existing_mode) != .OK {
+			_ = os.close(tmp_file)
+			_ = os.remove(tmp_path)
+			fmt.printf("Warning: failed to preserve history file mode for %s\n", HISTORY_FILE)
+			return false
+		}
+	}
+	remaining := transmute([]u8)output
+	for len(remaining) > 0 {
+		n, werr := os.write(tmp_file, remaining)
+		if werr != nil || n <= 0 {
+			_ = os.close(tmp_file)
+			_ = os.remove(tmp_path)
+			fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, werr)
+			return false
+		}
+		remaining = remaining[n:]
+	}
+	if cerr := os.close(tmp_file); cerr != nil {
+		_ = os.remove(tmp_path)
+		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, cerr)
+		return false
 	}
 	if rerr := os.rename(tmp_path, HISTORY_FILE); rerr != nil {
 		_ = os.remove(tmp_path)

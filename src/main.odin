@@ -3499,6 +3499,18 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		}
 	}
 
+	// The removal lock descriptor lives at function scope: a defer
+	// inside the `if !lock_held` acquisition blocks below would run
+	// when that block ends, releasing the lock before the
+	// fingerprint/provenance revalidation and the removal itself,
+	// so a concurrent install could replace the directory in
+	// between. -1 means this call acquired nothing (lock_held: the
+	// caller's descriptor stays open and untouched).
+	removal_lock_fd: posix.FD = -1
+	defer if removal_lock_fd != -1 {
+		posix.close(removal_lock_fd)
+	}
+
 	fmt.printf("==> Resolving cask metadata for: %s\n", metadata_token)
 	c, err := api.fetch_cask(metadata_token)
 	if err != nil {
@@ -3535,7 +3547,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 				fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
 				return false
 			}
-			defer posix.close(lock_fd)
+			removal_lock_fd = lock_fd
 		}
 		if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
 			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
@@ -3577,7 +3589,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", c.token)
 			return false
 		}
-		defer posix.close(lock_fd)
+		removal_lock_fd = lock_fd
 	}
 	// Revalidate the caller's recorded provenance under the lock
 	// as well as the fingerprint: the artifact list was fetched

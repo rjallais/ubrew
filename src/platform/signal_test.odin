@@ -249,3 +249,92 @@ test_forward_cancellation_prunes_auto_reaped_child :: proc(t: ^testing.T) {
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0,
 		"forwarding prunes auto-reaped child, still signals running child (status %d)", status)
 }
+
+@(test)
+test_child_reservation_preserves_unreaped_leader_under_sigchld_ign :: proc(t: ^testing.T) {
+	// Under an inherited SIGCHLD=SIG_IGN a leader exiting between
+	// peek and killpg auto-reaps, freeing its group ID for reuse.
+	// A child reservation must keep it an unreaped zombie through
+	// signalling, kill_live_process_group must refuse a leader
+	// already lost to auto-reaping, and the inherited disposition
+	// must be restored afterwards. Forked because the disposition
+	// and registry are process-wide and tests run in parallel.
+	register_active_child_pid(posix.getpid())
+	unregister_active_child_pid(posix.getpid())
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		reset_active_child_registry_after_fork()
+		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN)
+		wait_peek :: proc(child: posix.pid_t, want_lost: bool) -> Child_Exit_Peek {
+			peek := Child_Exit_Peek.Running
+			for _ in 0 ..< 500 {
+				peek = peek_child_exit(child)
+				if want_lost && peek == .Lost {
+					break
+				}
+				if !want_lost && peek != .Running {
+					break
+				}
+				ts := posix.timespec{tv_sec = 0, tv_nsec = 10_000_000}
+				_ = posix.nanosleep(&ts, nil)
+			}
+			return peek
+		}
+		// Inside a reservation the exiting leader stays a zombie:
+		// peek reports the exit, never .Lost, so its ID cannot be
+		// reused while signalling.
+		reservation := begin_child_reservation()
+		if !reservation.established || !reservation.changed {
+			posix._exit(2)
+		}
+		short, fork_ok := exec_cmd_async("sleep", []string{"sleep", "0"})
+		if !fork_ok {
+			posix._exit(3)
+		}
+		if wait_peek(short, false) == .Lost {
+			posix._exit(4) // auto-reaped despite the reservation
+		}
+		end_child_reservation(reservation)
+		// Inherited SIG_IGN restored exactly.
+		act: posix.sigaction_t
+		if posix.sigaction(.SIGCHLD, nil, &act) != .OK ||
+		   transmute(rawptr)act.sa_handler != transmute(rawptr)(auto_cast posix.SIG_IGN) {
+			posix._exit(5)
+		}
+		_, _ = try_reap_pid(short)
+		// A leader already lost to auto-reaping is never signalled.
+		lost_child, lost_ok := exec_cmd_async("sleep", []string{"sleep", "0"})
+		if !lost_ok {
+			posix._exit(6)
+		}
+		if wait_peek(lost_child, true) != .Lost {
+			posix._exit(7)
+		}
+		if kill_live_process_group(lost_child, .SIGKILL) {
+			posix._exit(8) // signalled a retired ID
+		}
+		unregister_active_child_pid(lost_child)
+		// A running leader is still killed through the reservation.
+		long, long_ok := exec_cmd_async("sleep", []string{"sleep", "30"})
+		if !long_ok {
+			posix._exit(9)
+		}
+		if !kill_live_process_group(long, .SIGKILL) {
+			posix._exit(10)
+		}
+		if wait_peek(long, false) == .Running {
+			_ = posix.killpg(long, .SIGKILL)
+			posix._exit(11) // running leader never received SIGKILL
+		}
+		_, _ = try_reap_pid(long)
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0,
+		"reservation preserves leader, lost leader unsignalled, disposition restored (status %d)", status)
+}

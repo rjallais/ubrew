@@ -1433,6 +1433,67 @@ should_skip_top_level :: proc(name: string, type: os.File_Type) -> bool {
 	return false
 }
 
+// count_symlink_exist re-inspects a destination whose symlink
+// creation returned Exist: a competing entry appeared between
+// link_one's inspection and creation. A proven foreign conflict
+// (foreign link or non-symlink, without overwrite) counts in both
+// failed and conflicts and is preserved, exactly as if it had
+// been present at inspection, so link_selection_committable
+// treats it as the permitted warning it is. An exact link to
+// src_path or, in repair, a link to another version of this
+// formula is likewise preserved without counters, mirroring
+// inspection. Everything else — an unreadable symlink, an
+// inspection error (including the entry vanishing again), a
+// replaceable own-formula entry, or any entry under overwrite,
+// which inspection would have removed — stays a fatal
+// (failed-only) failure.
+@(private)
+count_symlink_exist :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite: bool, failed, conflicts: ^int) {
+	if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
+		abs := resolve_link_absolute(dst_path, target)
+		if abs == src_path {
+			return // already linked to the exact keg file
+		}
+		same_formula, replaceable := link_target_replaceable(abs, formula_dir, canon, repair_failed_dir, repair_canon)
+		if same_formula && !replaceable && !overwrite {
+			return // repair: preserve a link to another version of this formula
+		}
+		if !same_formula && !overwrite {
+			fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
+			failed^ += 1
+			if conflicts != nil { conflicts^ += 1 }
+			return
+		}
+		fmt.printf("ubrew: failed to symlink %s -> %s: Exist\n", dst_path, src_path)
+		failed^ += 1
+		return
+	} else if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if is_symlink {
+			// Existing symlink whose target cannot be read:
+			// unknown ownership, preserve and fail, as at
+			// inspection.
+			fmt.printf("ubrew: could not read symlink %s: %v\n", dst_path, lerr)
+			failed^ += 1
+			return
+		}
+		if !overwrite {
+			fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
+			failed^ += 1
+			if conflicts != nil { conflicts^ += 1 }
+			return
+		}
+		fmt.printf("ubrew: failed to symlink %s -> %s: Exist\n", dst_path, src_path)
+		failed^ += 1
+		return
+	} else {
+		fmt.printf("ubrew: could not inspect %s: %v\n", dst_path, ferr)
+		failed^ += 1
+		return
+	}
+}
+
 // link_keg_files symlinks every regular file and symlink under keg_root
 // into prefix, mirroring `brew link`'s file pass. Directories are created
 // in the prefix; only files are linked. Links that already point at one of
@@ -1565,6 +1626,14 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 			return
 		}
 		if serr := os.symlink(src_path, dst_path); serr != nil {
+			if serr == .Exist {
+				// A competing entry appeared after inspection:
+				// classify it as inspection would have (foreign
+				// conflict vs fatal) instead of failing the
+				// install for a permitted conflict.
+				count_symlink_exist(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, failed, conflicts)
+				return
+			}
 			fmt.printf("ubrew: failed to symlink %s -> %s: %v\n", dst_path, src_path, serr)
 			failed^ += 1
 			return

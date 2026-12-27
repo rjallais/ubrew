@@ -6,6 +6,7 @@ package history
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -158,8 +159,17 @@ test_json_escape_mixed :: proc(t: ^testing.T) {
 // save — atomic replace via unique sibling temp file
 // ---------------------------------------------------------------------------
 
+// save tests rebind the process-global HISTORY_FILE (and read
+// save_tmp_counter to predict temp names); `odin test src/history`
+// runs tests in parallel, so every such test holds this mutex for
+// its full body.
+@(private)
+history_file_test_mutex: sync.Mutex
+
 @(test)
 test_save_replaces_atomically_and_cleans_temp :: proc(t: ^testing.T) {
+    sync.mutex_lock(&history_file_test_mutex)
+    defer sync.mutex_unlock(&history_file_test_mutex)
     dir := fmt.tprintf("/tmp/ubrew-history-save-test-%d", os.get_pid())
     _ = os.remove_all(dir)
     _ = os.make_directory_all(dir, os.perm(0o755))
@@ -219,5 +229,66 @@ test_save_replaces_atomically_and_cleans_temp :: proc(t: ^testing.T) {
     if rerr2 == nil {
         defer os.file_info_slice_delete(infos2, context.allocator)
         testing.expect_value(t, len(infos2), 1)
+    }
+}
+
+@(test)
+test_save_retries_past_stale_broader_mode_temp :: proc(t: ^testing.T) {
+    sync.mutex_lock(&history_file_test_mutex)
+    defer sync.mutex_unlock(&history_file_test_mutex)
+    dir := fmt.tprintf("/tmp/ubrew-history-stale-temp-test-%d", os.get_pid())
+    _ = os.remove_all(dir)
+    _ = os.make_directory_all(dir, os.perm(0o755))
+    defer _ = os.remove_all(dir)
+    old_file := HISTORY_FILE
+    defer HISTORY_FILE = old_file
+    HISTORY_FILE = fmt.tprintf("%s/history.json", dir)
+
+    names := make([dynamic]string)
+    entries := make(map[string][dynamic]Entry)
+    defer destroy(&names, &entries)
+    record_install(&names, &entries, "foo", "1.0", event_id = "evt-1")
+
+    // Restricted existing history, plus a stale broader-mode temp
+    // sibling occupying the exact name the next save would pick
+    // (PID + next sequence, as after a restart reusing both).
+    testing.expect(t, os.write_entire_file_from_string(HISTORY_FILE, "{}\n") == nil, "seed history")
+    _ = os.chmod(HISTORY_FILE, os.perm(0o600))
+    stale := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), save_tmp_counter + 1)
+    testing.expect(t, os.write_entire_file_from_string(stale, "stale") == nil, "seed stale temp")
+    _ = os.chmod(stale, os.perm(0o666))
+
+    testing.expect(t, save(names, entries), "save retries past the stale temp name")
+
+    // The stale sibling is untouched: exclusive creation must not
+    // truncate it or write history under its broader mode.
+    stale_data, serr := os.read_entire_file(stale, context.allocator)
+    testing.expect(t, serr == nil, "stale temp still readable")
+    if serr == nil {
+        defer delete(stale_data, context.allocator)
+        testing.expect_value(t, string(stale_data), "stale")
+    }
+    if fi, ferr := os.stat(stale, context.temp_allocator); ferr == nil {
+        testing.expect_value(t, fi.mode, os.perm(0o666))
+        os.file_info_delete(fi, context.temp_allocator)
+    } else {
+        testing.expect(t, false, "stat stale temp")
+    }
+    // Published history carries the new content at the restricted
+    // mode, and no second temp sibling is left behind.
+    loaded_names, loaded := load()
+    defer destroy(&loaded_names, &loaded)
+    testing.expect_value(t, len(loaded["foo"]), 1)
+    if fi, ferr := os.stat(HISTORY_FILE, context.temp_allocator); ferr == nil {
+        testing.expect_value(t, fi.mode, os.perm(0o600))
+        os.file_info_delete(fi, context.temp_allocator)
+    } else {
+        testing.expect(t, false, "stat published history")
+    }
+    infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
+    testing.expect(t, rerr == nil, "read history dir")
+    if rerr == nil {
+        defer os.file_info_slice_delete(infos, context.allocator)
+        testing.expect_value(t, len(infos), 2) // history.json + untouched stale temp
     }
 }

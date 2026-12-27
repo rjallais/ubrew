@@ -290,6 +290,7 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 reset_active_child_registry_after_fork :: proc() {
 	capture_fork_mu = {}
 	active_child_pids_mu = {}
+	sigchld_reservation_mu = {}
 	if active_child_pids.allocator.procedure != nil {
 		clear(&active_child_pids)
 	}
@@ -297,6 +298,74 @@ reset_active_child_registry_after_fork :: proc() {
 	if deferred_capture_reap_pids.allocator.procedure != nil {
 		clear(&deferred_capture_reap_pids)
 	}
+}
+
+// Child_Reservation holds SIGCHLD in a non-auto-reaping
+// disposition across a peek-and-signal sequence. Under an
+// inherited SIGCHLD=SIG_IGN (or a handler with SA_NOCLDWAIT) a
+// leader that exits between peek_child_exit returning .Running
+// and the killpg is auto-reaped, freeing its PID/process-group
+// ID for reuse; signalling then could hit an unrelated group
+// (or, via kill_live_process_group's fallback, an unrelated
+// process). begin_child_reservation temporarily installs
+// SIG_DFL without SA_NOCLDWAIT when the current disposition
+// auto-reaps, so a leader exiting inside the window stays a
+// zombie reserving its ID until signalling finishes;
+// end_child_reservation restores the exact previous disposition
+// (handler, mask, and flags via sigaction). A leader already
+// auto-reaped before the window still peeks .Lost and is never
+// signalled. The mutex serializes reservation windows so two
+// signallers cannot interleave save/restore; it is held from
+// begin to end. Lock order: active_child_pids_mu before
+// sigchld_reservation_mu (forward_cancellation_to_children);
+// no path takes them in the reverse order. Children of other
+// threads exiting inside the brief window become zombies instead
+// of auto-reaping; restoring SIG_IGN/SA_NOCLDWAIT lets the
+// kernel discard them, and a reap that lands inside the window
+// simply succeeds instead of reporting ECHILD, which every
+// caller already handles.
+@(private)
+sigchld_reservation_mu: sync.Mutex
+
+@(private)
+Child_Reservation :: struct {
+	old:         posix.sigaction_t,
+	changed:     bool, // disposition was replaced; restore on end
+	established: bool, // auto-reaping is off for the window
+}
+
+@(private)
+begin_child_reservation :: proc() -> Child_Reservation {
+	sync.mutex_lock(&sigchld_reservation_mu)
+	reservation: Child_Reservation
+	if posix.sigaction(.SIGCHLD, nil, &reservation.old) != .OK {
+		return reservation
+	}
+	auto_reaps := transmute(rawptr)reservation.old.sa_handler ==
+		transmute(rawptr)(auto_cast posix.SIG_IGN) ||
+		.NOCLDWAIT in reservation.old.sa_flags
+	if !auto_reaps {
+		reservation.established = true
+		return reservation
+	}
+	temp := reservation.old
+	temp.sa_handler = auto_cast posix.SIG_DFL
+	temp.sa_flags -= {.NOCLDWAIT}
+	if posix.sigaction(.SIGCHLD, &temp, nil) != .OK {
+		return reservation
+	}
+	reservation.changed = true
+	reservation.established = true
+	return reservation
+}
+
+@(private)
+end_child_reservation :: proc(reservation: Child_Reservation) {
+	if reservation.changed {
+		old := reservation.old
+		_ = posix.sigaction(.SIGCHLD, &old, nil)
+	}
+	sync.mutex_unlock(&sigchld_reservation_mu)
 }
 
 // Forward a cancellation signal to all active child process groups.
@@ -310,13 +379,18 @@ reset_active_child_registry_after_fork :: proc() {
 // run before that pass (a spawn wave that notices cancellation,
 // the legacy loop head). Its process-group ID may already have
 // been reused by an unrelated group, so a .Lost peek prunes the
-// registration without signalling. A running leader owns its
+// registration without signalling. The peek-and-signal sequence
+// runs inside a child reservation (above), so a leader exiting
+// between its peek and killpg cannot auto-reap and free its
+// group ID for reuse mid-forward. A running leader owns its
 // group and an exited-but-unreaped leader's zombie reserves the
 // group ID, so both are safe to signal group-only; the numeric
 // PID itself is never signalled here.
 forward_cancellation_to_children :: proc(sig: posix.Signal) {
 	sync.mutex_lock(&active_child_pids_mu)
 	defer sync.mutex_unlock(&active_child_pids_mu)
+	reservation := begin_child_reservation()
+	defer end_child_reservation(reservation)
 	i := 0
 	for i < len(active_child_pids) {
 		pid := active_child_pids[i]
@@ -774,16 +848,31 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string,
 }
 
 // kill_live_process_group signals the isolated process group created by
-// exec_cmd_async while the leader is still unreaped. An unreaped PID cannot
-// have been reused, so when killpg fails (both setpgid calls in
-// exec_cmd_async failed and no group was formed) it falls back to signaling
-// the direct child. Callers must not use this after reaping the leader.
+// exec_cmd_async while the leader is still unreaped. Ownership is
+// revalidated inside a child reservation (see begin_child_reservation):
+// a leader already auto-reaped under an inherited SIGCHLD=SIG_IGN
+// peeks .Lost and is not signalled at all, and a leader exiting
+// during the window stays an unreaped zombie reserving its ID, so
+// neither the group signal nor the direct-PID fallback (both
+// setpgid calls in exec_cmd_async failed and no group was formed)
+// can land on a reused ID. The numeric-PID fallback runs only
+// when the reservation was established. Callers must not use this
+// after reaping the leader; kill_orphaned_process_group covers
+// descendants of a reaped leader.
 kill_live_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
 	if pid <= 0 {
 		return false
 	}
+	reservation := begin_child_reservation()
+	defer end_child_reservation(reservation)
+	if peek_child_exit(pid) == .Lost {
+		return false
+	}
 	if posix.killpg(pid, sig) == .OK {
 		return true
+	}
+	if !reservation.established {
+		return false
 	}
 	return posix.kill(pid, sig) == .OK
 }
@@ -1211,6 +1300,10 @@ exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, 
 			// retired PID (kill_live_process_group's direct-PID
 			// fallback included) could kill an unrelated process
 			// that reused it. Retire a lost leader unsignalled.
+			// kill_live_process_group revalidates under a child
+			// reservation, closing the window where the leader
+			// exits and auto-reaps between this peek and the
+			// signal.
 			if !reaped && peek_child_exit(pid) == .Lost {
 				lost = true
 				reaped = true

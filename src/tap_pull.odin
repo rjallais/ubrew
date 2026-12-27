@@ -333,8 +333,27 @@ tap_ssh_command_transform :: proc(command, variant: string) -> string {
 // options after "$MY_SSH", not after env. Variant auto-detection
 // keeps syntactic=false: an expandable program proves nothing about
 // the variant, so Git's own probing decides.
+// env's split-string option (`-S`, `--split-string`, attached or
+// separate operand, also in a short-option cluster such as `-iS`)
+// is a boundary of the same kind: env splits the operand into the
+// program and its leading arguments, and every following word is a
+// program argument, so under an explicit variant the operand word
+// itself is the program position and enforced options belong after
+// it (`env -S "$MY_SSH_COMMAND" -o BatchMode=yes`), never inside
+// env's own option list, which rejects -o. Auto-detection keeps
+// returning -1 for it: what the split string expands to proves
+// nothing about the variant. The detailed form also reports
+// whether the index came from a split-string operand, whose
+// basename need not spell ssh/plink even though it is where the
+// transport is named (see tap_ssh_invocation_index).
 @(private)
 tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
+	idx, _ := tap_ssh_program_index_detailed(words, syntactic)
+	return idx
+}
+
+@(private)
+tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (int, bool) {
 	// is_assignment judges a decoded word, for env's own
 	// arguments: env parses NAME=value itself, so a quoted
 	// 'NAME=value' behind env is still an assignment to env.
@@ -380,6 +399,34 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 		}
 		return program
 	}
+	// split_string_word reports whether a decoded env argument is
+	// the split-string option, and whether its operand is attached
+	// to the same word (-Sssh, --split-string=ssh, -iSssh) rather
+	// than the next word (-S ssh, --split-string ssh, -iS ssh).
+	// In a short-option cluster only flag letters (-i/-0) may
+	// precede S: an operand-taking letter (-u/-C) consumes the
+	// rest of the word, so the S in -uS is -u's operand, and any
+	// other letter makes the cluster unrecognized, S or not.
+	split_string_word :: proc(w: string) -> (is_split, attached: bool) {
+		if w == "-S" || w == "--split-string" {
+			return true, false
+		}
+		if strings.has_prefix(w, "--split-string=") {
+			return true, true
+		}
+		if len(w) > 2 && w[0] == '-' && w[1] != '-' {
+			for j := 1; j < len(w); j += 1 {
+				switch w[j] {
+				case 'i', '0':
+				case 'S':
+					return true, j < len(w) - 1
+				case:
+					return false, false
+				}
+			}
+		}
+		return false, false
+	}
 	i := 0
 	// Shell assignments are recognized only in leading command
 	// position. Behind env/command/exec an assignment-shaped
@@ -396,17 +443,48 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 		}
 		at_command_start = false
 		if tap_shell_word_expandable(words[i]) {
-			return i if syntactic else -1
+			if syntactic {
+				return i, false
+			}
+			return -1, false
 		}
 		switch basename(word) {
 		case "env", "env.exe":
 			i += 1
 			env_loop: for i < len(words) {
 				w := tap_shell_decode(words[i])
+				if is_split, attached := split_string_word(w); is_split {
+					// env -S "$MY_SSH_COMMAND": the operand
+					// (attached, or the next word) is split
+					// into the program and its leading
+					// arguments, so it is the program
+					// position and following words are
+					// program arguments. Checked before the
+					// expandable-word return below so an
+					// attached expandable operand
+					// (--split-string="$MY_SSH_COMMAND")
+					// still reports the split boundary.
+					// Without an explicit variant, or with
+					// the operand missing, no program is
+					// proven.
+					if !syntactic {
+						return -1, false
+					}
+					if attached {
+						return i, true
+					}
+					if i + 1 < len(words) {
+						return i + 1, true
+					}
+					return -1, false
+				}
 				if !is_assignment(w) && tap_shell_word_expandable(words[i]) {
 					// env "$MY_SSH": the expandable word is in
 					// executable position behind the wrapper.
-					return i if syntactic else -1
+					if syntactic {
+						return i, false
+					}
+					return -1, false
 				}
 				switch {
 				case w == "--":
@@ -437,11 +515,11 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 						}
 					}
 					if !valid {
-						return -1
+						return -1, false
 					}
 					i += 2 if consumed_next else 1
 				case strings.has_prefix(w, "-"):
-					return -1 // unrecognized env option (e.g. -S)
+					return -1, false // unrecognized env option
 				case:
 					break env_loop
 				}
@@ -458,7 +536,7 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 					continue
 				}
 				if strings.has_prefix(w, "-") {
-					return -1 // -v/-V print instead of exec'ing
+					return -1, false // -v/-V print instead of exec'ing
 				}
 				break
 			}
@@ -480,7 +558,7 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 				case strings.has_prefix(w, "-a") && len(w) > 2:
 					i += 1
 				case strings.has_prefix(w, "-"):
-					return -1
+					return -1, false
 				case:
 					// As above: `exec env FOO=bar ssh` must unwrap
 					// env, not select it as the transport (the
@@ -491,14 +569,14 @@ tap_ssh_program_index :: proc(words: []string, syntactic := false) -> int {
 				}
 			}
 			if i >= len(words) {
-				return -1
+				return -1, false
 			}
 			continue prefix_loop
 		case:
-			return i
+			return i, false
 		}
 	}
-	return -1
+	return -1, false
 }
 
 // tap_ssh_variant resolves the effective variant: an explicit variant
@@ -566,7 +644,92 @@ tap_ssh_variant :: proc(command, variant: string) -> string {
 // appends the remote host after the configured command and
 // OpenSSH/plink would treat an option after "--" as the destination),
 // plus a per-word operand mask for existing-setting scans. Words after
-// a real terminator are not options.
+// a real terminator are not options. The scan likewise stops at a
+// shell separator token: words after `&&`/`;`/`|`/... belong to the
+// next command, so an option appended past one would land on that
+// command (`ssh; echo done -o BatchMode=yes`) and a BatchMode=no
+// spelled there is not SSH's setting.
+// tap_shell_is_separator reports whether a raw word is exactly a
+// shell separator token as tap_shell_words emits them (&&, ||, ;,
+// ;;, ;&, ;;&, |, |&, &, newline, and the spaced grouping words
+// "(" and ")"). The raw word is judged, not the decoded one: a
+// quoted '&&' is an argument, not a separator.
+// tap_shell_separator_len returns the length of the unquoted
+// separator starting at command[i], or 0 when none starts there.
+// Redirection spellings that contain a separator character are not
+// separators: >&2/<&0/2>&1 (the & belongs to the redirection),
+// &>file/&>>file (likewise), and >|file (clobber). Parentheses are
+// not split out when attached to a word: <(...) process
+// substitution and ((...)) arithmetic would not survive the
+// space-join, and a spaced "(" or ")" already arrives as its own
+// word.
+@(private)
+tap_shell_is_separator :: proc(word: string) -> bool {
+	switch word {
+	case "&&", "||", ";", ";;", ";&", ";;&", "|", "|&", "&", "\n", "\r\n", "(", ")":
+		return true
+	}
+	return false
+}
+
+@(private)
+tap_shell_separator_len :: proc(command: string, i: int) -> int {
+	if i >= len(command) {
+		return 0
+	}
+	// A > or < immediately before the separator character only
+	// makes it part of a redirection when that character is itself
+	// unescaped: in `a\>&echo` the \> is literal argument content
+	// and the & backgrounds the command, unlike 2>&1.
+	prev_escaped := false
+	if i >= 2 {
+		backslashes := 0
+		for j := i - 2; j >= 0 && command[j] == '\\'; j -= 1 {
+			backslashes += 1
+		}
+		prev_escaped = backslashes % 2 == 1
+	}
+	switch command[i] {
+	case '\n':
+		return 1
+	case '\r':
+		if i + 1 < len(command) && command[i + 1] == '\n' {
+			return 2
+		}
+	case ';':
+		if i + 1 < len(command) && command[i + 1] == ';' {
+			if i + 2 < len(command) && command[i + 2] == '&' {
+				return 3 // ;;&
+			}
+			return 2 // ;;
+		}
+		if i + 1 < len(command) && command[i + 1] == '&' {
+			return 2 // ;&
+		}
+		return 1
+	case '|':
+		if i > 0 && command[i - 1] == '>' && !prev_escaped {
+			return 0 // >| clobber redirection
+		}
+		if i + 1 < len(command) && (command[i + 1] == '|' || command[i + 1] == '&') {
+			return 2 // || or |&
+		}
+		return 1
+	case '&':
+		if i > 0 && (command[i - 1] == '>' || command[i - 1] == '<') && !prev_escaped {
+			return 0 // >&2, <&0, 2>&1
+		}
+		if i + 1 < len(command) && command[i + 1] == '>' {
+			return 0 // &> / &>> redirection
+		}
+		if i + 1 < len(command) && command[i + 1] == '&' {
+			return 2 // &&
+		}
+		return 1
+	}
+	return 0
+}
+
 // tap_shell_redirection reports whether word is a shell redirection
 // operator (`2>`, `>`, `>>`, `<`, `&>`, `2>&1`, `>file`, ...), and
 // whether its target is attached to the same word. A quoted or
@@ -613,6 +776,10 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
 	i := program_idx + 1
 	for i < len(words) {
+		if tap_shell_is_separator(words[i]) {
+			insert_at = i
+			break
+		}
 		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
 			if !attached && i + 1 < len(words) {
 				is_operand[i + 1] = true
@@ -913,43 +1080,50 @@ tap_program_basename :: proc(word: string) -> string {
 // rejects, so the pull fails before SSH starts. Only a program in
 // command position (start, or after a shell separator, unwrapping
 // assignments/env/command/exec) whose basename matches counts; an
-// argument that merely spells ssh does not. Returns -1 when no
-// such invocation is proven, leaving the caller's fallback (the
-// first program is the transport under an explicit variant).
+// argument that merely spells ssh does not. Separators and the
+// then/do/else keywords are judged on the raw word: tap_shell_words
+// emits unquoted separators as their own tokens however they were
+// spaced (`cd "$HOME"&&exec ssh` included), while a quoted '&&' or
+// 'then' is an argument and starts no command.
+// When no named invocation is proven, an env split-string operand
+// in command position is still where the transport is named under
+// the explicit variant the caller already established
+// (`cd "$HOME" && env -S "$MY_SSH_COMMAND"`): its basename need
+// not spell ssh, but options belong after the operand, not after
+// the setup command. The last such operand wins, and a named
+// invocation anywhere outranks it, so an env -S setup command
+// before a named ssh is never mistaken for the transport.
+// Returns -1 when neither is proven, leaving the caller's fallback
+// (the first program is the transport under an explicit variant).
 @(private)
 tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 	command_start := true
+	split_candidate := -1
 	for i in 0 ..< len(words) {
 		if command_start {
-			if idx := tap_ssh_program_index(words[i:], true); idx >= 0 {
+			if idx, via_split := tap_ssh_program_index_detailed(words[i:], true); idx >= 0 {
 				program := tap_program_basename(words[i + idx])
 				for name in names {
 					if program == name {
 						return i + idx
 					}
 				}
+				if via_split {
+					split_candidate = i + idx
+				}
 			}
 			command_start = false
 		}
-		word := tap_shell_decode(words[i])
-		switch word {
-		case "&&", "||", ";", "|", "&", "(", "then", "do", "else":
+		if tap_shell_is_separator(words[i]) {
 			command_start = true
-		case:
-			// Separator attached to the previous word
-			// (`cd "$HOME"; exec ssh ...`): the next word
-			// starts a command. A quoted word cannot end
-			// with a bare separator here because decoding
-			// would keep the quote character in the raw
-			// word; check the raw suffix instead.
-			raw := words[i]
-			if strings.has_suffix(raw, ";") || strings.has_suffix(raw, "&&") ||
-			   strings.has_suffix(raw, "||") {
-				command_start = true
-			}
+			continue
+		}
+		switch words[i] {
+		case "then", "do", "else":
+			command_start = true
 		}
 	}
-	return -1
+	return split_candidate
 }
 
 // Tap_Shell_Raw_Edit is one replacement in a raw (still-quoted)
@@ -1029,8 +1203,10 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		return false
 	}
 	// Byte offset of each inner word within the decoded script:
-	// tap_shell_words splits on space/tab outside quotes, so the
-	// words appear in order separated by that whitespace.
+	// tap_shell_words splits on space/tab and unquoted separators
+	// outside quotes, so the words appear in order separated by
+	// that whitespace, with separator tokens tiling the script
+	// contiguously against their neighbouring words.
 	inner_offsets := make([]int, len(inner), context.temp_allocator)
 	pos := 0
 	for word, idx in inner {
@@ -1416,9 +1592,16 @@ tap_shell_skip_substitution :: proc(command: string, start: int) -> int {
 
 // tap_shell_words splits a shell command into words without splitting
 // inside single/double quotes, shell substitutions, or after a
-// backslash escape. Words keep
-// their original quoting; joining with single spaces preserves meaning
-// for the option rewriting above.
+// backslash escape. Unquoted shell separators (&&, ||, ;, |, &,
+// newline, and their variants; see tap_shell_separator_len) are
+// tokens of their own however they are spaced, so
+// `cd "$HOME"&&exec ssh` tokenizes the && separately instead of
+// gluing it to the neighbouring words and hiding the ssh
+// invocation behind it. Quoted or escaped separators stay argument
+// content (`-o 'ProxyCommand=echo a&&b'`, `host\&`), as do the
+// separator characters inside redirection spellings (2>&1, &>file).
+// Words keep their original quoting; joining with single spaces
+// preserves meaning for the option rewriting above.
 @(private)
 tap_shell_words :: proc(command: string) -> [dynamic]string {
 	words := make([dynamic]string, context.temp_allocator)
@@ -1429,6 +1612,11 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 		}
 		if i >= len(command) {
 			break
+		}
+		if sep_len := tap_shell_separator_len(command, i); sep_len > 0 {
+			append(&words, command[i:i + sep_len])
+			i += sep_len
+			continue
 		}
 		start := i
 		quote: u8 = 0
@@ -1455,6 +1643,8 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 			} else if c == '\\' && i + 1 < len(command) {
 				i += 1
 			} else if c == ' ' || c == '\t' {
+				break
+			} else if tap_shell_separator_len(command, i) > 0 {
 				break
 			}
 			i += 1

@@ -2281,3 +2281,197 @@ test_ruby_cask_trigger11_regressions :: proc(t: ^testing.T) {
 		destroy_ruby_cask(c3)
 	}
 }
+
+@(test)
+test_parenthesized_cask_header_spanning_lines :: proc(t: ^testing.T) {
+	// A parenthesized header may span lines without a backslash:
+	// the unmatched '(' continues the logical line until the
+	// assembled header reaches parse_cask_header_line.
+	fixture := "cask(\n" +
+		"  \"paren-app\"\n" +
+		") do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	token, found := top_level_cask_token(fixture)
+	testing.expect(t, found, "parenthesized multiline header found")
+	testing.expect_value(t, token, "paren-app")
+	c, ok := parse_ruby_cask(fixture, "paren-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parenthesized multiline header cask parses")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	// Blank and comment-only lines inside the parentheses are
+	// part of the same logical line in Ruby.
+	commented := "cask( # the token follows\n" +
+		"\n" +
+		"  # still the header\n" +
+		"  \"commented-app\")do\n" +
+		"  url \"https://example.com/commented.tar.gz\"\n" +
+		"end\n"
+	token, found = top_level_cask_token(commented)
+	testing.expect(t, found, "commented parenthesized header found")
+	testing.expect_value(t, token, "commented-app")
+	c2, ok2 := parse_ruby_cask(commented, "commented-app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "commented parenthesized header cask parses")
+	testing.expect_value(t, c2.url, "https://example.com/commented.tar.gz")
+}
+
+@(test)
+test_percent_after_local_variable_is_modulo :: proc(t: ^testing.T) {
+	// `total` is a local, so `%q+1` is modulo by q, not a %q+...+
+	// literal: taking it as one left a literal open across the
+	// sha256 line and emptied the checksum.
+	fixture := `cask "modulo-app" do
+  version "1.0.0"
+  url "https://example.com/app.tar.gz"
+  q = 2
+  total = 10
+  unused = total %q+1
+  sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "modulo-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "local-variable modulo cask parses")
+	testing.expect_value(t, c.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	// The same distinction on one line, and the method-call form
+	// staying a literal: `caveats` is not a known local.
+	line := "q = 2; total = 10; unused = total %q+1"
+	testing.expect_value(t, percent_literal_end(line, strings.index(line, "%")), -1)
+	testing.expect(t, percent_literal_end("caveats %q{text}", 8) > 8, "caveats %q stays a literal")
+
+	// A local assigned inside a helper method is not in scope in
+	// the cask body: `caveats %q{...}` there is still the DSL
+	// method taking a string literal, fake sha256 included.
+	scoped := "def helper\n" +
+		"  caveats = 1\n" +
+		"end\n" +
+		"cask \"scoped-app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"\n" +
+		"  caveats %q{\n" +
+		"    sha256 \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\n" +
+		"  }\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(scoped, "scoped-app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "helper-local scope cask parses")
+	testing.expect_value(t, c2.sha256, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+}
+
+@(test)
+test_quote_adjacent_do_opens_block :: proc(t: ^testing.T) {
+	// `cask "app"do` is valid Ruby: masking the token leaves a `0`
+	// placeholder glued to `do`, which must still read as the
+	// block opener in both do scanners.
+	fixture := "cask \"adjacent-app\"do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "adjacent-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "quote-adjacent do cask parses")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+
+	masked := strip_quoted_literals(`cask "app"do`)
+	testing.expect(t, ruby_has_do_token(masked), "masked quote-adjacent do recognized")
+	count, _ := ruby_do_token_counts(masked)
+	testing.expect_value(t, count, 1)
+	// Longer identifiers merely containing the letters, and a
+	// digit glued to an identifier, are not `do` tokens.
+	testing.expect(t, !ruby_has_do_token("undo"), "undo is not do")
+	testing.expect(t, !ruby_has_do_token("foo0do"), "foo0do is not do")
+	count, _ = ruby_do_token_counts("dodo")
+	testing.expect_value(t, count, 0)
+}
+
+@(test)
+test_spaced_local_shovel_is_not_heredoc :: proc(t: ^testing.T) {
+	// `args` is a local, so `args << "--flag"` appends a string:
+	// queuing --flag as a heredoc terminator skipped the sha256.
+	fixture := `cask "shovel-app" do
+  version "1.0.0"
+  url "https://example.com/app.tar.gz"
+  args = []
+  args << "--flag"
+  args <<EOS
+  sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  caveats <<EOS
+    sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  EOS
+end
+`
+	c, ok := parse_ruby_cask(fixture, "shovel-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "local shovel cask parses")
+	testing.expect_value(t, c.sha256, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+
+	// Both heredoc consumers make the same distinction, including
+	// an assignment earlier on the same line, while the method
+	// command heredoc stays a heredoc.
+	_, _, shovel_ok := find_heredoc_terminator(`args = []; args << "--flag"`)
+	testing.expect(t, !shovel_ok, "same-line local shovel is not a heredoc")
+	term, _, heredoc_ok := find_heredoc_terminator("caveats <<EOS")
+	testing.expect(t, heredoc_ok && term == "EOS", "caveats heredoc still detected")
+}
+
+@(test)
+test_local_scope_assignment_forms :: proc(t: ^testing.T) {
+	// Multiple assignment, block parameters, and def parameters
+	// all bind locals; a block local does not leak past its block,
+	// so the caveats literal after it stays a literal.
+	fixture := "cask \"forms-app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  (q, total) = [2, 10]\n" +
+		"  unused = total %q+1\n" +
+		"  [1].each do |args|\n" +
+		"    args << \"--flag\"\n" +
+		"  end\n" +
+		"  sha256 \"1111111111111111111111111111111111111111111111111111111111111111\"\n" +
+		"  caveats %q{\n" +
+		"    sha256 \"2222222222222222222222222222222222222222222222222222222222222222\"\n" +
+		"  }\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "forms-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "assignment-forms cask parses")
+	testing.expect_value(t, c.sha256, "1111111111111111111111111111111111111111111111111111111111111111")
+
+	// A second parenthesized cask does not overwrite the first
+	// (selected) one, a top-level variable still interpolates
+	// into its url, and a local shovel in preflight does not
+	// swallow the heredoc write after it.
+	multi := "base = \"https://example.com\"\n" +
+		"cask(\n" +
+		"  \"picked-app\"\n" +
+		") do\n" +
+		"  url \"#{base}/picked.tar.gz\"\n" +
+		"  preflight do\n" +
+		"    args = []\n" +
+		"    args << \"--flag\"\n" +
+		"    write_file \"#{staged_path}/picked.txt\", <<~EOS\n" +
+		"      picked\n" +
+		"    EOS\n" +
+		"  end\n" +
+		"end\n" +
+		"cask(\n" +
+		"  \"other-app\"\n" +
+		") do\n" +
+		"  url \"https://evil.example.com/other.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(multi, "picked-app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "picked parenthesized cask parses")
+	testing.expect_value(t, c2.token, "picked-app")
+	testing.expect_value(t, c2.url, "https://example.com/picked.tar.gz")
+	testing.expect_value(t, len(c2.preflight_files), 1)
+	if len(c2.preflight_files) == 1 {
+		testing.expect_value(t, c2.preflight_files[0].path, "picked.txt")
+		testing.expect_value(t, c2.preflight_files[0].content, "picked\n")
+	}
+}

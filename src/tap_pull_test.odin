@@ -1017,6 +1017,146 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		tap_ssh_command_transform(`cd "$HOME"; ssh`, "ssh"),
-		`cd "$HOME"; ssh -o BatchMode=yes`,
+		`cd "$HOME" ; ssh -o BatchMode=yes`,
+	)
+	// env's split-string option is a boundary, not an unrecognized
+	// option falling back to env as the program: with an explicit
+	// variant the operand names the transport, so the enforced
+	// option goes after the operand (`env -o BatchMode=yes -S ...`
+	// would be rejected by env before SSH starts). Attached,
+	// long-option, and clustered spellings behave the same, a
+	// BatchMode=no after the operand is still rewritten, and
+	// auto-detection still preserves the command because what the
+	// split string expands to proves no variant.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_SSH_COMMAND"`, "ssh"), `env -S "$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_SSH_COMMAND"`, ""), `env -S "$MY_SSH_COMMAND"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S"$MY_SSH_COMMAND"`, "ssh"), `env -S"$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --split-string "$MY_SSH_COMMAND"`, "ssh"), `env --split-string "$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --split-string="$MY_SSH_COMMAND"`, "ssh"), `env --split-string="$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -iS "$MY_SSH_COMMAND"`, "ssh"), `env -iS "$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_SSH_COMMAND" -o BatchMode=no`, "ssh"), `env -S "$MY_SSH_COMMAND" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform("env -S ssh -o BatchMode=no", "ssh"), "env -S ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_PLINK"`, "plink"), `env -S "$MY_PLINK" -batch`)
+	// The split-string boundary also locates the transport behind
+	// a setup command, and insertion stops at a following
+	// separator instead of landing on the next command.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && env -S "$MY_SSH_COMMAND"`, "ssh"),
+		`cd "$HOME" && env -S "$MY_SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -S "$MY_SSH_COMMAND" && echo done`, "ssh"),
+		`env -S "$MY_SSH_COMMAND" -o BatchMode=yes && echo done`,
+	)
+	// Unquoted shell separators are tokens however they are
+	// spaced: gluing `"$HOME"&&exec` into one word hid the ssh
+	// invocation and put the option on cd, which rejects -o.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"&&exec ssh`, "ssh"),
+		`cd "$HOME" && exec ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"||exec ssh -o BatchMode=no`, "ssh"),
+		`cd "$HOME" || exec ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME";exec ssh`, "ssh"),
+		`cd "$HOME" ; exec ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"&exec ssh`, "ssh"),
+		`cd "$HOME" & exec ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cd \"$HOME\"\nexec ssh", "ssh"),
+		"cd \"$HOME\" \n exec ssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"&&exec plink -i key.ppk`, "plink"),
+		`cd "$HOME" && exec plink -i key.ppk -batch`,
+	)
+	// Both boundaries together, and inside a shell -c script,
+	// where the embedded rewrite must still map its edits back
+	// onto the raw script word.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME"&&env -S "$MY_SSH_COMMAND"`, "ssh"),
+		`cd "$HOME" && env -S "$MY_SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME"&&exec ssh -o BatchMode=no "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME"&&exec ssh -o BatchMode=yes "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME"&&exec ssh $SSH_OPTS "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME"&&exec ssh -o BatchMode=yes $SSH_OPTS "$@"' --`,
+	)
+	// Quoted and escaped separators stay argument content, the &
+	// in a redirection spelling is not a separator, and words
+	// after a separator belong to the next command: its
+	// BatchMode=no is not SSH's setting and must not suppress or
+	// receive the enforced option.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`ssh -o 'ProxyCommand=echo a&&b'`, ""),
+		`ssh -o 'ProxyCommand=echo a&&b' -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`ssh host\&&echo done`, "ssh"),
+		`ssh host\& -o BatchMode=yes & echo done`,
+	)
+	testing.expect_value(t, tap_ssh_command_transform("ssh 2>&1", ""), "ssh 2>&1 -o BatchMode=yes")
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("ssh; echo -o BatchMode=no", "ssh"),
+		"ssh -o BatchMode=yes ; echo -o BatchMode=no",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("ssh -i key|tee log", ""),
+		"ssh -i key -o BatchMode=yes | tee log",
+	)
+	// A split-string setup command never outranks a named SSH
+	// invocation after it, the last split-string transport wins
+	// over an earlier one, and the boundary unwraps behind exec
+	// and inside a shell -c script (where a following
+	// BatchMode=no is rewritten in place, and forwarding after
+	// $0 otherwise carries the enforced option to the operand's
+	// program).
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -S 'cd /tmp' && ssh`, "ssh"),
+		`env -S 'cd /tmp' && ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -S 'cd /tmp' && env -S "$MY_SSH_COMMAND"`, "ssh"),
+		`env -S 'cd /tmp' && env -S "$MY_SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`exec env -S "$MY_SSH_COMMAND"`, "ssh"),
+		`exec env -S "$MY_SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "$MY_SSH_COMMAND" -o BatchMode=no "$@"' --`, "ssh"),
+		`sh -c 'exec env -S "$MY_SSH_COMMAND" -o BatchMode=yes "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'cd "$HOME"&&env -S "$MY_SSH_COMMAND" "$@"' --`, "ssh"),
+		`sh -c 'cd "$HOME"&&env -S "$MY_SSH_COMMAND" "$@"' -- -o BatchMode=yes`,
 	)
 }

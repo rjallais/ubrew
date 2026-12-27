@@ -281,6 +281,72 @@ test_link_selection_committable_distinguishes_conflicts :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
+	// A competing link created between link_one's inspection and
+	// its symlink (Exist) must be classified as inspection would
+	// have: a proven foreign conflict counts in both failed and
+	// conflicts (committable warning) and is preserved, while
+	// inspection errors and non-foreign entries stay fatal.
+	base := test_cellar(t, "link-symlink-exist")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	src := fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/2.0/bin", base))
+	write_test_file(t, src, "new tool")
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base)
+	write_test_file(t, bar_tool, "bar other")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	dst := fmt.tprintf("%s/bin/tool", prefix)
+
+	// Foreign competing link: conflict in both counters, preserved.
+	os.symlink(bar_tool, dst)
+	failed, conflicts := 0, 0
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 1)
+	testing.expect(t, link_selection_committable(failed, conflicts), "competing foreign link does not block selection")
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "competing foreign link preserved")
+
+	// Foreign regular file: same conflict classification.
+	_ = os.remove(dst)
+	write_test_file(t, dst, "foreign")
+	failed, conflicts = 0, 0
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 1)
+
+	// Exact link to the keg file appeared: already linked, no
+	// counters, as at inspection.
+	_ = os.remove(dst)
+	os.symlink(src, dst)
+	failed, conflicts = 0, 0
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, conflicts, 0)
+
+	// Under overwrite a foreign entry would have been removed at
+	// inspection, so Exist is a fatal failure, not a conflict.
+	_ = os.remove(dst)
+	os.symlink(bar_tool, dst)
+	failed, conflicts = 0, 0
+	count_symlink_exist(src, dst, formula_dir, "", "", "", true, &failed, &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 0)
+	testing.expect(t, !link_selection_committable(failed, conflicts), "overwrite Exist blocks selection")
+
+	// Entry vanished again before re-inspection: inspection
+	// error, fatal, no conflict credit.
+	_ = os.remove(dst)
+	failed, conflicts = 0, 0
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	testing.expect_value(t, failed, 1)
+	testing.expect_value(t, conflicts, 0)
+}
+
+@(test)
 test_unlink_keg_files_removes_directory_symlink_and_cleans_empty_dir :: proc(t: ^testing.T) {
 	base := test_cellar(t, "unlink-dir-symlink")
 	defer os.remove_all(base)

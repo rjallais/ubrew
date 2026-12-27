@@ -2009,10 +2009,22 @@ queue_deferred_recovery :: proc(
 	attempt_result_file := "",
 ) {
 	held := lock_held
+	// The acquired descriptor lives at function scope: a defer
+	// inside the acquisition block would run when that block ends,
+	// releasing the lock before the identity check and recovery
+	// publication below, so a competitor (e.g. a newer attempt
+	// under a recycled PID) could publish between check and rename
+	// and be overwritten. -1 means this call acquired nothing
+	// (lock_held: the caller's descriptor stays open and
+	// untouched; lock busy: the no-replace path below applies).
+	acquired_lock_fd: posix.FD = -1
+	defer if acquired_lock_fd != -1 {
+		posix.close(acquired_lock_fd)
+	}
 	if !held {
 		if lock_fd, acquired, _ := try_acquire_formula_lock(name); acquired {
 			held = true
-			defer posix.close(lock_fd)
+			acquired_lock_fd = lock_fd
 		}
 	}
 	// The child kernel may already have persisted its own payload
@@ -3534,10 +3546,14 @@ drain_deferred_install_reaps :: proc() {
 				}
 				if !history_settled {
 					entry.attempts += 1
-					posix.close(lock_fd)
 					destroy_retained_report(&report)
 					if entry.attempts >= 32 {
 						entry.has_recovery = true
+						// Persist under the formula lock, like
+						// every other drain publication: closing
+						// first lets a competitor consume/publish
+						// between the identity check above and
+						// this write.
 						_ = persist_deferred_supplement(installer.UBREW_ROOT, deferred_entry_payload(entry))
 						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
 						destroy_deferred_entry(&entry)
@@ -3548,6 +3564,7 @@ drain_deferred_install_reaps :: proc() {
 						append_deferred_install_reap(entry)
 						sync.mutex_unlock(&deferred_install_reap_mu)
 					}
+					posix.close(lock_fd)
 					continue
 				}
 				if len(entry.result_file) > 0 {
@@ -3578,10 +3595,15 @@ drain_deferred_install_reaps :: proc() {
 				// discarding the only history evidence.
 				if (entry.history_install_pending || entry.history_uninstall_pending) && report_failed {
 					entry.attempts += 1
-					posix.close(lock_fd)
 					destroy_retained_report(&report)
 					if entry.attempts >= 32 {
 						if !entry.recovery_persisted {
+							// Persist under the formula lock:
+							// closing first lets a competitor
+							// consume/publish between the
+							// supersession check above and this
+							// write, and the stale payload could
+							// overwrite its recovery.
 							entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 						}
 						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
@@ -3592,6 +3614,7 @@ drain_deferred_install_reaps :: proc() {
 						append_deferred_install_reap(entry)
 						sync.mutex_unlock(&deferred_install_reap_mu)
 					}
+					posix.close(lock_fd)
 					continue
 				}
 				if entry.history_install_pending || entry.history_uninstall_pending {
@@ -3637,10 +3660,15 @@ drain_deferred_install_reaps :: proc() {
 				// still owed from it.
 				if report_failed && (!entry.target_committed || entry.history_install_pending || entry.history_uninstall_pending) {
 					entry.attempts += 1
-					posix.close(lock_fd)
 					if entry.attempts >= 32 {
 						if !entry.recovery_persisted {
 							entry.has_recovery = true
+							// Persist under the formula lock:
+							// closing first lets a competitor
+							// consume/publish between the merge
+							// above and this write, and the stale
+							// payload could overwrite its
+							// recovery.
 							entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 						}
 						fmt.eprintf("Warning: giving up in-process deferred recovery for %s after %d attempts; the next install will consume the persisted recovery\n", entry.name, entry.attempts)
@@ -3652,6 +3680,7 @@ drain_deferred_install_reaps :: proc() {
 						append_deferred_install_reap(entry)
 						sync.mutex_unlock(&deferred_install_reap_mu)
 					}
+					posix.close(lock_fd)
 					destroy_retained_report(&report)
 					continue
 				}
@@ -3902,6 +3931,25 @@ Install_History_Ops :: struct {
 @(private)
 successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read_failed: bool, child_pid: posix.pid_t, name: string) -> bool {
 	return outcome == .Installed && report_read_failed && child_pid > 0 && !strings.contains(name, "/")
+}
+
+// installed_unknown_removal_history_deferred reports whether an
+// installed child's report-write failure (exit 9) proved an owned
+// removal the parent cannot name: the exit status carries
+// removal/ownership but not the removed version, and no
+// corroborated early report supplies it (queue_removed_version
+// empty). The child's durable payload retains the exact removal
+// facts, so both history events defer to the deferred pass —
+// recording Install at batch end would settle the pair and the
+// acknowledgement would delete the payload that could recover
+// the missing Uninstall. A known removed version records at
+// batch end as before; a foreign removal owes no Uninstall; a
+// failed child takes the recovery path, which queues its own
+// pending Uninstall.
+@(private)
+installed_unknown_removal_history_deferred :: proc(outcome: Install_Outcome, protocol_failed, removed_completed, removed_owned: bool, queue_removed_version: string, child_pid: posix.pid_t, name: string) -> bool {
+	return outcome == .Installed && protocol_failed && removed_completed && removed_owned &&
+		len(queue_removed_version) == 0 && child_pid > 0 && !strings.contains(name, "/")
 }
 
 // deferred_history_pending classifies history the parent cannot
@@ -4667,7 +4715,7 @@ run_parallel_install_tina :: proc(
 			queue_removed_version = validated_early_removed_version(
 				child_report, report_present, removed_completed, removed_owned)
 			queue_removed_owned = removed_owned && len(queue_removed_version) > 0
-			if outcomes[i] == .Failed && removed_completed && removed_owned &&
+			if (outcomes[i] == .Failed || outcomes[i] == .Installed) && removed_completed && removed_owned &&
 			   len(queue_removed_version) == 0 {
 				// The exit status proves an owned removal the
 				// parent cannot name: the Uninstall is owed but
@@ -4677,7 +4725,16 @@ run_parallel_install_tina :: proc(
 				// instead of the acknowledgement retiring the
 				// only evidence. (The history section below
 				// likewise leaves it unsettled, so no ack runs.)
+				// An installed replacement (exit 9) defers its
+				// Install too: recording it at batch end ahead
+				// of the unnamed Uninstall would settle the pair
+				// in the wrong order and ack away the payload
+				// carrying the removal facts (see
+				// installed_unknown_removal_history_deferred).
 				history_uninstall_pending = true
+				if outcomes[i] == .Installed {
+					history_install_pending = true
+				}
 				if len(retained_result_file) == 0 {
 					retained_result_file = jobs[i].result_file
 				}
@@ -5074,13 +5131,25 @@ run_parallel_install_tina :: proc(
 			}
 		}
 
-		if successful_report_history_deferred(outcomes[i], report_read_failed, jobs[i].child_pid, jobs[i].name) {
-			// Successful child, unreadable report: retain the report
-			// with pending-history recovery and defer both history
-			// decisions until it reads, exactly as for a failed
-			// child. The target is committed (clean exit), so the
-			// deferred pass preserves the keg and submits the
-			// proven Uninstall/Install or Upgrade once.
+		unknown_removal_deferred := installed_unknown_removal_history_deferred(
+			outcomes[i], protocol_failed, removed_completed, removed_owned,
+			queue_removed_version, jobs[i].child_pid, jobs[i].name)
+		if successful_report_history_deferred(outcomes[i], report_read_failed, jobs[i].child_pid, jobs[i].name) ||
+		   unknown_removal_deferred {
+			// Successful child whose history facts are not in
+			// hand — unreadable report, or an installed
+			// report-write failure proving an owned removal it
+			// cannot name (exit 9): retain the report with
+			// pending-history recovery and defer both history
+			// decisions until the report/payload supplies them,
+			// exactly as for a failed child. The target is
+			// committed, so the deferred pass preserves the keg
+			// and submits the proven Uninstall before the
+			// Install/Upgrade, once. Only corroborated removal
+			// facts ride along (queue_removed_*): an
+			// uncorroborated early-report version must not
+			// overwrite the child payload's durable facts when
+			// queueing merges.
 			queue_deferred_recovery(
 				jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
 				jobs[i].force, false, repair_snapshots[i],
@@ -5088,14 +5157,22 @@ run_parallel_install_tina :: proc(
 				result_file = retained_result_file,
 				history_install_pending = true,
 				history_uninstall_pending = true,
-				removed_version = child_report.removed_version if child_report.removed_existing else "",
-				removed_ubrew_owned = child_report.removed_ubrew_owned,
+				removed_version = queue_removed_version,
+				removed_ubrew_owned = queue_removed_owned,
 				attempt_result_file = jobs[i].result_file,
 			)
 			recovery_queued = true
 			report_retained = len(retained_result_file) > 0
-			history_deferred = report_retained
-			fmt.eprintf("Warning: install report for %s unreadable; retaining report and deferring history for retry\n", jobs[i].name)
+			// The queued payload owns both decisions even if the
+			// report path itself could not be retained: batch-end
+			// history must not guess, and the acknowledgement
+			// must not retire the payload (recovery_queued).
+			history_deferred = true
+			if unknown_removal_deferred && !report_read_failed {
+				fmt.eprintf("Warning: install report for %s lost after an owned removal; deferring history until the deferred payload supplies the removal facts\n", jobs[i].name)
+			} else {
+				fmt.eprintf("Warning: install report for %s unreadable; retaining report and deferring history for retry\n", jobs[i].name)
+			}
 		}
 
 		if report_read_failed && report_retained {
