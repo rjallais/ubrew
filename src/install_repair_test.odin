@@ -265,6 +265,50 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, bump_selection_generation(base, long_name), "bump succeeds for 250-char name")
 	gen, ok = read_selection_generation(base, long_name)
 	testing.expect(t, ok && gen == 1, "long-name marker readable after bump")
+
+	// A 256-byte registry name (org/repo/ + 247 chars) overflowed
+	// NAME_MAX under the plain `/` -> `_` flattening: the marker
+	// read failed instead of reporting absence, making every
+	// snapshot incomplete. The bounded lock encoding keeps the
+	// filename within the limit, and distinct long names sharing
+	// a prefix (and names the flattening collided) key distinct
+	// markers.
+	registry_name := strings.concatenate(
+		[]string{"org/repo/", strings.repeat("a", 247, context.temp_allocator)},
+		context.temp_allocator,
+	)
+	testing.expect_value(t, len(registry_name), 256)
+	gen, ok = read_selection_generation(base, registry_name)
+	testing.expect(t, ok && gen == 0, "256-byte name marker conclusively absent")
+	testing.expect(t, bump_selection_generation(base, registry_name), "bump succeeds for 256-byte name")
+	gen, ok = read_selection_generation(base, registry_name)
+	testing.expect(t, ok && gen == 1, "256-byte name marker readable after bump")
+	registry_sibling := strings.concatenate(
+		[]string{"org/repo/", strings.repeat("a", 246, context.temp_allocator), "b"},
+		context.temp_allocator,
+	)
+	gen, ok = read_selection_generation(base, registry_sibling)
+	testing.expect(t, ok && gen == 0, "prefix-sharing long name has its own marker")
+	testing.expect(
+		t,
+		selection_generation_path(base, "org/repo_a/b") !=
+		selection_generation_path(base, "org/repo/a_b"),
+		"flattening-colliding names key distinct markers",
+	)
+
+	// A marker written under the legacy flattening keeps its
+	// generation across the encoding change: reads fall back to
+	// it, and the next bump continues from it under the encoded
+	// name instead of resetting to 0 (which could let a snapshot
+	// taken before the change replay).
+	legacy_path := selection_generation_legacy_path(base, "alice/tools/foo")
+	testing.expect(t, legacy_path != selection_generation_path(base, "alice/tools/foo"), "qualified name encodes differently")
+	_ = os.write_entire_file_from_string(legacy_path, "3\n")
+	gen, ok = read_selection_generation(base, "alice/tools/foo")
+	testing.expect(t, ok && gen == 3, "legacy marker generation read")
+	testing.expect(t, bump_selection_generation(base, "alice/tools/foo"), "bump over legacy marker succeeds")
+	gen, ok = read_selection_generation(base, "alice/tools/foo")
+	testing.expect(t, ok && gen == 4, "bump continues from legacy generation")
 }
 
 // A parent snapshot taken while another process holds the formula

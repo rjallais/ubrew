@@ -9130,6 +9130,12 @@ finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool
 		fmt.printf("Error: cannot finalize upgrade of %s from %s to %s\n", name, old_version, new_version)
 		return false
 	}
+	// The keg and the shared records live under the canonical
+	// (bare) name even for a qualified request (alice/tools/foo
+	// installs Cellar/foo): every path and record below uses
+	// lock_name, as the lock already does; `name` stays only in
+	// messages. Building Cellar/alice/tools/foo instead found no
+	// keg and failed the upgrade after the new version installed.
 	lock_name := exec_formula_name(name)
 	lock_fd, lock_ok := acquire_formula_lock(lock_name)
 	if !lock_ok {
@@ -9146,12 +9152,12 @@ finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool
 		fmt.eprintf("Error: deferred recovery for %s is incomplete; not finalizing upgrade to %s\n", name, new_version)
 		return false
 	}
-	new_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, new_version)
+	new_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, lock_name, new_version)
 	if !os.is_dir(new_keg_dir) {
 		fmt.printf("Error: %s %s is no longer installed; not pointing link records at it\n", name, new_version)
 		return false
 	}
-	linked_version, linked_state := installer.linked_keg_record_state(name)
+	linked_version, linked_state := installer.linked_keg_record_state(lock_name)
 	switch linked_state {
 	case .Absent:
 		// Keg-only installs and skipped relinking leave no
@@ -9171,7 +9177,7 @@ finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool
 		if i == 1 && prefix == opt_prefixes[0] {
 			continue
 		}
-		opt_link := fmt.tprintf("%s/opt/%s", prefix, name)
+		opt_link := fmt.tprintf("%s/opt/%s", prefix, lock_name)
 		fi, lerr := os.lstat(opt_link, context.temp_allocator)
 		if lerr != nil {
 			if lerr == .Not_Exist {
@@ -9204,11 +9210,11 @@ finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool
 	// still reference old_version, and deleting its keg would
 	// leave them dangling — making every later `brew upgrade`
 	// abort with "Cellar/<name>/<old> is not a directory".
-	if !installer.write_linked_keg_record(name, new_version) || !installer.write_opt_links(name, new_version) {
+	if !installer.write_linked_keg_record(lock_name, new_version) || !installer.write_opt_links(lock_name, new_version) {
 		fmt.printf("Error: failed to repoint %s link records at %s\n", name, new_version)
 		return false
 	}
-	old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, old_version)
+	old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, lock_name, old_version)
 	// Clean up old-only prefix links before deleting the keg,
 	// scoped to the exact old keg so new-version links survive.
 	{

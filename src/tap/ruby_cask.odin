@@ -747,7 +747,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 					pending_block_close = ruby_end_token_count(unquoted_masked[semi + 1:])
 					trimmed = strings.trim_space(trimmed[:semi])
 				} else {
-					nesting -= max(1, ruby_end_token_count(unquoted_masked))
+					nesting -= max(1, ruby_end_closer_count(unquoted_masked))
 					if nesting < 2 {
 						in_macos = false
 						in_livecheck = false
@@ -762,7 +762,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 				}
 			} else {
 				// `end end` closes two blocks, not one.
-				nesting -= max(1, ruby_end_token_count(unquoted_masked))
+				nesting -= max(1, ruby_end_closer_count(unquoted_masked))
 			if nesting < 2 {
 				in_macos = false
 				in_livecheck = false
@@ -1324,6 +1324,66 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 	return ruby_nested_expr_opener_count(s)
 }
 
+// ruby_end_closer_count returns how many closing `end` tokens a
+// masked segment carries, wherever they sit: `value = (begin 1
+// end)` closes its begin before the parenthesis, and counting
+// only leading/trailing closers left that scope open, so the
+// enclosing helper's `end` was spent on it and exclusion stayed
+// active past the helper. `end` as part of a longer identifier
+// (`ending`), a predicate/bang method (`end?`), a symbol or label
+// (`:end`, `end: 1`), a method call (`range.end`), a variable
+// (`@end`), or a method name after `def` closes nothing. A
+// postfix keyword after a closer (`end while false`) is not an
+// opener either; the nested-opener scan already leaves it
+// uncounted, since its preceding word is `end`.
+@(private)
+ruby_end_closer_count :: proc(s: string) -> int {
+	count := 0
+	i := 0
+	for i < len(s) {
+		if !is_ident_start(s[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+			i += 1 // predicate/bang method name, not the keyword
+		}
+		if s[start:i] != "end" {
+			continue
+		}
+		if start > 0 {
+			switch s[start - 1] {
+			case '.', ':', '@', '$':
+				continue // method call, symbol, or variable
+			}
+			// `def end` names a method; it closes nothing.
+			j := start - 1
+			for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+				j -= 1
+			}
+			k := j
+			for k >= 0 && (is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+				k -= 1
+			}
+			if j >= 0 && s[k + 1:j + 1] == "def" {
+				continue
+			}
+		}
+		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
+			continue // label (`end: 1`), not a closer
+		}
+		if i < len(s) && s[i] == '=' && !(i + 1 < len(s) && s[i + 1] == '=') {
+			continue // setter name (`def end=(v)`), not a closer
+		}
+		count += 1
+	}
+	return count
+}
+
 // ruby_block_depth_delta returns the net block-scope change of one
 // masked (literals blanked, comment stripped) logical line: anchored
 // class/module/def/if/unless/case/begin/while/until/for and `do`
@@ -1349,49 +1409,17 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 				delta -= 1
 			}
 		}
-		// Consume every consecutive leading `end` token: `end end`
-		// closes two blocks. A postfix keyword after a closer
-		// (`end while false`, `end end while false`) belongs to
-		// the closed block, not a new opener cancelling the close.
-		segment_done := false
-		for s == "end" || strings.has_prefix(s, "end ") || strings.has_prefix(s, "end\t") ||
-		   strings.has_prefix(s, "end.") || strings.has_prefix(s, "end)") ||
-		   strings.has_prefix(s, "end,") || strings.has_prefix(s, "end]") ||
-		   strings.has_prefix(s, "end}") {
-			delta -= 1
-			s = strings.trim_space(s[len("end"):])
-			if len(s) == 0 {
-				segment_done = true
-				break
-			}
-			postfix := false
-			postfix_keywords := []string{"while", "until", "if", "unless"}
-			for kw in postfix_keywords {
-				if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
-				   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
-				   strings.has_prefix(s, fmt.tprintf("%s(", kw)) {
-					postfix = true
-					break
-				}
-			}
-			if postfix {
-				// The postfix keyword itself opens nothing,
-				// but a block expression in its condition
-				// (`end while begin`) still does.
-				delta += ruby_nested_expr_opener_count(s)
-				segment_done = true
-				break
-			}
-		}
-		if segment_done {
-			continue
-		}
-		// Trailing closers likewise: `begin end end` nets -1, the
-		// opener below cancelling only the first `end`.
-		for strings.has_suffix(s, " end") || strings.has_suffix(s, "\tend") {
-			delta -= 1
-			s = strings.trim_space(s[:len(s) - len("end")])
-		}
+		// Every closing `end` token in the segment counts,
+		// wherever it sits (`end end`, `begin end end`,
+		// `value = (begin 1 end)`): the opener logic below
+		// counts the segment's openers on the same text, so
+		// same-segment pairs net out and only unmatched
+		// closers move the depth. A postfix keyword after a
+		// closer (`end while false`) opens nothing (see
+		// ruby_end_closer_count), while a block expression in
+		// its condition (`end while begin`) still counts
+		// through the nested-opener scan below.
+		delta -= ruby_end_closer_count(s)
 		opener_keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
 		anchored := ""
 		for kw in opener_keywords {
@@ -1542,8 +1570,16 @@ Ruby_Comment_Scan_State :: struct {
 	percent_pending_literal: bool, // pending '%' followed a completed literal
 	regexp_in_class:        bool,
 	regexp_class_first:     bool,
-	regexp_interp_depth:    int,
 	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
+	pending_hash:           bool, // '#' seen in Quote/Percent, '{' would open interpolation
+	percent_letter:         byte, // Percent: type letter, 0 for the bare form
+	// stack: interpolation nesting inside the current literal
+	// (see Ruby_Interp_Frame). While it is non-empty its top
+	// frame governs scanning, so a nested string inside #{...}
+	// ("#{helper("#")}") cannot close the outer literal or
+	// expose its '#' as a comment.
+	stack:                  [32]Ruby_Interp_Frame,
+	stack_count:            int,
 	char_remaining:         int,  // Char_Hex/Char_Octal: digits still allowed
 	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
 	prev_word_len:          int,  // word ending at prev_nonspace, capped at 7
@@ -1616,6 +1652,284 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 	return true
 }
 
+// ruby_comment_stack_scan_byte feeds one byte to the top
+// interpolation frame of the comment scanner, returning whether
+// the byte must be reprocessed by the frame below (a rejected
+// percent/character-literal opener leaves its deciding byte as
+// ordinary interpolation code) and whether this byte completed a
+// nested literal. Frame kinds mirror the top-level kinds: 'i'
+// interpolation code, 'q'/'p'/'r' nested literals, 'P'
+// percent-pending, and 'c'/'e'/'C'/'B'/'u'/'U'/'h'/'o' character
+// literal substates.
+@(private)
+ruby_comment_stack_scan_byte :: proc(
+	state: ^Ruby_Comment_Scan_State,
+	c: byte,
+) -> (reprocess, literal_completed: bool) {
+	is_hex := proc(c: byte) -> bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
+	f := &state.stack[state.stack_count - 1]
+	if f.pending_hash {
+		f.pending_hash = false
+		if c == '{' {
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame{kind = 'i', depth = 1},
+			)
+			return false, false
+		}
+		// Not interpolation: scan c as frame content below.
+	}
+	switch f.kind {
+	case 'i':
+		switch {
+		case c == '"' || c == '\'' || c == '`':
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame {
+					kind = 'q',
+					open = c,
+					close = c,
+					depth = 1,
+					interpolating = c != '\'',
+				},
+			)
+		case c == '%':
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame {
+					kind = 'P',
+					prev_nonspace = state.prev_nonspace,
+					prev_literal = state.prev_literal_operand,
+				},
+			)
+		case c == '/':
+			if !state.prev_literal_operand && ruby_comment_scan_regexp_opener(state) {
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame {
+						kind = 'r',
+						open = '/',
+						close = '/',
+						depth = 1,
+						interpolating = true,
+					},
+				)
+			}
+		case c == '?':
+			// Character literal may open here, judged as in
+			// Normal state: glued to an operand end the '?'
+			// is a ternary/predicate suffix.
+			prev := state.last_byte
+			operand_end := is_ident_start(prev) || (prev >= '0' && prev <= '9') ||
+				prev == ')' || prev == ']' || prev == '}' ||
+				prev == '"' || prev == '\'' || prev == '`' || prev == '?'
+			bang_method := prev == '!' &&
+				(is_ident_start(state.last_byte_2) ||
+				 (state.last_byte_2 >= '0' && state.last_byte_2 <= '9') ||
+				 state.last_byte_2 == '?' || state.last_byte_2 == '!')
+			if !operand_end && !bang_method && !state.prev_literal_operand {
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame{kind = 'c'},
+				)
+			}
+		case c == '{':
+			f.depth += 1
+		case c == '}':
+			f.depth -= 1
+			if f.depth <= 0 {
+				state.stack_count -= 1
+			}
+		}
+	case 'q', 'p', 'r':
+		if f.escaped {
+			f.escaped = false
+			f.class_first = false
+			return false, false
+		}
+		if c == '\\' {
+			f.escaped = true
+			f.class_first = false
+			return false, false
+		}
+		if f.interpolating && c == '#' {
+			f.pending_hash = true
+			f.class_first = false
+			return false, false
+		}
+		if f.kind == 'r' {
+			if f.in_class {
+				if c == ']' && !f.class_first {
+					f.in_class = false
+				} else if !(f.class_first && c == '^') {
+					f.class_first = false
+				}
+				return false, false
+			}
+			if c == '[' {
+				f.in_class = true
+				f.class_first = true
+				return false, false
+			}
+			if c == '/' {
+				state.stack_count -= 1
+				return false, true
+			}
+			return false, false
+		}
+		if f.kind == 'p' && f.close != f.open && c == f.open {
+			f.depth += 1
+			return false, false
+		}
+		if c == f.close {
+			f.depth -= 1
+			if f.depth <= 0 {
+				state.stack_count -= 1
+				return false, true
+			}
+		}
+	case 'P':
+		letter := false
+		switch c {
+		case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+			letter = true
+		}
+		if letter && !f.pending_letter {
+			f.pending_letter = true
+			f.letter = c
+			return false, false
+		}
+		// c is the delimiter candidate, judged as in
+		// percent_literal_end. A rejected '%' leaves c to be
+		// scanned as ordinary interpolation code.
+		open := c
+		close := open
+		paired := true
+		switch open {
+		case '(':
+			close = ')'
+		case '[':
+			close = ']'
+		case '{':
+			close = '}'
+		case '<':
+			close = '>'
+		case:
+			paired = false
+		}
+		invalid_open := (open >= 'a' && open <= 'z') ||
+			(open >= 'A' && open <= 'Z') ||
+			(open >= '0' && open <= '9') || open == ' ' || open == '\t' || open == '_'
+		prev := f.prev_nonspace
+		operand_end := (prev >= '0' && prev <= '9') ||
+			prev == '"' || prev == '\'' || prev == '`' ||
+			prev == ')' || prev == ']' || prev == '}' ||
+			f.prev_literal
+		if !invalid_open && (paired || f.pending_letter) && !operand_end {
+			letter_byte := f.letter if f.pending_letter else byte(0)
+			f.kind = 'p'
+			f.open = open
+			f.close = close
+			f.depth = 1
+			f.interpolating = ruby_percent_interpolating(letter_byte)
+			f.pending_letter = false
+			return false, false
+		}
+		state.stack_count -= 1
+		return true, false
+	case 'c':
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+		   is_ident_start(c) || (c >= '0' && c <= '9') {
+			state.stack_count -= 1
+			return true, false
+		} else if c == '\\' {
+			f.kind = 'e'
+		} else {
+			state.stack_count -= 1
+			return false, true
+		}
+	case 'e':
+		switch {
+		case c == 'C' || c == 'M' || c == 'c':
+			f.kind = 'C'
+		case c == 'u':
+			f.kind = 'u'
+		case c == 'x':
+			f.kind = 'h'
+			f.char_remaining = 2
+		case c >= '0' && c <= '7':
+			f.kind = 'o'
+			f.char_remaining = 2
+		case:
+			state.stack_count -= 1
+			return false, true
+		}
+	case 'C':
+		if c == '-' {
+			f.kind = 'B'
+		} else {
+			state.stack_count -= 1
+			state.prev_literal_operand = true
+			return true, false
+		}
+	case 'B':
+		if c == '\\' {
+			f.kind = 'e'
+		} else {
+			f.kind = 'e'
+			return true, false
+		}
+	case 'u':
+		if c == '{' {
+			f.kind = 'U'
+		} else if is_hex(c) {
+			f.kind = 'h'
+			f.char_remaining = 3
+		} else {
+			state.stack_count -= 1
+			state.prev_literal_operand = true
+			return true, false
+		}
+	case 'U':
+		if c == '}' {
+			state.stack_count -= 1
+			return false, true
+		}
+	case 'h':
+		if is_hex(c) && f.char_remaining > 0 {
+			f.char_remaining -= 1
+			if f.char_remaining == 0 {
+				state.stack_count -= 1
+				return false, true
+			}
+		} else {
+			state.stack_count -= 1
+			state.prev_literal_operand = true
+			return true, false
+		}
+	case 'o':
+		if c >= '0' && c <= '7' && f.char_remaining > 0 {
+			f.char_remaining -= 1
+			if f.char_remaining == 0 {
+				state.stack_count -= 1
+				return false, true
+			}
+		} else {
+			state.stack_count -= 1
+			state.prev_literal_operand = true
+			return true, false
+		}
+	}
+	return false, false
+}
+
 // ruby_comment_scan_byte feeds one byte of a logical line to the
 // comment scanner, returning true when the byte is the '#' that
 // starts an unquoted comment (the byte itself is not consumed into
@@ -1631,6 +1945,18 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 	literal_completed_at_byte := false
 	for {
 		reprocess := false
+		if state.stack_count > 0 {
+			// Interpolation nesting governs this byte (see
+			// ruby_comment_stack_scan_byte); the outer kind
+			// resumes when the stack empties.
+			completed: bool
+			reprocess, completed = ruby_comment_stack_scan_byte(state, c)
+			literal_completed_at_byte = literal_completed_at_byte || completed
+			if !reprocess {
+				break
+			}
+			continue
+		}
 		switch state.kind {
 		case .Normal:
 			if c == '#' {
@@ -1639,9 +1965,11 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.kind = .Quote
 				state.quote = c
 				state.escaped = false
+				state.pending_hash = false
 			} else if c == '%' {
 				state.kind = .Percent_Pending
 				state.percent_pending_letter = false
+				state.percent_letter = 0
 				state.percent_pending_prev = state.prev_nonspace
 				state.percent_pending_literal = state.prev_literal_operand
 			} else if c == '/' && !state.prev_literal_operand &&
@@ -1650,7 +1978,6 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.escaped = false
 				state.regexp_in_class = false
 				state.regexp_class_first = false
-				state.regexp_interp_depth = 0
 				state.regexp_pending_hash = false
 			} else if c == '?' {
 				// A character literal may open here, judged
@@ -1760,19 +2087,47 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				reprocess = true
 			}
 		case .Quote:
+			if state.pending_hash {
+				state.pending_hash = false
+				if c == '{' {
+					_ = ruby_interp_stack_push(
+						&state.stack,
+						&state.stack_count,
+						Ruby_Interp_Frame{kind = 'i', depth = 1},
+					)
+					break
+				}
+				// Not interpolation: scan c as content below.
+			}
 			if state.escaped {
 				state.escaped = false
 			} else if c == '\\' {
 				state.escaped = true
+			} else if c == '#' && state.quote != '\'' {
+				state.pending_hash = true
 			} else if c == state.quote {
 				state.kind = .Normal
 				literal_completed_at_byte = true
 			}
 		case .Percent:
+			if state.pending_hash {
+				state.pending_hash = false
+				if c == '{' {
+					_ = ruby_interp_stack_push(
+						&state.stack,
+						&state.stack_count,
+						Ruby_Interp_Frame{kind = 'i', depth = 1},
+					)
+					break
+				}
+				// Not interpolation: scan c as content below.
+			}
 			if state.escaped {
 				state.escaped = false
 			} else if c == '\\' {
 				state.escaped = true
+			} else if c == '#' && ruby_percent_interpolating(state.percent_letter) {
+				state.pending_hash = true
 			} else if state.percent_close != state.percent_open && c == state.percent_open {
 				state.percent_depth += 1
 			} else if c == state.percent_close {
@@ -1790,6 +2145,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			}
 			if letter && !state.percent_pending_letter {
 				state.percent_pending_letter = true
+				state.percent_letter = c
 			} else {
 				// c is the delimiter candidate, judged as in
 				// percent_literal_end: a non-alphanumeric,
@@ -1840,7 +2196,11 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			if state.regexp_pending_hash {
 				state.regexp_pending_hash = false
 				if c == '{' {
-					state.regexp_interp_depth = 1
+					_ = ruby_interp_stack_push(
+						&state.stack,
+						&state.stack_count,
+						Ruby_Interp_Frame{kind = 'i', depth = 1},
+					)
 					interp_open = true
 				}
 				// Otherwise not interpolation: scan c as
@@ -1854,12 +2214,6 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			} else if c == '\\' {
 				state.escaped = true
 				state.regexp_class_first = false
-			} else if state.regexp_interp_depth > 0 {
-				if c == '{' {
-					state.regexp_interp_depth += 1
-				} else if c == '}' {
-					state.regexp_interp_depth -= 1
-				}
 			} else if c == '#' {
 				// Interpolation only if '{' follows; either
 				// way the '#' is content, and as a class
@@ -1895,7 +2249,9 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 	// keyword, a new literal's interior, regexp option letters).
 	if literal_completed_at_byte {
 		state.prev_literal_operand = true
-	} else if (c == ' ' || c == '\t') && state.kind == .Normal {
+	} else if (c == ' ' || c == '\t') &&
+	   (state.kind == .Normal ||
+	    (state.stack_count > 0 && state.stack[state.stack_count - 1].kind == 'i')) {
 		// preserve prev_literal_operand across whitespace
 	} else {
 		state.prev_literal_operand = false
@@ -2462,6 +2818,121 @@ extract_binary_and_artifact_directives :: proc(
 	}
 }
 
+// ruby_percent_interpolating reports whether a percent literal
+// with the given type letter (0 for the bare form) interpolates:
+// %Q/%W/%I/%r/%x and bare %(...) do, %q/%w/%i/%s do not.
+@(private)
+ruby_percent_interpolating :: proc(letter: byte) -> bool {
+	switch letter {
+	case 0, 'Q', 'W', 'I', 'r', 'x':
+		return true
+	}
+	return false
+}
+
+// ruby_quoted_literal_end returns the index just past a quoted
+// literal starting at s[i] ('...', "...", or `...`) and whether
+// it closed. Double-quoted and backtick literals interpolate, so
+// a nested string inside #{...} cannot close the outer literal:
+// in "#{helper("{")}" the inner quotes pair with each other and
+// the literal "{" stays string content, where a naive quote scan
+// took the inner opening quote as the outer close and left that
+// brace visible to scope-depth counting. An unterminated literal
+// runs to the end of s. Nesting past a generous depth falls back
+// to a plain quote scan rather than recursing without bound on
+// pathological input.
+@(private)
+ruby_quoted_literal_end :: proc(s: string, i: int) -> (int, bool) {
+	return ruby_quoted_literal_end_depth(s, i, 0)
+}
+
+@(private)
+ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
+	quote := s[i]
+	interpolating := quote != '\'' && depth < 64
+	for j := i + 1; j < len(s); {
+		c := s[j]
+		if c == '\\' {
+			j += 2 // escaped byte cannot delimit or interpolate
+			continue
+		}
+		if interpolating && c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
+			end, _ := ruby_interp_end_depth(s, j, depth + 1)
+			j = end
+			continue
+		}
+		if c == quote {
+			return j + 1, true
+		}
+		j += 1
+	}
+	return len(s), false
+}
+
+// ruby_interp_end returns the index just past the } matching the
+// #{ at s[i], and whether it was found. The interpolation body is
+// code: nested strings, percent/regexp/character literals, and
+// hash/block braces inside it are scanned with their own rules,
+// so a brace inside a nested literal ("#{helper("}")}") neither
+// closes the interpolation nor leaks into the surrounding scan,
+// while real braces balance. An unterminated interpolation runs
+// to the end of s.
+@(private)
+ruby_interp_end :: proc(s: string, i: int) -> (int, bool) {
+	return ruby_interp_end_depth(s, i, 0)
+}
+
+@(private)
+ruby_interp_end_depth :: proc(s: string, i, depth: int) -> (int, bool) {
+	brace_depth := 1
+	// A '/', '%', or '?' right after a completed literal is
+	// division/modulo/ternary, not a literal opener
+	// ("#{/a/ / 2}"), exactly as in strip_quoted_literals.
+	last_literal_end := -1
+	for j := i + 2; j < len(s); {
+		c := s[j]
+		switch {
+		case c == '"' || c == '\'' || c == '`':
+			end, _ := ruby_quoted_literal_end_depth(s, j, depth + 1)
+			last_literal_end = end
+			j = end
+		case c == '?' && !ruby_after_completed_literal(s, j, last_literal_end):
+			if end := ruby_char_literal_end(s, j); end > j {
+				last_literal_end = end
+				j = end
+			} else {
+				j += 1
+			}
+		case c == '%' && !ruby_after_completed_literal(s, j, last_literal_end):
+			if end := percent_literal_end_depth(s, j, depth + 1); end > j {
+				last_literal_end = end
+				j = end
+			} else {
+				j += 1
+			}
+		case c == '/' && !ruby_after_completed_literal(s, j, last_literal_end):
+			if end := regexp_literal_end_depth(s, j, depth + 1); end > j {
+				last_literal_end = end
+				j = end
+			} else {
+				j += 1
+			}
+		case c == '{':
+			brace_depth += 1
+			j += 1
+		case c == '}':
+			brace_depth -= 1
+			j += 1
+			if brace_depth == 0 {
+				return j, true
+			}
+		case:
+			j += 1
+		}
+	}
+	return len(s), false
+}
+
 // percent_literal_end returns the index just past a Ruby percent
 // literal starting at s[i] == '%' (%q{...}, %w[...], %(...) etc.), or
 // -1 when the '%' is not a literal opener (modulo, %=, format). Paired
@@ -2474,14 +2945,21 @@ extract_binary_and_artifact_directives :: proc(
 // the variable q, not a %q+...+ literal, and treating it as one
 // retains '+' as an unmatched delimiter that hides following lines.
 percent_literal_end :: proc(s: string, i: int) -> int {
+	return percent_literal_end_depth(s, i, 0)
+}
+
+@(private)
+percent_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 	j := i + 1
 	if j >= len(s) {
 		return -1
 	}
 	letter := false
+	letter_byte: byte = 0
 	switch s[j] {
 	case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
 		letter = true
+		letter_byte = s[j]
 		j += 1
 		if j >= len(s) {
 			return -1
@@ -2525,18 +3003,28 @@ percent_literal_end :: proc(s: string, i: int) -> int {
 			}
 		}
 	}
-	depth := 1
+	delim_depth := 1
 	for k := j + 1; k < len(s); k += 1 {
 		c := s[k]
 		if c == '\\' {
 			k += 1 // escaped byte cannot delimit (loop adds one more)
 			continue
 		}
+		if depth < 64 && ruby_percent_interpolating(letter_byte) && c == '#' &&
+		   k + 1 < len(s) && s[k + 1] == '{' {
+			// Interpolation body is code: a delimiter inside a
+			// nested string (%Q{#{helper("}")}}) is content,
+			// not this literal's close, and the body's own
+			// braces do not nest the delimiter depth.
+			end, _ := ruby_interp_end_depth(s, k, depth + 1)
+			k = end - 1 // loop adds one more
+			continue
+		}
 		if close != open && c == open {
-			depth += 1
+			delim_depth += 1
 		} else if c == close {
-			depth -= 1
-			if depth == 0 {
+			delim_depth -= 1
+			if delim_depth == 0 {
 				return k + 1
 			}
 		}
@@ -2554,6 +3042,11 @@ percent_literal_end :: proc(s: string, i: int) -> int {
 // interpolation cannot close the literal; trailing option letters
 // are consumed. An unterminated literal runs to the end of the line.
 regexp_literal_end :: proc(s: string, i: int) -> int {
+	return regexp_literal_end_depth(s, i, 0)
+}
+
+@(private)
+regexp_literal_end_depth :: proc(s: string, i, depth: int) -> int {
 	k := i - 1
 	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 		k -= 1
@@ -2584,7 +3077,6 @@ regexp_literal_end :: proc(s: string, i: int) -> int {
 	}
 	in_class := false
 	class_first := false
-	interp_depth := 0
 	for j := i + 1; j < len(s); j += 1 {
 		c := s[j]
 		if c == '\\' {
@@ -2592,17 +3084,12 @@ regexp_literal_end :: proc(s: string, i: int) -> int {
 			class_first = false
 			continue
 		}
-		if interp_depth > 0 {
-			if c == '{' {
-				interp_depth += 1
-			} else if c == '}' {
-				interp_depth -= 1
-			}
-			continue
-		}
-		if c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
-			interp_depth = 1
-			j += 1
+		if depth < 64 && c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
+			// Interpolation body is code: a slash or brace
+			// inside a nested string (/#{helper("}")}/) is
+			// content, not this literal's close.
+			end, _ := ruby_interp_end_depth(s, j, depth + 1)
+			j = end - 1 // loop adds one more
 			class_first = false
 			continue
 		}
@@ -2750,27 +3237,21 @@ ruby_after_completed_literal :: proc(s: string, i, last_literal_end: int) -> boo
 // literal, a regexp literal, or a character literal (`?#`, `?'`),
 // or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string) -> int {
-	in_quote: byte = 0
-	escaped := false
 	last_literal_end := -1
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if in_quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == in_quote {
-				in_quote = 0
-				last_literal_end = i + 1
-			}
-		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
+		if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
 				last_literal_end = end
 				i = end - 1
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
-			in_quote = c
+			// Skip the whole literal, interpolation and nested
+			// strings included: a '#' inside a nested string
+			// ("#{helper("#")}") is content, not a comment.
+			end, _ := ruby_quoted_literal_end(s, i)
+			last_literal_end = end
+			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := percent_literal_end(s, i); end > i {
 				last_literal_end = end
@@ -2810,27 +3291,11 @@ find_unquoted_comment_index :: proc(s: string) -> int {
 // read the delimiter from the original text.
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) -> string {
 	bytes := make([]byte, len(s), allocator)
-	in_quote: byte = 0
-	escaped := false
 	last_literal_end := -1
 
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if in_quote != 0 {
-			if escaped {
-				escaped = false
-				bytes[i] = ' '
-			} else if c == '\\' {
-				escaped = true
-				bytes[i] = ' '
-			} else if c == in_quote {
-				in_quote = 0
-				bytes[i] = '0' // operand placeholder (see above)
-				last_literal_end = i + 1
-			} else {
-				bytes[i] = ' '
-			}
-		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
+		if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
@@ -2842,8 +3307,21 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 				bytes[i] = c
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
-			in_quote = c
-			bytes[i] = ' '
+			// Mask the whole literal, interpolation and nested
+			// strings included: in "#{helper("{")}" the inner
+			// "{" is string content, and leaving it visible
+			// added a phantom scope level that kept helper
+			// exclusion active past the helper's `end`. Real
+			// hash/block braces outside literals stay visible.
+			// An unterminated literal masks to the end of the
+			// line, its placeholder on the final byte.
+			end, _ := ruby_quoted_literal_end(s, i)
+			for k := i; k < end; k += 1 {
+				bytes[k] = ' '
+			}
+			bytes[end - 1] = '0' // operand placeholder (see above)
+			last_literal_end = end
+			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := percent_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
@@ -2869,11 +3347,6 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator) ->
 		} else {
 			bytes[i] = c
 		}
-	}
-	if in_quote != 0 && len(bytes) > 0 {
-		// Unterminated on this line: the literal operand still
-		// occupies the tail, so keep its placeholder.
-		bytes[len(bytes) - 1] = '0'
 	}
 	return string(bytes)
 }
@@ -2988,10 +3461,233 @@ Ruby_Literal_State :: struct {
 	// not delimiter nesting, so those carry across lines too: a
 	// fake cask header inside a multiline regexp must not validate
 	// as a real header.
-	regexp:       bool,
-	in_class:     bool,
-	class_first:  bool,
-	interp_depth: int,
+	regexp:      bool,
+	in_class:    bool,
+	class_first: bool,
+	// quoted: a plain single/double/backtick string (open ==
+	// close, no delimiter nesting). interpolating: #{...} inside
+	// is code (double/backtick strings, %Q-style percent literals,
+	// regexps), so a nested string there cannot close this
+	// literal. stack carries that interpolation nesting across
+	// lines: a nested string opened inside #{...} on one line
+	// still governs the next.
+	quoted:        bool,
+	interpolating: bool,
+	stack:         [32]Ruby_Interp_Frame,
+	stack_count:   int,
+}
+
+// Ruby_Interp_Frame is one level of interpolation nesting inside
+// a literal: 'i' interpolation code (depth = brace depth), 'q' a
+// nested quoted string, 'p' a nested percent literal, 'r' a
+// nested regexp. The resumable comment scanner adds its own
+// pending kinds ('P' percent-pending, 'c'/'e'/... character
+// literal substates) on the same frame shape.
+@(private)
+Ruby_Interp_Frame :: struct {
+	kind:          byte,
+	open:          byte,
+	close:         byte,
+	depth:         int,
+	interpolating: bool,
+	escaped:       bool,
+	pending_hash:  bool, // '#' seen; '{' next would open interpolation
+	in_class:      bool,
+	class_first:   bool,
+	// Comment-scanner pending state (percent/character literals).
+	pending_letter: bool,
+	letter:         byte,
+	prev_nonspace:  byte,
+	prev_literal:   bool,
+	char_remaining: int,
+}
+
+@(private)
+ruby_interp_stack_push :: proc(
+	stack: ^[32]Ruby_Interp_Frame,
+	count: ^int,
+	frame: Ruby_Interp_Frame,
+) -> bool {
+	if count^ >= len(stack) {
+		return false
+	}
+	stack[count^] = frame
+	count^ += 1
+	return true
+}
+
+// ruby_percent_opener parses the letter and delimiter of a
+// percent literal at s[i] == '%' that percent_literal_end has
+// already accepted, returning the index where its body starts.
+@(private)
+ruby_percent_opener :: proc(s: string, i: int) -> (letter, open, close: byte, body_start: int) {
+	j := i + 1
+	switch s[j] {
+	case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
+		letter = s[j]
+		j += 1
+	}
+	open = s[j]
+	close = open
+	switch open {
+	case '(':
+		close = ')'
+	case '[':
+		close = ']'
+	case '{':
+		close = '}'
+	case '<':
+		close = '>'
+	}
+	return letter, open, close, j + 1
+}
+
+// ruby_literal_stack_scan scans s[i] as the top interpolation
+// frame of a multiline literal, returning the next index. A
+// comment inside interpolation code runs to the end of the line,
+// so it returns len(s) with the frame preserved for the next.
+@(private)
+ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -> int {
+	f := &state.stack[state.stack_count - 1]
+	c := s[i]
+	if f.pending_hash {
+		f.pending_hash = false
+		if c == '{' {
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame{kind = 'i', depth = 1},
+			)
+			return i + 1
+		}
+		// Not interpolation: scan c as frame content below.
+	}
+	switch f.kind {
+	case 'i':
+		// A '/', '%', or '?' right after a completed nested
+		// literal is division/modulo/ternary, not an opener.
+		after_literal := f.prev_literal
+		if c != ' ' && c != '\t' {
+			f.prev_literal = false
+		}
+		switch {
+		case c == '#':
+			return len(s) // comment to end of line
+		case c == '"' || c == '\'' || c == '`':
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame {
+					kind = 'q',
+					open = c,
+					close = c,
+					depth = 1,
+					interpolating = c != '\'',
+				},
+			)
+		case c == '?' && !after_literal:
+			if end := ruby_char_literal_end(s, i); end > i {
+				f.prev_literal = true
+				return end
+			}
+		case c == '%' && !after_literal:
+			if percent_literal_end(s, i) > i {
+				letter, open, close, body_start := ruby_percent_opener(s, i)
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame {
+						kind = 'p',
+						open = open,
+						close = close,
+						depth = 1,
+						interpolating = ruby_percent_interpolating(letter),
+					},
+				)
+				return body_start
+			}
+		case c == '/' && !after_literal:
+			if regexp_literal_end(s, i) > i {
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame{kind = 'r', open = '/', close = '/', depth = 1, interpolating = true},
+				)
+			}
+		case c == '{':
+			f.depth += 1
+		case c == '}':
+			f.depth -= 1
+			if f.depth <= 0 {
+				state.stack_count -= 1
+			}
+		}
+		return i + 1
+	case 'q', 'p', 'r':
+		if f.escaped {
+			f.escaped = false
+			f.class_first = false
+			return i + 1
+		}
+		if c == '\\' {
+			f.escaped = true
+			f.class_first = false
+			return i + 1
+		}
+		if f.interpolating && c == '#' {
+			f.pending_hash = true
+			f.class_first = false
+			return i + 1
+		}
+		if f.kind == 'r' {
+			if f.in_class {
+				if c == ']' && !f.class_first {
+					f.in_class = false
+				} else if !(f.class_first && c == '^') {
+					f.class_first = false
+				}
+				return i + 1
+			}
+			if c == '[' {
+				f.in_class = true
+				f.class_first = true
+				return i + 1
+			}
+			if c == '/' {
+				state.stack_count -= 1
+				if state.stack_count > 0 && state.stack[state.stack_count - 1].kind == 'i' {
+					state.stack[state.stack_count - 1].prev_literal = true
+				}
+				end := i + 1
+				for end < len(s) {
+					o := s[end]
+					if o == 'i' || o == 'm' || o == 'x' || o == 'o' ||
+					   o == 'u' || o == 'n' || o == 's' || o == 'e' {
+						end += 1
+					} else {
+						break
+					}
+				}
+				return end
+			}
+			return i + 1
+		}
+		if f.kind == 'p' && f.close != f.open && c == f.open {
+			f.depth += 1
+			return i + 1
+		}
+		if c == f.close {
+			f.depth -= 1
+			if f.depth <= 0 {
+				state.stack_count -= 1
+				if state.stack_count > 0 && state.stack[state.stack_count - 1].kind == 'i' {
+					state.stack[state.stack_count - 1].prev_literal = true
+				}
+			}
+		}
+		return i + 1
+	}
+	return i + 1
 }
 
 // ruby_literal_continuation scans s as the continuation of the
@@ -2999,28 +3695,29 @@ Ruby_Literal_State :: struct {
 // rest just past the closing delimiter when the literal closes in
 // s, or (len(s), false) when it is still open at end of line.
 ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
-	if state.regexp {
-		// Mirror regexp_literal_end's body scan, carrying its
-		// character-class / interpolation state in the state
-		// struct so it survives the line break.
-		for i := 0; i < len(s); i += 1 {
-			c := s[i]
+	i := 0
+	for i < len(s) {
+		if state.stack_count > 0 {
+			i = ruby_literal_stack_scan(state, s, i)
+			continue
+		}
+		c := s[i]
+		if state.regexp {
+			// Mirror regexp_literal_end's body scan, carrying
+			// its character-class / interpolation state in
+			// the state struct so it survives the line break.
 			if c == '\\' {
-				i += 1 // escaped byte cannot delimit
+				i += 2 // escaped byte cannot delimit
 				state.class_first = false
 				continue
 			}
-			if state.interp_depth > 0 {
-				if c == '{' {
-					state.interp_depth += 1
-				} else if c == '}' {
-					state.interp_depth -= 1
-				}
-				continue
-			}
 			if c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
-				state.interp_depth = 1
-				i += 1
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame{kind = 'i', depth = 1},
+				)
+				i += 2
 				state.class_first = false
 				continue
 			}
@@ -3030,18 +3727,21 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				} else if !(state.class_first && c == '^') {
 					state.class_first = false
 				}
+				i += 1
 				continue
 			}
 			if c == '[' {
 				state.in_class = true
 				state.class_first = true
+				i += 1
 				continue
 			}
 			if c == '/' {
 				end := i + 1
 				for end < len(s) {
 					o := s[end]
-					if o == 'i' || o == 'm' || o == 'x' || o == 'o' || o == 'u' || o == 'n' || o == 's' || o == 'e' {
+					if o == 'i' || o == 'm' || o == 'x' || o == 'o' ||
+					   o == 'u' || o == 'n' || o == 's' || o == 'e' {
 						end += 1
 					} else {
 						break
@@ -3049,16 +3749,23 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				}
 				return end, true
 			}
-		}
-		return len(s), false
-	}
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		if c == '\\' {
-			i += 1 // escaped byte cannot delimit (loop adds one more)
+			i += 1
 			continue
 		}
-		if state.close != state.open && c == state.open {
+		if c == '\\' {
+			i += 2 // escaped byte cannot delimit
+			continue
+		}
+		if state.interpolating && c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame{kind = 'i', depth = 1},
+			)
+			i += 2
+			continue
+		}
+		if !state.quoted && state.close != state.open && c == state.open {
 			state.depth += 1
 		} else if c == state.close {
 			state.depth -= 1
@@ -3066,6 +3773,14 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				return i + 1, true
 			}
 		}
+		i += 1
+	}
+	// A backslash or '#' at the end of the line does not carry
+	// into the next: backslash-newline is consumed, and a '{' on
+	// the next line after a trailing '#' is not interpolation.
+	for k in 0 ..< state.stack_count {
+		state.stack[k].escaped = false
+		state.stack[k].pending_hash = false
 	}
 	return len(s), false
 }
@@ -3118,25 +3833,28 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			    code[i - 2] == '=' || code[i - 2] == ':') {
 				continue
 			}
-			closed := false
-			for j := i + 1; j < len(code); j += 1 {
-				if code[j] == '\\' {
-					j += 1
-					continue
-				}
-				if code[j] == c {
-					i = j
-					last_literal_end = j + 1
-					closed = true
-					break
-				}
+			// The continuation scan decides where the string
+			// closes, interpolation and nested strings
+			// included ("#{helper("{")}"), and carries the
+			// nesting state across the line break when it
+			// does not close.
+			candidate := Ruby_Literal_State {
+				active        = true,
+				open          = c,
+				close         = c,
+				depth         = 1,
+				quoted        = true,
+				interpolating = c != '\'',
 			}
+			rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 			if !closed {
 				if track_quotes {
-					state^ = Ruby_Literal_State{active = true, open = c, close = c, depth = 1}
+					state^ = candidate
 				}
 				return
 			}
+			last_literal_end = i + 1 + rest
+			i = last_literal_end - 1 // loop adds one more
 			continue
 		}
 		if c == '/' {
@@ -3153,7 +3871,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 				continue // division after a literal operand
 			}
 			if end := regexp_literal_end(code, i); end > i {
-				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true}
+				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true}
 				rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 				if !closed {
 					state^ = candidate
@@ -3168,29 +3886,15 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 		   percent_literal_end(code, i) <= i {
 			continue
 		}
-		j := i + 1
-		if j < len(code) {
-			switch code[j] {
-			case 'q', 'Q', 'w', 'W', 'i', 'I', 'r', 's', 'x':
-				j += 1
-			}
+		letter, open, close, body_start := ruby_percent_opener(code, i)
+		j := body_start - 1
+		candidate := Ruby_Literal_State {
+			active        = true,
+			open          = open,
+			close         = close,
+			depth         = 1,
+			interpolating = ruby_percent_interpolating(letter),
 		}
-		if j >= len(code) {
-			return
-		}
-		open := code[j]
-		close := open
-		switch open {
-		case '(':
-			close = ')'
-		case '[':
-			close = ']'
-		case '{':
-			close = '}'
-		case '<':
-			close = '>'
-		}
-		candidate := Ruby_Literal_State{active = true, open = open, close = close, depth = 1}
 		rest, closed := ruby_literal_continuation(&candidate, code[j + 1:])
 		if !closed {
 			state^ = candidate
@@ -3284,7 +3988,9 @@ is_ruby_end_marker :: proc(line: string) -> bool {
 // When a multiline literal closes mid-line, only the suffix after
 // the closing delimiter is code, and that suffix is returned so
 // scope consumers see e.g. the `end` in `}; end` (discarding it left
-// the enclosing block open and misattributed following blocks).
+// the enclosing block open and misattributed following blocks),
+// prefixed with a `0` placeholder for the completed literal operand
+// it follows (see below).
 // Literal contents before the delimiter stay excluded. The suffix
 // can still open a heredoc or another literal, so it is scanned for
 // those before returning.
@@ -3316,6 +4022,21 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		code := remainder
 		if comment_idx := find_unquoted_comment_index(remainder); comment_idx >= 0 {
 			code = remainder[:comment_idx]
+		}
+		if len(strings.trim_space(code)) > 0 {
+			// The suffix follows a completed literal operand,
+			// and must keep that context: returned bare, a
+			// postfix conditional (`} if false`) read as a new
+			// conditional block and a division (`} / 2`) opened
+			// regexp state, each leaving the enclosing scope
+			// open past its `end`. Prefix the same `0` operand
+			// placeholder strip_quoted_literals leaves for a
+			// masked literal, so every scan of the suffix (and
+			// every consumer judging it) sees the operand it
+			// follows. Real closures stay visible after it
+			// (`0; end`, `0}`).
+			remainder = fmt.tprintf("0%s", remainder)
+			code = fmt.tprintf("0%s", code)
 		}
 		if strings.contains(code, "<<") {
 			queue_heredoc_terminators(tracker, code)

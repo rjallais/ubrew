@@ -774,4 +774,23 @@ test_finalize_formula_upgrade_revalidates_under_lock :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg deleted")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "new keg retained")
+
+	// A qualified request (alice/tools/foo) installs under the
+	// canonical keg Cellar/foo: finalize must judge and write
+	// the canonical keg paths and records, not
+	// Cellar/alice/tools/foo (which does not exist, so the
+	// upgrade failed after the new version was installed and
+	// the old keg and stale records stayed).
+	_ = os.make_directory_all(fmt.tprintf("%s/Cellar/foo/1.0", base), os.perm(0o755))
+	testing.expect(t, installer.write_linked_keg_record("foo", "1.0"), "seed old-version record for qualified finalize")
+	testing.expect(t, installer.write_opt_links("foo", "1.0"), "seed old-version opt links for qualified finalize")
+	testing.expect(t, finalize_formula_upgrade("alice/tools/foo", "1.0", "2.0"), "qualified-name finalize succeeds")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "2.0")
+	if target, err := os.read_link(fmt.tprintf("%s/prefix/opt/foo", base), context.temp_allocator); err == nil {
+		testing.expect_value(t, target, fmt.tprintf("%s/Cellar/foo/2.0", base))
+	} else {
+		testing.expect(t, false, "opt link readable after qualified finalize")
+	}
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg deleted by qualified finalize")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/alice", base)), "no qualified keg tree created")
 }

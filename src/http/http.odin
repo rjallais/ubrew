@@ -105,6 +105,7 @@ option :: enum c.int {
 	NETRC            = OPTTYPE_LONG          + 51,
 	NETRC_FILE       = OPTTYPE_OBJECTPOINT   + 118,
 	PINNEDPUBLICKEY  = OPTTYPE_OBJECTPOINT   + 230,
+	PROXY_PINNEDPUBLICKEY = OPTTYPE_OBJECTPOINT + 263,
 	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
 	REDIR_PROTOCOLS_STR = OPTTYPE_OBJECTPOINT + 319,
 }
@@ -428,6 +429,14 @@ Curlrc_Proxy :: struct {
 	// responses the curl tool would have refused.
 	pinned_pubkey:     string,
 	has_pinned_pubkey: bool,
+	// Proxy public-key pin (`proxy-pinnedpubkey`), forwarded as
+	// CURLOPT_PROXY_PINNEDPUBLICKEY: the origin pin above does
+	// not cover the proxy connection, so dropping this lets a
+	// proxy with an otherwise-valid certificate but a different
+	// key receive Proxy-Authorization credentials the curl tool
+	// would have withheld.
+	proxy_pinned_pubkey:     string,
+	has_proxy_pinned_pubkey: bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -773,6 +782,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "pinnedpubkey":
 			cfg.pinned_pubkey = value
 			cfg.has_pinned_pubkey = true
+		case "proxy-pinnedpubkey":
+			cfg.proxy_pinned_pubkey = value
+			cfg.has_proxy_pinned_pubkey = true
 		case "proxy-cacert":
 			cfg.proxy_cacert = value
 			cfg.has_proxy_cacert = true
@@ -1140,20 +1152,30 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 			return false
 		}
 	}
-	if cfg.has_pinned_pubkey && len(cfg.pinned_pubkey) > 0 {
-		// Fail closed: a pin libcurl cannot apply (built
-		// without pinning support) must refuse the transfer
-		// rather than proceed unpinned. An empty value clears
-		// the pin, as in the curl tool, and forwards nothing.
-		pin_c, pin_err := strings.clone_to_cstring(cfg.pinned_pubkey, context.allocator)
+	// Public-key pins fail closed: a pin libcurl cannot apply
+	// (built without pinning support) must refuse the transfer
+	// rather than proceed unpinned. An empty value clears the
+	// pin, as in the curl tool, and forwards nothing. The proxy
+	// pin is separate: the origin pin does not cover the proxy
+	// connection that receives Proxy-Authorization credentials.
+	apply_pin :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) -> bool {
+		if len(value) == 0 {
+			return true
+		}
+		pin_c, pin_err := strings.clone_to_cstring(value, context.allocator)
 		if pin_err != nil {
 			return false
 		}
-		pin_rc := api.easy_setopt(h, .PINNEDPUBLICKEY, pin_c)
+		pin_rc := api.easy_setopt(h, opt, pin_c)
 		delete(pin_c, context.allocator)
-		if pin_rc != .E_OK {
-			return false
-		}
+		return pin_rc == .E_OK
+	}
+	if cfg.has_pinned_pubkey && !apply_pin(api, h, .PINNEDPUBLICKEY, cfg.pinned_pubkey) {
+		return false
+	}
+	if cfg.has_proxy_pinned_pubkey &&
+	   !apply_pin(api, h, .PROXY_PINNEDPUBLICKEY, cfg.proxy_pinned_pubkey) {
+		return false
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {
 		set_string_option(api, h, .CAINFO, cfg.cacert)

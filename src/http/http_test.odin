@@ -213,8 +213,23 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("pinnedpubkey = sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", &cfg)
 	testing.expect(t, cfg.has_pinned_pubkey && cfg.pinned_pubkey == "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "curlrc pinnedpubkey parsed")
+	// proxy-pinnedpubkey pins the proxy connection itself, which
+	// the origin pin does not cover: dropping it sends
+	// Proxy-Authorization credentials to a proxy whose key the
+	// pin rejects. It parses separately for
+	// CURLOPT_PROXY_PINNEDPUBLICKEY (10263); later options win.
+	testing.expect_value(t, int(option.PROXY_PINNEDPUBLICKEY), 10263)
+	cfg = {}
+	parse_curlrc_proxy_into(
+		"proxy-pinnedpubkey = sha256//BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n" +
+		"--proxy-pinnedpubkey sha256//CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy_pinned_pubkey && cfg.proxy_pinned_pubkey == "sha256//CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=", "curlrc proxy-pinnedpubkey parsed, later wins")
+	testing.expect(t, !cfg.has_pinned_pubkey, "proxy pin does not set origin pin")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_pinned_pubkey, "no proxy pin means nothing forwarded")
 	testing.expect(t, !cfg.has_http_auth, "no auth method means Basic default stands")
 	// Protocol restrictions must reach PROTOCOLS_STR (10318) /
 	// REDIR_PROTOCOLS_STR (10319), expanded from the curl-tool
@@ -274,6 +289,8 @@ fake_reject_enabled: bool
 fake_netrc_seen: bool
 @(private)
 fake_netrc_file_seen: bool
+@(private)
+fake_proxy_pin_seen: bool
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -284,6 +301,8 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_netrc_seen = true
 	} else if opt == .NETRC_FILE {
 		fake_netrc_file_seen = true
+	} else if opt == .PROXY_PINNEDPUBLICKEY {
+		fake_proxy_pin_seen = true
 	}
 	return .E_OK
 }
@@ -310,6 +329,19 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PINNEDPUBLICKEY must refuse the transfer")
 	fake_reject_enabled = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted pin applies cleanly")
+	// The proxy pin reaches the handle as
+	// PROXY_PINNEDPUBLICKEY and likewise refuses when libcurl
+	// rejects it, rather than sending proxy credentials to an
+	// unpinned proxy.
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-pinnedpubkey = sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", &cfg)
+	fake_proxy_pin_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted proxy pin applies cleanly")
+	testing.expect(t, fake_proxy_pin_seen, "proxy pin forwarded to libcurl handle")
+	fake_reject_enabled = true
+	fake_rejected_option = .PROXY_PINNEDPUBLICKEY
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_PINNEDPUBLICKEY must refuse the transfer")
+	fake_reject_enabled = false
 }
 
 @(test)

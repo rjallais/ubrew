@@ -40,9 +40,29 @@ Keg_Repair_Snapshots :: struct {
 
 // selection_generation_path is the per-formula invalidation marker
 // for repair snapshots, beside the locks and deferred-recovery
-// payloads under db/.
+// payloads under db/. The filename uses the formula lock's
+// unambiguous, bounded encoding (see installer.lock_key_encode):
+// a plain `/` -> `_` flattening overflowed NAME_MAX for a
+// 256-byte registry name (the read then failed instead of
+// reporting absence, making every snapshot incomplete) and let
+// distinct names such as org/repo_a/b and org/repo/a_b share a
+// marker. 255 is NAME_MAX; the marker has no suffix.
 @(private)
 selection_generation_path :: proc(root, name: string) -> string {
+	return fmt.tprintf("%s/db/selection-generation/%s", root, installer.lock_key_encode(name, 255))
+}
+
+// selection_generation_legacy_path is the pre-encoding marker
+// name (plain `/` -> `_`). Existing markers keep their meaning
+// across the encoding change: reads fall back to the legacy file
+// when the encoded one is absent, so a generation bumped before
+// the change still invalidates snapshots taken before it instead
+// of resetting to 0. Writes always use the encoded path; the
+// legacy file is left in place, since a name that collided with
+// this one under the flattening may still read its generation
+// from it until its own first bump.
+@(private)
+selection_generation_legacy_path :: proc(root, name: string) -> string {
 	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
 	return fmt.tprintf("%s/db/selection-generation/%s", root, safe)
 }
@@ -54,19 +74,43 @@ selection_generation_path :: proc(root, name: string) -> string {
 // into 0, which could let a stale snapshot replay.
 @(private)
 read_selection_generation :: proc(root, name: string) -> (i64, bool) {
-	data, rerr := os.read_entire_file(selection_generation_path(root, name), context.allocator)
-	if rerr != nil {
-		if rerr == .Not_Exist {
-			return 0, true
+	// read_marker reports (generation, conclusive, present): a
+	// missing marker is conclusively absent, any other read or
+	// parse failure is inconclusive (present distinguishes a
+	// corrupt marker from an absent one for the legacy fallback).
+	read_marker :: proc(path: string) -> (i64, bool, bool) {
+		data, rerr := os.read_entire_file(path, context.allocator)
+		if rerr != nil {
+			if rerr == .Not_Exist {
+				return 0, true, false
+			}
+			return 0, false, false
 		}
-		return 0, false
+		defer delete(data, context.allocator)
+		gen, ok := strconv.parse_i64(strings.trim_space(string(data)))
+		if !ok || gen < 0 {
+			return 0, false, true
+		}
+		return gen, true, true
 	}
-	defer delete(data, context.allocator)
-	gen, ok := strconv.parse_i64(strings.trim_space(string(data)))
-	if !ok || gen < 0 {
-		return 0, false
+	gen, conclusive, present := read_marker(selection_generation_path(root, name))
+	if present || !conclusive {
+		return gen, conclusive
 	}
-	return gen, true
+	// No encoded marker yet: a marker written under the legacy
+	// flattening still carries the generation (see
+	// selection_generation_legacy_path). A legacy name past
+	// NAME_MAX could never have been written, so there is
+	// nothing to fall back to for it.
+	legacy := selection_generation_legacy_path(root, name)
+	if legacy == selection_generation_path(root, name) {
+		return 0, true
+	}
+	if idx := strings.last_index_byte(legacy, '/'); idx >= 0 && len(legacy) - idx - 1 > 255 {
+		return 0, true
+	}
+	gen, conclusive, _ = read_marker(legacy)
+	return gen, conclusive
 }
 
 // bump_selection_generation records that a standalone link/unlink

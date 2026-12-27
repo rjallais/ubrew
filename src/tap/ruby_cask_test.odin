@@ -2143,3 +2143,141 @@ test_ruby_cask_trigger8_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, comment_idx, find_unquoted_comment_index(sample))
 	}
 }
+
+@(test)
+test_ruby_cask_trigger11_regressions :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// A nested string inside interpolation pairs its own quotes:
+	// the "{" in "#{helper("{")}" is string content, not a scope
+	// brace. Masking it as one kept helper exclusion active past
+	// the helper's `end` and discarded the sha256 after it. Real
+	// hash braces around an interpolated string stay visible, and
+	// a '#' inside a nested string is not a comment (whole-line
+	// and resumable comment scans agree).
+	testing.expect(
+		t,
+		!strings.contains(strip_quoted_literals(`note = "#{helper("{")}"`), "{"),
+		"nested-string brace masked",
+	)
+	testing.expect(
+		t,
+		strings.contains(strip_quoted_literals(`x = {a: "#{1}"}`), "{"),
+		"real hash brace preserved around interpolation",
+	)
+	testing.expect(
+		t,
+		!strings.contains(strip_quoted_literals(`note = %Q{#{helper("}")}}`), "}"),
+		"percent-literal nested-string brace masked",
+	)
+	testing.expect(
+		t,
+		!strings.contains(strip_quoted_literals(`pattern = /#{helper("}")}/`), "}"),
+		"regexp nested-string brace masked",
+	)
+	comment_samples := []string{
+		`note = "#{helper("#")}" # comment`,
+		`note = "#{helper("{")}" # comment`,
+		`note = %Q{#{helper("#")}} # comment`,
+		`pattern = /#{helper("#")}/ # comment`,
+		`note = "#{/a/ / 2}" # comment`,
+		`note = "#{"a" / 2}" # comment`,
+	}
+	for sample in comment_samples {
+		testing.expect_value(
+			t,
+			find_unquoted_comment_index(sample),
+			len(sample) - len("# comment"),
+		)
+		state: Ruby_Comment_Scan_State
+		comment_idx := -1
+		for i in 0 ..< len(sample) {
+			if ruby_comment_scan_byte(&state, sample[i]) {
+				comment_idx = i
+				break
+			}
+		}
+		testing.expect_value(t, comment_idx, find_unquoted_comment_index(sample))
+	}
+	nested := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    note = \"#{helper(\"{\")}\"\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(nested, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "nested-interpolation helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+
+	// The same nesting carried across lines: the nested string
+	// on the interpolation's second line cannot close the outer
+	// string, so the helper still ends at its own `end`.
+	multiline_nested := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    note = \"#{\n" +
+		"      helper(\"}\")\n" +
+		"    }\"\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	cm, okm := parse_ruby_cask(multiline_nested, "app")
+	defer destroy_ruby_cask(cm)
+	testing.expect(t, okm, "multiline nested-interpolation helper cask parses")
+	testing.expect_value(t, cm.sha256, sha)
+
+	// A closing `end` inside an expression counts where it sits:
+	// `(begin 1 end)` nets to zero instead of leaving the begin
+	// scope for the helper's `end` to close. Longer identifiers,
+	// labels, symbols, and method calls named `end` close
+	// nothing, and a postfix condition after the closer still
+	// opens nothing.
+	testing.expect_value(t, ruby_block_depth_delta("value = (begin 1 end)"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("value = (begin 1 end) while false"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("ending = 1"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("x = {end: 1}"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("x = :end"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("x = range.end"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("def foo(value = begin 1 end)"), 1)
+	paren_begin := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    value = (begin 1 end)\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(paren_begin, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "parenthesized begin/end helper cask parses")
+	testing.expect_value(t, c2.sha256, sha)
+
+	// A multiline literal's closing suffix keeps its completed
+	// operand: `} if false` is a postfix conditional on the
+	// literal, not a new conditional block, and `} / 2` is
+	// division, not a regexp opener. Either misreading left the
+	// helper exclusion active and discarded the sha256.
+	suffixes := []string{" if false", " unless true", " while false", " / 2"}
+	for suffix in suffixes {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n",
+			"    note = %q{\n",
+			"text\n",
+			"}", suffix, "\n",
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c3, ok3 := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok3, "multiline-literal suffix helper cask parses")
+		testing.expect_value(t, c3.sha256, sha)
+		destroy_ruby_cask(c3)
+	}
+}
