@@ -5085,7 +5085,7 @@ cask_replacement_needs_host_check :: proc(conflict: Cask_Install_Conflict, force
     return conflict == .Replace || (conflict == .None && force)
 }
 
-install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
+install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock_flat := "") -> bool {
     fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
     c, err := api.fetch_cask(cask_token)
     if err != nil {
@@ -5106,12 +5106,24 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
     // overwritten by this one (both reporting success). Removal
     // and install therefore run through their locked entry
     // points, which must not take/close a second descriptor.
-    lock_fd, lock_ok := installer.acquire_cask_lock(flat)
-    if !lock_ok {
-        fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
-        return false
+    // held_lock_flat: the caller (cask upgrade) already holds
+    // the lock for that directory across its own removal and
+    // this install; when it names this install's directory,
+    // taking a second descriptor would release the caller's
+    // fcntl lock on close, reopening the gap. A different
+    // held directory still takes this install's own lock.
+    lock_fd: posix.FD = -1
+    if held_lock_flat != flat {
+        fd, lock_ok := installer.acquire_cask_lock(flat)
+        if !lock_ok {
+            fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
+            return false
+        }
+        lock_fd = fd
     }
-    defer posix.close(lock_fd)
+    defer if lock_fd != -1 {
+        posix.close(lock_fd)
+    }
     if cask_is_installed(flat) {
         // A qualified request whose basename directory holds a
         // same-named cask from a different tap (known receipt
@@ -9265,6 +9277,92 @@ run_upgrade :: proc(args: []string) {
 	run_upgrade_internal(args, nil)
 }
 
+// cask_upgrade_lock_flats returns the per-cask lock directories a
+// cask upgrade must hold across removal and installation, in a
+// consistent (sorted, deduplicated) acquisition order: the
+// selected installed directory and the replacement's install
+// directory, which differ when the installed directory is a
+// flattened qualified token and the replacement installs under
+// its basename. Sorted order keeps two concurrent upgrades of
+// the same pair from deadlocking on opposite orders.
+@(private)
+cask_upgrade_lock_flats :: proc(installed_name, install_flat: string) -> (first, second: string) {
+	if installed_name == install_flat {
+		return installed_name, ""
+	}
+	if installed_name < install_flat {
+		return installed_name, install_flat
+	}
+	return install_flat, installed_name
+}
+
+// upgrade_one_cask replaces the selected installed cask with its
+// replacement, holding the per-cask lock(s) across both removal
+// and installation: releasing the removal lock before installing
+// let another process install a different tap's same-token cask
+// into the emptied directory, which the install then classified
+// as a conflict and removed although it was never selected for
+// upgrade. The selected installation's fingerprint is still
+// revalidated at removal under the lock.
+@(private)
+upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
+	// Validate the replacement against this host before
+	// removing anything: install_cask_by_token's own host
+	// check only runs while a cask is still installed, so
+	// after removal an incompatible replacement (e.g. a
+	// qualified alice/tools/app whose new release is a
+	// .dmg on Linux) is rejected by install_cask_locked
+	// with the working installation already gone. A
+	// metadata fetch failure likewise leaves it in place.
+	replacement, rerr := api.fetch_cask(pkg.lookup_name)
+	if rerr != nil {
+		fmt.printf("Error: could not resolve replacement metadata for %s; leaving installed cask in place\n", pkg.name)
+		return false
+	}
+	host_supported := installer.cask_host_supported(replacement)
+	install_flat := strings.clone(installer.flatten_token(replacement.token), context.temp_allocator)
+	api.destroy_cask(replacement)
+	if !host_supported {
+		fmt.printf("Error: %s is not supported on this host; leaving installed cask in place\n", pkg.lookup_name)
+		return false
+	}
+	if pkg.cask_installed_name == "" {
+		fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
+		return false
+	}
+	first, second := cask_upgrade_lock_flats(pkg.cask_installed_name, install_flat)
+	lock_fd, lock_ok := installer.acquire_cask_lock(first)
+	if !lock_ok {
+		fmt.eprintf("Error: could not acquire install lock for cask %s\n", pkg.name)
+		return false
+	}
+	defer posix.close(lock_fd)
+	if len(second) > 0 {
+		lock_fd2, lock_ok2 := installer.acquire_cask_lock(second)
+		if !lock_ok2 {
+			fmt.eprintf("Error: could not acquire install lock for cask %s\n", pkg.name)
+			return false
+		}
+		defer posix.close(lock_fd2)
+	}
+	// Remove exactly the directory selected for upgrade,
+	// revalidating its receipt provenance/entries: the
+	// bare name could now resolve to a concurrent
+	// replacement from another tap, which must not be
+	// deleted before reinstalling the selected cask. Both
+	// operations run through their locked entry points
+	// under the locks held above.
+	if !remove_cask_installed(pkg.name, pkg.cask_installed_name, "", true, false, pkg.cask_fingerprint, lock_held = true) {
+		fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
+		return false
+	}
+	if !install_cask_by_token(pkg.lookup_name, held_lock_flat = install_flat) {
+		fmt.printf("Error: Failed to install new version of cask %s\n", pkg.name)
+		return false
+	}
+	return true
+}
+
 // run_upgrade_internal is run_upgrade with optional typed requests
 // (Brewfile entries, see Upgrade_Request): typed kinds are preserved
 // through selection instead of flattening to bare names that would
@@ -9674,40 +9772,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	for pkg in upgrades {
 		fmt.printf("==> Upgrading %s to version %s\n", pkg.name, pkg.new_version)
 		if pkg.is_cask {
-			// Validate the replacement against this host before
-			// removing anything: install_cask_by_token's own host
-			// check only runs while a cask is still installed, so
-			// after removal an incompatible replacement (e.g. a
-			// qualified alice/tools/app whose new release is a
-			// .dmg on Linux) is rejected by install_cask_locked
-			// with the working installation already gone. A
-			// metadata fetch failure likewise leaves it in place.
-			replacement, rerr := api.fetch_cask(pkg.lookup_name)
-			if rerr != nil {
-				fmt.printf("Error: could not resolve replacement metadata for %s; leaving installed cask in place\n", pkg.name)
-				failed = true
-				continue
-			}
-			host_supported := installer.cask_host_supported(replacement)
-			api.destroy_cask(replacement)
-			if !host_supported {
-				fmt.printf("Error: %s is not supported on this host; leaving installed cask in place\n", pkg.lookup_name)
-				failed = true
-				continue
-			}
-			// Remove exactly the directory selected for upgrade,
-			// revalidating its receipt provenance/entries: the
-			// bare name could now resolve to a concurrent
-			// replacement from another tap, which must not be
-			// deleted before reinstalling the selected cask.
-			if pkg.cask_installed_name == "" ||
-			   !remove_cask_installed(pkg.name, pkg.cask_installed_name, "", true, false, pkg.cask_fingerprint) {
-				fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
-				failed = true
-				continue
-			}
-			if !install_cask_by_token(pkg.lookup_name) {
-				fmt.printf("Error: Failed to install new version of cask %s\n", pkg.name)
+			if !upgrade_one_cask(pkg) {
 				failed = true
 				continue
 			}

@@ -391,6 +391,12 @@ Curlrc_Proxy :: struct {
 	has_proxytunnel: bool,
 	proxy_auth:      c.long, // CURLOPT_PROXYAUTH mask, when has_proxy_auth
 	has_proxy_auth:  bool,
+	// proxy_auth_methods: every proxy-* method currently enabled,
+	// so a later no-proxy-* exclusion can drop one and the
+	// selection recomputes from what remains (proxy-anyauth then
+	// no-proxy-basic keeps ANY in the curl tool, while
+	// proxy-digest then no-proxy-digest selects nothing).
+	proxy_auth_methods: c.long,
 	proxy_headers:   [dynamic]string,
 	// Origin headers (`header`/`-H`), merged ahead of the
 	// caller-supplied headers on both transfer paths: the curl
@@ -707,31 +713,50 @@ curlrc_protocol_mask :: proc(expanded: string) -> (mask: c.long, ok: bool) {
 	return mask, mask != 0
 }
 
-// select_proxy_auth folds one proxy-auth option into cfg using
-// the curl tool's selection precedence (see the proxy-* cases in
-// parse_curlrc_proxy_into): a lower-precedence method never
-// widens an already-selected stronger one.
+// set_proxy_auth folds one proxy-auth option into cfg using the
+// curl tool's selection precedence (see the proxy-* cases in
+// parse_curlrc_proxy_into): among the enabled methods a
+// lower-precedence one never widens an already-selected stronger
+// one. Disabling (no-proxy-*, or =false) removes the method from
+// the enabled set and the selection recomputes from what remains,
+// so proxy-anyauth + no-proxy-basic still selects ANY (as in the
+// tool) while proxy-digest + no-proxy-digest selects nothing and
+// forwards no PROXYAUTH at all.
 @(private)
-select_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long) {
-	rank :: proc(m: c.long) -> int {
-		switch m {
-		case CURLAUTH_ANY:
-			return 5
-		case CURLAUTH_NEGOTIATE:
-			return 4
-		case CURLAUTH_NTLM:
-			return 3
-		case CURLAUTH_DIGEST:
-			return 2
-		case CURLAUTH_BASIC:
-			return 1
+set_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
+	// ANY is stored as a sentinel bit, not its all-bits mask:
+	// no-proxy-basic after proxy-anyauth must not demote the
+	// selection to NEGOTIATE just because BASIC's bit cleared.
+	ANY_SENTINEL :: c.long(1 << 30)
+	stored := ANY_SENTINEL if method == CURLAUTH_ANY else method
+	if enabled {
+		cfg.proxy_auth_methods |= stored
+	} else {
+		cfg.proxy_auth_methods &~= stored
+	}
+	// Precedence order, strongest first.
+	ordered := []c.long{ANY_SENTINEL, CURLAUTH_NEGOTIATE, CURLAUTH_NTLM, CURLAUTH_DIGEST, CURLAUTH_BASIC}
+	cfg.proxy_auth = 0
+	cfg.has_proxy_auth = false
+	for candidate in ordered {
+		if cfg.proxy_auth_methods & candidate != 0 {
+			cfg.proxy_auth = CURLAUTH_ANY if candidate == ANY_SENTINEL else candidate
+			cfg.has_proxy_auth = true
+			break
 		}
-		return 0
 	}
-	if !cfg.has_proxy_auth || rank(method) > rank(cfg.proxy_auth) {
-		cfg.proxy_auth = method
+}
+
+// set_http_auth enables or clears one origin-auth method (or, for
+// CURLAUTH_ANY, every method) in cfg's mask, in config order.
+@(private)
+set_http_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
+	if enabled {
+		cfg.http_auth |= method
+	} else {
+		cfg.http_auth &~= method
 	}
-	cfg.has_proxy_auth = true
+	cfg.has_http_auth = true
 }
 
 // parse_curlrc_proxy_into folds one config file's proxy and CA
@@ -780,24 +805,26 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		// Auth methods accumulate into the mask, as in the
 		// curl tool: `digest` then `basic` enables both,
 		// rather than the later option replacing the earlier.
-		case "basic":
-			cfg.http_auth |= CURLAUTH_BASIC
-			cfg.has_http_auth = true
-		case "digest":
-			cfg.http_auth |= CURLAUTH_DIGEST
-			cfg.has_http_auth = true
-		case "negotiate":
-			cfg.http_auth |= CURLAUTH_NEGOTIATE
-			cfg.has_http_auth = true
-		case "ntlm":
-			cfg.http_auth |= CURLAUTH_NTLM
-			cfg.has_http_auth = true
-		case "ntlm-wb":
-			cfg.http_auth |= CURLAUTH_NTLM_WB
-			cfg.has_http_auth = true
-		case "anyauth":
-			cfg.http_auth |= CURLAUTH_ANY
-			cfg.has_http_auth = true
+		// Negative options (no-basic, ...) and =false forms
+		// clear their bits in order: `anyauth` then
+		// `no-basic` is CURLAUTH_ANY without BASIC (the
+		// tool's ANYSAFE), and dropping the exclusion would
+		// forward credentials under a method the operator
+		// explicitly excluded. has_http_auth stays set even
+		// when the mask empties, so apply forwards 0 (no
+		// method) instead of libcurl's Basic default.
+		case "basic", "no-basic":
+			set_http_auth(cfg, CURLAUTH_BASIC, name == "basic" && curlrc_bool_value(raw_value, true))
+		case "digest", "no-digest":
+			set_http_auth(cfg, CURLAUTH_DIGEST, name == "digest" && curlrc_bool_value(raw_value, true))
+		case "negotiate", "no-negotiate":
+			set_http_auth(cfg, CURLAUTH_NEGOTIATE, name == "negotiate" && curlrc_bool_value(raw_value, true))
+		case "ntlm", "no-ntlm":
+			set_http_auth(cfg, CURLAUTH_NTLM, name == "ntlm" && curlrc_bool_value(raw_value, true))
+		case "ntlm-wb", "no-ntlm-wb":
+			set_http_auth(cfg, CURLAUTH_NTLM_WB, name == "ntlm-wb" && curlrc_bool_value(raw_value, true))
+		case "anyauth", "no-anyauth":
+			set_http_auth(cfg, CURLAUTH_ANY, name == "anyauth" && curlrc_bool_value(raw_value, true))
 		case "proto":
 			cfg.proto = curlrc_expand_protocols(value, false)
 			cfg.has_proto = true
@@ -821,16 +848,16 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		// Passing a combined mask would let a Basic-only proxy
 		// receive reusable credentials under a configuration
 		// where the tool required Digest.
-		case "proxy-anyauth":
-			select_proxy_auth(cfg, CURLAUTH_ANY)
-		case "proxy-basic":
-			select_proxy_auth(cfg, CURLAUTH_BASIC)
-		case "proxy-digest":
-			select_proxy_auth(cfg, CURLAUTH_DIGEST)
-		case "proxy-negotiate":
-			select_proxy_auth(cfg, CURLAUTH_NEGOTIATE)
-		case "proxy-ntlm":
-			select_proxy_auth(cfg, CURLAUTH_NTLM)
+		case "proxy-anyauth", "no-proxy-anyauth":
+			set_proxy_auth(cfg, CURLAUTH_ANY, name == "proxy-anyauth" && curlrc_bool_value(raw_value, true))
+		case "proxy-basic", "no-proxy-basic":
+			set_proxy_auth(cfg, CURLAUTH_BASIC, name == "proxy-basic" && curlrc_bool_value(raw_value, true))
+		case "proxy-digest", "no-proxy-digest":
+			set_proxy_auth(cfg, CURLAUTH_DIGEST, name == "proxy-digest" && curlrc_bool_value(raw_value, true))
+		case "proxy-negotiate", "no-proxy-negotiate":
+			set_proxy_auth(cfg, CURLAUTH_NEGOTIATE, name == "proxy-negotiate" && curlrc_bool_value(raw_value, true))
+		case "proxy-ntlm", "no-proxy-ntlm":
+			set_proxy_auth(cfg, CURLAUTH_NTLM, name == "proxy-ntlm" && curlrc_bool_value(raw_value, true))
 		case "cacert":
 			cfg.cacert = value
 			cfg.has_cacert = true
@@ -1004,15 +1031,18 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 	return g_proxy_header_list
 }
 
-// curlrc_ensure_loopback_bypass makes apply_curlrc_proxy merge a
-// loopback entry into any .curlrc noproxy list it forwards. Only
-// the package tests set it (at process startup, before test workers
-// spawn): an explicit CURLOPT_NOPROXY from a developer's .curlrc
-// overrides the no_proxy environment bypass the loopback fixtures
-// rely on, routing fixture requests to a real proxy. Merging (rather
-// than suppressing .curlrc forwarding outright) keeps the proxy and
-// CA settings available to the live tests in the same process.
-// Production never sets it.
+// curlrc_ensure_loopback_bypass makes apply_curlrc_config isolate
+// loopback fixture requests from the developer's .curlrc: for an
+// http://127.0.0.1 URL it merges a loopback entry into any noproxy
+// list it forwards and adds http to any proto/proto-redir
+// restriction. Only the package tests set it (at process startup,
+// before test workers spawn): an explicit CURLOPT_NOPROXY from a
+// developer's .curlrc overrides the no_proxy environment bypass
+// the loopback fixtures rely on, routing fixture requests to a
+// real proxy, and proto = "=https" would disable the fixtures'
+// http scheme outright. The adjustment is scoped to loopback URLs
+// only, so the full configured restriction still governs the live
+// HTTPS tests in the same process. Production never sets it.
 @(private)
 curlrc_ensure_loopback_bypass: bool
 
@@ -1044,6 +1074,42 @@ noproxy_with_loopback :: proc(existing: string, allocator := context.temp_alloca
 		return strings.clone("127.0.0.1", allocator)
 	}
 	return fmt.aprintf("%s,127.0.0.1", existing, allocator = allocator)
+}
+
+// is_loopback_http_url reports whether url is an http URL for the
+// loopback fixture host (127.0.0.1 or localhost), the only URLs
+// curlrc_ensure_loopback_bypass adjusts configuration for.
+@(private)
+is_loopback_http_url :: proc(url: string) -> bool {
+	if !strings.has_prefix(url, "http://") {
+		return false
+	}
+	rest := url[len("http://"):]
+	hosts := []string{"127.0.0.1", "localhost"}
+	for host in hosts {
+		if strings.has_prefix(rest, host) {
+			tail := rest[len(host):]
+			return len(tail) == 0 || tail[0] == ':' || tail[0] == '/' ||
+				tail[0] == '?' || tail[0] == '#'
+		}
+	}
+	return false
+}
+
+// protocols_with_http returns an expanded protocol list with http
+// added when missing (an empty list, which refuses every transfer,
+// becomes http-only for the loopback fixture). Temp-allocated.
+@(private)
+protocols_with_http :: proc(expanded: string) -> string {
+	if len(expanded) == 0 {
+		return "http"
+	}
+	for proto in strings.split(expanded, ",", context.temp_allocator) {
+		if proto == "http" {
+			return expanded
+		}
+	}
+	return fmt.tprintf("%s,http", expanded)
 }
 
 // load_curlrc reads the .curlrc the curl tool would read, if any.
@@ -1090,9 +1156,9 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // merged there rather than set here, where the caller's own
 // HTTPHEADER would overwrite them.
 @(private)
-apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> (bool, [dynamic]string) {
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL, url: string) -> (bool, [dynamic]string) {
 	cfg := load_curlrc()
-	return apply_curlrc_config(api, h, &cfg), cfg.headers
+	return apply_curlrc_config(api, h, &cfg, url), cfg.headers
 }
 
 // apply_curlrc_config forwards one parsed .curlrc configuration to a
@@ -1100,7 +1166,12 @@ apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL) -> (bool, [dynamic]string) 
 // fake libcurl instead of the developer's real .curlrc. The false
 // cases are those documented on apply_curlrc_proxy.
 @(private)
-apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> bool {
+apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url := "") -> bool {
+	// Test-only loopback isolation (see
+	// curlrc_ensure_loopback_bypass): scoped to this transfer's
+	// URL, never written back into cfg, so a shared parallel
+	// config keeps the full restriction for non-loopback slots.
+	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
 	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
 		value_c, err := strings.clone_to_cstring(value, context.allocator)
 		if err == nil {
@@ -1116,7 +1187,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 	}
 	if cfg.has_noproxy {
 		noproxy := cfg.noproxy
-		if curlrc_ensure_loopback_bypass {
+		if loopback_fixture {
 			noproxy = noproxy_with_loopback(noproxy)
 		}
 		set_string_option(api, h, .NOPROXY, noproxy)
@@ -1204,10 +1275,16 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy) -> boo
 		delete(subset_c, context.allocator)
 		return rc == .E_OK
 	}
-	if cfg.has_proto && !set_protocols(api, h, .PROTOCOLS_STR, .PROTOCOLS, cfg.proto) {
+	proto := cfg.proto
+	proto_redir := cfg.proto_redir
+	if loopback_fixture {
+		proto = protocols_with_http(proto)
+		proto_redir = protocols_with_http(proto_redir)
+	}
+	if cfg.has_proto && !set_protocols(api, h, .PROTOCOLS_STR, .PROTOCOLS, proto) {
 		return false
 	}
-	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, .REDIR_PROTOCOLS, cfg.proto_redir) {
+	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, .REDIR_PROTOCOLS, proto_redir) {
 		return false
 	}
 	if cfg.has_preproxy {
@@ -1306,7 +1383,7 @@ configure_common :: proc(
 	delete(url_c, context.allocator)
 
 	apply_ca_bundle(api, h)
-	curlrc_applied, curlrc_headers := apply_curlrc_proxy(api, h)
+	curlrc_applied, curlrc_headers := apply_curlrc_proxy(api, h, url)
 	if !curlrc_applied {
 		return nil, false
 	}
@@ -1775,7 +1852,7 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
-		if !apply_curlrc_config(api, h, curlrc_cfg) {
+		if !apply_curlrc_config(api, h, curlrc_cfg, url) {
 			// A configured protocol restriction or auth method
 			// could not be applied; refuse this transfer instead
 			// of running it unrestricted or with Basic credentials.

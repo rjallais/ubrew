@@ -1681,6 +1681,17 @@ test_deferred_history_classification_unreadable_committed_report :: proc(t: ^tes
 	testing.expect(t, install_pending && !uninstall_pending, "lock-blocked uninspected payload defers install only")
 	install_pending, uninstall_pending = deferred_history_pending(true, false, false, payload_uninspected = true)
 	testing.expect(t, !install_pending && !uninstall_pending, "validated commitment records at batch end, no pending duplicate")
+	// Empty/absent report (zero-length classifies absent, not
+	// read-failed) with pending history on the child's durable
+	// payload: the payload consumer settles both events from
+	// its removal/commitment facts instead of the batch
+	// guessing Upgrade and acking the payload away. A readable
+	// report, or no pending flags, keeps the batch-end path.
+	testing.expect(t, payload_history_deferred(false, true, true), "absent report + pending payload defers")
+	testing.expect(t, payload_history_deferred(false, false, true), "absent report + pending uninstall defers")
+	testing.expect(t, payload_history_deferred(false, true, false), "absent report + pending install defers")
+	testing.expect(t, !payload_history_deferred(true, true, true), "readable report records at batch end")
+	testing.expect(t, !payload_history_deferred(false, false, false), "no pending payload history, nothing to defer")
 }
 
 @(test)

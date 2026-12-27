@@ -2475,3 +2475,82 @@ test_local_scope_assignment_forms :: proc(t: ^testing.T) {
 		testing.expect_value(t, c2.preflight_files[0].content, "picked\n")
 	}
 }
+
+@(test)
+test_ruby_method_name_keywords_and_interp_comments :: proc(t: ^testing.T) {
+	sha := "2222222222222222222222222222222222222222222222222222222222222222"
+	// A keyword used as a method name opens/closes nothing:
+	// `def do` is one scope (its single end balances), `def do()`
+	// the parenthesized control, and alias/undef names named
+	// end/do neither close nor open a block. Each helper sits
+	// between url and sha256, so a miscount drops the sha256.
+	helpers := []string{
+		"  def do\n    1\n  end\n",
+		"  def do()\n    1\n  end\n",
+		"  def self.do\n    1\n  end\n",
+		"  def helper\n    alias end to_s\n  end\n",
+		"  def helper\n    alias do to_s\n  end\n",
+		"  def helper\n    undef end, begin\n  end\n",
+		// A comment inside interpolation: the } and " in it
+		// close nothing, and `; begin` after them is comment
+		// text, not a block opener.
+		"  def helper\n    note = \"#{1 # }\"; begin\n}\"\n  end\n",
+	}
+	for helper in helpers {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			helper,
+			"  sha256 \"",
+			sha,
+			"\"\nend\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "keyword-method-name helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+	testing.expect_value(t, ruby_block_depth_delta("def do"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("def do()"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("private def do"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("alias end to_s"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("undef end, begin"), 0)
+	// Genuine blocks after the method name still count.
+	testing.expect_value(t, ruby_block_depth_delta("def foo(x = items.each do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("items.each do"), 1)
+	testing.expect_value(t, ruby_end_closer_count("end"), 1)
+	testing.expect_value(t, ruby_end_closer_count("alias end end"), 0)
+	// The comment scanners agree the '#' inside interpolation
+	// starts the comment.
+	testing.expect_value(t, find_unquoted_comment_index("note = \"#{1 # }\"; begin"), 12)
+}
+
+@(test)
+test_ruby_percent_literal_prefix_scan_not_exponential :: proc(t: ^testing.T) {
+	// Repeated method-command percent literals after an
+	// assignment: each operand check used to remask the whole
+	// prefix, whose earlier percent literals each remasked
+	// theirs (2^32 prefix masks at 32 expressions). The masked
+	// prefix is now judged in hand, so this parses promptly
+	// and the sha256 after the helper survives. The local
+	// modulo reading is preserved: total is a local, so
+	// `total %q+1` is modulo by q, not a percent literal.
+	sha := "3333333333333333333333333333333333333333333333333333333333333333"
+	builder := strings.builder_make(context.temp_allocator)
+	strings.write_string(&builder, "cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\n  def helper\n    values = [")
+	for i in 0 ..< 32 {
+		if i > 0 {
+			strings.write_string(&builder, ", ")
+		}
+		strings.write_string(&builder, "(note %q{x})")
+	}
+	strings.write_string(&builder, "]\n    total = 10\n    unused = total %q+1\n  end\n  sha256 \"")
+	strings.write_string(&builder, sha)
+	strings.write_string(&builder, "\"\nend\n")
+	c, ok := parse_ruby_cask(strings.to_string(builder), "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "repeated percent-literal helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect(t, strings.contains(strip_quoted_literals("total = 10; unused = total %q+1"), "%q+1"), "local modulo stays visible")
+	testing.expect(t, !strings.contains(strip_quoted_literals("values = [(note %q{x}), (note %q{y})]"), "%q"), "method-command percent literals masked")
+}

@@ -1202,6 +1202,9 @@ ruby_nested_expr_opener_count :: proc(s: string) -> int {
 // where the nested scan counts the def itself).
 @(private)
 ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -> int {
+	// Method names after def/alias/undef are not openers
+	// (`undef end, begin`, `def if`).
+	s := ruby_blank_method_names(s)
 	keywords := []string{"class", "module", "def", "if", "unless", "case", "begin", "while", "until", "for"}
 	count := 0
 	i := 0
@@ -1352,6 +1355,182 @@ ruby_do_boundary_before :: proc(s: string, i: int) -> bool {
 	return false
 }
 
+// ruby_blank_method_names blanks the method-name tokens after
+// def (one name, receiver chain included), alias (two names),
+// and undef (a comma-separated name list) in masked text s,
+// preserving length. A keyword used as a method name opens and
+// closes nothing: `def do` is one definition scope, not a
+// definition plus a do block; `alias end to_s` and `undef end`
+// close no block. Counting those names as do/end tokens left
+// helper exclusion active past the helper (or ended it early),
+// dropping a following sha256. Genuine blocks after the name
+// (`def foo(x = items.each do ...)`) keep their do. Returns s
+// unchanged when no def/alias/undef appears; otherwise a
+// temp-allocated copy.
+@(private)
+ruby_blank_method_names :: proc(s: string) -> string {
+	if !strings.contains(s, "def") && !strings.contains(s, "alias") &&
+	   !strings.contains(s, "undef") {
+		return s
+	}
+	bytes := make([]byte, len(s), context.temp_allocator)
+	copy(bytes, s)
+	// pending: 0 none, 1 def name, 2 alias names (alias_left
+	// remaining), 3 undef name list.
+	pending := 0
+	alias_left := 0
+	i := 0
+	for i < len(s) {
+		if pending != 0 {
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i += 1
+			}
+			if i >= len(s) {
+				break
+			}
+			// One name unit: identifier/keyword, symbol,
+			// operator, sigil variable, or a masked literal
+			// placeholder (alias :"end" masks to a 0).
+			if s[i] == '(' && pending == 1 {
+				// Parenthesized singleton receiver:
+				// def (obj).do — skip to the name after
+				// the closing paren and dot.
+				depth := 0
+				for i < len(s) {
+					if s[i] == '(' {
+						depth += 1
+					} else if s[i] == ')' {
+						depth -= 1
+						if depth == 0 {
+							i += 1
+							break
+						}
+					}
+					i += 1
+				}
+				for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+					i += 1
+				}
+				if i < len(s) && s[i] == '.' {
+					i += 1
+					continue
+				}
+				pending = 0
+				continue
+			}
+			if s[i] == ':' && i + 1 < len(s) &&
+			   (is_ident_start(s[i + 1]) || strings.index_byte("=<>!+-*/%~^&|[]", s[i + 1]) >= 0) {
+				i += 1 // symbol colon; the name follows
+			}
+			switch {
+			case is_ident_start(s[i]):
+				start := i
+				for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+					i += 1
+				}
+				for k in start ..< i {
+					bytes[k] = ' '
+				}
+				if i < len(s) && (s[i] == '?' || s[i] == '!') {
+					i += 1
+				}
+			case s[i] >= '0' && s[i] <= '9':
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i += 1
+				}
+			case s[i] == '$' || s[i] == '@':
+				for i < len(s) && (s[i] == '$' || s[i] == '@') {
+					i += 1
+				}
+				for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+					i += 1
+				}
+			case strings.index_byte("=<>!+-*/%~^&|[]`", s[i]) >= 0:
+				for i < len(s) && strings.index_byte("=<>!+-*/%~^&|[]`", s[i]) >= 0 {
+					i += 1
+				}
+			case:
+				pending = 0
+				continue
+			}
+			switch pending {
+			case 1:
+				// Receiver chain: def self.do, def Foo::Bar.do
+				j := i
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				if j < len(s) && s[j] == '.' && !(j + 1 < len(s) && s[j + 1] == '.') {
+					i = j + 1
+					continue
+				}
+				if j + 1 < len(s) && s[j] == ':' && s[j + 1] == ':' {
+					i = j + 2
+					continue
+				}
+				pending = 0
+			case 2:
+				alias_left -= 1
+				if alias_left <= 0 {
+					pending = 0
+				}
+			case 3:
+				j := i
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j += 1
+				}
+				if j < len(s) && s[j] == ',' {
+					i = j + 1
+				} else {
+					pending = 0
+				}
+			}
+			continue
+		}
+		if !is_ident_start(s[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+			i += 1 // predicate/bang method, not the keyword
+			continue
+		}
+		word := s[start:i]
+		if word != "def" && word != "alias" && word != "undef" {
+			continue
+		}
+		// A label (alias: 1), symbol (:alias), or receiver
+		// method call (obj.alias) is not the keyword.
+		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
+			continue
+		}
+		j := start - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+			j -= 1
+		}
+		if j >= 0 {
+			switch s[j] {
+			case '.', ':', '@', '$':
+				continue
+			}
+		}
+		switch word {
+		case "def":
+			pending = 1
+		case "alias":
+			pending = 2
+			alias_left = 2
+		case "undef":
+			pending = 3
+		}
+	}
+	return string(bytes)
+}
+
 // ruby_do_token_counts returns how many standalone `do` tokens s
 // carries (same boundaries as ruby_has_do_token) and whether any
 // of them is not followed by block parameters: a `do` without
@@ -1359,6 +1538,7 @@ ruby_do_boundary_before :: proc(s: string, i: int) -> bool {
 // a block, while `do |x|` always opens a block.
 @(private)
 ruby_do_token_counts :: proc(s: string) -> (int, bool) {
+	s := ruby_blank_method_names(s)
 	count := 0
 	separator_candidate := false
 	for i in 0 ..< len(s) - 1 {
@@ -1459,6 +1639,7 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 // uncounted, since its preceding word is `end`.
 @(private)
 ruby_end_closer_count :: proc(s: string) -> int {
+	s := ruby_blank_method_names(s)
 	count := 0
 	i := 0
 	for i < len(s) {
@@ -2116,6 +2297,15 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 	literal_completed_at_byte := false
 	for {
 		reprocess := false
+		if state.stack_count > 0 &&
+		   state.stack[state.stack_count - 1].kind == 'i' && c == '#' {
+			// A '#' in interpolation code starts a comment
+			// to the physical line ending, exactly as in
+			// Normal state: the rest of the segment is
+			// comment text, so its braces/quotes cannot
+			// close the interpolation or the outer literal.
+			return true
+		}
 		if state.stack_count > 0 {
 			// Interpolation nesting governs this byte (see
 			// ruby_comment_stack_scan_byte); the outer kind
@@ -3088,6 +3278,15 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int, locals: []string) -> (in
 	for j := i + 2; j < len(s); {
 		c := s[j]
 		switch {
+		case c == '#':
+			// A comment inside interpolation code runs to
+			// the physical line ending: its braces and
+			// quotes are comment text, not interpolation
+			// structure (`"#{1 # }"; begin` — the } and "
+			// in the comment close nothing).
+			for j < len(s) && s[j] != '\n' {
+				j += 1
+			}
 		case c == '"' || c == '\'' || c == '`':
 			end, _ := ruby_quoted_literal_end_depth(s, j, depth + 1, locals)
 			last_literal_end = end
@@ -3881,11 +4080,51 @@ ruby_prefix_has_local :: proc(prefix, name: string, locals: []string) -> bool {
 	   !strings.contains(prefix, "for ") && !strings.contains(prefix, "for\t") {
 		return false
 	}
+	masked := strip_quoted_literals(prefix, context.temp_allocator, locals)
+	return ruby_masked_prefix_has_local(masked, name, locals)
+}
+
+// ruby_masked_prefix_has_local is ruby_prefix_has_local for a
+// prefix the caller has already masked left-to-right
+// (strip_quoted_literals, find_unquoted_comment_index): the
+// assignment scan runs on the masked bytes in hand instead of
+// remasking the whole prefix, whose percent literals would each
+// re-enter this check on a shorter prefix — exponential in the
+// number of percent literals on the line (`values = [(note
+// %q{x}), (note %q{x}), ...]` with note not a local). Scanning
+// assignments in the masked prefix is linear per percent
+// literal, so the whole line stays polynomial.
+@(private)
+ruby_masked_prefix_has_local :: proc(masked, name: string, locals: []string) -> bool {
+	if ruby_locals_contains(locals, name) {
+		return true
+	}
+	if !strings.contains(masked, "=") && !strings.contains(masked, "|") &&
+	   !strings.contains(masked, "for ") && !strings.contains(masked, "for\t") {
+		return false
+	}
 	set: Ruby_Local_Set
 	ruby_local_set_seed(&set, locals)
-	masked := strip_quoted_literals(prefix, context.temp_allocator, locals)
 	_ = ruby_scan_local_assignments(masked, &set)
 	return ruby_local_set_contains(&set, name)
+}
+
+// ruby_percent_operand_local_override computes the
+// operand-is-local verdict for a '%' at s[i] from the masked
+// prefix the caller built while scanning s left-to-right, for
+// percent_literal_end_depth's override: -1 when no identifier
+// operand precedes (the override is then irrelevant), else
+// 0/1. masked must hold the masked form of s[:i].
+@(private)
+ruby_percent_operand_local_override :: proc(s: string, i: int, masked: string, locals: []string) -> int {
+	name, start, ok := ruby_local_operand_before(s, i)
+	if !ok {
+		return -1
+	}
+	if start > len(masked) {
+		start = len(masked)
+	}
+	return 1 if ruby_masked_prefix_has_local(masked[:start], name, locals) else 0
 }
 
 // percent_literal_end returns the index just past a Ruby percent
@@ -3907,7 +4146,7 @@ percent_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
 }
 
 @(private)
-percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> int {
+percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, operand_local_override := -1) -> int {
 	j := i + 1
 	if j >= len(s) {
 		return -1
@@ -3963,7 +4202,16 @@ percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) ->
 			   p == ')' || p == ']' || p == '}' {
 				return -1
 			}
-			if name, start, ok := ruby_local_operand_before(s, i); ok &&
+			if operand_local_override >= 0 {
+				// Caller scanning left-to-right already
+				// judged the operand from its masked
+				// prefix; remasking here recursed
+				// exponentially (see
+				// ruby_masked_prefix_has_local).
+				if operand_local_override == 1 {
+					return -1
+				}
+			} else if name, start, ok := ruby_local_operand_before(s, i); ok &&
 			   ruby_prefix_has_local(s[:start], name, locals) {
 				return -1
 			}
@@ -4198,38 +4446,100 @@ ruby_after_completed_literal :: proc(s: string, i, last_literal_end: int) -> boo
 	return j >= 0 && j < last_literal_end
 }
 
+// ruby_literal_interp_comment_index returns the index of a '#'
+// comment inside interpolation code within the literal whose
+// body starts at body_start in s, or -1. The literal state is
+// the caller's candidate for that literal; scanning stops at
+// the comment, which runs to the physical line ending.
+@(private)
+ruby_literal_interp_comment_index :: proc(state: ^Ruby_Literal_State, s: string, body_start: int) -> int {
+	_, _ = ruby_literal_continuation(state, s[body_start:])
+	if state.interp_comment_found {
+		return body_start + state.interp_comment_at
+	}
+	return -1
+}
+
 // find_unquoted_comment_index returns the byte index of the first '#' in `s`
 // that is not enclosed within single/double/backtick quotes, a percent
 // literal, a regexp literal, or a character literal (`?#`, `?'`),
 // or -1 if none exists.
 find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 	last_literal_end := -1
+	// masked mirrors strip_quoted_literals' masking of the
+	// prefix scanned so far, so a percent literal's operand
+	// verdict comes from the bytes in hand instead of
+	// remasking the prefix (exponential with many percent
+	// literals; see ruby_masked_prefix_has_local).
+	masked := make([]byte, len(s), context.temp_allocator)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					masked[k] = ' '
+				}
+				masked[end - 1] = '0'
 				last_literal_end = end
 				i = end - 1
+			} else {
+				masked[i] = c
 			}
 		} else if c == '"' || c == '\'' || c == '`' {
 			// Skip the whole literal, interpolation and nested
 			// strings included: a '#' inside a nested string
 			// ("#{helper("#")}") is content, not a comment.
 			end, _ := ruby_quoted_literal_end(s, i, locals)
+			if c != '\'' {
+				candidate := Ruby_Literal_State{active = true, open = c, close = c, depth = 1, quoted = true, interpolating = true, locals = locals}
+				if comment_at := ruby_literal_interp_comment_index(&candidate, s, i + 1); comment_at >= 0 {
+					return comment_at
+				}
+			}
+			for k := i; k < end; k += 1 {
+				masked[k] = ' '
+			}
+			masked[end - 1] = '0'
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := percent_literal_end(s, i, locals); end > i {
+			override := ruby_percent_operand_local_override(s, i, string(masked[:i]), locals)
+			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
+				letter, open, close, body_start := ruby_percent_opener(s, i)
+				if ruby_percent_interpolating(letter) {
+					candidate := Ruby_Literal_State{active = true, open = open, close = close, depth = 1, interpolating = true, locals = locals}
+					if comment_at := ruby_literal_interp_comment_index(&candidate, s, body_start); comment_at >= 0 {
+						return comment_at
+					}
+				}
+				for k := i; k < end; k += 1 {
+					masked[k] = ' '
+				}
+				masked[end - 1] = '0'
 				last_literal_end = end
 				i = end - 1
+			} else {
+				masked[i] = c
 			}
 		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := regexp_literal_end(s, i, locals); end > i {
+				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
+				if comment_at := ruby_literal_interp_comment_index(&candidate, s, i + 1); comment_at >= 0 {
+					return comment_at
+				}
+				for k := i; k < end; k += 1 {
+					masked[k] = ' '
+				}
+				masked[end - 1] = '0'
 				last_literal_end = end
 				i = end - 1
+			} else {
+				masked[i] = c
 			}
 		} else if c == '#' {
 			return i
+		} else {
+			masked[i] = c
 		}
 	}
 	return -1
@@ -4289,7 +4599,12 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := percent_literal_end(s, i, locals); end > i {
+			// Judge the operand from the masked prefix
+			// already built: percent_literal_end remasking
+			// it recursed exponentially in the number of
+			// earlier percent literals.
+			override := ruby_percent_operand_local_override(s, i, string(bytes[:i]), locals)
+			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -4342,7 +4657,7 @@ ruby_has_do_token :: proc(s: string) -> bool {
 }
 
 is_ruby_block_opener :: proc(unquoted: string) -> bool {
-	if ruby_has_do_token(unquoted) {
+	if ruby_has_do_token(ruby_blank_method_names(unquoted)) {
 		return true
 	}
 	if strings.has_prefix(unquoted, "def ") || strings.has_prefix(unquoted, "def\t") ||
@@ -4439,6 +4754,13 @@ Ruby_Literal_State :: struct {
 	interpolating: bool,
 	stack:         [32]Ruby_Interp_Frame,
 	stack_count:   int,
+	// interp_comment_at/found: a '#' comment inside
+	// interpolation code, recorded by ruby_literal_stack_scan
+	// (index into the segment it was scanning) so
+	// find_unquoted_comment_index can report it instead of
+	// jumping over the whole literal.
+	interp_comment_at:    int,
+	interp_comment_found: bool,
 	// locals: local variables in scope where the literal opened,
 	// so a `%` after one inside interpolation
 	// ("#{total %q+1}") is modulo, not a nested literal opener.
@@ -4541,6 +4863,8 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 		}
 		switch {
 		case c == '#':
+			state.interp_comment_at = i
+			state.interp_comment_found = true
 			return len(s) // comment to end of line
 		case c == '"' || c == '\'' || c == '`':
 			_ = ruby_interp_stack_push(

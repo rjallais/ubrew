@@ -254,7 +254,7 @@ test_save_retries_past_stale_broader_mode_temp :: proc(t: ^testing.T) {
     // (PID + next sequence, as after a restart reusing both).
     testing.expect(t, os.write_entire_file_from_string(HISTORY_FILE, "{}\n") == nil, "seed history")
     _ = os.chmod(HISTORY_FILE, os.perm(0o600))
-    stale := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), save_tmp_counter + 1)
+    stale := fmt.tprintf("%s.tmp-%d-%d", HISTORY_FILE, os.get_pid(), save_tmp_counter /* atomic_add returns the pre-increment value: this is the first candidate save attempts */)
     testing.expect(t, os.write_entire_file_from_string(stale, "stale") == nil, "seed stale temp")
     _ = os.chmod(stale, os.perm(0o666))
 

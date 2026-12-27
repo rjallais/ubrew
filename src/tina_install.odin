@@ -3980,6 +3980,22 @@ deferred_history_pending :: proc(committed_replacement, report_read_failed, comm
 	return install_pending, uninstall_pending
 }
 
+// payload_history_deferred reports whether the child's durable
+// payload, not the batch, must settle this attempt's history:
+// the payload carries pending Install/Uninstall flags but the
+// result report is absent or empty (parse_install_result_file
+// classifies a zero-length report as absent, not read-failed —
+// e.g. report/version writes failed and the child was then
+// SIGKILLed, leaving only the payload's removal/commitment
+// facts). Recording at batch end would guess Upgrade from the
+// parent's prior version, and the acknowledgement could then
+// retire the payload holding the proven Uninstall + Install.
+// A readable report keeps the batch-end path.
+@(private)
+payload_history_deferred :: proc(report_present, payload_install_pending, payload_uninstall_pending: bool) -> bool {
+	return !report_present && (payload_install_pending || payload_uninstall_pending)
+}
+
 // queue_history_install_pending reports whether a pending
 // Install/Upgrade must ride with queued recovery: not when recovery
 // removed the target (no Install is owed), and not when the batch
@@ -4744,6 +4760,10 @@ run_parallel_install_tina :: proc(
 		history_uninstall_settled := false
 		report_retained := false
 		history_deferred := false
+		// payload_deferred_history: the validated child payload
+		// carries pending history the absent/empty report cannot
+		// settle (see payload_history_deferred).
+		payload_deferred_history := false
 		// recovery_queued: a queue_deferred_recovery below owns
 		// this attempt's payload/entry, so the batch-end history
 		// acknowledgement must not retire it.
@@ -4857,6 +4877,10 @@ run_parallel_install_tina :: proc(
 					history_uninstall_pending, history_uninstall_settled = merge_history_flags(
 						history_uninstall_pending, history_uninstall_settled,
 						existing.history_uninstall_pending, existing.history_uninstall_settled)
+					payload_deferred_history = payload_history_deferred(
+						report_present,
+						existing.history_install_pending && !existing.history_install_settled,
+						existing.history_uninstall_pending && !existing.history_uninstall_settled)
 					if len(retained_result_file) == 0 {
 						retained_result_file = existing.result_file
 					}
@@ -5079,7 +5103,7 @@ run_parallel_install_tina :: proc(
 						// committed_version as target evidence
 						// then (uninstall-only pending guard).
 						result_file = retained_result_file if !rec.removed_target || history_uninstall_pending else "",
-						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
+						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed || payload_deferred_history, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
@@ -5108,7 +5132,7 @@ run_parallel_install_tina :: proc(
 						rec.retained_target || child_target_retained, true,
 						(child_target_committed || rec.committed_target) && !rec.removed_target,
 						result_file = retained_result_file,
-						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed, committed_replacement, rec.removed_target),
+						history_install_pending = queue_history_install_pending(history_install_pending, report_read_failed || payload_deferred_history, committed_replacement, rec.removed_target),
 						history_uninstall_pending = history_uninstall_pending,
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
@@ -5175,12 +5199,16 @@ run_parallel_install_tina :: proc(
 			}
 		}
 
-		if report_read_failed && report_retained {
-			// The retained unreadable report owns both history
-			// decisions (see deferred_history_pending): the
-			// batch must not record a guessed Upgrade from the
-			// parent's prior version while the deferred pass
-			// will submit the proven events once it reads.
+		if (report_read_failed && report_retained) || payload_deferred_history {
+			// The retained unreadable report — or, with an
+			// absent/empty report, the child's durable
+			// payload (see payload_history_deferred) — owns
+			// both history decisions: the batch must not
+			// record a guessed Upgrade from the parent's
+			// prior version while the deferred pass will
+			// submit the proven events, and the
+			// acknowledgement must not retire the payload
+			// carrying them.
 			history_deferred = true
 		}
 

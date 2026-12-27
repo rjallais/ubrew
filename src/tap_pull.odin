@@ -427,6 +427,23 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		}
 		return false, false
 	}
+	// skip_redirection returns the index past a redirection
+	// operator word and its separate target, when words[i] is
+	// one: `2> "$SSH_LOG" ssh` runs ssh with stderr redirected,
+	// so the operator is not the program (inserting options
+	// after it would rewrite the redirection target), and the
+	// same holds behind env/command/exec, where the shell strips
+	// the redirection before the wrapper runs. The target may
+	// expand; it cannot change which program follows.
+	skip_redirection :: proc(words: []string, i: int) -> (int, bool) {
+		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
+			if !attached && i + 1 < len(words) {
+				return i + 2, true
+			}
+			return i + 1, true
+		}
+		return i, false
+	}
 	i := 0
 	// Shell assignments are recognized only in leading command
 	// position. Behind env/command/exec an assignment-shaped
@@ -434,6 +451,10 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 	// it), except env's own arguments, judged in env_loop.
 	at_command_start := true
 	prefix_loop: for i < len(words) {
+		if next, skipped := skip_redirection(words, i); skipped {
+			i = next
+			continue
+		}
 		word := tap_shell_decode(words[i])
 		if at_command_start && is_shell_assignment(words[i]) {
 			// An assignment value may expand; it cannot change
@@ -452,6 +473,10 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		case "env", "env.exe":
 			i += 1
 			env_loop: for i < len(words) {
+				if next, skipped := skip_redirection(words, i); skipped {
+					i = next
+					continue
+				}
 				w := tap_shell_decode(words[i])
 				if is_split, attached := split_string_word(w); is_split {
 					// env -S "$MY_SSH_COMMAND": the operand
@@ -527,6 +552,10 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		case "command":
 			i += 1
 			for i < len(words) {
+				if next, skipped := skip_redirection(words, i); skipped {
+					i = next
+					continue
+				}
 				w := tap_shell_decode(words[i])
 				if w == "-p" || w == "--" {
 					i += 1
@@ -543,6 +572,10 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		case "exec":
 			i += 1
 			exec_loop: for i < len(words) {
+				if next, skipped := skip_redirection(words, i); skipped {
+					i = next
+					continue
+				}
 				w := tap_shell_decode(words[i])
 				switch {
 				case w == "-c" || w == "-l" || w == "-cl" || w == "-lc":

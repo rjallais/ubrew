@@ -988,6 +988,22 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
+	// Leading redirections are not the program: options belong
+	// after ssh, with the operator and its quoted target kept
+	// in place (inserting after `2>` would redirect stderr to
+	// a file named -o and break the transport). Auto-detection
+	// likewise sees through them to the ssh basename, and the
+	// same holds behind wrappers and after assignments.
+	testing.expect_value(t, tap_ssh_command_transform(`2> "$SSH_LOG" ssh`, "ssh"), `2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`2> "$SSH_LOG" ssh`, ""), `2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`2>"$SSH_LOG" ssh -o BatchMode=no`, ""), `2>"$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`>out.log 2>&1 ssh`, ""), `>out.log 2>&1 ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`FOO=bar 2> "$SSH_LOG" ssh`, ""), `FOO=bar 2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`2> "$SSH_LOG" FOO=bar ssh`, ""), `2> "$SSH_LOG" FOO=bar ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env 2> "$SSH_LOG" ssh`, ""), `env 2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`exec 2> "$SSH_LOG" ssh`, ""), `exec 2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`command 2> "$SSH_LOG" ssh`, ""), `command 2> "$SSH_LOG" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`2> "$SSH_LOG" plink -i key.ppk`, ""), `2> "$SSH_LOG" plink -i key.ppk -batch`)
 	// Setup commands before the SSH invocation: options belong at
 	// SSH, never before the setup command's expandable operand
 	// (`cd -o BatchMode=yes "$HOME"` would fail before SSH starts).

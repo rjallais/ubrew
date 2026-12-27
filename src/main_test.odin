@@ -532,6 +532,22 @@ test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_cask_upgrade_lock_flats :: proc(t: ^testing.T) {
+	// The upgrade holds the lock across removal and install:
+	// one directory when both name it, otherwise both in sorted
+	// order so concurrent upgrades cannot deadlock.
+	first, second := cask_upgrade_lock_flats("app", "app")
+	testing.expect_value(t, first, "app")
+	testing.expect_value(t, second, "")
+	first, second = cask_upgrade_lock_flats("alice-tools-app", "app")
+	testing.expect_value(t, first, "alice-tools-app")
+	testing.expect_value(t, second, "app")
+	first, second = cask_upgrade_lock_flats("app", "alice-tools-app")
+	testing.expect_value(t, first, "alice-tools-app")
+	testing.expect_value(t, second, "app")
+}
+
+@(test)
 test_autoremove_pending_candidates_drops_failed :: proc(t: ^testing.T) {
 	// A candidate whose removal failed (e.g. deferred recovery
 	// unreadable) must not be reselected on the next pass, or

@@ -46,9 +46,27 @@ Keg_Repair_Snapshots :: struct {
 // 256-byte registry name (the read then failed instead of
 // reporting absence, making every snapshot incomplete) and let
 // distinct names such as org/repo_a/b and org/repo/a_b share a
-// marker. 255 is NAME_MAX; the marker has no suffix.
+// marker. 255 is NAME_MAX; the marker has no suffix. Encoded
+// markers live in their own encoded/ subdirectory: in the shared
+// directory foo_bar's encoded name (foo_5fbar) is also the legacy
+// filename of the distinct formula foo_5fbar, whose legacy
+// fallback then read foo_bar's generation as its own and skipped
+// a required link restoration.
 @(private)
 selection_generation_path :: proc(root, name: string) -> string {
+	return fmt.tprintf("%s/db/selection-generation/encoded/%s", root, installer.lock_key_encode(name, 255))
+}
+
+// selection_generation_prev_encoded_path is where encoded markers
+// lived before the encoded/ namespace: directly in
+// selection-generation/, sharing it with legacy names. Reads fall
+// back to it so a generation bumped by the previous encoding
+// still invalidates snapshots taken before the namespace move;
+// writes never use it, so the foo_bar/foo_5fbar collision can
+// only persist for a marker already written there, and ends at
+// either formula's next bump (which lands in encoded/).
+@(private)
+selection_generation_prev_encoded_path :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/db/selection-generation/%s", root, installer.lock_key_encode(name, 255))
 }
 
@@ -94,6 +112,12 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 		return gen, true, true
 	}
 	gen, conclusive, present := read_marker(selection_generation_path(root, name))
+	if present || !conclusive {
+		return gen, conclusive
+	}
+	// No namespaced marker yet: an encoded marker written before
+	// the encoded/ namespace still carries the generation.
+	gen, conclusive, present = read_marker(selection_generation_prev_encoded_path(root, name))
 	if present || !conclusive {
 		return gen, conclusive
 	}

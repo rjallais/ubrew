@@ -209,6 +209,45 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-basic\nproxy-anyauth\n", &cfg)
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "proxy anyauth selected over basic")
+	// Negative options clear bits in order: anyauth then
+	// no-basic must not forward BASIC (the tool's ANYSAFE), a
+	// later basic re-enables it, and an emptied mask still
+	// forwards (has_http_auth) so libcurl's Basic default
+	// cannot resurrect an excluded method. =false clears too.
+	cfg = {}
+	parse_curlrc_proxy_into("user = alice:secret\nanyauth\nno-basic\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == (CURLAUTH_ANY &~ CURLAUTH_BASIC), "no-basic clears BASIC from anyauth")
+	testing.expect(t, cfg.http_auth & CURLAUTH_BASIC == 0, "excluded BASIC bit clear")
+	cfg = {}
+	parse_curlrc_proxy_into("anyauth\nno-basic\nbasic\n", &cfg)
+	testing.expect(t, cfg.http_auth == CURLAUTH_ANY, "later basic re-enables after no-basic")
+	cfg = {}
+	parse_curlrc_proxy_into("no-basic\nanyauth\n", &cfg)
+	testing.expect(t, cfg.http_auth == CURLAUTH_ANY, "anyauth after no-basic enables all")
+	cfg = {}
+	parse_curlrc_proxy_into("basic\nno-basic\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == 0, "emptied mask still forwards")
+	cfg = {}
+	parse_curlrc_proxy_into("digest\ndigest = false\n", &cfg)
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == 0, "digest=false clears digest")
+	cfg = {}
+	parse_curlrc_proxy_into("ntlm-wb\nno-ntlm-wb\nnegotiate\nno-negotiate\nntlm\n", &cfg)
+	testing.expect(t, cfg.http_auth == CURLAUTH_NTLM, "ntlm-wb/negotiate exclusions clear their bits")
+	// Proxy exclusions recompute the selection from the enabled
+	// set: no-proxy-basic does not demote proxy-anyauth, while
+	// removing the only selected method forwards nothing.
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-basic\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "no-proxy-basic keeps proxy-anyauth")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-digest\nproxy-basic\nno-proxy-digest\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_BASIC, "proxy selection falls back after exclusion")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-digest\nno-proxy-digest\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_auth, "excluding the only proxy method forwards nothing")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-anyauth\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_auth, "no-proxy-anyauth clears proxy selection")
 	// pinnedpubkey must be preserved for CURLOPT_PINNEDPUBLICKEY
 	// (10230); dropping it silently unpins the transfer.
 	testing.expect_value(t, int(option.PINNEDPUBLICKEY), 10230)
@@ -433,11 +472,28 @@ test_apply_curlrc_config_protocol_mask_fallback :: proc(t: ^testing.T) {
 	}
 	// Modern libcurl: _STR accepted, no mask fallback needed.
 	cfg = {}
-	parse_curlrc_proxy_into("proto = \"=https\"\n", &cfg)
+	parse_curlrc_proxy_into("proto = \"=https\"\nproto-redir = \"=https\"\n", &cfg)
 	fake_reject_protocol_str = false
 	fake_protocols_mask_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "modern libcurl accepts _STR")
 	testing.expect(t, !fake_protocols_mask_seen, "no mask fallback when _STR works")
+	// Loopback fixture isolation (the test process sets
+	// curlrc_ensure_loopback_bypass at startup): an https-only
+	// .curlrc must not disable the http://127.0.0.1 fixtures,
+	// while the same config still restricts a non-loopback URL
+	// to https only. The mask fallback makes the forwarded set
+	// observable.
+	fake_reject_protocol_str = true
+	fake_protocols_mask_seen = false
+	fake_redir_protocols_mask_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://127.0.0.1:8123/listing.json"), "loopback fixture applies")
+	testing.expect_value(t, fake_protocols_mask, c.long((1 << 0) | (1 << 1))) // http | https
+	testing.expect_value(t, fake_redir_protocols_mask, c.long((1 << 0) | (1 << 1)))
+	fake_protocols_mask_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/listing.json"), "live URL applies")
+	testing.expect_value(t, fake_protocols_mask, c.long(1 << 1)) // https only, restriction intact
+	testing.expect(t, cfg.proto == "https", "loopback adjustment does not mutate shared config")
+	fake_reject_protocol_str = false
 }
 
 @(test)

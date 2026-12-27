@@ -229,16 +229,36 @@ test_forward_cancellation_prunes_auto_reaped_child :: proc(t: ^testing.T) {
 			posix._exit(5)
 		}
 		forward_cancellation_to_children(.SIGTERM)
-		lost = false
+		// Termination is proven either by lost ownership (the
+		// restored SIG_IGN auto-reaped the child) or by a waitable
+		// zombie: a child exiting during forward's reservation
+		// (SIGCHLD temporarily SIG_DFL) stays waitable after
+		// SIG_IGN is restored, peeking .Exited_Failed, not .Lost.
+		terminated := false
 		for _ in 0 ..< 500 {
-			if peek_child_exit(long) == .Lost {
-				lost = true
+			switch peek_child_exit(long) {
+			case .Lost:
+				terminated = true
+			case .Exited_Failed:
+				reaped, child_status := try_reap_pid_status(long)
+				if reaped {
+					if !posix.WIFSIGNALED(child_status) ||
+					   posix.WTERMSIG(child_status) != .SIGTERM {
+						posix._exit(7) // terminated, but not by the forwarded SIGTERM
+					}
+					terminated = true
+				}
+			case .Exited_Ok:
+				posix._exit(8) // sleep exited cleanly: SIGTERM never landed
+			case .Running:
+			}
+			if terminated {
 				break
 			}
 			ts := posix.timespec{tv_sec = 0, tv_nsec = 10_000_000}
 			_ = posix.nanosleep(&ts, nil)
 		}
-		if !lost {
+		if !terminated {
 			_ = posix.killpg(long, .SIGKILL)
 			posix._exit(6) // running child never received SIGTERM
 		}

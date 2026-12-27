@@ -301,6 +301,37 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	// it, and the next bump continues from it under the encoded
 	// name instead of resetting to 0 (which could let a snapshot
 	// taken before the change replay).
+	// Encoded markers are namespaced away from legacy filenames:
+	// foo_bar encodes to foo_5fbar, which is also foo_5fbar's
+	// legacy filename. Bumping foo_bar must not move foo_5fbar's
+	// generation (its snapshot guard compares generations, so a
+	// borrowed bump would skip its link restoration), and a
+	// legacy marker for foo_5fbar keeps its own meaning.
+	testing.expect(t, bump_selection_generation(base, "foo_bar"), "bump foo_bar succeeds")
+	gen, ok = read_selection_generation(base, "foo_bar")
+	testing.expect(t, ok && gen == 1, "foo_bar generation bumped")
+	gen, ok = read_selection_generation(base, "foo_5fbar")
+	testing.expect(t, ok && gen == 0, "foo_5fbar unaffected by foo_bar bump")
+	_ = os.write_entire_file_from_string(selection_generation_legacy_path(base, "foo_5fbar"), "5\n")
+	gen, ok = read_selection_generation(base, "foo_5fbar")
+	testing.expect(t, ok && gen == 5, "foo_5fbar legacy marker still read")
+	gen, ok = read_selection_generation(base, "foo_bar")
+	testing.expect(t, ok && gen == 1, "foo_bar unaffected by foo_5fbar legacy marker")
+	testing.expect(t, bump_selection_generation(base, "foo_5fbar"), "bump foo_5fbar succeeds")
+	gen, ok = read_selection_generation(base, "foo_5fbar")
+	testing.expect(t, ok && gen == 6, "foo_5fbar bump continues from legacy generation")
+	gen, ok = read_selection_generation(base, "foo_bar")
+	testing.expect(t, ok && gen == 1, "foo_bar unaffected by foo_5fbar bump")
+	// A marker written at the previous encoded location (shared
+	// with legacy names) still reads, and its next bump lands in
+	// the namespace continuing from it.
+	_ = os.write_entire_file_from_string(selection_generation_prev_encoded_path(base, "prev-enc"), "7\n")
+	gen, ok = read_selection_generation(base, "prev-enc")
+	testing.expect(t, ok && gen == 7, "previous encoded marker still read")
+	testing.expect(t, bump_selection_generation(base, "prev-enc"), "bump over previous encoded marker succeeds")
+	gen, ok = read_selection_generation(base, "prev-enc")
+	testing.expect(t, ok && gen == 8, "bump continues from previous encoded generation")
+
 	legacy_path := selection_generation_legacy_path(base, "alice/tools/foo")
 	testing.expect(t, legacy_path != selection_generation_path(base, "alice/tools/foo"), "qualified name encodes differently")
 	_ = os.write_entire_file_from_string(legacy_path, "3\n")
