@@ -299,7 +299,20 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	// mode, as before.) fchmod on the open descriptor, not the
 	// path, so the mode lands on the file just created.
 	if has_existing_mode {
-		if posix.fchmod(posix.FD(os.fd(tmp_file)), transmute(posix.mode_t)transmute(u32)existing_mode) != .OK {
+		// Map flag by flag: posix.mode_t's backing integer is
+		// 16-bit on Darwin and 32-bit on Linux, so a transmute
+		// through u32 does not compile on macOS.
+		mode: posix.mode_t
+		if .Read_User in existing_mode { mode += {.IRUSR} }
+		if .Write_User in existing_mode { mode += {.IWUSR} }
+		if .Execute_User in existing_mode { mode += {.IXUSR} }
+		if .Read_Group in existing_mode { mode += {.IRGRP} }
+		if .Write_Group in existing_mode { mode += {.IWGRP} }
+		if .Execute_Group in existing_mode { mode += {.IXGRP} }
+		if .Read_Other in existing_mode { mode += {.IROTH} }
+		if .Write_Other in existing_mode { mode += {.IWOTH} }
+		if .Execute_Other in existing_mode { mode += {.IXOTH} }
+		if posix.fchmod(posix.FD(os.fd(tmp_file)), mode) != .OK {
 			_ = os.close(tmp_file)
 			_ = os.remove(tmp_path)
 			fmt.printf("Warning: failed to preserve history file mode for %s\n", HISTORY_FILE)
