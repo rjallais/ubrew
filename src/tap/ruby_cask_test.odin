@@ -2589,3 +2589,101 @@ test_parse_ruby_cask_continued_postfix_in_helper :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "continued-postfix cask parses")
 	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
+
+@(test)
+test_parse_ruby_cask_os_guard_header :: proc(t: ^testing.T) {
+	// A cask declared inside a top-level OS conditional executes
+	// when the file loads on the matching OS: its token and
+	// download fields count, where the depth check alone ignored
+	// the header and validation rejected the file outright.
+	guards := []string{
+		"if OS.linux?",
+		"unless OS.mac?",
+		"if OS.linux? && RUBY_PLATFORM.include?(\"linux\")",
+	}
+	for guard in guards {
+		fixture := strings.concatenate([]string{
+			guard,
+			"\n  cask \"app\" do\n    url \"https://example.com/app.tar.gz\"\n    binary \"app\"\n    sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  end\nend\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "OS-guarded cask parses")
+		testing.expect_value(t, c.token, "app")
+		testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+		testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		testing.expect_value(t, len(c.binaries), 1)
+		destroy_ruby_cask(c)
+	}
+
+	// The same guard inside a helper declares nothing at load
+	// time: the header is still rejected, so a root-level helper
+	// cannot shadow the real cask.
+	helper := "def helper\n" +
+		"  if OS.linux?\n" +
+		"    cask \"app\" do\n" +
+		"      url \"https://example.com/app.tar.gz\"\n" +
+		"    end\n" +
+		"  end\n" +
+		"end\n"
+	_, found := top_level_cask_token(helper)
+	testing.expect(t, !found, "OS-guarded header inside a helper does not count")
+
+	// A generic top-level conditional is not an OS guard: only a
+	// condition referencing OS re-admits the header.
+	generic := "if RUBY_PLATFORM.include?(\"linux\")\n" +
+		"  cask \"app\" do\n" +
+		"    url \"https://example.com/app.tar.gz\"\n" +
+		"  end\n" +
+		"end\n"
+	_, found = top_level_cask_token(generic)
+	testing.expect(t, !found, "header inside a generic conditional does not count")
+
+	// Guard and header inside literal text are string content,
+	// not a declaration.
+	literal := "EXAMPLE = '\n" +
+		"if OS.linux?\n" +
+		"  cask \"app\" do\n" +
+		"    url \"https://example.com/app.tar.gz\"\n" +
+		"  end\n" +
+		"end\n" +
+		"'\n"
+	_, found = top_level_cask_token(literal)
+	testing.expect(t, !found, "OS-guarded header inside a literal does not count")
+}
+
+@(test)
+test_parse_ruby_cask_rescue_binding_forms :: proc(t: ^testing.T) {
+	// `rescue StandardError => total` binds total just as
+	// `rescue => total` does: without the binding, `total %q+1`
+	// in the rescue body read as an unterminated percent literal
+	// that swallowed the helper's terminators and the sha256
+	// after it, leaving an empty checksum.
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rescues := []string{
+		"rescue => total",
+		"rescue StandardError => total",
+		"rescue Foo, Bar::Baz => total",
+	}
+	for rescue in rescues {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\n  def helper(q = 2)\n    begin\n      nil\n    ",
+			rescue,
+			"\n      unused = total %q+1\n    end\n  end\n  sha256 \"",
+			sha,
+			"\"\nend\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "rescue-binding helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+
+	// A modifier rescue's hash argument is not a binding: the
+	// `(` after `bar` is not exception-class syntax, so `v`
+	// stays unbound (only the assignment to x binds).
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, nil)
+	_ = ruby_scan_local_assignments("x = foo rescue bar(k => v)", &set)
+	testing.expect(t, ruby_local_set_contains(&set, "x"), "assignment binds x")
+	testing.expect(t, !ruby_local_set_contains(&set, "v"), "hash value in modifier rescue does not bind")
+}

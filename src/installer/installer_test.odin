@@ -14,6 +14,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "../cask"
+import "../platform"
 
 @(test)
 test_normalize_keg_dir_keeps_correctly_named_unpack :: proc(t: ^testing.T) {
@@ -169,17 +170,22 @@ test_claim_replaceable_link_rechecks_claimed_entry :: proc(t: ^testing.T) {
 	write_test_file(t, fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), "failed")
 	write_test_file(t, fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base), "bar")
 	dst := fmt.tprintf("%s/prefix/bin/tool", base)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
 
 	// Still the failed keg's link: cleared for the snapshot link.
 	os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), dst)
-	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+	result, _ := claim_replaceable_link(dst, formula_dir, "", failed_dir, "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Cleared)
 	testing.expect(t, !os.exists(dst), "failed keg link cleared")
 
 	// Competitor replaced it with another formula's link between
 	// the ownership read and the claim: preserved untouched.
 	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
 	os.symlink(bar_tool, dst)
-	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", failed_dir, "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
 	target, terr := os.read_link(dst, context.temp_allocator)
 	testing.expect(t, terr == nil && target == bar_tool, "competitor link preserved")
 	_ = os.remove(dst)
@@ -188,19 +194,22 @@ test_claim_replaceable_link_rechecks_claimed_entry :: proc(t: ^testing.T) {
 	// selection in repair mode, not the failed keg: preserved.
 	old_tool := fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base)
 	os.symlink(old_tool, dst)
-	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", failed_dir, "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
 	target, terr = os.read_link(dst, context.temp_allocator)
 	testing.expect(t, terr == nil && target == old_tool, "other-version link preserved in repair")
 	_ = os.remove(dst)
 
 	// A regular file that replaced the link is preserved.
 	write_test_file(t, dst, "mine")
-	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Preserved)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", failed_dir, "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
 	testing.expect(t, os.exists(dst), "regular file preserved")
 	_ = os.remove(dst)
 
 	// Confirmed absence is already cleared.
-	testing.expect_value(t, claim_replaceable_link(dst, formula_dir, "", failed_dir, ""), Claim_Replaceable_Link_Result.Cleared)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", failed_dir, "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Cleared)
 }
 
 @(test)
@@ -299,11 +308,14 @@ test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
 	write_test_file(t, bar_tool, "bar other")
 	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
 	dst := fmt.tprintf("%s/bin/tool", prefix)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
 
 	// Foreign competing link: conflict in both counters, preserved.
 	os.symlink(bar_tool, dst)
 	failed, conflicts := 0, 0
-	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts, &index)
 	testing.expect_value(t, failed, 1)
 	testing.expect_value(t, conflicts, 1)
 	testing.expect(t, link_selection_committable(failed, conflicts), "competing foreign link does not block selection")
@@ -314,7 +326,7 @@ test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
 	_ = os.remove(dst)
 	write_test_file(t, dst, "foreign")
 	failed, conflicts = 0, 0
-	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts, &index)
 	testing.expect_value(t, failed, 1)
 	testing.expect_value(t, conflicts, 1)
 
@@ -323,7 +335,7 @@ test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
 	_ = os.remove(dst)
 	os.symlink(src, dst)
 	failed, conflicts = 0, 0
-	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts, &index)
 	testing.expect_value(t, failed, 0)
 	testing.expect_value(t, conflicts, 0)
 
@@ -332,7 +344,7 @@ test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
 	_ = os.remove(dst)
 	os.symlink(bar_tool, dst)
 	failed, conflicts = 0, 0
-	count_symlink_exist(src, dst, formula_dir, "", "", "", true, &failed, &conflicts)
+	count_symlink_exist(src, dst, formula_dir, "", "", "", true, &failed, &conflicts, &index)
 	testing.expect_value(t, failed, 1)
 	testing.expect_value(t, conflicts, 0)
 	testing.expect(t, !link_selection_committable(failed, conflicts), "overwrite Exist blocks selection")
@@ -341,7 +353,7 @@ test_count_symlink_exist_classifies_competing_entry :: proc(t: ^testing.T) {
 	// error, fatal, no conflict credit.
 	_ = os.remove(dst)
 	failed, conflicts = 0, 0
-	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts)
+	count_symlink_exist(src, dst, formula_dir, "", "", "", false, &failed, &conflicts, &index)
 	testing.expect_value(t, failed, 1)
 	testing.expect_value(t, conflicts, 0)
 }
@@ -1094,6 +1106,273 @@ test_remove_owned_link_recovers_stranded_claim :: proc(t: ^testing.T) {
 	if _, lerr := os.read_link(live_claim, context.temp_allocator); lerr != nil {
 		testing.expect(t, false, "live claim untouched")
 	}
+}
+
+// dead_claim_pid returns a reaped child's pid: provably dead until
+// reuse, which the liveness check treats as alive and merely
+// defers recovery.
+dead_claim_pid :: proc() -> posix.pid_t {
+	pid := posix.fork()
+	if pid == 0 {
+		posix._exit(0)
+	}
+	status: c.int
+	posix.waitpid(pid, &status, nil)
+	return pid
+}
+
+@(test)
+test_unlink_keg_files_recovers_absent_destination_claims :: proc(t: ^testing.T) {
+	// A dead process moved a competitor's entry into a removal
+	// claim and died before restoring it, leaving the destination
+	// absent. The unlink retry must recover the stranded entry
+	// before skipping the absent destination — for file and
+	// directory destinations alike — instead of reporting
+	// complete with the entry hidden beside it. A stranded owned
+	// entry is deleted, and two stranded foreign entries for one
+	// destination cannot both be restored: that is incomplete.
+	base := test_cellar(t, "unlink-absent-stranded")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	mkdir_p(t, fmt.tprintf("%s/include/app", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", keg), "tool")
+	write_test_file(t, fmt.tprintf("%s/bin/owned", keg), "owned")
+	write_test_file(t, fmt.tprintf("%s/bin/tool2", keg), "tool2")
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", keg), "header")
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/include/app", base))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	write_test_file(t, bar_tool, "bar tool")
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	dead_pid := dead_claim_pid()
+	stranded_tool := fmt.tprintf("%s/bin/.ubrew-remove-%d-1-tool", prefix, dead_pid)
+	_ = os.symlink(bar_tool, stranded_tool)
+	bar_app := fmt.tprintf("%s/Cellar/bar/1.0/include/app", base)
+	stranded_app := fmt.tprintf("%s/include/.ubrew-remove-%d-2-app", prefix, dead_pid)
+	_ = os.symlink(bar_app, stranded_app)
+	stranded_owned := fmt.tprintf("%s/bin/.ubrew-remove-%d-3-owned", prefix, dead_pid)
+	_ = os.symlink(fmt.tprintf("%s/bin/owned", keg), stranded_owned)
+
+	unlinked, failed := 0, 0
+	unlink_keg_files(keg, prefix, formula_dir, false, &unlinked, &failed)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, unlinked, 1) // the stranded owned entry
+	target, terr := os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "stranded foreign file entry restored")
+	target, terr = os.read_link(fmt.tprintf("%s/include/app", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_app, "stranded foreign directory entry restored")
+	testing.expect(t, !os.exists(stranded_tool) && !os.exists(stranded_app) && !os.exists(stranded_owned), "stranded claims consumed")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/bin/owned", prefix)), "stranded owned entry stays removed")
+
+	// Two stranded foreign entries for one absent destination:
+	// one is restored, the other remains hidden, so the pass is
+	// incomplete rather than complete.
+	stranded_a := fmt.tprintf("%s/bin/.ubrew-remove-%d-4-tool2", prefix, dead_pid)
+	stranded_b := fmt.tprintf("%s/bin/.ubrew-remove-%d-5-tool2", prefix, dead_pid)
+	bar_other := fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base)
+	write_test_file(t, bar_other, "bar other")
+	_ = os.symlink(bar_tool, stranded_a)
+	_ = os.symlink(bar_other, stranded_b)
+	unlinked, failed = 0, 0
+	unlink_keg_files(keg, prefix, formula_dir, false, &unlinked, &failed)
+	testing.expect_value(t, failed, 1)
+	testing.expect(t, os.exists(fmt.tprintf("%s/bin/tool2", prefix)), "one stranded entry restored")
+	_, aerr := os.read_link(stranded_a, context.temp_allocator)
+	_, berr := os.read_link(stranded_b, context.temp_allocator)
+	testing.expect(t, aerr == nil || berr == nil, "unsettled stranded entry retained")
+}
+
+@(test)
+test_link_keg_files_recovers_absent_destination_claims :: proc(t: ^testing.T) {
+	// Replacement counterpart: an absent link destination may
+	// hide a dead claimer's stranded repair claim. link_one must
+	// recover it before symlinking over the spot and walk must
+	// recover it before make_directory_all, judging a restored
+	// foreign entry as the conflict it is; a stranded replaceable
+	// entry is deleted and the new link created; two stranded
+	// foreign entries for one destination are incomplete beyond
+	// a mere conflict.
+	base := test_cellar(t, "link-absent-stranded")
+	defer os.remove_all(base)
+	prefix := fmt.tprintf("%s/prefix", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	keg := fmt.tprintf("%s/Cellar/app/2.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	mkdir_p(t, fmt.tprintf("%s/include/app", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", keg), "tool")
+	write_test_file(t, fmt.tprintf("%s/bin/tool2", keg), "tool2")
+	write_test_file(t, fmt.tprintf("%s/bin/tool3", keg), "tool3")
+	write_test_file(t, fmt.tprintf("%s/include/app/app.h", keg), "header")
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/include/app", base))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	write_test_file(t, bar_tool, "bar tool")
+	bar_app := fmt.tprintf("%s/Cellar/bar/1.0/include/app", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", prefix))
+	mkdir_p(t, fmt.tprintf("%s/include", prefix))
+	dead_pid := dead_claim_pid()
+	_ = os.symlink(bar_tool, fmt.tprintf("%s/bin/.ubrew-repair-%d-1-tool", prefix, dead_pid))
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/1.0/bin/tool2", base), fmt.tprintf("%s/bin/.ubrew-repair-%d-2-tool2", prefix, dead_pid))
+	_ = os.symlink(bar_app, fmt.tprintf("%s/include/.ubrew-repair-%d-3-app", prefix, dead_pid))
+	_ = os.symlink(bar_tool, fmt.tprintf("%s/bin/.ubrew-repair-%d-4-tool3", prefix, dead_pid))
+	_ = os.symlink(fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base), fmt.tprintf("%s/bin/.ubrew-repair-%d-5-tool3", prefix, dead_pid))
+
+	linked, deleted, failed, conflicts := 0, 0, 0, 0
+	link_keg_files(keg, prefix, formula_dir, false, false, &linked, &deleted, &failed, "", &conflicts)
+	testing.expect_value(t, linked, 1)    // tool2, after its stranded replaceable entry was deleted
+	testing.expect_value(t, deleted, 1)   // the stranded replaceable entry
+	testing.expect_value(t, conflicts, 2) // restored foreign tool + restored foreign app dir
+	testing.expect_value(t, failed, 3)    // both conflicts plus the unsettled tool3 claim
+	testing.expect(t, !link_selection_committable(failed, conflicts), "unsettled stranded entry blocks selection")
+	target, terr := os.read_link(fmt.tprintf("%s/bin/tool", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "stranded foreign file entry restored, not linked over")
+	target, terr = os.read_link(fmt.tprintf("%s/bin/tool2", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/bin/tool2", keg), "new link created after stranded replaceable deletion")
+	target, terr = os.read_link(fmt.tprintf("%s/include/app", prefix), context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_app, "stranded foreign directory entry restored, not walked over")
+}
+
+@(test)
+test_stranded_claim_index_scans_directory_once :: proc(t: ^testing.T) {
+	// Recovery consults the per-pass index by basename: removing
+	// many owned links from one destination directory enumerates
+	// it once, not once per link, and a stranded claim found by
+	// that scan is settled from the index afterwards.
+	base := test_cellar(t, "stranded-index-scan-once")
+	defer os.remove_all(base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	bin_dir := fmt.tprintf("%s/prefix/bin", base)
+	mkdir_p(t, bin_dir)
+	for i in 0 ..< 8 {
+		_ = os.symlink(fmt.tprintf("%s/bin/tool%d", keg, i), fmt.tprintf("%s/tool%d", bin_dir, i))
+	}
+	dead_pid := dead_claim_pid()
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	stranded := fmt.tprintf("%s/.ubrew-remove-%d-1-absent", bin_dir, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	for i in 0 ..< 8 {
+		complete, _ := remove_owned_formula_link_indexed(fmt.tprintf("%s/tool%d", bin_dir, i), formula_dir, "", &index)
+		testing.expect(t, complete, "owned link removal complete")
+	}
+	testing.expect_value(t, index.dir_scans, 1)
+	complete, _ := remove_owned_formula_link_indexed(fmt.tprintf("%s/absent", bin_dir), formula_dir, "", &index)
+	testing.expect(t, complete, "stranded claim recovery complete")
+	testing.expect_value(t, index.dir_scans, 1)
+	target, terr := os.read_link(fmt.tprintf("%s/absent", bin_dir), context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded entry restored from the index")
+	testing.expect(t, !os.exists(stranded), "stranded claim consumed")
+}
+
+// rename_no_replace_unsupported_fake simulates a filesystem
+// without atomic no-replace rename (ENOSYS/EINVAL/EOPNOTSUPP).
+rename_no_replace_unsupported_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {
+	return .Unsupported
+}
+
+// rename_no_replace_failed_fake simulates a claim failure that is
+// not an unsupported primitive (e.g. a permission error).
+rename_no_replace_failed_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {
+	return .Failed
+}
+
+@(test)
+test_claim_fallback_only_on_unsupported :: proc(t: ^testing.T) {
+	// Where the filesystem cannot claim atomically, removal and
+	// replacement fall back to ownership-verified plain unlink so
+	// uninstall is possible at all; the ownership check is still
+	// applied, so foreign entries are preserved. Any other claim
+	// failure (Failed) must not fall back.
+	testing.expect(t, claim_fallback_allowed(.Unsupported), "unsupported primitive may fall back")
+	testing.expect(t, !claim_fallback_allowed(.Failed), "other failures must not fall back")
+	testing.expect(t, !claim_fallback_allowed(.Exists), "existing claim name must not fall back")
+	testing.expect(t, !claim_fallback_allowed(.Ok), "successful claim needs no fallback")
+
+	base := test_cellar(t, "claim-unsupported-fallback")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	write_test_file(t, fmt.tprintf("%s/bin/tool", keg), "tool")
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	bar_tool := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	write_test_file(t, bar_tool, "bar tool")
+	bin_dir := fmt.tprintf("%s/prefix/bin", base)
+	mkdir_p(t, bin_dir)
+	dst := fmt.tprintf("%s/tool", bin_dir)
+
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	index.rename_no_replace = rename_no_replace_unsupported_fake
+
+	// Owned removal succeeds by verified unlink.
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), dst)
+	complete, _ := remove_owned_link_matching(dst, keg, "", true, &index)
+	testing.expect(t, complete, "owned removal completes without atomic claim")
+	testing.expect(t, !os.exists(dst), "owned link removed by fallback")
+
+	// Foreign entry is preserved by the same fallback.
+	_ = os.symlink(bar_tool, dst)
+	complete, _ = remove_owned_link_matching(dst, keg, "", true, &index)
+	testing.expect(t, complete, "foreign preservation completes without atomic claim")
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "foreign link preserved by fallback")
+	_ = os.remove(dst)
+
+	// Replacement clears a replaceable link and preserves a
+	// foreign one, both by verified unlink.
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), dst)
+	result, _ := claim_replaceable_link(dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Cleared)
+	testing.expect(t, !os.exists(dst), "replaceable link cleared by fallback")
+	_ = os.symlink(bar_tool, dst)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "foreign link preserved by replacement fallback")
+	_ = os.remove(dst)
+
+	// A stranded foreign entry is restored into the absent
+	// destination even without no-replace rename. Fresh index:
+	// the shared one already scanned bin_dir this pass, and its
+	// snapshot rightly does not see claims stranded afterwards.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	index.rename_no_replace = rename_no_replace_unsupported_fake
+	dead_pid := dead_claim_pid()
+	stranded := fmt.tprintf("%s/.ubrew-remove-%d-1-tool", bin_dir, dead_pid)
+	_ = os.symlink(bar_tool, stranded)
+	complete, _ = remove_owned_link_matching(dst, keg, "", true, &index)
+	testing.expect(t, complete, "stranded recovery completes without atomic claim")
+	target, terr = os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == bar_tool, "stranded entry restored by fallback")
+	testing.expect(t, !os.exists(stranded), "stranded claim consumed by fallback")
+	_ = os.remove(dst)
+
+	// A non-unsupported claim failure never falls back: the owned
+	// link is retained and cleanup reports incomplete.
+	failed_index: Stranded_Claim_Index
+	stranded_claim_index_init(&failed_index)
+	defer stranded_claim_index_destroy(&failed_index)
+	failed_index.rename_no_replace = rename_no_replace_failed_fake
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), dst)
+	complete, _ = remove_owned_link_matching(dst, keg, "", true, &failed_index)
+	testing.expect(t, !complete, "failed claim is incomplete, not bypassed")
+	testing.expect(t, os.exists(dst), "owned link retained after failed claim")
+	result, _ = claim_replaceable_link(dst, formula_dir, "", "", "", &failed_index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Failed)
+	testing.expect(t, os.exists(dst), "replaceable link retained after failed claim")
 }
 
 @(test)

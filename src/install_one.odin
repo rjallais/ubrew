@@ -472,7 +472,13 @@ install_formula_one :: proc(
 	// fallback for when no obligation could be retained.
 	history_handled := false
 	if record_history && outcome != .NoOp {
-		handled, settled := ack_kernel_history_obligation(f.name, rep)
+		// The committed variant carries rep.committed_version
+		// into the consume: if the kernel's final payload
+		// writes failed, the surviving pre-mutation payload
+		// is target_committed=false with no result report,
+		// and settling without the fact would record no
+		// Install while still reporting success.
+		handled, settled := ack_kernel_history_obligation_committed(f.name, rep)
 		history_handled = handled
 		if handled && !settled {
 			rep.history_failed = true

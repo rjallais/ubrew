@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
+import "cask"
 import "installer"
 import "history"
 
@@ -571,6 +572,145 @@ test_cask_upgrade_lock_flats :: proc(t: ^testing.T) {
 	testing.expect(t, cask_replacement_dir_occupied(fmt.tprintf("%s/stray", base)), "non-directory replacement entry is occupied")
 	_ = os.symlink(fmt.tprintf("%s/empty", base), fmt.tprintf("%s/linked", base))
 	testing.expect(t, cask_replacement_dir_occupied(fmt.tprintf("%s/linked", base)), "symlink replacement entry is occupied")
+}
+
+
+// A cask whose recorded source metadata can no longer be fetched
+// must still be uninstallable: plain uninstall recovers by
+// removing the Caskroom directory alone (with a warning), while
+// a replacement removal refuses and leaves it in place. Fetched
+// metadata that mismatches is refused by the match check, never
+// recovered over.
+@(test)
+test_cask_metadata_unavailable_recovery :: proc(t: ^testing.T) {
+	testing.expect(t, cask_metadata_unavailable_action(true, true) == .Remove_Directory_Only, "known provenance, plain uninstall recovers")
+	testing.expect(t, cask_metadata_unavailable_action(true, false) == .Refuse, "known provenance, replacement refuses")
+	testing.expect(t, cask_metadata_unavailable_action(false, true) == .Remove_Directory_Only, "unknown provenance, plain uninstall recovers")
+	testing.expect(t, cask_metadata_unavailable_action(false, false) == .Remove_Directory_Only, "unknown provenance fallback unchanged")
+
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-recovery-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+	}
+
+	// Known-provenance install (receipt tap bob/tools) whose
+	// source vanished: directory-only recovery removes it.
+	app_dir := fmt.tprintf("%s/Caskroom/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata/1.0/20260101.000000/Casks", app_dir), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/1.0/20260101.000000/Casks/app.json", app_dir), "{}\n")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir), `{"source":{"tap":"bob/tools","token":"app"},"uninstall_artifacts":[]}`)
+	fingerprint := cask_installed_fingerprint(app_dir)
+	// A directory that changed since selection is not recovered
+	// over: the fingerprint revalidation under the lock refuses.
+	testing.expect(t, !remove_cask_directory_only(app_dir, "app", "app", fmt.tprintf("%s-changed", fingerprint), "", "", "", "app", false), "changed directory refused")
+	testing.expect(t, os.is_dir(app_dir), "changed directory left in place")
+	testing.expect(t, remove_cask_directory_only(app_dir, "app", "app", fingerprint, "", "", "", "app", false), "known-provenance directory recovered")
+	testing.expect(t, !os.exists(app_dir), "recovered directory removed")
+
+	// Metadata-only install (caskfile, no version directory)
+	// recovers too; it is a genuine install, not a shell.
+	meta_dir := fmt.tprintf("%s/Caskroom/meta", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata/latest/20260101.000000/Casks", meta_dir), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/latest/20260101.000000/Casks/meta.json", meta_dir), "{}\n")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", meta_dir), `{"source":{"tap":"charlie/tools","token":"meta"}}`)
+	testing.expect(t, remove_cask_directory_only(meta_dir, "meta", "meta", cask_installed_fingerprint(meta_dir), "", "", "", "meta", false), "metadata-only directory recovered")
+	testing.expect(t, !os.exists(meta_dir), "metadata-only directory removed")
+
+	// A directory with no install evidence is not deleted.
+	shell_dir := fmt.tprintf("%s/Caskroom/shell", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/whatever", shell_dir), os.perm(0o755))
+	testing.expect(t, !remove_cask_directory_only(shell_dir, "shell", "shell", cask_installed_fingerprint(shell_dir), "", "", "", "shell", false), "non-install directory refused")
+	testing.expect(t, os.is_dir(shell_dir), "non-install directory left in place")
+}
+
+// Batch force-install and reinstall share install_fetched_cask
+// with install-by-token: the installed receipt is compared
+// before anything is removed, under the per-cask lock, instead
+// of handing the requested cask to the low-level remover keyed
+// by flattened name.
+@(test)
+test_install_fetched_cask_provenance_replacement :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-fetched-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+	}
+
+	app_dir := fmt.tprintf("%s/Caskroom/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", app_dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+
+	// Qualified request over another source's same-directory
+	// cask: a verified replacement (removed by its recorded
+	// provenance), not "already installed" and not a blind
+	// flattened-name removal. A bare request classifies as no
+	// conflict; its forced removal resolves metadata from the
+	// installed receipt instead (remove_cask_installed).
+	testing.expect(t, cask_install_conflict("alice/tools/app", "app", app_dir, "bob/tools", "app") == .Replace, "cross-source qualified request replaces")
+	testing.expect(t, cask_install_conflict("app", "app", app_dir, "bob/tools", "app") == .None, "bare request defers to receipt-provenance removal")
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+	testing.expect(t, cask_install_conflict("alice/tools/app", "app", app_dir, "alice/tools", "app") == .None, "same-source request is no conflict")
+
+	artifacts := []cask.Artifact{cask.Binary_Artifact{source = "app", target = "app"}}
+	requested := cask.Cask{token = "app", url = "https://example.invalid/app.zip", artifacts = artifacts}
+
+	// Recorded token proves a different cask but no tap is
+	// recorded: forced replacement refuses and leaves the
+	// installed directory (and its artifacts) in place rather
+	// than removing it by flattened name.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"token":"other-app"}}`)
+	testing.expect(t, cask_install_conflict("alice/tools/app", "app", app_dir, "", "other-app") == .Unverifiable, "token-only conflict is unverifiable")
+	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", true), "unverifiable forced replacement refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "unverifiable install left in place")
+
+	// Same provenance, no force: already installed, no
+	// reinstall attempted.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+	testing.expect(t, install_fetched_cask(requested, "alice/tools/app", false), "same cask already installed")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "already-installed directory untouched")
+
+	when ODIN_OS == .Linux {
+		// Host-incompatible replacement is rejected before the
+		// forced removal, leaving the working install in place.
+		incompatible := requested
+		incompatible.url = "https://example.invalid/app.dmg"
+		testing.expect(t, !install_fetched_cask(incompatible, "alice/tools/app", true), "incompatible forced replacement refused")
+		testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "working install left in place")
+	}
 }
 
 @(test)

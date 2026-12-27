@@ -331,6 +331,103 @@ ruby_line_opens_helper_scope :: proc(masked: string) -> bool {
 	return false
 }
 
+// Ruby_Cask_Guard_Scopes tracks, per enclosing block scope,
+// whether that scope is a top-level OS conditional (`if
+// OS.linux?`, `unless OS.mac?`, `if OS.linux? && ...`): a cask
+// declaration directly inside such a guard still executes when
+// the file loads on the matching OS, so it counts as the file's
+// cask, where a header nested in a helper def/class/module (or
+// any other block) declares nothing at load time and must not
+// shadow the real Casks/<name>.rb. A guard only qualifies when
+// every enclosing scope is itself such a guard, so a conditional
+// inside a helper or a generic `if` never re-admits a header.
+@(private)
+Ruby_Cask_Guard_Scopes :: struct {
+	stack: [dynamic]bool, // true = OS guard, innermost last
+}
+
+// ruby_guard_scopes_allow_cask reports whether a cask header at
+// the current scope counts: at top level, or inside OS guards
+// only.
+@(private)
+ruby_guard_scopes_allow_cask :: proc(scopes: ^Ruby_Cask_Guard_Scopes) -> bool {
+	for guard in scopes.stack {
+		if !guard {
+			return false
+		}
+	}
+	return true
+}
+
+// ruby_segment_is_os_guard reports whether a masked segment is an
+// anchored `if`/`unless` whose condition references the OS
+// constant (`OS.linux?`, `!OS.mac?`, `OS.linux? && ...`). The
+// condition is judged on masked text, so an "OS" inside a string
+// literal does not qualify, and neither does a longer identifier
+// merely containing the letters (`myOS.linux?`).
+@(private)
+ruby_segment_is_os_guard :: proc(seg: string) -> bool {
+	s := strings.trim_space(seg)
+	keywords := []string{"if", "unless"}
+	rest := ""
+	for kw in keywords {
+		if len(s) > len(kw) && strings.has_prefix(s, kw) &&
+		   (s[len(kw)] == ' ' || s[len(kw)] == '\t' || s[len(kw)] == '(' || s[len(kw)] == '!') {
+			rest = s[len(kw):]
+			break
+		}
+	}
+	if len(rest) == 0 {
+		return false
+	}
+	for i := 0; i < len(rest); {
+		if !is_ident_start(rest[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(rest) && (is_ident_start(rest[i]) || (rest[i] >= '0' && rest[i] <= '9')) {
+			i += 1
+		}
+		if rest[start:i] == "OS" && (start == 0 || rest[start - 1] != '.') {
+			return true
+		}
+	}
+	return false
+}
+
+// ruby_guard_scopes_apply folds one masked logical line's block
+// scopes into the stack, segment by segment so a closer and an
+// opener sharing a line (`end; if OS.linux?`) pop and push in
+// order. A segment opening several scopes at once (`if
+// OS.linux? then begin`) marks only the outermost as the guard:
+// the inner scope is a plain block, so a header inside both is
+// still rejected. `else`/`elsif` open nothing and leave the
+// guard in place for the branch they introduce.
+@(private)
+ruby_guard_scopes_apply :: proc(scopes: ^Ruby_Cask_Guard_Scopes, masked: string) {
+	if scopes.stack == nil {
+		scopes.stack = make([dynamic]bool, 0, 8, context.temp_allocator)
+	}
+	for seg in strings.split(masked, ";", context.temp_allocator) {
+		s := strings.trim_space(seg)
+		if len(s) == 0 {
+			continue
+		}
+		delta := ruby_block_depth_delta(s)
+		if delta > 0 {
+			guard := ruby_segment_is_os_guard(s) && ruby_guard_scopes_allow_cask(scopes)
+			for k in 0 ..< delta {
+				append(&scopes.stack, k == 0 && guard)
+			}
+		} else if delta < 0 {
+			for _ in 0 ..< min(-delta, len(scopes.stack)) {
+				resize(&scopes.stack, len(scopes.stack) - 1)
+			}
+		}
+	}
+}
+
 // selected_cask_source returns the source of the cask selected by
 // top_level_cask_token — its header through the matching end —
 // with helper def/class/module bodies removed, so download-field
@@ -355,6 +452,7 @@ selected_cask_source :: proc(src: string) -> string {
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
 	logical_depth: Ruby_Logical_Depth
+	guard_scopes: Ruby_Cask_Guard_Scopes
 	outer_locals: []string
 	in_selected := false
 	cask_depth := 0
@@ -388,7 +486,22 @@ selected_cask_source :: proc(src: string) -> string {
 		// not have another delimiter stripped here.
 		delta_code := code
 		masked := strings.trim_space(strip_quoted_literals(delta_code, context.temp_allocator, noncode.line_locals))
+		// A header on this line is judged by the scopes enclosing
+		// it, before this line's own openers/closers fold in; a
+		// backslash-continued statement folds in only once it
+		// completes, judged on the joined text so a guard whose
+		// condition arrives on a continuation line still counts.
+		header_allowed := ruby_guard_scopes_allow_cask(&guard_scopes)
+		was_pending := logical_depth.pending
+		pending_prefix := logical_depth.prefix
 		delta := ruby_logical_depth_delta(&logical_depth, masked)
+		if !strings.has_suffix(masked, "\\") {
+			joined := masked
+			if was_pending {
+				joined = fmt.tprintf("%s %s", pending_prefix, masked)
+			}
+			ruby_guard_scopes_apply(&guard_scopes, joined)
+		}
 		if header_pending {
 			if len(trimmed) == 0 {
 				if header_paren_depth > 0 {
@@ -459,7 +572,7 @@ selected_cask_source :: proc(src: string) -> string {
 			continue
 		}
 		if !in_selected {
-			if depth == 0 {
+			if header_allowed {
 				if token, ok := parse_cask_header_line(trimmed); ok && token == selected {
 					strings.write_string(&builder, line)
 					strings.write_byte(&builder, '\n')
@@ -588,6 +701,7 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
 	logical_depth: Ruby_Logical_Depth
+	guard_scopes: Ruby_Cask_Guard_Scopes
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
 	exclude_pending := false // split other-cask header, block not yet opened
 	exclude_paren_depth := 0
@@ -607,7 +721,20 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		}
 		trimmed := strings.trim_space(code)
 		masked := strings.trim_space(strip_quoted_literals(code, context.temp_allocator, noncode.line_locals))
+		// As in selected_cask_source: judge a header by its
+		// enclosing scopes, and fold a continued statement in
+		// only once it completes, on the joined text.
+		header_allowed := ruby_guard_scopes_allow_cask(&guard_scopes)
+		was_pending := logical_depth.pending
+		pending_prefix := logical_depth.prefix
 		delta := ruby_logical_depth_delta(&logical_depth, masked)
+		if !strings.has_suffix(masked, "\\") {
+			joined := masked
+			if was_pending {
+				joined = fmt.tprintf("%s %s", pending_prefix, masked)
+			}
+			ruby_guard_scopes_apply(&guard_scopes, joined)
+		}
 		if excluded_from >= 0 && exclude_pending && !exclude_token_known {
 			// A parenthesized header whose token had not arrived
 			// when exclusion started: the first quoted string
@@ -648,11 +775,12 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			}
 			continue
 		}
-		// Another cask's body at top level is out of scope,
-		// including a header split over backslash continuations
-		// or inside unmatched parentheses (token and/or `do` on
-		// later lines).
-		if depth == 0 {
+		// Another cask's body at top level (or inside a top-level
+		// OS guard, like the selected cask itself) is out of
+		// scope, including a header split over backslash
+		// continuations or inside unmatched parentheses (token
+		// and/or `do` on later lines).
+		if header_allowed {
 			if token, ok := parse_cask_header_line(trimmed); ok && token != selected {
 				if delta > 0 {
 					excluded_from = depth
@@ -2745,8 +2873,11 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 // comments, or percent literals do not count (noncode tracker), and
 // neither does a header nested in a helper method/class/block:
 // loading such a file declares no cask, so a root-level helper must
-// not shadow the real Casks/<name>.rb. The token slices a
-// temp-allocated logical line; clone it to keep it.
+// not shadow the real Casks/<name>.rb. A header inside a top-level
+// OS conditional (`if OS.linux? ... end`) does count: it executes
+// when the file loads on the matching OS (see
+// Ruby_Cask_Guard_Scopes). The token slices a temp-allocated
+// logical line; clone it to keep it.
 //
 // Continuations are assembled incrementally: each physical line's
 // code segment is comment-scanned once with the carried
@@ -2769,7 +2900,7 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
-	depth := 0
+	guard_scopes: Ruby_Cask_Guard_Scopes
 	i := 0
 	builder := strings.builder_make(context.temp_allocator)
 	snapshots := make([dynamic]Ruby_Comment_Snapshot, 0, 8, context.temp_allocator)
@@ -2888,15 +3019,12 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 		if len(logical) == 0 {
 			continue
 		}
-		if depth == 0 {
+		if ruby_guard_scopes_allow_cask(&guard_scopes) {
 			if token, ok := parse_cask_header_line(logical); ok {
 				return token, true
 			}
 		}
-		depth += ruby_block_depth_delta(strings.trim_space(strip_quoted_literals(logical, context.temp_allocator, noncode.line_locals)))
-		if depth < 0 {
-			depth = 0
-		}
+		ruby_guard_scopes_apply(&guard_scopes, strings.trim_space(strip_quoted_literals(logical, context.temp_allocator, noncode.line_locals)))
 	}
 	return "", false
 }
@@ -2904,8 +3032,9 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 // extract_cask_token reads the cask name from the first top-level
 // `cask "name" do` (or `cask("name") do`) header, joining explicit
 // line continuations. Headers inside heredocs, block comments, or
-// nested scopes do not count. Returns "" if not found; the result
-// is heap-allocated.
+// nested scopes do not count, except inside a top-level OS
+// conditional. Returns "" if not found; the result is
+// heap-allocated.
 extract_cask_token :: proc(src: string) -> string {
 	if token, ok := top_level_cask_token(src); ok {
 		return strings.clone(token, context.allocator)
@@ -3611,7 +3740,7 @@ Ruby_Local_Scan_Result :: struct {
 
 // ruby_scan_local_assignments records the locals masked code s
 // brings into scope: assignments (plain, operator, and multiple),
-// def/block/lambda parameters, `for` variables, and `rescue =>`
+// def/block/lambda parameters, `for` variables, and `rescue ... =>`
 // bindings. Scope frames opened and closed inside s truncate
 // their locals at the close (a helper's locals do not leak past
 // its `end`), and a hard scope (def/class/module) hides outer
@@ -3968,13 +4097,76 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			continue
 		case "then", "else", "elsif", "when", "rescue", "ensure":
 			if word == "rescue" {
-				// `rescue => e` binds e.
+				// `rescue => e`, `rescue StandardError => e`, and
+				// `rescue Foo, Bar::Baz => e` all bind e: scan the
+				// optional exception-class list (class names,
+				// `::` paths, commas, a splat) up to the `=>`.
+				// Any other syntax ends the scan with no binding,
+				// so a modifier rescue's hash argument
+				// (`x = foo rescue bar(k => v)`) binds nothing:
+				// the `(` after `bar` is not class-list syntax.
+				// Without the binding, `total %q+1` in the rescue
+				// body read as an unterminated percent literal
+				// and swallowed the directives after the helper.
 				j := i
-				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
-					j += 1
+				binding := -1 // index just past a binding `=>`
+				expect_class := false // a comma was just consumed
+				for {
+					for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+						j += 1
+					}
+					if j + 1 < len(s) && s[j] == '=' && s[j + 1] == '>' {
+						if !expect_class {
+							binding = j + 2
+						}
+						break
+					}
+					// One exception class: `[*] [::] Name (::Name)*`.
+					if j < len(s) && s[j] == '*' {
+						j += 1
+						for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+							j += 1
+						}
+					}
+					if j + 1 < len(s) && s[j] == ':' && s[j + 1] == ':' {
+						j += 2
+					}
+					if j >= len(s) || !is_ident_start(s[j]) {
+						break
+					}
+					valid := true
+					for {
+						for j < len(s) && (is_ident_start(s[j]) || (s[j] >= '0' && s[j] <= '9')) {
+							j += 1
+						}
+						if j + 1 < len(s) && s[j] == ':' && s[j + 1] == ':' {
+							if j + 2 < len(s) && is_ident_start(s[j + 2]) {
+								j += 2
+								continue
+							}
+							valid = false
+						}
+						break
+					}
+					if !valid {
+						break
+					}
+					expect_class = false
+					for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+						j += 1
+					}
+					if j < len(s) && s[j] == ',' {
+						j += 1
+						expect_class = true
+						continue
+					}
+					if j + 1 < len(s) && s[j] == '=' && s[j + 1] == '>' {
+						binding = j + 2
+					}
+					break
 				}
-				if j + 1 < len(s) && s[j] == '=' && s[j + 1] == '>' {
-					j += 2
+				if binding >= 0 {
+					j = binding
 					for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
 						j += 1
 					}

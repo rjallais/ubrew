@@ -336,6 +336,18 @@ fake_proxy_pin_seen: bool
 fake_use_ssl_seen: bool
 @(private)
 fake_use_ssl: c.long
+@(private)
+fake_cert_status_seen: bool
+@(private)
+fake_cert_status: c.long
+@(private)
+fake_crlfile_seen: bool
+@(private)
+fake_proxy_crlfile_seen: bool
+@(private)
+fake_maxredirs_seen: bool
+@(private)
+fake_maxredirs: c.long
 // Simulates pre-7.85 libcurl: PROTOCOLS_STR/REDIR_PROTOCOLS_STR
 // are unknown options, the legacy mask options are accepted and
 // their values captured. Guarded by fake_setopt_mutex like the
@@ -371,6 +383,22 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_use_ssl = intrinsics.c_va_arg(&ap, c.long)
 		intrinsics.c_va_end(&ap)
 		fake_use_ssl_seen = true
+	} else if opt == .SSL_VERIFYSTATUS {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		fake_cert_status = intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		fake_cert_status_seen = true
+	} else if opt == .CRLFILE {
+		fake_crlfile_seen = true
+	} else if opt == .PROXY_CRLFILE {
+		fake_proxy_crlfile_seen = true
+	} else if opt == .MAXREDIRS {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		fake_maxredirs = intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		fake_maxredirs_seen = true
 	} else if opt == .PROTOCOLS || opt == .REDIR_PROTOCOLS {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
@@ -452,6 +480,133 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_ssl_reqd, "no ssl-reqd option means no USE_SSL forwarding")
+	// cert-status forwards as SSL_VERIFYSTATUS (232) on the
+	// shared apply path: without it a revoked certificate the
+	// status check would refuse is accepted. A rejected
+	// SSL_VERIFYSTATUS refuses, and no-cert-status/=false
+	// forward the explicit disable, like ssl-reqd.
+	testing.expect_value(t, int(option.SSL_VERIFYSTATUS), 232)
+	cfg = {}
+	parse_curlrc_proxy_into("cert-status\n", &cfg)
+	testing.expect(t, cfg.has_cert_status && cfg.cert_status, "cert-status parsed")
+	fake_cert_status_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted cert-status applies cleanly")
+	testing.expect(t, fake_cert_status_seen, "SSL_VERIFYSTATUS forwarded to libcurl handle")
+	testing.expect_value(t, fake_cert_status, c.long(1))
+	fake_reject_enabled = true
+	fake_rejected_option = .SSL_VERIFYSTATUS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected SSL_VERIFYSTATUS must refuse the transfer")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("cert-status\nno-cert-status\n", &cfg)
+	testing.expect(t, cfg.has_cert_status && !cfg.cert_status, "no-cert-status clears the check")
+	fake_cert_status_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared cert-status applies cleanly")
+	testing.expect(t, fake_cert_status_seen, "SSL_VERIFYSTATUS disable forwarded")
+	testing.expect_value(t, fake_cert_status, c.long(0))
+	cfg = {}
+	parse_curlrc_proxy_into("cert-status = false\n", &cfg)
+	testing.expect(t, cfg.has_cert_status && !cfg.cert_status, "cert-status=false clears the check")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_cert_status, "no cert-status option means no SSL_VERIFYSTATUS forwarding")
+	fake_cert_status_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "no cert-status applies cleanly")
+	testing.expect(t, !fake_cert_status_seen, "SSL_VERIFYSTATUS not forwarded when unconfigured")
+	// crlfile forwards as CRLFILE (10169) and, as in the curl
+	// tool, also covers the proxy as PROXY_CRLFILE (10260)
+	// unless proxy-crlfile is set explicitly. Either list
+	// being rejected refuses; empty values clear (forward
+	// nothing on a fresh handle, like cacert).
+	testing.expect_value(t, int(option.CRLFILE), 10169)
+	testing.expect_value(t, int(option.PROXY_CRLFILE), 10260)
+	cfg = {}
+	parse_curlrc_proxy_into("crlfile = /etc/first-crl.pem\n--crlfile \"/etc/custom crl.pem\"\n", &cfg)
+	testing.expect(t, cfg.has_crlfile && cfg.crlfile == "/etc/custom crl.pem", "crlfile parsed, later wins")
+	fake_crlfile_seen = false
+	fake_proxy_crlfile_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted crlfile applies cleanly")
+	testing.expect(t, fake_crlfile_seen, "CRLFILE forwarded to libcurl handle")
+	testing.expect(t, fake_proxy_crlfile_seen, "crlfile also forwarded as PROXY_CRLFILE")
+	fake_reject_enabled = true
+	fake_rejected_option = .CRLFILE
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected CRLFILE must refuse the transfer")
+	fake_rejected_option = .PROXY_CRLFILE
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_CRLFILE must refuse the transfer")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("crlfile = /etc/crl.pem\nproxy-crlfile = /etc/proxy-crl.pem\n", &cfg)
+	testing.expect(t, cfg.has_proxy_crlfile && cfg.proxy_crlfile == "/etc/proxy-crl.pem", "proxy-crlfile parsed")
+	fake_crlfile_seen = false
+	fake_proxy_crlfile_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "explicit proxy-crlfile applies cleanly")
+	testing.expect(t, fake_crlfile_seen && fake_proxy_crlfile_seen, "both CRL lists forwarded")
+	cfg = {}
+	parse_curlrc_proxy_into("crlfile = /etc/crl.pem\nproxy-crlfile = \"\"\n", &cfg)
+	fake_crlfile_seen = false
+	fake_proxy_crlfile_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared proxy-crlfile applies cleanly")
+	testing.expect(t, fake_crlfile_seen, "origin CRLFILE still forwarded")
+	testing.expect(t, !fake_proxy_crlfile_seen, "empty proxy-crlfile clears only the proxy list")
+	cfg = {}
+	parse_curlrc_proxy_into("crlfile = /etc/crl.pem\ncrlfile = \"\"\n", &cfg)
+	fake_crlfile_seen = false
+	fake_proxy_crlfile_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared crlfile applies cleanly")
+	testing.expect(t, !fake_crlfile_seen && !fake_proxy_crlfile_seen, "empty crlfile forwards no CRL list")
+	// max-redirs forwards verbatim as MAXREDIRS (68) from the
+	// shared apply (the only place it is set, so a stricter
+	// configured limit is not overwritten by the default cap
+	// of 50 on either transfer path); unconfigured keeps 50,
+	// 0 refuses redirects, -1 is unlimited, and a configured
+	// limit above 50 wins as configured. An unparseable value
+	// refuses instead of silently using the default, unless a
+	// later valid value replaces it.
+	testing.expect_value(t, int(option.MAXREDIRS), 68)
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	fake_maxredirs_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "unconfigured max-redirs applies cleanly")
+	testing.expect(t, fake_maxredirs_seen, "MAXREDIRS forwarded to libcurl handle")
+	testing.expect_value(t, fake_maxredirs, c.long(50))
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = 3\n", &cfg)
+	testing.expect(t, cfg.has_max_redirs && cfg.max_redirs == 3, "max-redirs parsed")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "stricter max-redirs applies cleanly")
+	testing.expect_value(t, fake_maxredirs, c.long(3))
+	cfg = {}
+	parse_curlrc_proxy_into("--max-redirs 0\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "max-redirs 0 applies cleanly")
+	testing.expect_value(t, fake_maxredirs, c.long(0))
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs: -1\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "max-redirs -1 applies cleanly")
+	testing.expect_value(t, fake_maxredirs, c.long(-1))
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = 100\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "max-redirs above default applies cleanly")
+	testing.expect_value(t, fake_maxredirs, c.long(100))
+	fake_reject_enabled = true
+	fake_rejected_option = .MAXREDIRS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected MAXREDIRS must refuse the transfer")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = abc\n", &cfg)
+	testing.expect(t, cfg.invalid_max_redirs, "unparseable max-redirs flagged")
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "unparseable max-redirs must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = -5\n", &cfg)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "max-redirs below -1 must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs\n", &cfg)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "max-redirs without a value must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = 3\nmax-redirs = abc\n", &cfg)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "later unparseable max-redirs must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into("max-redirs = abc\nmax-redirs = 5\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "later valid max-redirs replaces the invalid one")
+	testing.expect_value(t, fake_maxredirs, c.long(5))
 }
 
 @(test)

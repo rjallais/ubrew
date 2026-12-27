@@ -465,10 +465,35 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 	return persist_payload_to_path(deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid)), payload)
 }
 
+// deferred_recovery_persist_fail_next is a test seam: when > 0, the
+// next that many payload persists fail as if their temp write
+// failed, without touching disk. Fixtures use it to fail an evidence
+// write deterministically instead of predicting the atomic temp
+// sequence in deferred_recovery_tmp_path — any concurrent payload
+// persist or history-identity mint advances that counter, so a
+// predicted temp filename is inherently racy under the parallel
+// test runner. Production never sets it; tests set it only under
+// installer_globals_test_mutex, which every payload-persisting test
+// holds, so no concurrent persist can consume the injected failure.
+@(private)
+deferred_recovery_persist_fail_next: int
+
+@(private)
+deferred_recovery_persist_should_fail :: proc() -> bool {
+	if deferred_recovery_persist_fail_next > 0 {
+		deferred_recovery_persist_fail_next -= 1
+		return true
+	}
+	return false
+}
+
 // persist_payload_to_path atomically writes payload to an explicit
 // path (temp file + rename in the same directory).
 @(private)
 persist_payload_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> bool {
+	if deferred_recovery_persist_should_fail() {
+		return false
+	}
 	dir := os.dir(final_path)
 	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
 		return false
@@ -524,6 +549,9 @@ persist_deferred_recovery_no_replace_existed :: proc(root: string, payload: Defe
 
 @(private)
 persist_payload_no_replace_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> (persisted, existed: bool) {
+	if deferred_recovery_persist_should_fail() {
+		return false, false
+	}
 	dir := os.dir(final_path)
 	if err := os.make_directory_all(dir, os.perm(0o755)); err != nil && !os.is_dir(dir) {
 		return false, false
@@ -1310,6 +1338,46 @@ remove_consumed_report :: proc(payload: Deferred_Recovery_Payload) {
 	}
 }
 
+// apply_in_process_commitment folds this process's in-memory
+// committed-version fact into payload before its pending history is
+// submitted. A standalone attempt whose pre-mutation payload
+// persisted but whose final payload writes (committed-evidence
+// update and history-obligation retire) both failed leaves that
+// payload at target_committed=false with no result report: without
+// the fact, settlement reads the healthy keg as superseded and
+// settles the owed Install as not owed, and the caller — history
+// handled, nothing reported failed — succeeds with the event lost.
+// The fact is scoped to this attempt: the payload must belong to
+// this process, name the committed version, and carry the attempt's
+// identity (its history_event_id, or its result report when the
+// attempt has no event identity), so a stale or other-process
+// payload — including an earlier same-version attempt in this
+// process — can never claim the commitment. An uninstall-only
+// payload never gains commitment (its Install was already settled
+// or never owed), and a retained failed target is never committed.
+// Applied in memory only: every settlement branch that retains the
+// payload re-persists it, carrying target_committed=true durably,
+// and a branch that cannot settle returns false so the caller
+// reports the obligation unsettled instead of plain success.
+@(private)
+apply_in_process_commitment :: proc(payload: ^Deferred_Recovery_Payload, committed_version, committed_event_id, committed_result_file: string) {
+	if len(committed_version) == 0 || payload.target_committed || payload.target_retained {
+		return
+	}
+	if payload.pid != i64(os.get_pid()) || payload.version != committed_version {
+		return
+	}
+	identity_matches := (len(committed_event_id) > 0 && payload.history_event_id == committed_event_id) ||
+		(len(committed_event_id) == 0 && len(committed_result_file) > 0 && payload.result_file == committed_result_file)
+	if !identity_matches {
+		return
+	}
+	if payload.history_uninstall_pending && !payload.history_install_pending {
+		return
+	}
+	payload.target_committed = true
+}
+
 // consume_deferred_recovery applies persisted recovery payloads for
 // name. The caller must hold the formula install lock: that is what
 // makes the marker ownership checks sound against a competitor, and
@@ -1320,8 +1388,11 @@ remove_consumed_report :: proc(payload: Deferred_Recovery_Payload) {
 // untouched. Returns false when a recovery could not complete (owned
 // incomplete target not removable): its payload is retained for the
 // next attempt and the caller must not proceed to the
-// already-installed check.
-consume_deferred_recovery :: proc(name: string) -> bool {
+// already-installed check. committed_version/committed_event_id/
+// committed_result_file carry the calling attempt's in-memory
+// commitment fact (see apply_in_process_commitment); other callers
+// leave them empty and settlement relies on persisted evidence.
+consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "") -> bool {
 	if len(name) == 0 || strings.contains(name, "/") {
 		return true
 	}
@@ -1427,6 +1498,12 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 			}
 		}
 		destroy_deferred_supplements(&supplements)
+		// Fold this attempt's in-memory commitment into its own
+		// payload before any settlement branch submits pending
+		// history (see apply_in_process_commitment): the final
+		// payload writes may have failed, leaving the
+		// pre-mutation payload uncommitted with no report.
+		apply_in_process_commitment(&payload, committed_version, committed_event_id, committed_result_file)
 		// Read the retained report up front: pending history owed
 		// from it must be submitted before any discard below, and a
 		// still-unreadable report retains the payload while history
@@ -1745,6 +1822,7 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 		if report_committed && !(payload.history_uninstall_pending && !payload.history_install_pending) {
 			payload.target_committed = true
 		}
+		apply_in_process_commitment(payload, committed_version, committed_event_id, committed_result_file)
 		if report_failed {
 			complete = false
 			history_barrier = true
@@ -1787,6 +1865,35 @@ consume_deferred_recovery :: proc(name: string) -> bool {
 	}
 	destroy_deferred_supplements(&orphans)
 	return complete
+}
+
+// ack_kernel_history_obligation_committed is
+// ack_kernel_history_obligation for the standalone caller, carrying
+// the attempt's in-memory commitment fact into the consume: when
+// the kernel's final payload writes failed, the surviving
+// pre-mutation payload is still target_committed=false with no
+// result report, and only rep.committed_version (scoped by
+// rep.history_event_id / rep.result_file, see
+// apply_in_process_commitment) proves the Install is owed.
+// handled/settled keep ack_kernel_history_obligation's contract:
+// handled=false falls back to direct submission; settled=false
+// retains the obligation for the next lock holder and the caller
+// must report the history unsettled, never plain success.
+@(private)
+ack_kernel_history_obligation_committed :: proc(name: string, rep: ^Install_Kernel_Report) -> (handled, settled: bool) {
+	if strings.contains(name, "/") {
+		return false, false
+	}
+	if !rep.history_obligation_retained && !has_pending_deferred_recovery(name) {
+		return false, false
+	}
+	lock_fd, lock_ok := acquire_formula_lock(name)
+	if !lock_ok {
+		fmt.eprintf("Error: could not acquire install lock for %s to record its history\n", name)
+		return true, false
+	}
+	defer posix.close(lock_fd)
+	return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file)
 }
 
 // prefer_existing_snapshot reports whether the child's persisted

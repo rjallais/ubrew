@@ -1095,16 +1095,34 @@ rename_no_replace_supported :: proc(dir: string) -> (supported, conclusive: bool
 // claimed foreign entry is renamed back no-replace; if the
 // destination was recreated meanwhile, the claimed entry is retained
 // beside it and cleanup reports incomplete rather than deleting or
-// clobbering either link.
+// clobbering either link. Where the filesystem cannot claim
+// atomically at all, removal falls back to rechecking ownership
+// immediately before a plain unlink (see
+// remove_owned_link_unsupported_fallback), so uninstall remains
+// possible without bypassing the ownership check.
 remove_owned_link :: proc(link_path, keg_dir: string) -> bool {
-	return remove_owned_link_matching(link_path, keg_dir, "", true)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	complete, _ := remove_owned_link_matching(link_path, keg_dir, "", true, &index)
+	return complete
 }
 
 // remove_owned_formula_link is remove_owned_link with formula-wide
 // ownership (any keg under formula_dir, trailing-"/" convention, plus
 // its canonical spelling), for the unlink_keg_files walk.
 remove_owned_formula_link :: proc(link_path, formula_dir, canon_dir: string) -> bool {
-	return remove_owned_link_matching(link_path, formula_dir, canon_dir, false)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	complete, _ := remove_owned_link_matching(link_path, formula_dir, canon_dir, false, &index)
+	return complete
+}
+
+// remove_owned_formula_link_indexed is remove_owned_formula_link
+// sharing a pass's stranded-claim index, for the unlink walk.
+remove_owned_formula_link_indexed :: proc(link_path, formula_dir, canon_dir: string, index: ^Stranded_Claim_Index) -> (complete: bool, stranded_removed: int) {
+	return remove_owned_link_matching(link_path, formula_dir, canon_dir, false, index)
 }
 
 // owned_link_target judges a resolved symlink target against the
@@ -1182,44 +1200,236 @@ Claim_Recovery_Mode :: enum {
 	Replaceable,
 }
 
+// Stranded_Claim is one dead claimer's claim found by a directory
+// scan, indexed by destination directory, claim prefix and the
+// original basename encoded in the claim name.
+Stranded_Claim :: struct {
+	dir:        string, // owned clone
+	claim_path: string, // owned clone
+	prefix:     string, // claim-name prefix literal
+	base:       string, // owned clone of the original basename
+	settled:    bool,   // deleted, restored, or confirmed vanished
+}
+
+// Stranded_Claim_Index is the per-pass stranded-claim cache: each
+// destination directory is enumerated at most once per link/unlink
+// pass (both claim prefixes in the same scan), and recovery for a
+// path consults the index by basename instead of rescanning the
+// whole directory for every owned-link removal or replacement,
+// which was quadratic in the number of links sharing a directory.
+// The index is a snapshot of claims stranded before the pass
+// reached each directory: claims created during the pass are
+// settled by their creator (whose failure already reports the pass
+// incomplete), and a claim stranded by another process dying
+// mid-pass is picked up by the next pass's fresh index. It is
+// deliberately per-pass state, never a global: parallel installs
+// run link passes concurrently in-process on shared prefix
+// directories, so each pass owns its index outright.
+Stranded_Claim_Index :: struct {
+	scanned_dirs: map[string]bool, // destination dir -> enumeration conclusive
+	probed_dirs:  map[string]bool, // dirs already probed for no-replace support
+	claims:       [dynamic]Stranded_Claim,
+	// claims_by_destination indexes claims by destination
+	// directory, claim prefix and original basename, so recovery
+	// consults only the claims for its own path.
+	claims_by_destination: map[string][dynamic]int,
+	dir_scans:    int,
+	// rename_no_replace is the atomic-claim primitive; nil means
+	// platform.rename_no_replace. It is a field, not a global, so
+	// a pass (or a test simulating a filesystem without the
+	// primitive) carries its own without racing other passes.
+	rename_no_replace: proc(src, dst: string) -> platform.Rename_No_Replace_Result,
+	unsupported_warned: bool,
+}
+
+stranded_claim_index_init :: proc(index: ^Stranded_Claim_Index) {
+	index.scanned_dirs = make(map[string]bool)
+	index.probed_dirs = make(map[string]bool)
+	index.claims = make([dynamic]Stranded_Claim)
+	index.claims_by_destination = make(map[string][dynamic]int)
+}
+
+stranded_claim_index_destroy :: proc(index: ^Stranded_Claim_Index) {
+	for claim in index.claims {
+		delete(claim.dir)
+		delete(claim.claim_path)
+		delete(claim.base)
+	}
+	delete(index.claims)
+	for key, indices in index.claims_by_destination {
+		delete(key)
+		delete(indices)
+	}
+	delete(index.claims_by_destination)
+	for dir in index.scanned_dirs {
+		delete(dir)
+	}
+	delete(index.scanned_dirs)
+	for dir in index.probed_dirs {
+		delete(dir)
+	}
+	delete(index.probed_dirs)
+}
+
+// claim_rename runs the index's atomic no-replace rename primitive.
+claim_rename :: proc(index: ^Stranded_Claim_Index, src, dst: string) -> platform.Rename_No_Replace_Result {
+	if index.rename_no_replace != nil {
+		return index.rename_no_replace(src, dst)
+	}
+	return platform.rename_no_replace(src, dst)
+}
+
+// claim_fallback_allowed reports whether a failed atomic claim may
+// fall back to ownership-verified plain unlink. Only Unsupported
+// qualifies: the platform layer maps ENOSYS/EINVAL/EOPNOTSUPP
+// (ENOTSUP on Darwin) — old kernel or a filesystem without
+// no-replace rename — to Unsupported, while permission, ownership
+// and other failures stay Failed and must never be bypassed. A
+// claim sibling lives in the destination's own directory, so EXDEV
+// cannot arise for the claim rename itself.
+claim_fallback_allowed :: proc(result: platform.Rename_No_Replace_Result) -> bool {
+	return result == .Unsupported
+}
+
+// warn_rename_no_replace_unsupported tells the user once per pass
+// that atomic claiming is unavailable and the weaker fallback is
+// in use, instead of repeating it for every link.
+warn_rename_no_replace_unsupported :: proc(index: ^Stranded_Claim_Index) {
+	if index.unsupported_warned {
+		return
+	}
+	index.unsupported_warned = true
+	fmt.eprintf("Warning: this filesystem does not support atomic no-replace rename; link removal falls back to ownership-verified unlink (ownership is rechecked immediately before each unlink, but a competitor replacing a link in that instant cannot be excluded)\n")
+}
+
+// warn_if_rename_no_replace_unsupported probes dir before a pass
+// mutates anything, so an unsupported prefix filesystem is known
+// (and warned about) before any partial cleanup rather than
+// discovered entry by entry. The fallback still gives a supported
+// removal path, so this never blocks the pass; an inconclusive
+// probe (missing or unwritable dir) stays silent and the first
+// actual Unsupported claim warns instead.
+warn_if_rename_no_replace_unsupported :: proc(index: ^Stranded_Claim_Index, dir: string) {
+	if index.unsupported_warned || len(dir) == 0 || dir in index.probed_dirs {
+		return
+	}
+	index.probed_dirs[strings.clone(dir)] = true
+	if supported, conclusive := rename_no_replace_supported(dir); conclusive && !supported {
+		warn_rename_no_replace_unsupported(index)
+	}
+}
+
+// restore_claim renames a claimed entry back to its destination
+// without replacing anything recreated there. Where the filesystem
+// cannot rename no-replace, it plain-renames only into a
+// destination confirmed absent immediately beforehand; the race
+// window that reopens (a competitor creating the destination
+// between the check and the rename, whose entry the rename would
+// replace) exists only on such filesystems, where refusing would
+// strand the claimed entry beside its destination forever.
+restore_claim :: proc(index: ^Stranded_Claim_Index, claim_path, dst_path: string) -> bool {
+	switch claim_rename(index, claim_path, dst_path) {
+	case .Ok:
+		return true
+	case .Unsupported:
+		warn_rename_no_replace_unsupported(index)
+		if _, ferr := os.lstat(dst_path, context.temp_allocator); ferr == .Not_Exist {
+			return os.rename(claim_path, dst_path) == nil
+		}
+		return false
+	case .Exists, .Failed:
+		return false
+	}
+	return false
+}
+
+// ensure_stranded_claims_scanned enumerates dir once per pass and
+// indexes every dead claimer's claim in it (both prefixes). It
+// returns false when enumeration was inconclusive: recovery for
+// paths in dir is then unknown and reported incomplete, and the
+// directory is not rescanned within the pass — a retry pass gets
+// a fresh index. Confirmed absence is conclusive: no claim can be
+// stranded in a directory that does not exist.
+ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string) -> bool {
+	if conclusive, scanned := index.scanned_dirs[dir]; scanned {
+		return conclusive
+	}
+	index.dir_scans += 1
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		conclusive := err == .Not_Exist
+		index.scanned_dirs[strings.clone(dir)] = conclusive
+		return conclusive
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	index.scanned_dirs[strings.clone(dir)] = true
+	prefixes := [2]string{".ubrew-remove-", ".ubrew-repair-"}
+	for info in infos {
+		for prefix in prefixes {
+			pid, claim_base, ok := parse_claim_entry_name(prefix, info.name)
+			if !ok || claim_pid_alive(pid) {
+				continue
+			}
+			// A live claimer's claim (including this process's
+			// own, possibly active on another thread) is never
+			// indexed, so recovery can never touch it.
+			append(&index.claims, Stranded_Claim{
+				dir = strings.clone(dir),
+				claim_path = strings.clone(fmt.tprintf("%s/%s", dir, info.name)),
+				prefix = prefix,
+				base = strings.clone(claim_base),
+			})
+			key := fmt.tprintf("%s\x00%s%s", dir, prefix, claim_base)
+			indices, indexed := index.claims_by_destination[key]
+			append(&indices, len(index.claims) - 1)
+			if indexed {
+				index.claims_by_destination[key] = indices
+			} else {
+				index.claims_by_destination[strings.clone(key)] = indices
+			}
+		}
+	}
+	return true
+}
+
 // recover_stranded_claims finishes claims for path that a dead
 // process left behind (interrupted before restoration, or
 // restoration refused because the destination was recreated):
 // the claim name encodes the original basename and claiming pid,
 // so a claim whose pid is provably dead can be judged exactly as
 // its claimer would have — a deletable entry is removed, any
-// other entry is renamed back no-replace. A live claimer's claim
-// (including this process's own, possibly active on another
-// thread) is never touched. Returns complete=false when a
+// other entry is renamed back no-replace. Claims come from the
+// per-pass index (one scan per destination directory), and
+// settled claims are marked so repeat consultation for the same
+// path in the same pass is a no-op. Returns complete=false when a
 // stranded entry could not be settled and remains beside path,
-// and restored=true when an entry was put back at path.
+// restored=true when an entry was put back at path, and the count
+// of stranded entries deleted as deletable.
 recover_stranded_claims :: proc(
+	index: ^Stranded_Claim_Index,
 	path, prefix: string,
 	mode: Claim_Recovery_Mode,
 	owner_dir, canon_dir: string,
 	exact_keg: bool,
 	repair_failed_dir, repair_canon: string,
-) -> (complete, restored: bool) {
+) -> (complete, restored: bool, removed: int) {
 	dir := "."
 	base := path
 	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
 		dir = path[:idx] if idx > 0 else "/"
 		base = path[idx + 1:]
 	}
-	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
-	if err != nil {
-		// Confirmed absence: no claim can be stranded there.
-		// Anything else leaves recovery unknown.
-		return err == .Not_Exist, false
+	if !ensure_stranded_claims_scanned(index, dir) {
+		return false, false, 0
 	}
-	defer os.file_info_slice_delete(infos, context.allocator)
 	complete = true
-	for info in infos {
-		pid, claim_base, ok := parse_claim_entry_name(prefix, info.name)
-		if !ok || claim_base != base || claim_pid_alive(pid) {
+	indices := index.claims_by_destination[fmt.tprintf("%s\x00%s%s", dir, prefix, base)]
+	for claim_index in indices {
+		claim := &index.claims[claim_index]
+		if claim.settled {
 			continue
 		}
-		claim_path := fmt.tprintf("%s/%s", dir, info.name)
+		claim_path := claim.claim_path
 		target, lerr := os.read_link(claim_path, context.temp_allocator)
 		if lerr == nil {
 			abs := resolve_link_absolute(path, target)
@@ -1231,7 +1441,12 @@ recover_stranded_claims :: proc(
 				_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
 			}
 			if deletable {
-				if rerr := os.remove(claim_path); rerr != nil && rerr != .Not_Exist {
+				if rerr := os.remove(claim_path); rerr == nil {
+					claim.settled = true
+					removed += 1
+				} else if rerr == .Not_Exist {
+					claim.settled = true // a concurrent recoverer settled it
+				} else {
 					fmt.eprintf("Warning: could not remove stranded claim %s for %s: %v\n", claim_path, path, rerr)
 					complete = false
 				}
@@ -1247,38 +1462,191 @@ recover_stranded_claims :: proc(
 				uninspectable = fi.type == .Symlink
 				os.file_info_delete(fi, context.temp_allocator)
 			} else if ferr == .Not_Exist {
+				claim.settled = true
 				continue
 			} else {
 				uninspectable = true
 			}
 		}
-		switch platform.rename_no_replace(claim_path, path) {
-		case .Ok:
+		if restore_claim(index, claim_path, path) {
+			claim.settled = true
 			restored = true
 			if uninspectable {
 				complete = false
 			}
-		case .Exists, .Unsupported, .Failed:
-			if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr != .Not_Exist {
-				fmt.eprintf("Warning: stranded claim for %s retained at %s\n", path, claim_path)
-				complete = false
-			}
+		} else if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr == .Not_Exist {
+			claim.settled = true
+		} else {
+			fmt.eprintf("Warning: stranded claim for %s retained at %s\n", path, claim_path)
+			complete = false
 		}
 	}
-	return complete, restored
+	return complete, restored, removed
 }
 
-remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
-	removed := remove_owned_link_claimed(link_path, owner_dir, canon_dir, exact_keg)
+// recover_absent_destination recovers stranded claims for path
+// only when the destination is confirmed absent. A dead process
+// may have moved a competitor's entry into a claim and died
+// before restoring it; skipping an absent destination without
+// recovery would report the pass complete with that entry hidden
+// beside it. A present or uninspectable destination is left to
+// the caller's destination-state branches, which recover after
+// removing or preserving the entry actually there. Returns
+// complete=false when a stranded entry could not be settled; the
+// caller must then fail the entry rather than link, walk or skip
+// over the hidden entry.
+recover_absent_destination :: proc(
+	index: ^Stranded_Claim_Index,
+	path, prefix: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete: bool, removed: int) {
+	if fi, ferr := os.lstat(path, context.temp_allocator); ferr == nil {
+		os.file_info_delete(fi, context.temp_allocator)
+		return true, 0
+	} else if ferr != .Not_Exist {
+		return true, 0
+	}
+	recovered, _, stranded_removed := recover_stranded_claims(
+		index, path, prefix, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+	return recovered, stranded_removed
+}
+
+// recover_link_destination settles stranded repair claims for a
+// link destination being preserved, conflicted or overwritten, so
+// a hidden competitor entry beside it is restored or reported
+// incomplete instead of silently left behind.
+recover_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> (complete, restored: bool, removed: int) {
+	return recover_stranded_claims(index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+}
+
+// recover_absent_link_destination is recover_absent_destination
+// for a replacement (link) destination.
+recover_absent_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> (complete: bool, removed: int) {
+	return recover_absent_destination(index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+}
+
+// recover_unlink_destination settles stranded removal claims for
+// an unlink destination being preserved.
+recover_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon: string) -> (complete, restored: bool, removed: int) {
+	return recover_stranded_claims(index, dst_path, ".ubrew-remove-", .Owned_Remove, formula_dir, canon, false, "", "")
+}
+
+// recover_absent_unlink_destination is recover_absent_destination
+// for an unlink destination.
+recover_absent_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon: string) -> (complete: bool, removed: int) {
+	return recover_absent_destination(index, dst_path, ".ubrew-remove-", .Owned_Remove, formula_dir, canon, false, "", "")
+}
+
+// recover_preserved_link_destination settles stranded repair
+// claims beside a link destination the pass is preserving or
+// reporting as a conflict: stranded replaceable entries count as
+// deleted, and an unsettled stranded entry counts as a fatal
+// failure beyond any conflict already counted — a hidden
+// competitor entry must not let the selection commit as a mere
+// conflict warning.
+recover_preserved_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, deleted, failed: ^int) {
+	complete, _, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+	deleted^ += removed
+	if !complete {
+		failed^ += 1
+	}
+}
+
+// recover_overwritten_link_destination settles stranded repair
+// claims after an overwrite removal freed the destination: a
+// restored entry is removed too, since overwrite explicitly
+// replaces whatever belongs at the destination, and an unsettled
+// stranded entry fails the entry instead of being left hidden
+// behind the new link or directory. Returns false when the
+// caller must not proceed to link or walk the destination.
+recover_overwritten_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, deleted, failed: ^int) -> bool {
+	complete, restored, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+	deleted^ += removed
+	if restored {
+		if rerr := os.remove(dst_path); rerr != nil {
+			fmt.printf("ubrew: failed to remove restored stranded entry %s: %v\n", dst_path, rerr)
+			failed^ += 1
+			return false
+		}
+		deleted^ += 1
+	}
+	if !complete {
+		failed^ += 1
+		return false
+	}
+	return true
+}
+
+// recover_preserved_unlink_destination settles stranded removal
+// claims beside an unlink destination the pass is preserving:
+// stranded owned entries count as unlinked, and an unsettled
+// stranded entry counts as failed (incomplete cleanup) rather
+// than letting the retry report complete with it hidden.
+recover_preserved_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon: string, unlinked, failed: ^int) {
+	complete, _, removed := recover_unlink_destination(index, dst_path, formula_dir, canon)
+	unlinked^ += removed
+	if !complete {
+		failed^ += 1
+	}
+}
+
+// remove_owned_link_matching removes the owned link at link_path
+// and settles any dead claimer's stranded claim for the same path,
+// consulting the per-pass index instead of rescanning the
+// destination directory. stranded_removed counts stranded entries
+// deleted as owned, for the caller's unlink counters.
+remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool, index: ^Stranded_Claim_Index) -> (complete: bool, stranded_removed: int) {
+	removed := remove_owned_link_claimed(link_path, owner_dir, canon_dir, exact_keg, index)
 	// Settle any dead claimer's stranded claim for this path too:
 	// removing the current entry first frees the destination a
 	// stranded foreign entry needs for restoration.
-	recovered, _ := recover_stranded_claims(
-		link_path, ".ubrew-remove-", .Owned_Remove, owner_dir, canon_dir, exact_keg, "", "")
-	return removed && recovered
+	recovered, _, stranded := recover_stranded_claims(
+		index, link_path, ".ubrew-remove-", .Owned_Remove, owner_dir, canon_dir, exact_keg, "", "")
+	return removed && recovered, stranded
 }
 
-remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
+// remove_owned_link_unsupported_fallback is the supported removal
+// path where the filesystem cannot claim atomically
+// (claim_fallback_allowed): ownership is rechecked immediately
+// before a plain unlink, so the ownership check is never bypassed
+// — only the atomicity is weaker, in the instant between the
+// recheck and the unlink, and only where the filesystem offers no
+// atomic primitive. Without it uninstall on such a prefix could
+// never satisfy its prerequisite and every retry would retain the
+// keg. A foreign or absent entry completes; anything
+// uninspectable retains the keg for retry.
+remove_owned_link_unsupported_fallback :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool, index: ^Stranded_Claim_Index) -> bool {
+	warn_rename_no_replace_unsupported(index)
+	target, lerr := os.read_link(link_path, context.temp_allocator)
+	if lerr == nil {
+		if !owned_link_target(resolve_link_absolute(link_path, target), owner_dir, canon_dir, exact_keg) {
+			return true // foreign link: preserved
+		}
+		if rerr := os.remove(link_path); rerr != nil && rerr != .Not_Exist {
+			fmt.eprintf("Warning: could not remove link %s: %v; retaining keg for retry\n", link_path, rerr)
+			return false
+		}
+		return true
+	}
+	if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_symlink {
+			return true // non-symlink entry: external state
+		}
+		fmt.eprintf("Warning: could not read link %s: %v; retaining keg for retry\n", link_path, lerr)
+		return false
+	} else if ferr == .Not_Exist {
+		return true // confirmed missing: nothing to remove
+	}
+	fmt.eprintf("Warning: could not inspect link %s: %v; retaining keg for retry\n", link_path, lerr)
+	return false
+}
+
+remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool, index: ^Stranded_Claim_Index) -> bool {
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr != nil {
 		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
@@ -1314,7 +1682,11 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 		} else {
 			claim_path = claim_name
 		}
-		switch platform.rename_no_replace(link_path, claim_path) {
+		result := claim_rename(index, link_path, claim_path)
+		if claim_fallback_allowed(result) {
+			return remove_owned_link_unsupported_fallback(link_path, owner_dir, canon_dir, exact_keg, index)
+		}
+		switch result {
 		case .Ok:
 			claimed = true
 		case .Exists:
@@ -1349,7 +1721,7 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 			// name it is undiscoverable (.ubrew-remove-* is never
 			// scanned), and a retry would see link_path missing and
 			// report completion with the claimed symlink stranded.
-			if platform.rename_no_replace(claim_path, link_path) != .Ok {
+			if !restore_claim(index, claim_path, link_path) {
 				fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
 			}
 			return false
@@ -1372,13 +1744,10 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 			uninspectable = true
 		}
 	}
-	switch platform.rename_no_replace(claim_path, link_path) {
-	case .Ok:
+	if restore_claim(index, claim_path, link_path) {
 		return !uninspectable
-	case .Exists, .Unsupported, .Failed:
-		fmt.eprintf("Warning: link %s changed during owned removal; displaced entry retained at %s\n", link_path, claim_path)
-		return false
 	}
+	fmt.eprintf("Warning: link %s changed during owned removal; displaced entry retained at %s\n", link_path, claim_path)
 	return false
 }
 
@@ -1409,8 +1778,11 @@ Claim_Replaceable_Link_Result :: enum {
 // is Failed rather than deleting or clobbering either entry. An
 // uninspectable claimed symlink is likewise restored and reported
 // Failed: it may still be the replaceable link, so neither deleting
-// it nor skipping it as foreign is proven safe.
-claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
+// it nor skipping it as foreign is proven safe. Where the
+// filesystem cannot claim atomically, replacement falls back to
+// rechecking replaceability immediately before a plain unlink
+// (see claim_replaceable_link_unsupported_fallback).
+claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> Claim_Replaceable_Link_Result {
 	claim_path := ""
 	claimed := false
 	for _ in 0 ..< 16 {
@@ -1421,7 +1793,11 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 		} else {
 			claim_path = claim_name
 		}
-		switch platform.rename_no_replace(dst_path, claim_path) {
+		result := claim_rename(index, dst_path, claim_path)
+		if claim_fallback_allowed(result) {
+			return claim_replaceable_link_unsupported_fallback(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
+		}
+		switch result {
 		case .Ok:
 			claimed = true
 		case .Exists:
@@ -1454,7 +1830,7 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 		if replaceable {
 			if rerr := os.remove(claim_path); rerr != nil {
 				fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", dst_path, claim_path, rerr)
-				if platform.rename_no_replace(claim_path, dst_path) != .Ok {
+				if !restore_claim(index, claim_path, dst_path) {
 					fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
 				}
 				return .Failed
@@ -1473,38 +1849,95 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 			uninspectable = true
 		}
 	}
-	switch platform.rename_no_replace(claim_path, dst_path) {
-	case .Ok:
+	if restore_claim(index, claim_path, dst_path) {
 		return .Failed if uninspectable else .Preserved
-	case .Exists, .Unsupported, .Failed:
-		fmt.eprintf("Warning: link %s changed during replacement claim; displaced entry retained at %s\n", dst_path, claim_path)
-		return .Failed
 	}
+	fmt.eprintf("Warning: link %s changed during replacement claim; displaced entry retained at %s\n", dst_path, claim_path)
 	return .Failed
 }
 
-claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
-	result := claim_replaceable_link_claimed(dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+// claim_replaceable_link_unsupported_fallback is the supported
+// replacement path where the filesystem cannot claim atomically
+// (claim_fallback_allowed): replaceability is rechecked
+// immediately before a plain unlink, so the ownership check is
+// never bypassed — only the atomicity is weaker, in the instant
+// between the recheck and the unlink, and only where the
+// filesystem offers no atomic primitive. Without it a replacement
+// install on such a prefix could never clear its own links.
+claim_replaceable_link_unsupported_fallback :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> Claim_Replaceable_Link_Result {
+	warn_rename_no_replace_unsupported(index)
+	target, lerr := os.read_link(dst_path, context.temp_allocator)
+	if lerr == nil {
+		_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, target), formula_dir, canon, repair_failed_dir, repair_canon)
+		if !replaceable {
+			return .Preserved
+		}
+		if rerr := os.remove(dst_path); rerr != nil && rerr != .Not_Exist {
+			fmt.eprintf("Warning: could not remove link %s: %v; retaining for retry\n", dst_path, rerr)
+			return .Failed
+		}
+		return .Cleared
+	}
+	if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_symlink {
+			return .Preserved // non-symlink entry: never deleted here
+		}
+		fmt.eprintf("Warning: could not read link %s: %v; retaining for retry\n", dst_path, lerr)
+		return .Failed
+	} else if ferr == .Not_Exist {
+		return .Cleared
+	}
+	fmt.eprintf("Warning: could not inspect link %s: %v; retaining for retry\n", dst_path, lerr)
+	return .Failed
+}
+
+// claim_replaceable_link claims dst_path for replacement and
+// settles any dead claimer's stranded claim for the same
+// destination, consulting the per-pass index instead of
+// rescanning the destination directory. stranded_removed counts
+// stranded entries deleted as replaceable, for the caller's
+// deleted counter.
+claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> (result: Claim_Replaceable_Link_Result, stranded_removed: int) {
+	result = claim_replaceable_link_claimed(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
 	// Settle any dead claimer's stranded claim for this
 	// destination: a restored foreign entry means the
 	// destination is preserved, not cleared, and an unsettled
 	// stranded entry fails for retry.
-	recovered, restored := recover_stranded_claims(
-		dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+	recovered, restored, stranded := recover_stranded_claims(
+		index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+	stranded_removed = stranded
 	if !recovered {
-		return .Failed
+		return .Failed, stranded_removed
 	}
 	if restored && result == .Cleared {
-		return .Preserved
+		return .Preserved, stranded_removed
 	}
-	return result
+	return result, stranded_removed
 }
 
 // unlink_keg_bin_links removes staging bin symlinks that point at
 // keg_dir. complete is false when any owned link could not be removed
 // or inspected, or the keg bin dir could not be enumerated for a
 // reason other than absence.
-unlink_keg_bin_links :: proc(keg_dir, bin_dir: string) -> (removed: int, complete: bool) {
+unlink_keg_bin_links :: proc(keg_dir, bin_dir: string, index: ^Stranded_Claim_Index = nil) -> (removed: int, complete: bool) {
+	// One index for the whole bin directory: stranded-claim
+	// recovery consults it by basename instead of rescanning
+	// bin_dir for every staged link. A caller running a larger
+	// cleanup pass passes its index so the scan is shared.
+	own_index: Stranded_Claim_Index
+	idx := index
+	if idx == nil {
+		stranded_claim_index_init(&own_index)
+		idx = &own_index
+	}
+	// Function-scope defer: a defer inside the if above would
+	// destroy the index when that block ends, before the pass.
+	defer if idx == &own_index {
+		stranded_claim_index_destroy(&own_index)
+	}
+	warn_if_rename_no_replace_unsupported(idx, bin_dir)
 	keg_bin := fmt.tprintf("%s/bin", keg_dir)
 	infos, err := os.read_directory_by_path(keg_bin, -1, context.allocator)
 	if err != nil {
@@ -1523,7 +1956,9 @@ unlink_keg_bin_links :: proc(keg_dir, bin_dir: string) -> (removed: int, complet
 		}
 		dst := fmt.tprintf("%s/%s", bin_dir, info.name)
 		was_owned := link_points_to_keg(dst, keg_dir)
-		if !remove_owned_link(dst, keg_dir) {
+		link_complete, stranded_removed := remove_owned_link_matching(dst, keg_dir, "", true, idx)
+		removed += stranded_removed
+		if !link_complete {
 			complete = false
 		} else if was_owned {
 			removed += 1
@@ -1543,8 +1978,18 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) -> bool {
 	if len(keg_dir) == 0 || len(name) == 0 {
 		return false
 	}
+	// One stranded-claim index for the whole cleanup pass, and
+	// the no-replace compatibility probe up front, before any
+	// partial cleanup: an unsupported prefix filesystem falls
+	// back to ownership-verified unlink for every entry below
+	// rather than leaving the keg retained forever.
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	warn_if_rename_no_replace_unsupported(&index, PREFIX)
+	warn_if_rename_no_replace_unsupported(&index, HOMEBREW_PREFIX)
 	complete := true
-	if _, bin_complete := unlink_keg_bin_links(keg_dir, fmt.tprintf("%s/bin", PREFIX)); !bin_complete {
+	if _, bin_complete := unlink_keg_bin_links(keg_dir, fmt.tprintf("%s/bin", PREFIX), &index); !bin_complete {
 		complete = false
 	}
 
@@ -1554,9 +1999,9 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) -> bool {
 		os.file_info_delete(fi, context.temp_allocator)
 		if is_dir {
 			unlinked, failed := 0, 0
-			unlink_keg_files(keg_dir, HOMEBREW_PREFIX, keg_prefix, false, &unlinked, &failed)
+			unlink_keg_files(keg_dir, HOMEBREW_PREFIX, keg_prefix, false, &unlinked, &failed, &index)
 			if PREFIX != HOMEBREW_PREFIX {
-				unlink_keg_files(keg_dir, PREFIX, keg_prefix, false, &unlinked, &failed)
+				unlink_keg_files(keg_dir, PREFIX, keg_prefix, false, &unlinked, &failed, &index)
 			}
 			if failed > 0 {
 				complete = false
@@ -1576,13 +2021,13 @@ cleanup_failed_keg_links :: proc(keg_dir, name, version: string) -> bool {
 		fmt.tprintf("%s/opt", HOMEBREW_PREFIX),
 	}
 	for opt_dir in opt_dirs {
-		if !remove_owned_link(fmt.tprintf("%s/%s", opt_dir, name), keg_dir) {
+		if opt_complete, _ := remove_owned_link_matching(fmt.tprintf("%s/%s", opt_dir, name), keg_dir, "", true, &index); !opt_complete {
 			complete = false
 		}
 	}
 
 	record_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
-	if !remove_owned_link(record_path, keg_dir) {
+	if record_complete, _ := remove_owned_link_matching(record_path, keg_dir, "", true, &index); !record_complete {
 		complete = false
 	}
 	return complete
@@ -1652,7 +2097,13 @@ should_skip_top_level :: proc(name: string, type: os.File_Type) -> bool {
 // which inspection would have removed — stays a fatal
 // (failed-only) failure.
 @(private)
-count_symlink_exist :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite: bool, failed, conflicts: ^int) {
+count_symlink_exist :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite: bool, failed, conflicts: ^int, index: ^Stranded_Claim_Index) {
+	// Settle stranded repair claims beside the competing entry
+	// first: an unsettled hidden entry is a fatal failure beyond
+	// whatever classification the competing entry itself gets.
+	if complete, _, _ := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon); !complete {
+		failed^ += 1
+	}
 	if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 		abs := resolve_link_absolute(dst_path, target)
 		if abs == src_path {
@@ -1736,14 +2187,44 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 	}
 	defer if repair_canon_owned { delete(repair_canon) }
 
-	link_one :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int) {
+	// One stranded-claim index for the whole pass: each
+	// destination directory is scanned at most once, however
+	// many links it holds. The no-replace probe runs before any
+	// mutation so an unsupported prefix filesystem is known up
+	// front; dry runs neither probe nor recover.
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	if !dry_run {
+		warn_if_rename_no_replace_unsupported(&index, prefix)
+	}
+
+	link_one :: proc(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int, index: ^Stranded_Claim_Index) {
+		if !dry_run {
+			// An absent destination may hide a dead claimer's
+			// stranded entry: recover it before linking over
+			// the spot, then judge whatever was restored by
+			// the destination-state branches below.
+			complete, removed := recover_absent_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+			deleted^ += removed
+			if !complete {
+				failed^ += 1
+				return
+			}
+		}
 		if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 			abs := resolve_link_absolute(dst_path, target)
 			if abs == src_path {
+				if !dry_run {
+					recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+				}
 				return // already linked to the exact keg file
 			}
 			same_formula, replaceable := link_target_replaceable(abs, formula_dir, canon, repair_failed_dir, repair_canon)
 			if same_formula && !replaceable && !overwrite {
+				if !dry_run {
+					recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+				}
 				return // repair: preserve a link to another version of this formula
 			}
 			if replaceable || overwrite {
@@ -1757,7 +2238,9 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 					// claim_replaceable_link). Overwrite keeps
 					// the plain remove: replacing whatever is
 					// there is what was explicitly asked for.
-					switch claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon) {
+					result, stranded_removed := claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
+					deleted^ += stranded_removed
+					switch result {
 					case .Cleared:
 						deleted^ += 1
 					case .Preserved:
@@ -1780,11 +2263,17 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 					return
 				} else {
 					deleted^ += 1
+					if !recover_overwritten_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed) {
+						return
+					}
 				}
 			} else {
 				fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 				failed^ += 1
 				if conflicts != nil { conflicts^ += 1 }
+				if !dry_run {
+					recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+				}
 				return
 			}
 		} else if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
@@ -1799,12 +2288,19 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				// (or removing it under overwrite).
 				fmt.printf("ubrew: could not read symlink %s: %v\n", dst_path, lerr)
 				failed^ += 1
+				if !dry_run {
+					_, _, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+					deleted^ += removed
+				}
 				return
 			}
 			if !overwrite {
 				fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 				failed^ += 1
 				if conflicts != nil { conflicts^ += 1 }
+				if !dry_run {
+					recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+				}
 				return
 			}
 			if dry_run {
@@ -1816,11 +2312,18 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				return
 			} else {
 				deleted^ += 1
+				if !recover_overwritten_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed) {
+					return
+				}
 			}
 		} else if ferr != .Not_Exist {
 			// Destination state unknown: do not link over it.
 			fmt.printf("ubrew: could not inspect %s: %v\n", dst_path, ferr)
 			failed^ += 1
+			if !dry_run {
+				_, _, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+				deleted^ += removed
+			}
 			return
 		}
 
@@ -1835,7 +2338,7 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 				// classify it as inspection would have (foreign
 				// conflict vs fatal) instead of failing the
 				// install for a permitted conflict.
-				count_symlink_exist(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, failed, conflicts)
+				count_symlink_exist(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, failed, conflicts, index)
 				return
 			}
 			fmt.printf("ubrew: failed to symlink %s -> %s: %v\n", dst_path, src_path, serr)
@@ -1845,7 +2348,7 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 		linked^ += 1
 	}
 
-	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int) {
+	walk :: proc(src_dir, dst_dir, formula_dir, canon, repair_failed_dir, repair_canon: string, top_level: bool, overwrite, dry_run: bool, linked, deleted, failed, conflicts: ^int, index: ^Stranded_Claim_Index) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
 			// An unreadable subtree (e.g. lib/ or share/) was not
@@ -1865,10 +2368,26 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 			dst_path := fmt.tprintf("%s/%s", dst_dir, info.name)
 
 			if info.type == .Directory {
+				if !dry_run {
+					// As in link_one: an absent directory
+					// destination may hide a dead claimer's
+					// stranded entry; recover it before
+					// make_directory_all walks over the spot,
+					// then judge whatever was restored below.
+					complete, removed := recover_absent_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+					deleted^ += removed
+					if !complete {
+						failed^ += 1
+						continue
+					}
+				}
 				if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 					abs := resolve_link_absolute(dst_path, target)
 					same_formula, replaceable := link_target_replaceable(abs, formula_dir, canon, repair_failed_dir, repair_canon)
 					if same_formula && !replaceable && !overwrite {
+						if !dry_run {
+							recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+						}
 						continue // repair: preserve a dir link to another version
 					}
 					if replaceable || overwrite {
@@ -1879,7 +2398,9 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 							// Claim and recheck, as in link_one: the
 							// dir link now at dst_path may be a
 							// competitor's replacement.
-							switch claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon) {
+							result, stranded_removed := claim_replaceable_link(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
+							deleted^ += stranded_removed
+							switch result {
 							case .Cleared:
 								deleted^ += 1
 							case .Preserved:
@@ -1900,11 +2421,17 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 							continue
 						} else {
 							deleted^ += 1
+							if !recover_overwritten_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed) {
+								continue
+							}
 						}
 					} else {
 						fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 						failed^ += 1
 						if conflicts != nil { conflicts^ += 1 }
+						if !dry_run {
+							recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+						}
 						continue
 					}
 				} else if fi, ferr := os.lstat(dst_path, context.temp_allocator); ferr == nil {
@@ -1913,6 +2440,12 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 					os.file_info_delete(fi, context.temp_allocator)
 					if is_directory {
 						// Confirmed real directory: walk it below.
+						// A stranded claim beside it cannot be
+						// restored over it, so an unsettled one
+						// counts failed while children still link.
+						if !dry_run {
+							recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+						}
 					} else {
 						if is_symlink {
 							// read_link failed on an existing symlink: never
@@ -1925,12 +2458,19 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 							// is walked below.
 							fmt.printf("ubrew: could not read symlink %s: %v\n", dst_path, lerr)
 							failed^ += 1
+							if !dry_run {
+								_, _, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+								deleted^ += removed
+							}
 							continue
 						}
 						if !overwrite {
 							fmt.printf("ubrew: conflict! File already exists in prefix: %s\n", dst_path)
 							failed^ += 1
 							if conflicts != nil { conflicts^ += 1 }
+							if !dry_run {
+								recover_preserved_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed)
+							}
 							continue
 						}
 						if dry_run {
@@ -1942,26 +2482,33 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 							continue
 						} else {
 							deleted^ += 1
+							if !recover_overwritten_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, deleted, failed) {
+								continue
+							}
 						}
 					}
 				} else if ferr != .Not_Exist {
 					// Destination state unknown: do not walk into it.
 					fmt.printf("ubrew: could not inspect %s: %v\n", dst_path, ferr)
 					failed^ += 1
+					if !dry_run {
+						_, _, removed := recover_link_destination(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+						deleted^ += removed
+					}
 					continue
 				}
 
 				if !dry_run {
 					_ = os.make_directory_all(dst_path, os.perm(0o755))
 				}
-				walk(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, false, overwrite, dry_run, linked, deleted, failed, conflicts)
+				walk(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, false, overwrite, dry_run, linked, deleted, failed, conflicts, index)
 			} else if info.type == .Regular || info.type == .Symlink {
-				link_one(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, dry_run, linked, deleted, failed, conflicts)
+				link_one(src_path, dst_path, formula_dir, canon, repair_failed_dir, repair_canon, overwrite, dry_run, linked, deleted, failed, conflicts, index)
 			}
 		}
 	}
 
-	walk(keg_root, prefix, formula_dir, canon, repair_failed_dir, repair_canon, true, overwrite, dry_run, linked, deleted, failed, conflicts)
+	walk(keg_root, prefix, formula_dir, canon, repair_failed_dir, repair_canon, true, overwrite, dry_run, linked, deleted, failed, conflicts, &index)
 }
 
 // unlink_keg_files removes prefix symlinks that point at one of name's
@@ -1971,7 +2518,11 @@ link_keg_files :: proc(keg_root, prefix, formula_dir: string, overwrite, dry_run
 // (remove_owned_formula_link), so a destination replaced by a
 // competitor between the ownership check and removal is preserved;
 // claim/removal failure counts as failed (incomplete cleanup).
-unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, unlinked, failed: ^int) {
+// Absent destinations are checked for a dead claimer's stranded
+// claim before being skipped, and preserved destinations settle
+// theirs, so a hidden competitor entry is restored or reported
+// incomplete instead of the pass reporting complete over it.
+unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, unlinked, failed: ^int, index: ^Stranded_Claim_Index = nil) {
 	canon := ""
 	canon_owned := false
 	if canon_c := canonical_realpath(formula_dir); canon_c != nil {
@@ -1981,7 +2532,27 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 	}
 	defer if canon_owned { delete(canon) }
 
-	walk :: proc(src_dir, dst_dir, formula_dir, canon: string, top_level: bool, dry_run: bool, unlinked, failed: ^int) {
+	// One stranded-claim index for the whole pass (shared with a
+	// larger cleanup pass when the caller passes one): each
+	// destination directory is scanned at most once, however many
+	// links it holds. The no-replace probe runs before any
+	// mutation; dry runs neither probe nor recover.
+	own_index: Stranded_Claim_Index
+	idx := index
+	if idx == nil {
+		stranded_claim_index_init(&own_index)
+		idx = &own_index
+	}
+	// Function-scope defer: a defer inside the if above would
+	// destroy the index when that block ends, before the pass.
+	defer if idx == &own_index {
+		stranded_claim_index_destroy(&own_index)
+	}
+	if !dry_run {
+		warn_if_rename_no_replace_unsupported(idx, prefix)
+	}
+
+	walk :: proc(src_dir, dst_dir, formula_dir, canon: string, top_level: bool, dry_run: bool, unlinked, failed: ^int, index: ^Stranded_Claim_Index) {
 		infos, err := os.read_directory_by_path(src_dir, -1, context.allocator)
 		if err != nil {
 			if err != .Not_Exist {
@@ -2000,23 +2571,42 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 			dst_path := fmt.tprintf("%s/%s", dst_dir, info.name)
 
 			if info.type == .Directory {
+				if !dry_run {
+					// An absent directory destination may hide a
+					// dead claimer's stranded entry: recover it
+					// before the destination-state branches skip
+					// or walk the absent spot, then judge
+					// whatever was restored below. An unsettled
+					// stranded entry is incomplete cleanup, not
+					// a completed unlink.
+					complete, removed := recover_absent_unlink_destination(index, dst_path, formula_dir, canon)
+					unlinked^ += removed
+					if !complete {
+						failed^ += 1
+						continue
+					}
+				}
 				if target, lerr := os.read_link(dst_path, context.temp_allocator); lerr == nil {
 					abs := resolve_link_absolute(dst_path, target)
 					if link_targets_formula(abs, formula_dir, canon) {
 						if dry_run {
 							fmt.printf("Would unlink: %s\n", dst_path)
 							unlinked^ += 1
-						} else if !remove_owned_formula_link(dst_path, formula_dir, canon) {
+						} else if complete, stranded_removed := remove_owned_formula_link_indexed(dst_path, formula_dir, canon, index); !complete {
 							// Ownership-claimed removal: a plain remove
 							// after the target check above could delete
 							// a competitor's replacement link (different
 							// formula lock). Claim failure is incomplete
 							// cleanup, reported via failed.
+							unlinked^ += stranded_removed
 							failed^ += 1
 						} else {
-							unlinked^ += 1
+							unlinked^ += 1 + stranded_removed
 						}
 						continue
+					}
+					if !dry_run {
+						recover_preserved_unlink_destination(index, dst_path, formula_dir, canon, unlinked, failed)
 					}
 					continue
 				}
@@ -2032,6 +2622,10 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 					os.file_info_delete(fi, context.temp_allocator)
 					if is_symlink {
 						failed^ += 1
+						if !dry_run {
+							_, _, removed := recover_unlink_destination(index, dst_path, formula_dir, canon)
+							unlinked^ += removed
+						}
 						continue
 					}
 					if !is_dir {
@@ -2039,20 +2633,48 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 						// file where the keg has a directory): nothing of
 						// this keg's can live under it, so skip instead of
 						// walking into it and failing every child
-						// inspection with ENOTDIR.
+						// inspection with ENOTDIR. A stranded claim
+						// beside it is still settled or reported.
+						if !dry_run {
+							recover_preserved_unlink_destination(index, dst_path, formula_dir, canon, unlinked, failed)
+						}
 						continue
 					}
 				} else if ferr != .Not_Exist {
 					failed^ += 1
+					if !dry_run {
+						_, _, removed := recover_unlink_destination(index, dst_path, formula_dir, canon)
+						unlinked^ += removed
+					}
 					continue
 				}
-				walk(src_path, dst_path, formula_dir, canon, false, dry_run, unlinked, failed)
+				walk(src_path, dst_path, formula_dir, canon, false, dry_run, unlinked, failed, index)
 				if !top_level && !dry_run && os.is_dir(dst_path) {
 					if _, lerr := os.read_link(dst_path, context.temp_allocator); lerr != nil {
 						_ = os.remove(dst_path)
 					}
 				}
+				if !dry_run {
+					// Settle a stranded claim for the directory
+					// itself after children and pruning: pruning
+					// may have freed the destination a stranded
+					// foreign entry needs, and one still beside
+					// a surviving directory is incomplete.
+					recover_preserved_unlink_destination(index, dst_path, formula_dir, canon, unlinked, failed)
+				}
 			} else if info.type == .Regular || info.type == .Symlink {
+				if !dry_run {
+					// As in the directory branch: recover a dead
+					// claimer's stranded entry before an absent
+					// destination is skipped as nothing to
+					// unlink, then judge whatever was restored.
+					complete, removed := recover_absent_unlink_destination(index, dst_path, formula_dir, canon)
+					unlinked^ += removed
+					if !complete {
+						failed^ += 1
+						continue
+					}
+				}
 				target, lerr := os.read_link(dst_path, context.temp_allocator)
 				if lerr != nil {
 					// Absent or a foreign regular file is nothing to
@@ -2063,32 +2685,46 @@ unlink_keg_files :: proc(keg_root, prefix, formula_dir: string, dry_run: bool, u
 						os.file_info_delete(fi, context.temp_allocator)
 						if is_symlink {
 							failed^ += 1
+							if !dry_run {
+								_, _, removed := recover_unlink_destination(index, dst_path, formula_dir, canon)
+								unlinked^ += removed
+							}
+						} else if !dry_run {
+							recover_preserved_unlink_destination(index, dst_path, formula_dir, canon, unlinked, failed)
 						}
 					} else if ferr != .Not_Exist {
 						failed^ += 1
+						if !dry_run {
+							_, _, removed := recover_unlink_destination(index, dst_path, formula_dir, canon)
+							unlinked^ += removed
+						}
 					}
 					continue
 				}
 				abs := resolve_link_absolute(dst_path, target)
 				if !link_targets_formula(abs, formula_dir, canon) {
+					if !dry_run {
+						recover_preserved_unlink_destination(index, dst_path, formula_dir, canon, unlinked, failed)
+					}
 					continue
 				}
 				if dry_run {
 					fmt.printf("Would unlink: %s\n", dst_path)
 					unlinked^ += 1
-				} else if !remove_owned_formula_link(dst_path, formula_dir, canon) {
+				} else if complete, stranded_removed := remove_owned_formula_link_indexed(dst_path, formula_dir, canon, index); !complete {
 					// Ownership-claimed removal, as in the directory
 					// symlink branch: never plain-remove a destination
 					// a competitor may have replaced since the check.
+					unlinked^ += stranded_removed
 					failed^ += 1
 				} else {
-					unlinked^ += 1
+					unlinked^ += 1 + stranded_removed
 				}
 			}
 		}
 	}
 
-	walk(keg_root, prefix, formula_dir, canon, true, dry_run, unlinked, failed)
+	walk(keg_root, prefix, formula_dir, canon, true, dry_run, unlinked, failed, idx)
 }
 
 // link_keg_bin stages a keg's bin/ binaries into ubrew's own prefix bin.

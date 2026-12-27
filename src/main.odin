@@ -3301,9 +3301,11 @@ cask_removal_metadata_matches :: proc(recorded_tap, fetched_tap, fetched_token, 
 // token is qualified by the recorded tap); with no recorded token
 // the requested basename is qualified by the recorded tap instead.
 // known reports a recorded tap: artifact cleanup must then be
-// established by cask_removal_metadata_matches, and the offline
-// fallback (delete the directory with no artifact cleanup) is
-// reserved for installs whose provenance is unknown.
+// established by cask_removal_metadata_matches. When that metadata
+// cannot be fetched at all, a plain uninstall may still recover by
+// deleting the Caskroom directory alone (see
+// cask_metadata_unavailable_action); a replacement may not, since
+// it would proceed over the old cask's orphaned artifacts.
 cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_token: string) -> (metadata_token, basename: string, known: bool) {
 	basename = recorded_token
 	if basename == "" {
@@ -3323,7 +3325,7 @@ cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_
 	}
 	// Recorded bare token, unknown tap: fetch the recorded token,
 	// but provenance cannot be established, so cleanup is not
-	// gated and the offline fallback stays available.
+	// gated and directory-only recovery stays available.
 	return recorded_token, basename, false
 }
 
@@ -3347,8 +3349,39 @@ cask_installed_fingerprint :: proc(cask_dir: string) -> string {
 	return fmt.tprintf("%s\x00%s\x00%s", tap, token, strings.join(names[:], "\x00", context.temp_allocator))
 }
 
+// Cask_Metadata_Unavailable_Action decides what a failed metadata
+// fetch means for a removal. The install receipt records no usable
+// artifact list (write_cask_metadata always writes an empty
+// uninstall_artifacts and an empty caskfile), so without the source
+// metadata the external artifacts (binaries, fonts, desktop files)
+// cannot be enumerated. A plain uninstall (allow_recovery) still
+// removes the Caskroom directory and warns that external artifacts
+// may remain — otherwise a cask whose tap/registry source vanished
+// could never be uninstalled at all, exactly the stranding the
+// unknown-provenance offline fallback already avoids. A removal
+// that exists to make room for a replacement (conflicting-cask
+// replacement, forced reinstall, upgrade) must refuse instead:
+// deleting the directory alone would orphan the old cask's extra
+// artifacts under the new install. A fetch that succeeds but
+// resolves to a different cask is not this case at all: the match
+// check in remove_cask_installed refuses it regardless.
+Cask_Metadata_Unavailable_Action :: enum {
+	Refuse,
+	Remove_Directory_Only,
+}
+
+cask_metadata_unavailable_action :: proc(require_artifact_cleanup, allow_recovery: bool) -> Cask_Metadata_Unavailable_Action {
+	if require_artifact_cleanup && !allow_recovery {
+		return .Refuse
+	}
+	return .Remove_Directory_Only
+}
+
 remove_cask_by_token :: proc(cask_token: string, force: bool) -> bool {
-	return remove_cask_installed(cask_token, "", "", force, false)
+	// Plain uninstall: directory-only recovery is allowed when the
+	// installed cask's source metadata is unavailable (see
+	// cask_metadata_unavailable_action).
+	return remove_cask_installed(cask_token, "", "", force, false, allow_unavailable_metadata_recovery = true)
 }
 
 // cask_expected_provenance_matches reports whether a directory's
@@ -3416,11 +3449,62 @@ remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded
 	return remove_cask_installed(basename, installed_name, recorded_tap, true, true, "", recorded_tap, recorded_token, lock_held)
 }
 
+// remove_cask_directory_only is the metadata-unavailable
+// recovery: remove exactly the selected Caskroom directory and
+// nothing else, warning that external artifacts may remain (the
+// receipt records no artifact list to clean them up with). The
+// directory must still look like a genuine cask install (version
+// directory or metadata caskfile, the same evidence selection
+// required — a metadata-only install with no version directory
+// must recover too), and its fingerprint and any expected
+// provenance are revalidated under the per-cask lock, so a
+// concurrent replacement is left in place rather than deleted
+// on the selected cask's behalf. lock_held: the caller already
+// holds that lock; acquiring again would take a second
+// descriptor whose close releases the caller's fcntl lock.
+remove_cask_directory_only :: proc(caskroom_cask_dir, cleanup_name, cask_token, installed_fingerprint, expected_fingerprint, expected_recorded_tap, expected_recorded_token, removal_basename: string, lock_held: bool) -> bool {
+	if !cask_dir_is_installed(caskroom_cask_dir, cleanup_name) {
+		fmt.printf("ubrew: '%s' does not appear to be a ubrew-managed cask; skipping fallback removal\n", cask_token)
+		return false
+	}
+	lock_fd: posix.FD = -1
+	defer if lock_fd != -1 {
+		posix.close(lock_fd)
+	}
+	if !lock_held {
+		fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
+		if !lock_ok {
+			fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
+			return false
+		}
+		lock_fd = fd
+	}
+	if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
+		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+		return false
+	}
+	current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if current_fingerprint != installed_fingerprint ||
+	   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
+		fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
+		return false
+	}
+	if rerr := os.remove_all(caskroom_cask_dir); rerr != nil {
+		fmt.printf("ubrew: failed to remove Caskroom directory %s: %v\n", caskroom_cask_dir, rerr)
+		return false
+	}
+	fmt.printf("Warning: metadata for %s was unavailable, so only its Caskroom directory was removed; external artifacts (binaries, fonts, desktop files) may remain\n", cask_token)
+	fmt.printf("==> Removed %s from Caskroom (metadata-unavailable recovery)\n", cask_token)
+	return true
+}
+
 // remove_cask_installed is remove_cask_by_token's core. With
 // require_artifact_cleanup, cask_token is the installed cask's
 // basename, installed_name its exact Caskroom directory, and
-// recorded_tap its receipt provenance; the offline fallback (delete
-// the directory without artifact cleanup) is then disabled.
+// recorded_tap its receipt provenance; directory-only recovery
+// (delete the directory without artifact cleanup) is then
+// disabled unless the caller is a plain uninstall that opted in
+// via allow_unavailable_metadata_recovery.
 // expected_fingerprint, when given, is the selected directory's
 // fingerprint from selection time (cask_upgrade_selection): the
 // removal aborts if the directory's receipt provenance or entries
@@ -3433,11 +3517,15 @@ remove_conflicting_cask :: proc(installed_name, basename, recorded_tap, recorded
 // for; the current receipt is compared against the expected
 // provenance before metadata resolution and again under the
 // removal lock. lock_held: the caller already holds the per-cask
-// lock for the cleanup directory (install_cask_by_token holds it
-// across conflict removal and reinstall); acquiring again would
-// take a second descriptor whose close releases the caller's
-// fcntl lock, reopening the race the held lock closes.
-remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "", expected_recorded_tap := "", expected_recorded_token := "", lock_held := false) -> bool {
+// lock for the cleanup directory (install_fetched_cask and cask
+// upgrade hold it across removal and reinstall); acquiring again
+// would take a second descriptor whose close releases the
+// caller's fcntl lock, reopening the race the held lock closes.
+// allow_unavailable_metadata_recovery: plain uninstall only (see
+// cask_metadata_unavailable_action); replacement removals leave
+// it false so an unresolvable source stops the replacement with
+// the installed cask intact.
+remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, force, require_artifact_cleanup: bool, expected_fingerprint := "", expected_recorded_tap := "", expected_recorded_token := "", lock_held := false, allow_unavailable_metadata_recovery := false) -> bool {
 	if !installer.cask_token_safe(cask_token) ||
 	   (installed_name != "" && !installer.cask_token_safe(installed_name)) {
 		fmt.printf("ubrew: refusing to uninstall cask with unsafe token: %s\n", cask_token)
@@ -3501,9 +3589,11 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		// cask_installed_removal_metadata): the requested qualified
 		// token can name a different cask than the one installed in
 		// the selected directory. Known provenance requires
-		// established artifact cleanup, exactly like a conflicting-
-		// cask replacement; unknown provenance keeps the requested
-		// token and the offline fallback.
+		// established artifact cleanup when metadata resolves,
+		// exactly like a conflicting-cask replacement; only a
+		// plain uninstall may fall back to directory-only
+		// recovery when it cannot be fetched at all. Unknown
+		// provenance keeps the requested token and that fallback.
 		receipt_tap, receipt_token := cask_receipt_source(caskroom_cask_dir)
 		planned_token, planned_basename, known := cask_installed_removal_metadata(cask_token, receipt_tap, receipt_token)
 		if !installer.cask_token_safe(planned_token) {
@@ -3539,26 +3629,16 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	fmt.printf("==> Resolving cask metadata for: %s\n", metadata_token)
 	c, err := api.fetch_cask(metadata_token)
 	if err != nil {
-		if require_artifact_cleanup {
+		if cask_metadata_unavailable_action(require_artifact_cleanup, allow_unavailable_metadata_recovery) == .Refuse {
 			fmt.printf("ubrew: could not resolve metadata for installed cask %s from %s; leaving it in place\n", installed_name, recorded_tap)
 			return false
 		}
-		// Offline fallback — verify the Caskroom directory has version
-		// subdirectories (i.e. it looks like a genuine cask install)
-		// before removing from the shared Caskroom.
-		has_versions := false
-		if v_infos, v_err := os.read_directory_by_path(caskroom_cask_dir, -1, context.temp_allocator); v_err == nil {
-			for v_info in v_infos {
-				if v_info.type == .Directory && is_version_dir(v_info.name) {
-					has_versions = true
-					break
-				}
-			}
-		}
-		if !has_versions {
-			fmt.printf("ubrew: '%s' does not appear to be a ubrew-managed cask; skipping fallback removal\n", cask_token)
-			return false
-		}
+		// Metadata-unavailable recovery (plain uninstall, or
+		// unknown provenance): remove the Caskroom directory
+		// alone, with a warning. Never another cask's artifact
+		// list: this branch runs only when no metadata could
+		// be fetched, not when fetched metadata mismatches
+		// (refused below).
 		cleanup_name := installed_name
 		if cleanup_name == "" {
 			cleanup_name = caskroom_cask_dir
@@ -3566,27 +3646,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 				cleanup_name = cleanup_name[idx + 1:]
 			}
 		}
-		if !lock_held {
-			lock_fd, lock_ok := installer.acquire_cask_lock(cleanup_name)
-			if !lock_ok {
-				fmt.printf("ubrew: could not acquire install lock for cask %s; leaving it in place\n", cask_token)
-				return false
-			}
-			removal_lock_fd = lock_fd
-		}
-		if !cask_dir_expected_provenance_matches(caskroom_cask_dir, expected_recorded_tap, expected_recorded_token, removal_basename) {
-			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
-			return false
-		}
-		current_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
-		if current_fingerprint != installed_fingerprint ||
-		   (expected_fingerprint != "" && current_fingerprint != expected_fingerprint) {
-			fmt.printf("ubrew: installed cask %s changed during removal; leaving it in place\n", cleanup_name)
-			return false
-		}
-		_ = os.remove_all(caskroom_cask_dir)
-		fmt.printf("==> Removed %s from Caskroom (offline fallback)\n", cask_token)
-		return true
+		return remove_cask_directory_only(caskroom_cask_dir, cleanup_name, cask_token, installed_fingerprint, expected_fingerprint, expected_recorded_tap, expected_recorded_token, removal_basename, lock_held)
 	}
 	defer api.destroy_cask(c)
 	if require_artifact_cleanup &&
@@ -4164,7 +4224,7 @@ ack_kernel_history_obligation :: proc(name: string, rep: ^Install_Kernel_Report)
         return true, false
     }
     defer posix.close(lock_fd)
-    return true, consume_deferred_recovery(name)
+    return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file)
 }
 
 // cleanup_kernel_failed_attempt removes a failed attempt's target keg.
@@ -5152,7 +5212,7 @@ cask_replacement_needs_host_check :: proc(conflict: Cask_Install_Conflict, force
     return conflict == .Replace || (conflict == .None && force)
 }
 
-install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock_flat := "") -> bool {
+install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
     fmt.printf("==> Resolving cask metadata for: %s\n", cask_token)
     c, err := api.fetch_cask(cask_token)
     if err != nil {
@@ -5160,7 +5220,24 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock
         return false
     }
     defer api.destroy_cask(c)
+    return install_fetched_cask(c, cask_token, force)
+}
 
+// install_fetched_cask installs an already-fetched cask object:
+// the single provenance-aware replacement path shared by
+// install-by-token, batch install (including --force), and
+// reinstall, so no caller hands the requested cask to the
+// low-level remover keyed only by flattened name. requested_token
+// is the token the user asked for (it can differ from c.token for
+// qualified/registry forms) and drives conflict classification
+// against the installed receipt; force removes the installed
+// cask first, but always by its recorded provenance — a
+// same-directory cask from another source is removed with its
+// own artifact list (or the replacement is refused when that
+// cleanup cannot be established), never silently overwritten
+// with its extra artifacts orphaned. The caller retains
+// ownership of c.
+install_fetched_cask :: proc(c: cask.Cask, requested_token: string, force: bool) -> bool {
     flat := installer.flatten_token(c.token)
     if !installer.cask_token_safe(c.token) || !installer.cask_token_safe(flat) {
         fmt.printf("ubrew: refusing to install cask with unsafe token: %s\n", c.token)
@@ -5168,29 +5245,25 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock
     }
     // Hold the per-cask lock across the installed check, any
     // conflict/force removal, and the install itself: releasing
-    // it between removal and install_cask let a concurrent
+    // it between removal and install let a concurrent
     // same-token install complete in the gap and then be
-    // overwritten by this one (both reporting success). Removal
-    // and install therefore run through their locked entry
-    // points, which must not take/close a second descriptor.
-    // held_lock_flat: the caller (cask upgrade) already holds
-    // the lock for that directory across its own removal and
-    // this install; when it names this install's directory,
-    // taking a second descriptor would release the caller's
-    // fcntl lock on close, reopening the gap. A different
-    // held directory still takes this install's own lock.
-    lock_fd: posix.FD = -1
-    if held_lock_flat != flat {
-        fd, lock_ok := installer.acquire_cask_lock(flat)
-        if !lock_ok {
-            fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
-            return false
-        }
-        lock_fd = fd
+    // overwritten by this one (both reporting success), and
+    // handing the requested cask to the low-level remover
+    // without comparing the installed receipt let a same-dir
+    // cask from another source lose its Caskroom entry while
+    // its extra artifacts remained. Removal therefore goes
+    // through the provenance-checked paths below (conflicting
+    // cask by its recorded provenance; forced removal resolving
+    // metadata from the installed receipt, match-checked, with
+    // no directory-only recovery), and removal and install run
+    // through their locked entry points under this one lock,
+    // which must not take/close a second descriptor.
+    lock_fd, lock_ok := installer.acquire_cask_lock(flat)
+    if !lock_ok {
+        fmt.eprintf("Error: could not acquire install lock for cask %s\n", c.token)
+        return false
     }
-    defer if lock_fd != -1 {
-        posix.close(lock_fd)
-    }
+    defer posix.close(lock_fd)
     if cask_is_installed(flat) {
         // A qualified request whose basename directory holds a
         // same-named cask from a different tap (known receipt
@@ -5203,19 +5276,19 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock
         // Provenance includes the recorded token: alice-app from
         // alice/tools (token alice-app) is not alice/app or
         // alice/tools/app even though its tap matches both.
-        conflict := cask_install_conflict(cask_token, flat, flat_dir, recorded_tap, recorded_token)
+        conflict := cask_install_conflict(requested_token, flat, flat_dir, recorded_tap, recorded_token)
         if cask_replacement_needs_host_check(conflict, force) && !installer.cask_host_supported(c) {
             // Reject before either removal branch below: the
             // installed cask stays in place when the requested
             // replacement cannot install on this host.
-            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", cask_token, flat)
+            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", requested_token, flat)
             return false
         }
         if conflict == .Unverifiable {
-            fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", cask_token, flat, recorded_token)
+            fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", requested_token, flat, recorded_token)
             return false
         } else if conflict == .Replace {
-            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", cask_token, flat, recorded_tap)
+            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", requested_token, flat, recorded_tap)
             // Remove the old cask by its recorded provenance, not
             // the requested token: bare-token metadata (or the
             // offline fallback) would miss the old tap's artifacts
@@ -5240,12 +5313,20 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false, held_lock
             // report success while leaving the failed artifact.
             // Remove the exact directory checked above, under
             // the held lock (see lock acquisition).
-            if !remove_cask_installed(cask_token, flat, "", true, false, lock_held = true) {
-                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", cask_token)
+            // remove_cask_installed resolves removal metadata
+            // from that directory's recorded receipt provenance
+            // (match-checked), not from the requested cask: a
+            // bare-token force install over another source's
+            // same-directory cask removes that cask with its own
+            // artifact list, and refuses — leaving it in place —
+            // when its source metadata is unavailable or
+            // mismatches, instead of orphaning its artifacts.
+            if !remove_cask_installed(requested_token, flat, "", true, false, lock_held = true) {
+                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", requested_token)
                 return false
             }
         } else {
-            fmt.printf("==> %s is already installed\n", cask_token)
+            fmt.printf("==> %s is already installed\n", requested_token)
             return true
         }
     }
@@ -5748,6 +5829,10 @@ run_install :: proc(args: []string) {
 	// 7. Build the list of actual cask jobs to install
 	Install_Cask_Job :: struct {
 		c: cask.Cask,
+		// requested_token is the token as requested, retained
+		// for conflict classification against the installed
+		// receipt at install time (see install_fetched_cask).
+		requested_token: string,
 		force: bool,
 	}
 	cask_jobs := make([dynamic]Install_Cask_Job, context.temp_allocator)
@@ -5779,12 +5864,28 @@ run_install :: proc(args: []string) {
 
 		job := Install_Cask_Job {
 			c = c,
+			requested_token = token,
 			force = force,
 		}
 
 		if is_installed && !job.force {
-			api.destroy_cask(c)
-			continue
+			// A same-directory cask from another source does not
+			// satisfy this request (see cask_install_conflict):
+			// skipping it as "already installed" would leave the
+			// requested cask permanently unsatisfied, so only a
+			// provenance-matching occupant skips the job. A
+			// conflicting occupant goes through
+			// install_fetched_cask, which replaces it by its
+			// recorded provenance or refuses when that cleanup
+			// is unverifiable. Classification is repeated under
+			// the lock at install time; this check only decides
+			// whether a job exists at all.
+			flat_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
+			recorded_tap, recorded_token := cask_receipt_source(flat_dir)
+			if cask_install_conflict(token, flat, flat_dir, recorded_tap, recorded_token) == .None {
+				api.destroy_cask(c)
+				continue
+			}
 		}
 		append(&cask_jobs, job)
 	}
@@ -5973,14 +6074,14 @@ run_install :: proc(args: []string) {
 	}
 
 	for job in cask_jobs {
-		if job.force && !installer.remove_cask(job.c) {
-			// Removal preserved the installed cask; do not install
-			// over it (see install_cask_by_token).
-			fmt.printf("Error: could not remove installed cask %s; not replacing it\n", job.c.token)
-			failed = true
-			continue
-		}
-		if !installer.install_cask(job.c) {
+		// One provenance-aware path for plain and forced batch
+		// installs alike, holding the per-cask lock across any
+		// removal and the install: a forced job must not hand
+		// the requested cask to the low-level remover keyed by
+		// flattened name, or a same-directory cask from
+		// another source loses its Caskroom entry while its
+		// extra artifacts remain (see install_fetched_cask).
+		if !install_fetched_cask(job.c, job.requested_token, job.force) {
 			failed = true
 		}
 	}
@@ -6069,12 +6170,12 @@ run_reinstall :: proc(args: []string) {
                 // installation first.
                 fmt.printf("Error: Cask %s is not supported on this host; leaving it in place\n", name)
                 failed = true
-            } else if !installer.remove_cask(c) {
-                // Removal preserved the installed cask; do not
-                // install over it (see install_cask_by_token).
-                fmt.printf("Error: could not remove installed cask %s; not replacing it\n", name)
-                failed = true
-            } else if !installer.install_cask(c) {
+            } else if !install_fetched_cask(c, name, true) {
+                // Provenance-aware forced replacement under one
+                // lock (see install_fetched_cask): a removal that
+                // preserved the installed cask — its source
+                // metadata unavailable or mismatching — does not
+                // install over it.
                 failed = true
             }
             api.destroy_cask(c)
@@ -9398,23 +9499,38 @@ cask_replacement_dir_occupied :: proc(dir: string) -> bool {
 // revalidated at removal under the lock.
 @(private)
 upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
-	// Validate the replacement against this host before
-	// removing anything: install_cask_by_token's own host
-	// check only runs while a cask is still installed, so
-	// after removal an incompatible replacement (e.g. a
-	// qualified alice/tools/app whose new release is a
-	// .dmg on Linux) is rejected by install_cask_locked
-	// with the working installation already gone. A
-	// metadata fetch failure likewise leaves it in place.
+	// Fetch the replacement once and retain that exact object
+	// through removal and installation. Refetching after
+	// removal (the old install_cask_by_token handoff) let
+	// metadata that changed in between — e.g. a qualified
+	// alice/tools/app whose new release became a .dmg on
+	// Linux — be rejected by the installer's host check with
+	// the working installation already gone. Validating this
+	// object against the host (and for token safety, which
+	// install_cask_locked does not recheck) before removing
+	// anything, then installing this same object through the
+	// locked entry point, makes the checked metadata the
+	// installed metadata. A metadata fetch failure likewise
+	// leaves the installed cask in place. No already-installed
+	// or conflict logic is replicated for the install step:
+	// the selected directory is removed below under both
+	// locks, and a distinct replacement directory was verified
+	// unoccupied under those locks, so the destination is
+	// vacant by construction. (Casks record no history event,
+	// so there is no history step to replicate either; the
+	// receipt is written by install_cask_locked itself.)
 	replacement, rerr := api.fetch_cask(pkg.lookup_name)
 	if rerr != nil {
 		fmt.printf("Error: could not resolve replacement metadata for %s; leaving installed cask in place\n", pkg.name)
 		return false
 	}
-	host_supported := installer.cask_host_supported(replacement)
+	defer api.destroy_cask(replacement)
 	install_flat := strings.clone(installer.flatten_token(replacement.token), context.temp_allocator)
-	api.destroy_cask(replacement)
-	if !host_supported {
+	if !installer.cask_token_safe(replacement.token) || !installer.cask_token_safe(install_flat) {
+		fmt.printf("ubrew: refusing to install cask with unsafe token: %s; leaving installed cask in place\n", replacement.token)
+		return false
+	}
+	if !installer.cask_host_supported(replacement) {
 		fmt.printf("Error: %s is not supported on this host; leaving installed cask in place\n", pkg.lookup_name)
 		return false
 	}
@@ -9452,8 +9568,8 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 	// anything: when the selected directory (zeta-app) differs
 	// from the replacement's (app) and app already holds a
 	// separately installed cask, removing the selected cask
-	// first and then letting install conflict handling classify
-	// the occupant as .Replace would delete both. Under both
+	// first and then installing over the occupant would delete
+	// or overwrite both. Under both
 	// locks, so the occupancy judgement cannot race another
 	// install into either directory. An empty replacement
 	// directory still upgrades normally.
@@ -9473,7 +9589,11 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 		fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
 		return false
 	}
-	if !install_cask_by_token(pkg.lookup_name, held_lock_flat = install_flat) {
+	// Install the retained replacement object itself under
+	// the locks already held — no refetch, so no metadata
+	// change can intervene between the host check above and
+	// this install.
+	if !installer.install_cask_locked(replacement) {
 		fmt.printf("Error: Failed to install new version of cask %s\n", pkg.name)
 		return false
 	}

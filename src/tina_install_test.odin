@@ -28,10 +28,10 @@ import "platform"
 // installer_globals_test_mutex serializes every test that rebinds
 // the process-wide installer path globals (UBREW_ROOT, CELLAR_DIR,
 // PREFIX, HOMEBREW_PREFIX, CASKROOM_DIR), drives the global
-// deferred-recovery queue (queue/drain/consume), or persists a
-// deferred-recovery payload (advancing deferred_recovery_tmp_counter,
-// whose next value the evidence-write-failure fixture predicts to
-// block that temp path). The odin test
+// deferred-recovery queue (queue/drain/consume), persists a
+// deferred-recovery payload, mints a history identity
+// (new_history_event_id), or arms the
+// deferred_recovery_persist_fail_next write-failure seam. The odin test
 // runner executes tests across threads (CI does not set
 // ODIN_TEST_THREADS=1), so two such tests running concurrently
 // see each other's temp roots: recovery then inspects/persists
@@ -1160,6 +1160,142 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_consume_in_process_commitment_records_install :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// Fresh standalone install whose pre-mutation payload
+	// persisted but whose final payload writes both failed: the
+	// surviving payload is target_committed=false, both history
+	// flags pending, no result report, and the keg is healthy.
+	// Settling without the attempt's in-memory committed_version
+	// reads the keg as superseded and settles the owed Install
+	// as not owed — success with the event lost. The ack must
+	// carry the fact, scoped to this process, the committed
+	// version, and the attempt identity: a mismatched version,
+	// another process's payload, or another attempt's identity
+	// records nothing. When settlement itself cannot complete,
+	// the obligation is retained with the commitment persisted,
+	// so a plain retry still records the Install exactly once.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-in-process-commitment-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	seed :: proc(base, name: string, pid: i64, event_id: string) {
+		keg := fmt.tprintf("%s/Cellar/%s/1.0", base, name)
+		_ = os.make_directory_all(keg, os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+		_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/%s", base, name))
+		_ = os.symlink(fmt.tprintf("../../../Cellar/%s/1.0", name), fmt.tprintf("%s/prefix/var/homebrew/linked/%s", base, name))
+		payload := Deferred_Recovery_Payload{
+			pid = pid,
+			name = name,
+			version = "1.0",
+			attempt_mutated = true,
+			snapshot_name = name,
+			snapshot_failed_version = "1.0",
+			target_committed = false,
+			history_install_pending = true,
+			history_uninstall_pending = true,
+			history_event_id = event_id,
+		}
+		_ = persist_deferred_recovery(base, payload)
+	}
+	own_pid := i64(os.get_pid())
+
+	// Matching fact through the standalone ack: Install recorded
+	// once, obligation retired, a second consume adds nothing.
+	seed(base, "foo", own_pid, "deferred:foo:test-attempt-foo")
+	rep := Install_Kernel_Report{
+		committed_version = "1.0",
+		history_event_id = "deferred:foo:test-attempt-foo",
+		history_obligation_retained = true,
+	}
+	handled, settled := ack_kernel_history_obligation_committed("foo", &rep)
+	testing.expect(t, handled && settled, "ack settles the obligation")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", posix.pid_t(own_pid))), "obligation retired after ack")
+	testing.expect(t, consume_deferred_recovery("foo", "1.0", "deferred:foo:test-attempt-foo"), "second consume is a no-op")
+
+	// Mismatched committed version: the fact does not apply.
+	seed(base, "bar", own_pid, "deferred:bar:test-attempt-bar")
+	testing.expect(t, consume_deferred_recovery("bar", "2.0", "deferred:bar:test-attempt-bar"), "mismatched version consume completes")
+
+	// Another process's payload cannot claim this commitment.
+	seed(base, "baz", 4242, "deferred:baz:test-attempt-baz")
+	testing.expect(t, consume_deferred_recovery("baz", "1.0", "deferred:baz:test-attempt-baz"), "other-process consume completes")
+
+	// Another attempt in this process (different identity)
+	// cannot claim it either.
+	seed(base, "qux", own_pid, "deferred:qux:test-attempt-qux")
+	testing.expect(t, consume_deferred_recovery("qux", "1.0", "deferred:qux:other-attempt"), "other-attempt consume completes")
+
+	// Settlement cannot complete (history unwritable, a
+	// directory at HISTORY_FILE): consume reports unsettled and
+	// retains the obligation with the commitment persisted, so
+	// the plain retry records the Install.
+	seed(base, "zed", own_pid, "deferred:zed:test-attempt-zed")
+	_ = os.make_directory_all(fmt.tprintf("%s/db", base), os.perm(0o755))
+	// Earlier seeds already recorded history, so HISTORY_FILE is
+	// a regular file: move it aside before putting a directory
+	// in its place, or make_directory_all silently no-ops and
+	// the write succeeds.
+	history_aside := fmt.tprintf("%s.aside", history.HISTORY_FILE)
+	_ = os.rename(history.HISTORY_FILE, history_aside)
+	_ = os.make_directory_all(history.HISTORY_FILE, os.perm(0o755))
+	testing.expect(t, !consume_deferred_recovery("zed", "1.0", "deferred:zed:test-attempt-zed"), "history failure leaves settlement incomplete")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "zed", posix.pid_t(own_pid)), "zed")
+	testing.expect(t, loaded_ok && loaded.target_committed, "retained obligation carries the commitment")
+	testing.expect(t, loaded_ok && loaded.history_install_pending, "Install still pending after history failure")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	_ = os.remove(history.HISTORY_FILE)
+	_ = os.rename(history_aside, history.HISTORY_FILE)
+	testing.expect(t, consume_deferred_recovery("zed"), "retry consume completes from persisted commitment")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "zed", posix.pid_t(own_pid))), "obligation retired on retry")
+
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	recorded_names := []string{"foo", "zed"}
+	for name in recorded_names {
+		es := entries[name]
+		testing.expect_value(t, len(es), 1)
+		if len(es) == 1 {
+			testing.expect(t, es[0].action == "install" && es[0].version == "1.0", "Install recorded exactly once")
+		}
+	}
+	unrecorded_names := []string{"bar", "baz", "qux"}
+	for name in unrecorded_names {
+		testing.expect_value(t, len(entries[name]), 0)
+	}
+}
+
+@(test)
 test_ack_deferred_history_payload_binds_attempt_identity :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)
@@ -1602,6 +1738,11 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 
 @(test)
 test_in_process_attempt_history_identity_unique :: proc(t: ^testing.T) {
+	// Guard first, in the established order: minting identities
+	// advances the shared deferred-recovery counter, and the
+	// history submissions below rebind HISTORY_FILE.
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	// Standalone / legacy-pool attempts have no result report, so
 	// name+PID identity collided across attempts: the second
 	// `reinstall foo foo` Install was suppressed as a duplicate
@@ -1616,7 +1757,6 @@ test_in_process_attempt_history_identity_unique :: proc(t: ^testing.T) {
 	legacy := Deferred_Recovery_Payload{name = "foo", pid = 4242, result_file = "/tmp/report-abc"}
 	testing.expect_value(t, payload_history_event_id(legacy), "deferred:foo:4242:report-abc")
 
-	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("pending-attempt-identity")
 	defer {
 		history.HISTORY_FILE = old_hist
@@ -2721,26 +2861,16 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 			old_version = "1.0",
 		}
 	}
-	// Block evidence writes root-proof (chmod does not stop root):
-	// directories at persist_deferred_recovery's fixed-length temp
-	// paths (`.ubrew-rec-<pid>-<seq>.tmp`, seq from the atomic
-	// counter) make its write fail. Block only the next sequence
-	// value, as the old deterministic temp path did: the first
-	// evidence persist fails (and removes the empty directory),
-	// consume's internal retry then persists the retained
-	// evidence, and the outer retry writes normally.
-	block_evidence_write :: proc(base: string) -> i64 {
-		// atomic_add returns the previous value, so the next
-		// temp sequence is the counter itself.
-		seq := deferred_recovery_tmp_counter
-		_ = os.make_directory_all(
-			fmt.tprintf("%s/db/deferred-recovery/.ubrew-rec-%d-%d.tmp", base, os.get_pid(), seq),
-			os.perm(0o755),
-		)
-		return seq
-	}
-	unblock_evidence_write :: proc(base: string, seq: i64) {
-		_ = os.remove(fmt.tprintf("%s/db/deferred-recovery/.ubrew-rec-%d-%d.tmp", base, os.get_pid(), seq))
+	// Fail exactly the next payload persist, root-proof and
+	// without predicting the atomic temp sequence (any concurrent
+	// persist or identity mint advances it): the first evidence
+	// persist fails, consume's internal retry then persists the
+	// retained evidence, and the outer retry writes normally.
+	// The seam is armed only under installer_globals_test_mutex,
+	// which every payload-persisting test holds.
+	defer deferred_recovery_persist_fail_next = 0
+	block_evidence_write :: proc() {
+		deferred_recovery_persist_fail_next = 1
 	}
 
 	// Consume path.
@@ -2759,12 +2889,11 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 		snapshot_old_version = "1.0",
 	}
 	testing.expect(t, persist_deferred_recovery(base, payload), "persist foo payload")
-	blocked_from := block_evidence_write(base)
+	block_evidence_write()
 	testing.expect(t, !consume_deferred_recovery("foo"), "evidence write failure retains consume")
 	_, bin_err := os.read_link(fmt.tprintf("%s/prefix/bin/foo", base), context.temp_allocator)
 	testing.expect(t, bin_err == nil, "staging link unchanged when evidence write fails")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/2.0", base)), "failed keg retained")
-	unblock_evidence_write(base, blocked_from)
 	restore_opt(base, "foo")
 	testing.expect(t, consume_deferred_recovery("foo"), "retry consume completes once evidence persists")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/2.0", base)), "retained keg removed on retry")
@@ -2779,12 +2908,11 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 		4243, "bar", "2.0", "1.0", false, true,
 		snapshot_for("bar"),
 	)
-	blocked_from = block_evidence_write(base)
+	block_evidence_write()
 	drain_deferred_install_reaps()
 	_, bin_err = os.read_link(fmt.tprintf("%s/prefix/bin/bar", base), context.temp_allocator)
 	testing.expect(t, bin_err == nil, "drain staging link unchanged when evidence write fails")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retains failed keg")
-	unblock_evidence_write(base, blocked_from)
 	restore_opt(base, "bar")
 	drain_deferred_install_reaps()
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/bar/2.0", base)), "drain retry removes retained keg")
@@ -3438,20 +3566,18 @@ test_consume_signal_committed_persists_commitment_before_marker_drop :: proc(t: 
 		testing.expect(t, foo_entries[0].action == "upgrade" && foo_entries[0].version == "2.0", "completed Upgrade recorded on retry")
 	}
 
-	// Commitment persist itself fails (directory at the evidence
-	// temp path, as in the retained-evidence gate fixture): the
-	// marker and payload stay for retry instead of dropping the
-	// only commitment proof.
+	// Commitment persist itself fails (the write-failure seam,
+	// as in the retained-evidence gate fixture): the marker and
+	// payload stay for retry instead of dropping the only
+	// commitment proof.
 	setup(base, "bar", "4243\n")
 	testing.expect(t, persist_deferred_recovery(base, payload_for(base, "bar", 4243, false)), "persist bar payload")
-	seq := deferred_recovery_tmp_counter
-	blocked := fmt.tprintf("%s/db/deferred-recovery/.ubrew-rec-%d-%d.tmp", base, os.get_pid(), seq)
-	_ = os.make_directory_all(blocked, os.perm(0o755))
+	defer deferred_recovery_persist_fail_next = 0
+	deferred_recovery_persist_fail_next = 1
 	testing.expect(t, !consume_deferred_recovery("bar"), "commitment persist failure retains consume")
 	testing.expect(t, os.exists(fmt.tprintf("%s/Cellar/bar/.ubrew_target_2.0.active", base)), "marker retained when commitment persist fails")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "committed keg retained")
 	testing.expect(t, os.exists(deferred_recovery_path(base, "bar", 4243)), "payload retained")
-	_ = os.remove(blocked)
 	testing.expect(t, consume_deferred_recovery("bar"), "retry completes once commitment persists")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/bar/.ubrew_target_2.0.active", base)), "marker dropped on retry")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "committed keg preserved on retry")

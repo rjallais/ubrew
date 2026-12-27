@@ -4,6 +4,7 @@ import "core:c"
 import "core:dynlib"
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -114,6 +115,13 @@ option :: enum c.int {
 	PROTOCOLS        = OPTTYPE_LONG          + 181,
 	REDIR_PROTOCOLS  = OPTTYPE_LONG          + 182,
 	USE_SSL          = OPTTYPE_LONG          + 119,
+	// OCSP-stapling verification (`cert-status`) and CRL
+	// revocation lists (`crlfile`/`proxy-crlfile`); numbers
+	// from curl.h (CRLFILE/PROXY_CRLFILE are STRINGPOINT,
+	// i.e. OBJECTPOINT).
+	SSL_VERIFYSTATUS = OPTTYPE_LONG          + 232,
+	CRLFILE          = OPTTYPE_OBJECTPOINT   + 169,
+	PROXY_CRLFILE    = OPTTYPE_OBJECTPOINT   + 260,
 }
 
 INFO_LONG :: 0x200000
@@ -395,6 +403,24 @@ Curlrc_Proxy :: struct {
 	// the explicit disable is forwarded too.
 	ssl_reqd:        bool,
 	has_ssl_reqd:    bool,
+	// Certificate-status (OCSP-stapling) verification
+	// (`cert-status`), forwarded as CURLOPT_SSL_VERIFYSTATUS.
+	// Without it a revoked certificate whose status response
+	// the curl tool would have rejected is accepted.
+	// has_cert_status stays set when a later
+	// no-cert-status/=false clears it, like ssl_reqd above.
+	cert_status:     bool,
+	has_cert_status: bool,
+	// Redirect limit (`max-redirs`), forwarded verbatim as
+	// CURLOPT_MAXREDIRS (0 refuses redirects, -1 is libcurl's
+	// unlimited): an explicitly configured limit wins over
+	// ubrew's default cap of 50, stricter or looser. An
+	// unparseable or < -1 value sets invalid_max_redirs and
+	// apply refuses the transfer rather than silently running
+	// with the default cap; a later valid value clears it.
+	max_redirs:         c.long,
+	has_max_redirs:     bool,
+	invalid_max_redirs: bool,
 	preproxy:        string,
 	has_preproxy:    bool,
 	proxytunnel:     bool,
@@ -429,6 +455,17 @@ Curlrc_Proxy :: struct {
 	has_proxy_cacert: bool,
 	proxy_capath:     string,
 	has_proxy_capath: bool,
+	// CRL revocation lists (`crlfile`/`proxy-crlfile`),
+	// forwarded as CURLOPT_CRLFILE/CURLOPT_PROXY_CRLFILE:
+	// without them a certificate revoked in the configured
+	// CRL is accepted. As in the curl tool, crlfile also
+	// covers the proxy connection unless proxy-crlfile is
+	// configured explicitly (an empty proxy-crlfile clears
+	// just the proxy list).
+	crlfile:           string,
+	has_crlfile:       bool,
+	proxy_crlfile:     string,
+	has_proxy_crlfile: bool,
 	// Client-certificate settings for mutual TLS: cert/key (and
 	// their types) named only in .curlrc must reach the transfer,
 	// as they did when downloads ran the curl tool. key_passwd is
@@ -847,6 +884,17 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "ssl-reqd", "no-ssl-reqd":
 			cfg.ssl_reqd = name == "ssl-reqd" && curlrc_bool_value(raw_value, true)
 			cfg.has_ssl_reqd = true
+		case "cert-status", "no-cert-status":
+			cfg.cert_status = name == "cert-status" && curlrc_bool_value(raw_value, true)
+			cfg.has_cert_status = true
+		case "max-redirs":
+			if parsed, parse_ok := strconv.parse_i64(value); parse_ok && parsed >= -1 {
+				cfg.max_redirs = c.long(parsed)
+				cfg.has_max_redirs = true
+				cfg.invalid_max_redirs = false
+			} else {
+				cfg.invalid_max_redirs = true
+			}
 		case "preproxy":
 			cfg.preproxy = value
 			cfg.has_preproxy = true
@@ -892,6 +940,12 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-capath":
 			cfg.proxy_capath = value
 			cfg.has_proxy_capath = true
+		case "crlfile":
+			cfg.crlfile = value
+			cfg.has_crlfile = true
+		case "proxy-crlfile":
+			cfg.proxy_crlfile = value
+			cfg.has_proxy_crlfile = true
 		case "cert":
 			// `cert file:password`: the curl tool splits at the
 			// first colon and uses the password as KEYPASSWD; a
@@ -1161,7 +1215,8 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // invalid empty config value must not break every download.
 // Returns false when a configured protocol restriction cannot be
 // applied (empty allowed set, or libcurl rejects the list), a
-// configured ssl-reqd requirement is rejected, or a
+// configured ssl-reqd/cert-status requirement, CRL list, or
+// max-redirs limit is rejected (or max-redirs was unparseable), or a
 // configured HTTP/proxy auth method is rejected by libcurl (e.g.
 // NTLM in a build without it): the caller must refuse the transfer
 // rather than proceed without the restriction the user configured,
@@ -1189,6 +1244,12 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// URL, never written back into cfg, so a shared parallel
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
+	if cfg.invalid_max_redirs {
+		// Fail closed before touching the handle: running with
+		// the default cap would silently loosen (or tighten)
+		// a limit the operator tried to configure.
+		return false
+	}
 	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
 		value_c, err := strings.clone_to_cstring(value, context.allocator)
 		if err == nil {
@@ -1314,6 +1375,24 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 			return false
 		}
 	}
+	if cfg.has_cert_status {
+		// Fail closed like ssl-reqd: a libcurl that rejects
+		// SSL_VERIFYSTATUS (no OCSP support) would otherwise
+		// accept a certificate the configured status check
+		// would have refused.
+		if api.easy_setopt(h, .SSL_VERIFYSTATUS, c.long(1) if cfg.cert_status else c.long(0)) != .E_OK {
+			return false
+		}
+	}
+	// Redirect limit: a configured max-redirs wins verbatim
+	// over ubrew's default cap of 50 (the curl tool's default),
+	// on both transfer paths, since this shared apply is the
+	// only place MAXREDIRS is set. 0 refuses redirects and -1
+	// is libcurl's unlimited, both forwarded as configured.
+	max_redirs := cfg.max_redirs if cfg.has_max_redirs else c.long(50)
+	if api.easy_setopt(h, .MAXREDIRS, max_redirs) != .E_OK {
+		return false
+	}
 	if cfg.has_preproxy {
 		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)
 	}
@@ -1330,26 +1409,28 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// Public-key pins fail closed: a pin libcurl cannot apply
 	// (built without pinning support) must refuse the transfer
 	// rather than proceed unpinned. An empty value clears the
-	// pin, as in the curl tool, and forwards nothing. The proxy
+	// pin, as in the curl tool, and forwards nothing (on a
+	// fresh handle that is the cleared state). The proxy
 	// pin is separate: the origin pin does not cover the proxy
 	// connection that receives Proxy-Authorization credentials.
-	apply_pin :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) -> bool {
+	// CRL lists below share the same checked setter.
+	apply_checked_string :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) -> bool {
 		if len(value) == 0 {
 			return true
 		}
-		pin_c, pin_err := strings.clone_to_cstring(value, context.allocator)
-		if pin_err != nil {
+		value_c, value_err := strings.clone_to_cstring(value, context.allocator)
+		if value_err != nil {
 			return false
 		}
-		pin_rc := api.easy_setopt(h, opt, pin_c)
-		delete(pin_c, context.allocator)
-		return pin_rc == .E_OK
+		value_rc := api.easy_setopt(h, opt, value_c)
+		delete(value_c, context.allocator)
+		return value_rc == .E_OK
 	}
-	if cfg.has_pinned_pubkey && !apply_pin(api, h, .PINNEDPUBLICKEY, cfg.pinned_pubkey) {
+	if cfg.has_pinned_pubkey && !apply_checked_string(api, h, .PINNEDPUBLICKEY, cfg.pinned_pubkey) {
 		return false
 	}
 	if cfg.has_proxy_pinned_pubkey &&
-	   !apply_pin(api, h, .PROXY_PINNEDPUBLICKEY, cfg.proxy_pinned_pubkey) {
+	   !apply_checked_string(api, h, .PROXY_PINNEDPUBLICKEY, cfg.proxy_pinned_pubkey) {
 		return false
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {
@@ -1366,6 +1447,23 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	}
 	if cfg.has_proxy_capath && len(cfg.proxy_capath) > 0 {
 		set_string_option(api, h, .PROXY_CAPATH, cfg.proxy_capath)
+	}
+	// CRL revocation lists fail closed like the pins: a list
+	// libcurl cannot apply must refuse rather than accept a
+	// revoked certificate. Empty values clear (forward
+	// nothing on a fresh handle, like cacert). crlfile also
+	// covers the proxy connection, as in the curl tool,
+	// unless proxy-crlfile is set explicitly.
+	if cfg.has_crlfile && !apply_checked_string(api, h, .CRLFILE, cfg.crlfile) {
+		return false
+	}
+	proxy_crlfile := cfg.crlfile
+	if cfg.has_proxy_crlfile {
+		proxy_crlfile = cfg.proxy_crlfile
+	}
+	if (cfg.has_proxy_crlfile || cfg.has_crlfile) &&
+	   !apply_checked_string(api, h, .PROXY_CRLFILE, proxy_crlfile) {
+		return false
 	}
 	// Client certificate/key for mutual TLS. Empty values are not
 	// forwarded (libcurl treats them as an error, not a reset),
@@ -1414,8 +1512,9 @@ configure_common :: proc(
 	if !curlrc_applied {
 		return nil, false
 	}
+	// MAXREDIRS is set by apply_curlrc_config above (configured
+	// max-redirs, else the default cap of 50); do not reset it here.
 	api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
-	api.easy_setopt(h, .MAXREDIRS, c.long(50))
 	api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
 	if accept_encoding {
 		api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
@@ -1894,8 +1993,9 @@ fetch_parallel_outcomes :: proc(
 			slot.active = false
 			return false
 		}
+		// MAXREDIRS is set by apply_curlrc_config above (configured
+		// max-redirs, else the default cap of 50); do not reset it here.
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
-		api.easy_setopt(h, .MAXREDIRS, c.long(50))
 		api.easy_setopt(h, .USERAGENT, cstring("ubrew"))
 		if accept_encoding {
 			api.easy_setopt(h, .ACCEPT_ENCODING, cstring(""))
