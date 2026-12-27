@@ -115,11 +115,22 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	if present || !conclusive {
 		return gen, conclusive
 	}
+	// The namespace directory itself is not a marker: for a
+	// formula named `encoded`, both fallback paths below name
+	// that directory (once another formula's bump created it),
+	// and reading it fails EISDIR instead of reporting the
+	// missing marker as generation 0, blocking install/link/
+	// unlink for that formula. Skip a fallback that resolves
+	// to the directory; a genuinely unreadable marker file at
+	// any other path stays inconclusive.
+	namespace_dir := fmt.tprintf("%s/db/selection-generation/encoded", root)
 	// No namespaced marker yet: an encoded marker written before
 	// the encoded/ namespace still carries the generation.
-	gen, conclusive, present = read_marker(selection_generation_prev_encoded_path(root, name))
-	if present || !conclusive {
-		return gen, conclusive
+	if prev := selection_generation_prev_encoded_path(root, name); prev != namespace_dir {
+		gen, conclusive, present = read_marker(prev)
+		if present || !conclusive {
+			return gen, conclusive
+		}
 	}
 	// No encoded marker yet: a marker written under the legacy
 	// flattening still carries the generation (see
@@ -127,7 +138,7 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	// NAME_MAX could never have been written, so there is
 	// nothing to fall back to for it.
 	legacy := selection_generation_legacy_path(root, name)
-	if legacy == selection_generation_path(root, name) {
+	if legacy == selection_generation_path(root, name) || legacy == namespace_dir {
 		return 0, true
 	}
 	if idx := strings.last_index_byte(legacy, '/'); idx >= 0 && len(legacy) - idx - 1 > 255 {

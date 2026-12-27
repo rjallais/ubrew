@@ -3034,49 +3034,74 @@ run_deps :: proc(args: []string) {
     }
 }
 
-unlink_formula_bins :: proc(name: string) -> int {
+// unlink_formula_bins removes staging-bin links belonging to
+// name through ownership-claimed removal (a plain remove could
+// delete a competitor's replacement link, and a claim the
+// filesystem cannot perform must not be reported as removed).
+// complete is false when the bin directory cannot be enumerated
+// (other than confirmed absence) or an owned link could not be
+// removed: the caller must retain the keg for retry instead of
+// deleting it beneath a surviving link.
+unlink_formula_bins :: proc(name: string) -> (removed: int, complete: bool) {
     bin_dir := fmt.tprintf("%s/bin", installer.PREFIX)
     formula_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
     infos, err := os.read_directory_by_path(bin_dir, -1, context.allocator)
     if err != nil {
-        return 0
+        return 0, err == .Not_Exist
     }
     defer os.file_info_slice_delete(infos, context.allocator)
 
-    removed := 0
+    formula_marker := fmt.tprintf("%s/", formula_dir)
+    canon := ""
+    if canon_c := installer.canonical_realpath(formula_dir); canon_c != nil {
+        defer posix.free(canon_c)
+        canon = fmt.tprintf("%s/", string(canon_c))
+    }
+    complete = true
     for info in infos {
         path := fmt.tprintf("%s/%s", bin_dir, info.name)
         // The check is spelling-agnostic: read_directory_by_path resolves
         // fullpaths through /proc/self/fd, which may spell a symlinked
         // prefix (e.g. /home -> var/home) differently from CELLAR_DIR.
         if installer.link_belongs_to_formula(path, formula_dir) {
-            if os.remove(path) == nil {
+            if !installer.remove_owned_formula_link(path, formula_marker, canon) {
+                complete = false
+            } else if _, lerr := os.lstat(path, context.temp_allocator); lerr == .Not_Exist {
                 removed += 1
             }
         }
     }
-    return removed
+    return removed, complete
 }
 
 // unlink_formula_opt_links removes the opt symlinks for name from both
 // ${PREFIX}/opt and ${HOMEBREW_PREFIX}/opt, but only when they point at the
 // formula's own Cellar keg (i.e. they were created by ubrew, not Homebrew).
 // Homebrew-created opt links pointing elsewhere are left untouched so the
-// shared Cellar keeps working.
-unlink_formula_opt_links :: proc(name: string) {
+// shared Cellar keeps working. Removal is ownership-claimed, and
+// complete is false when an owned opt link could not be removed
+// or inspected: the caller must not delete the keg beneath it or
+// report a clean unlink.
+unlink_formula_opt_links :: proc(name: string) -> bool {
 	formula_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
+	formula_marker := fmt.tprintf("%s/", formula_dir)
+	canon := ""
+	if canon_c := installer.canonical_realpath(formula_dir); canon_c != nil {
+		defer posix.free(canon_c)
+		canon = fmt.tprintf("%s/", string(canon_c))
+	}
 	opt_dirs := [2]string{
 		fmt.tprintf("%s/opt", installer.PREFIX),
 		fmt.tprintf("%s/opt", installer.HOMEBREW_PREFIX),
 	}
+	complete := true
 	for opt_dir in opt_dirs {
 		link_path := fmt.tprintf("%s/%s", opt_dir, name)
-		// Spelling-agnostic check (see link_belongs_to_formula): removes
-		// the link only when it points at the formula's own Cellar keg.
-		if installer.link_belongs_to_formula(link_path, formula_dir) {
-			os.remove(link_path)
+		if !installer.remove_owned_formula_link(link_path, formula_marker, canon) {
+			complete = false
 		}
 	}
+	return complete
 }
 
 run_remove :: proc(args: []string) {
@@ -3864,11 +3889,18 @@ remove_formula_locked :: proc(name: string, missing_ok: bool, record_history := 
 
     fmt.printf("Uninstalling %s\n", name)
 
-    removed_links := unlink_formula_bins(name)
+    removed_links, bins_complete := unlink_formula_bins(name)
     // brew-parity: drop the shared prefix's links and the linked-keg
     // record so brew's state stays consistent with the removed keg.
     // Iterate every version dir — not just the latest — so no stale
     // links leak if the rack has multiple versions.
+    // Incomplete link cleanup (an owned link the claimed-removal
+    // helper refused or could not remove, an unenumerable rack)
+    // retains the keg and reports failure: deleting the keg
+    // beneath a surviving owned link would leave it dangling
+    // with no retry evidence, and reporting success would hide
+    // that. A retry after access is restored finishes the job.
+    link_cleanup_complete := bins_complete
     formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, name)
     if v_infos, v_err := os.read_directory_by_path(formula_dir, -1, context.allocator); v_err == nil {
         defer os.file_info_slice_delete(v_infos, context.allocator)
@@ -3879,23 +3911,36 @@ remove_formula_locked :: proc(name: string, missing_ok: bool, record_history := 
                 removed_links += unlinked
                 if unlink_failed > 0 {
                     fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in shared prefix\n", unlink_failed, name, v_info.name)
+                    link_cleanup_complete = false
                 }
                 if installer.PREFIX != installer.HOMEBREW_PREFIX {
                     unlinked, unlink_failed = 0, 0
                     installer.unlink_keg_files(v_info.fullpath, installer.PREFIX, formula_marker, false, &unlinked, &unlink_failed)
+                    removed_links += unlinked
                     if unlink_failed > 0 {
                         fmt.printf("ubrew: warning: %d file(s) failed to unlink for %s/%s in ubrew prefix\n", unlink_failed, name, v_info.name)
+                        link_cleanup_complete = false
                     }
                 }
             }
         }
+    } else if v_err != .Not_Exist {
+        fmt.printf("ubrew: warning: could not enumerate %s for link cleanup: %v\n", formula_dir, v_err)
+        link_cleanup_complete = false
+    }
+    if !link_cleanup_complete {
+        fmt.eprintf("Error: link cleanup for %s incomplete; leaving the keg in place for retry\n", name)
+        return false
+    }
+    if !unlink_formula_opt_links(name) {
+        fmt.eprintf("Error: opt link cleanup for %s incomplete; leaving the keg in place for retry\n", name)
+        return false
     }
     installer.remove_linked_keg_record(name)
     if err := os.remove_all(formula_dir); err != nil {
         fmt.printf("ubrew: failed to remove %s: %v\n", name, err)
         return false
     }
-    unlink_formula_opt_links(name)
 
     if ubrew_owns && record_history {
         writer: History_Writer
@@ -4189,7 +4234,16 @@ cleanup_kernel_failed_attempt :: proc(
     }
     if f.version != "" && !strings.contains(f.name, "/") {
         cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, f.name)
-        installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid)
+        if !installer.cleanup_bottle_stages(cellar_dir, f.version, expected_pid) {
+            // Stage cleanup incomplete: report incomplete so
+            // the caller persists deferred recovery carrying
+            // this version and PID, and consume retries the
+            // stage removal (recover_marker_owned_kegs) instead
+            // of a clean rollback retiring the only record of
+            // the stranded stage. The target keg itself is not
+            // retained by this alone.
+            complete = false
+        }
     }
     return complete, target_retained
 }
@@ -4634,19 +4688,32 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // before parking anything if the evidence cannot be
             // persisted. Kegs whose backup/marker already exist are
             // left unparked below, so they need no payload.
-            if !recovery_persisted_before_mutation {
-                parkable := false
-                for info in infos {
-                    if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
-                        strings.has_prefix(info.name, ".ubrew_stage_") {
-                        continue
-                    }
-                    bak := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, info.name)
-                    if !os.exists(bak) && !os.exists(fmt.tprintf("%s.active", bak)) {
-                        parkable = true
-                        break
-                    }
+            parkable := false
+            for info in infos {
+                if info.type != .Directory || info.name == f.version || strings.has_prefix(info.name, ".ubrew_bak_") ||
+                    strings.has_prefix(info.name, ".ubrew_stage_") {
+                    continue
                 }
+                bak := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, info.name)
+                if !os.exists(bak) && !os.exists(fmt.tprintf("%s.active", bak)) {
+                    parkable = true
+                    break
+                }
+            }
+            if parkable {
+                // Parking uses ordinary rename; restoring a
+                // parked keg requires atomic no-replace rename.
+                // Where the filesystem supports the first but
+                // not the second, a failed replacement would
+                // leave the working keg parked hidden with no
+                // retry able to restore it. Probe first and
+                // stop without changing the working keg.
+                if supported, conclusive := installer.rename_no_replace_supported(cellar_dir); conclusive && !supported {
+                    fmt.eprintf("Error: cannot safely park old kegs of %s: %s does not support atomic no-replace rename needed to restore them; aborting before parking\n", f.name, cellar_dir)
+                    return .Failed
+                }
+            }
+            if !recovery_persisted_before_mutation {
                 if parkable {
                     if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
                         fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
@@ -9296,6 +9363,31 @@ cask_upgrade_lock_flats :: proc(installed_name, install_flat: string) -> (first,
 	return install_flat, installed_name
 }
 
+// cask_replacement_dir_occupied reports whether a cask
+// replacement's install directory already holds anything: an
+// installed cask, a leftover entry, or a non-directory. A
+// confirmed-absent or empty directory is not occupied, so an
+// upgrade into it may proceed; an uninspectable one counts as
+// occupied (fail closed, leave both installations in place).
+@(private)
+cask_replacement_dir_occupied :: proc(dir: string) -> bool {
+	fi, ferr := os.lstat(dir, context.temp_allocator)
+	if ferr != nil {
+		return ferr != .Not_Exist
+	}
+	is_dir := fi.type == .Directory
+	os.file_info_delete(fi, context.temp_allocator)
+	if !is_dir {
+		return true
+	}
+	infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
+	if rerr != nil {
+		return true
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	return len(infos) > 0
+}
+
 // upgrade_one_cask replaces the selected installed cask with its
 // replacement, holding the per-cask lock(s) across both removal
 // and installation: releasing the removal lock before installing
@@ -9337,13 +9429,38 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 		return false
 	}
 	defer posix.close(lock_fd)
+	// The second lock's descriptor lives at function scope: a
+	// defer inside the acquisition `if` would close it when
+	// that block ends, before removal, so remove_cask_installed
+	// would run with lock_held=true on a directory no longer
+	// locked and a concurrent replacement could be deleted
+	// with the selected cask's artifact list. -1 means no
+	// second directory needed locking.
+	lock_fd2: posix.FD = -1
+	defer if lock_fd2 != -1 {
+		posix.close(lock_fd2)
+	}
 	if len(second) > 0 {
-		lock_fd2, lock_ok2 := installer.acquire_cask_lock(second)
+		fd2, lock_ok2 := installer.acquire_cask_lock(second)
 		if !lock_ok2 {
 			fmt.eprintf("Error: could not acquire install lock for cask %s\n", pkg.name)
 			return false
 		}
-		defer posix.close(lock_fd2)
+		lock_fd2 = fd2
+	}
+	// Reject an occupied replacement directory before removing
+	// anything: when the selected directory (zeta-app) differs
+	// from the replacement's (app) and app already holds a
+	// separately installed cask, removing the selected cask
+	// first and then letting install conflict handling classify
+	// the occupant as .Replace would delete both. Under both
+	// locks, so the occupancy judgement cannot race another
+	// install into either directory. An empty replacement
+	// directory still upgrades normally.
+	if install_flat != pkg.cask_installed_name &&
+	   cask_replacement_dir_occupied(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, install_flat)) {
+		fmt.eprintf("Error: replacement directory %s for cask %s is already occupied; leaving installed cask %s in place\n", install_flat, pkg.lookup_name, pkg.cask_installed_name)
+		return false
 	}
 	// Remove exactly the directory selected for upgrade,
 	// revalidating its receipt provenance/entries: the
@@ -10992,9 +11109,13 @@ run_unlink :: proc(args: []string) {
 
         if dry_run {
             fmt.printf("==> Dry run: Would unlink %s (%d link(s))\n", name, unlinked_count)
+        } else if !unlink_formula_opt_links(name) {
+            // Owned opt link survived: keep the linked record
+            // and report failure instead of a clean unlink.
+            fmt.eprintf("Error: opt link cleanup for %s incomplete\n", name)
+            failed = true
         } else {
             installer.remove_linked_keg_record(name)
-            unlink_formula_opt_links(name)
             fmt.printf("==> Unlinked %s (%d link(s))\n", name, unlinked_count)
         }
         posix.close(lock_fd)

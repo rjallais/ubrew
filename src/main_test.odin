@@ -5,6 +5,7 @@ import "core:os"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "installer"
 import "history"
 
@@ -545,6 +546,93 @@ test_cask_upgrade_lock_flats :: proc(t: ^testing.T) {
 	first, second = cask_upgrade_lock_flats("app", "alice-tools-app")
 	testing.expect_value(t, first, "alice-tools-app")
 	testing.expect_value(t, second, "app")
+
+	// Occupied replacement directory: absent and empty
+	// directories may receive the upgrade; anything already
+	// there (an installed cask's version dir, a stray file, a
+	// non-directory entry) must reject it before removal.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-replacement-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	testing.expect(t, !cask_replacement_dir_occupied(fmt.tprintf("%s/absent", base)), "absent replacement dir is not occupied")
+	_ = os.make_directory_all(fmt.tprintf("%s/empty", base), os.perm(0o755))
+	testing.expect(t, !cask_replacement_dir_occupied(fmt.tprintf("%s/empty", base)), "empty replacement dir is not occupied")
+	_ = os.make_directory_all(fmt.tprintf("%s/app/1.0", base), os.perm(0o755))
+	testing.expect(t, cask_replacement_dir_occupied(fmt.tprintf("%s/app", base)), "installed replacement dir is occupied")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/stray", base), "x")
+	testing.expect(t, cask_replacement_dir_occupied(fmt.tprintf("%s/stray", base)), "non-directory replacement entry is occupied")
+	_ = os.symlink(fmt.tprintf("%s/empty", base), fmt.tprintf("%s/linked", base))
+	testing.expect(t, cask_replacement_dir_occupied(fmt.tprintf("%s/linked", base)), "symlink replacement entry is occupied")
+}
+
+@(test)
+test_remove_formula_retains_keg_when_link_cleanup_fails :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// Incomplete shared-prefix link cleanup (here: the claimed
+	// removal cannot rename in a read-only prefix/bin) must
+	// retain the keg and report failure, not delete the keg
+	// beneath the surviving owned link and report success.
+	// Root bypasses chmod, so the failure half is non-root only.
+	if posix.getuid() == 0 {
+		return
+	}
+	tmp, tmp_err := os.create_temp_file("", "ubrew-remove-link-cleanup-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.chmod(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/bin", keg), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/bin/tool", keg), "x")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{\"source\":\"ubrew\"}")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	testing.expect(t, os.symlink(fmt.tprintf("%s/bin/tool", keg), fmt.tprintf("%s/prefix/bin/tool", base)) == nil, "seed prefix link")
+	testing.expect(t, os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base)) == nil, "seed opt link")
+	testing.expect(t, os.chmod(fmt.tprintf("%s/prefix/bin", base), os.perm(0o555)) == nil, "prefix bin made read-only")
+
+	testing.expect(t, !remove_formula("foo", false), "uninstall reports failure when link cleanup is incomplete")
+	testing.expect(t, os.is_dir(keg), "keg retained beneath surviving link")
+	testing.expect(t, os.exists(fmt.tprintf("%s/prefix/bin/tool", base)), "owned link retained")
+	testing.expect(t, os.exists(fmt.tprintf("%s/prefix/opt/foo", base)), "opt link preserved for retry")
+
+	_ = os.chmod(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+	testing.expect(t, remove_formula("foo", false), "uninstall succeeds once link cleanup can complete")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo", base)), "keg removed on retry")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/prefix/bin/tool", base)), "prefix link removed on retry")
 }
 
 @(test)

@@ -2554,3 +2554,38 @@ test_ruby_percent_literal_prefix_scan_not_exponential :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(strip_quoted_literals("total = 10; unused = total %q+1"), "%q+1"), "local modulo stays visible")
 	testing.expect(t, !strings.contains(strip_quoted_literals("values = [(note %q{x}), (note %q{y})]"), "%q"), "method-command percent literals masked")
 }
+
+@(test)
+test_parse_ruby_cask_outer_local_bindings :: proc(t: ^testing.T) {
+	// Outer locals are in scope inside the cask block: `total %q+1`
+	// is modulo by q, not an unterminated percent literal that
+	// swallows the checksum. Filtering the cask source must carry
+	// the outer bindings into later scans without letting an
+	// outside-cask directive supply fields.
+	fixture := `total = 10
+q = 2
+sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+cask "app" do
+  url "https://example.com/app.tar.gz"
+  binary "app"
+  unused = total %q+1
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+end
+`
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "outer-local cask parses")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+@(test)
+test_parse_ruby_cask_continued_postfix_in_helper :: proc(t: ^testing.T) {
+	// A backslash-continued postfix conditional inside a helper is
+	// one logical statement: `if true` must not open a scope whose
+	// unmatched depth swallows the checksum after the helper.
+	fixture := "cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\n  binary \"app\"\n  def helper\n    value = \"x\" \\\n      if true\n  end\n  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "continued-postfix cask parses")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

@@ -1045,6 +1045,37 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 @(private)
 remove_owned_link_claim_counter: i64
 
+// rename_no_replace_supported probes whether dir's filesystem
+// supports atomic no-replace rename, by renaming a scratch file
+// within it. conclusive=false when the probe itself could not
+// run (scratch creation or an unrelated rename failure): the
+// caller then keeps its previous behaviour rather than treating
+// an inconclusive probe as proof either way. Parking a working
+// keg uses ordinary rename but restoring it requires no-replace
+// rename, so a replacement install checks this first and stops
+// without touching the keg where restoration could never run.
+rename_no_replace_supported :: proc(dir: string) -> (supported, conclusive: bool) {
+	scratch, serr := os.create_temp_file(dir, ".ubrew-rename-probe-*")
+	if serr != nil {
+		return false, false
+	}
+	src := strings.clone(os.name(scratch), context.temp_allocator)
+	_ = os.close(scratch)
+	dst := fmt.tprintf("%s.dst", src)
+	switch platform.rename_no_replace(src, dst) {
+	case .Ok:
+		_ = os.remove(dst)
+		return true, true
+	case .Unsupported:
+		_ = os.remove(src)
+		return false, true
+	case .Exists, .Failed:
+		_ = os.remove(src)
+		return false, false
+	}
+	return false, false
+}
+
 // remove_owned_link removes link_path only when inspection proves it
 // points into keg_dir. Returns false when cleanup is incomplete and
 // the keg must be retained: a removal error, or an inspection failure
@@ -1085,7 +1116,169 @@ owned_link_target :: proc(abs_target, owner_dir, canon_dir: string, exact_keg: b
 	return link_targets_formula(abs_target, owner_dir, canon_dir)
 }
 
+// claim_entry_name names a claim sibling so the displaced entry's
+// original path is recoverable from the name alone:
+// `<prefix><pid>-<seq>-<basename>`. A near-NAME_MAX basename that
+// would push the claim name past the filesystem limit falls back
+// to the unencoded form, whose claim still completes in-process;
+// only its interruption recovery is unavailable.
+claim_entry_name :: proc(prefix, path: string, seq: i64) -> string {
+	base := path
+	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
+		base = path[idx + 1:]
+	}
+	name := fmt.tprintf("%s%d-%d-%s", prefix, os.get_pid(), seq, base)
+	if len(name) > 255 {
+		return fmt.tprintf("%s%d-%d", prefix, os.get_pid(), seq)
+	}
+	return name
+}
+
+// parse_claim_entry_name splits a claim name into claiming pid and
+// original basename. The unencoded fallback form reports ok=false.
+parse_claim_entry_name :: proc(prefix, name: string) -> (pid: int, base: string, ok: bool) {
+	if !strings.has_prefix(name, prefix) {
+		return 0, "", false
+	}
+	rest := name[len(prefix):]
+	read_number :: proc(s: string) -> (value, consumed: int, valid: bool) {
+		for consumed < len(s) && s[consumed] >= '0' && s[consumed] <= '9' {
+			value = value * 10 + int(s[consumed] - '0')
+			consumed += 1
+		}
+		return value, consumed, consumed > 0
+	}
+	pid_value, n, valid := read_number(rest)
+	if !valid || n >= len(rest) || rest[n] != '-' {
+		return 0, "", false
+	}
+	rest = rest[n + 1:]
+	_, n, valid = read_number(rest)
+	if !valid || n >= len(rest) || rest[n] != '-' || n + 1 >= len(rest) {
+		return 0, "", false
+	}
+	return pid_value, rest[n + 1:], true
+}
+
+// claim_pid_alive reports whether pid may still be running its
+// claim: signal 0 succeeding, or failing for a reason other than
+// no-such-process (EPERM, pid reuse), both count as alive and
+// merely defer recovery.
+claim_pid_alive :: proc(pid: int) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	if pid == os.get_pid() {
+		return true
+	}
+	if posix.kill(posix.pid_t(pid), .NONE) == .OK {
+		return true
+	}
+	return posix.errno() != .ESRCH
+}
+
+Claim_Recovery_Mode :: enum {
+	Owned_Remove,
+	Replaceable,
+}
+
+// recover_stranded_claims finishes claims for path that a dead
+// process left behind (interrupted before restoration, or
+// restoration refused because the destination was recreated):
+// the claim name encodes the original basename and claiming pid,
+// so a claim whose pid is provably dead can be judged exactly as
+// its claimer would have — a deletable entry is removed, any
+// other entry is renamed back no-replace. A live claimer's claim
+// (including this process's own, possibly active on another
+// thread) is never touched. Returns complete=false when a
+// stranded entry could not be settled and remains beside path,
+// and restored=true when an entry was put back at path.
+recover_stranded_claims :: proc(
+	path, prefix: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool) {
+	dir := "."
+	base := path
+	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
+		dir = path[:idx] if idx > 0 else "/"
+		base = path[idx + 1:]
+	}
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		// Confirmed absence: no claim can be stranded there.
+		// Anything else leaves recovery unknown.
+		return err == .Not_Exist, false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	complete = true
+	for info in infos {
+		pid, claim_base, ok := parse_claim_entry_name(prefix, info.name)
+		if !ok || claim_base != base || claim_pid_alive(pid) {
+			continue
+		}
+		claim_path := fmt.tprintf("%s/%s", dir, info.name)
+		target, lerr := os.read_link(claim_path, context.temp_allocator)
+		if lerr == nil {
+			abs := resolve_link_absolute(path, target)
+			deletable := false
+			switch mode {
+			case .Owned_Remove:
+				deletable = owned_link_target(abs, owner_dir, canon_dir, exact_keg)
+			case .Replaceable:
+				_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
+			}
+			if deletable {
+				if rerr := os.remove(claim_path); rerr != nil && rerr != .Not_Exist {
+					fmt.eprintf("Warning: could not remove stranded claim %s for %s: %v\n", claim_path, path, rerr)
+					complete = false
+				}
+				continue
+			}
+		}
+		// Not proven deletable: restore it, unless it already
+		// vanished (a concurrent recoverer settled it) — then
+		// recovery is complete either way.
+		uninspectable := false
+		if lerr != nil {
+			if fi, ferr := os.lstat(claim_path, context.temp_allocator); ferr == nil {
+				uninspectable = fi.type == .Symlink
+				os.file_info_delete(fi, context.temp_allocator)
+			} else if ferr == .Not_Exist {
+				continue
+			} else {
+				uninspectable = true
+			}
+		}
+		switch platform.rename_no_replace(claim_path, path) {
+		case .Ok:
+			restored = true
+			if uninspectable {
+				complete = false
+			}
+		case .Exists, .Unsupported, .Failed:
+			if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr != .Not_Exist {
+				fmt.eprintf("Warning: stranded claim for %s retained at %s\n", path, claim_path)
+				complete = false
+			}
+		}
+	}
+	return complete, restored
+}
+
 remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
+	removed := remove_owned_link_claimed(link_path, owner_dir, canon_dir, exact_keg)
+	// Settle any dead claimer's stranded claim for this path too:
+	// removing the current entry first frees the destination a
+	// stranded foreign entry needs for restoration.
+	recovered, _ := recover_stranded_claims(
+		link_path, ".ubrew-remove-", .Owned_Remove, owner_dir, canon_dir, exact_keg, "", "")
+	return removed && recovered
+}
+
+remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr != nil {
 		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
@@ -1115,10 +1308,7 @@ remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exac
 	claimed := false
 	for _ in 0 ..< 16 {
 		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
-		// Short sibling basename, never the link's own basename plus
-		// a suffix: a valid near-NAME_MAX link name would make the
-		// claim name ENAMETOOLONG and strand the owned link.
-		claim_name := fmt.tprintf(".ubrew-remove-%d-%d", os.get_pid(), seq)
+		claim_name := claim_entry_name(".ubrew-remove-", link_path, seq)
 		if idx := strings.last_index_byte(link_path, '/'); idx >= 0 {
 			claim_path = fmt.tprintf("%s/%s", link_path[:idx], claim_name)
 		} else {
@@ -1220,15 +1410,12 @@ Claim_Replaceable_Link_Result :: enum {
 // uninspectable claimed symlink is likewise restored and reported
 // Failed: it may still be the replaceable link, so neither deleting
 // it nor skipping it as foreign is proven safe.
-claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
+claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
 	claim_path := ""
 	claimed := false
 	for _ in 0 ..< 16 {
 		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
-		// Short sibling basename, never dst_path's own basename plus
-		// a suffix: a valid near-NAME_MAX link name would make the
-		// claim name ENAMETOOLONG and strand the replaceable link.
-		claim_name := fmt.tprintf(".ubrew-repair-%d-%d", os.get_pid(), seq)
+		claim_name := claim_entry_name(".ubrew-repair-", dst_path, seq)
 		if idx := strings.last_index_byte(dst_path, '/'); idx >= 0 {
 			claim_path = fmt.tprintf("%s/%s", dst_path[:idx], claim_name)
 		} else {
@@ -1294,6 +1481,23 @@ claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, 
 		return .Failed
 	}
 	return .Failed
+}
+
+claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> Claim_Replaceable_Link_Result {
+	result := claim_replaceable_link_claimed(dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
+	// Settle any dead claimer's stranded claim for this
+	// destination: a restored foreign entry means the
+	// destination is preserved, not cleared, and an unsettled
+	// stranded entry fails for retry.
+	recovered, restored := recover_stranded_claims(
+		dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+	if !recovered {
+		return .Failed
+	}
+	if restored && result == .Cleared {
+		return .Preserved
+	}
+	return result
 }
 
 // unlink_keg_bin_links removes staging bin symlinks that point at
@@ -2131,11 +2335,23 @@ bottle_stage_prefix :: proc(version, pid: string, fallback: bool) -> string {
 
 // Remove extraction stages left by this attempt, including a partially
 // unpacked archive. Match the whole name so other attempts and kegs survive.
-cleanup_bottle_stages :: proc(rack, version, pid: string) {
-	if len(version) == 0 || len(pid) == 0 do return
+// Returns false when cleanup is incomplete — the rack could not be
+// enumerated (other than confirmed absence, when no stage can
+// remain) or a stage removal failed — so callers retain recovery
+// with the original version and PID and a later pass retries this
+// exact stage instead of stranding it under a dead attempt's name.
+cleanup_bottle_stages :: proc(rack, version, pid: string) -> bool {
+	if len(version) == 0 || len(pid) == 0 do return true
 	infos, err := os.read_directory_by_path(rack, -1, context.allocator)
-	if err != nil do return
+	if err != nil {
+		if err == .Not_Exist {
+			return true
+		}
+		fmt.eprintf("Warning: could not enumerate %s for extraction stage cleanup: %v\n", rack, err)
+		return false
+	}
 	defer os.file_info_slice_delete(infos, context.allocator)
+	complete := true
 	prefixes := [2]string{bottle_stage_prefix(version, pid, false), bottle_stage_prefix(version, pid, true)}
 	for info in infos {
 		if info.type != .Directory do continue
@@ -2152,10 +2368,12 @@ cleanup_bottle_stages :: proc(rack, version, pid: string) {
 			if !digits_only do continue
 			if rem_err := os.remove_all(info.fullpath); rem_err != nil {
 				fmt.eprintf("Warning: failed to remove extraction stage %s: %v\n", info.fullpath, rem_err)
+				complete = false
 			}
 			break
 		}
 	}
+	return complete
 }
 
 install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> bool {

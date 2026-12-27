@@ -503,14 +503,16 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 					}
 					return -1, false
 				}
-				if !is_assignment(w) && tap_shell_word_expandable(words[i]) {
-					// env "$MY_SSH": the expandable word is in
-					// executable position behind the wrapper.
-					if syntactic {
-						return i, false
-					}
-					return -1, false
-				}
+				// Recognized env options are consumed before
+				// the expandable-word judgement below: an
+				// attached expandable operand
+				// (--chdir="$DIR", -C"$DIR") is still env's
+				// option, not the executable, and treating it
+				// as the program inserted ssh options into
+				// env's own argument list, which env rejects.
+				// Only a word no recognized option form
+				// matches can be the expandable executable
+				// (env "$MY_SSH").
 				switch {
 				case w == "--":
 					i += 1
@@ -540,10 +542,27 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 						}
 					}
 					if !valid {
+						if tap_shell_word_expandable(words[i]) {
+							// Not a proven env option: the
+							// expandable word may be the
+							// executable (env "$MY_SSH"
+							// with a leading dash in its
+							// expansion).
+							if syntactic {
+								return i, false
+							}
+							return -1, false
+						}
 						return -1, false
 					}
 					i += 2 if consumed_next else 1
 				case strings.has_prefix(w, "-"):
+					if tap_shell_word_expandable(words[i]) {
+						if syntactic {
+							return i, false
+						}
+						return -1, false
+					}
 					return -1, false // unrecognized env option
 				case:
 					break env_loop

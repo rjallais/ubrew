@@ -980,6 +980,17 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env "$MY_SSH"`, "ssh"), `env "$MY_SSH" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env FOO=bar "$MY_SSH" -o BatchMode=no`, "ssh"), `env FOO=bar "$MY_SSH" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env "$MY_SSH"`, ""), `env "$MY_SSH"`)
+	// Attached expandable env-option operands are env's options,
+	// not the executable: options belong after ssh, never inside
+	// env's argument list (env rejects -o). The separate-operand
+	// forms already worked; the attached forms must too, in both
+	// explicit-variant and auto-detection modes.
+	testing.expect_value(t, tap_ssh_command_transform(`env --chdir="$DIR" VALUE="$VALUE" ssh`, "ssh"), `env --chdir="$DIR" VALUE="$VALUE" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --chdir="$DIR" ssh`, ""), `env --chdir="$DIR" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -C"$DIR" ssh`, "ssh"), `env -C"$DIR" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --unset="$NAME" ssh`, "ssh"), `env --unset="$NAME" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -u"$NAME" ssh`, ""), `env -u"$NAME" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --chdir="$DIR" "$MY_SSH"`, "ssh"), `env --chdir="$DIR" "$MY_SSH" -o BatchMode=yes`)
 	// Shell redirections keep their filename: the enforced option
 	// is inserted before the operator, never between operator and
 	// target, and a redirection target is never rewritten as an

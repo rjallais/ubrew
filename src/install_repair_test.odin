@@ -249,6 +249,18 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	gen, ok = read_selection_generation(base, "bar")
 	testing.expect(t, ok && gen == 0, "other formula still at generation 0")
 
+	// A formula named `encoded`: its fallback paths name the
+	// encoded/ namespace directory foo's bump just created.
+	// Reading that directory must not make its missing marker
+	// inconclusive; it is generation 0 and bumps normally.
+	gen, ok = read_selection_generation(base, "encoded")
+	testing.expect(t, ok && gen == 0, "encoded missing marker is generation 0, not the namespace directory")
+	testing.expect(t, bump_selection_generation(base, "encoded"), "bump encoded succeeds")
+	gen, ok = read_selection_generation(base, "encoded")
+	testing.expect(t, ok && gen == 1, "encoded generation bumped")
+	gen, ok = read_selection_generation(base, "foo")
+	testing.expect(t, ok && gen == 2, "foo unaffected by encoded bump")
+
 	// A corrupt marker is inconclusive, never folded into 0
 	// (which would let a stale snapshot replay), and bumping
 	// over it fails so the caller refuses to mutate.

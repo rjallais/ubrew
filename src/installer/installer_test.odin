@@ -784,7 +784,7 @@ test_cleanup_bottle_stages_removes_only_attempt_stages :: proc(t: ^testing.T) {
 		}
 	}
 
-	cleanup_bottle_stages(base, "1.2", "42")
+	testing.expect(t, cleanup_bottle_stages(base, "1.2", "42"), "stage cleanup complete")
 	for name in owned {
 		testing.expect(t, !os.exists(fmt.tprintf("%s/%s", base, name)), "owned stage and contents removed")
 	}
@@ -816,8 +816,30 @@ test_bottle_stage_prefix_bounded_for_long_versions :: proc(t: ^testing.T) {
 	defer os.remove_all(base)
 	stage := fmt.tprintf("%s/%s1234567890", base, bottle_stage_prefix(long_version, "12345", true))
 	mkdir_p(t, stage)
-	cleanup_bottle_stages(base, long_version, "12345")
+	testing.expect(t, cleanup_bottle_stages(base, long_version, "12345"), "long-version stage cleanup complete")
 	testing.expect(t, !os.exists(stage), "long-version stage cleaned up under bounded name")
+
+	// Incomplete cleanup reports false so recovery retains the
+	// original version/PID for retry: a rack that cannot be
+	// enumerated (a regular file in its place, ENOTDIR — no
+	// permission dependence), and a stage removal that fails
+	// (read-only rack; root bypasses chmod, so that half is
+	// non-root only). A confirmed-absent rack is complete: no
+	// stage can remain in it.
+	rack_file := fmt.tprintf("%s/rack-file", base)
+	testing.expect(t, os.write_entire_file_from_string(rack_file, "x") == nil)
+	testing.expect(t, !cleanup_bottle_stages(rack_file, "1.2", "42"), "unenumerable rack reports incomplete")
+	testing.expect(t, cleanup_bottle_stages(fmt.tprintf("%s/absent", base), "1.2", "42"), "absent rack is complete")
+	if posix.getuid() != 0 {
+		ro_rack := fmt.tprintf("%s/ro-rack", base)
+		mkdir_p(t, fmt.tprintf("%s/.ubrew_stage_1.2_42_123", ro_rack))
+		testing.expect(t, os.chmod(ro_rack, os.perm(0o555)) == nil, "rack made read-only")
+		testing.expect(t, !cleanup_bottle_stages(ro_rack, "1.2", "42"), "failed stage removal reports incomplete")
+		testing.expect(t, os.exists(fmt.tprintf("%s/.ubrew_stage_1.2_42_123", ro_rack)), "stage retained for retry")
+		_ = os.chmod(ro_rack, os.perm(0o755))
+		testing.expect(t, cleanup_bottle_stages(ro_rack, "1.2", "42"), "retry after access restored completes")
+		testing.expect(t, !os.exists(fmt.tprintf("%s/.ubrew_stage_1.2_42_123", ro_rack)), "stage removed on retry")
+	}
 }
 
 @(test)
@@ -1024,6 +1046,54 @@ test_remove_owned_link_propagates_cleanup_failure :: proc(t: ^testing.T) {
 	_ = os.symlink(keg, long_link)
 	testing.expect(t, remove_owned_link(long_link, keg), "long-basename owned link cleanup complete")
 	testing.expect(t, !os.exists(long_link), "long-basename owned link removed")
+}
+
+@(test)
+test_remove_owned_link_recovers_stranded_claim :: proc(t: ^testing.T) {
+	// A claim interrupted before restoration (or refused because
+	// the destination was recreated) strands the displaced entry
+	// under its claim name. The claim name encodes the original
+	// basename and the claiming pid, so a later run whose pid
+	// check proves the claimer dead finishes the job: a stranded
+	// foreign entry is restored to its original path, a stranded
+	// owned entry is removed. A live claimer's claim is untouched.
+	base := test_cellar(t, "remove-owned-link-stranded")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	// A reaped child's pid is provably dead (until reuse, which
+	// the liveness check treats as alive and merely defers).
+	dead_pid := posix.fork()
+	if dead_pid == 0 {
+		posix._exit(0)
+	}
+	status: c.int
+	posix.waitpid(dead_pid, &status, nil)
+
+	foreign_target := fmt.tprintf("%s/Cellar/app/2.0", base)
+	stranded_foreign := fmt.tprintf("%s/.ubrew-remove-%d-1-opt-app", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded_foreign)
+	link_path := fmt.tprintf("%s/opt-app", base)
+	testing.expect(t, remove_owned_link(link_path, keg), "stranded foreign claim recovery complete")
+	if target, lerr := os.read_link(link_path, context.temp_allocator); lerr != nil || target != foreign_target {
+		testing.expect(t, false, "stranded foreign entry restored to original path")
+	}
+	testing.expect(t, !os.exists(stranded_foreign), "stranded foreign claim consumed")
+
+	stranded_owned := fmt.tprintf("%s/.ubrew-remove-%d-2-opt-owned", base, dead_pid)
+	_ = os.symlink(keg, stranded_owned)
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-owned", base), keg), "stranded owned claim recovery complete")
+	testing.expect(t, !os.exists(stranded_owned), "stranded owned claim removed")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/opt-owned", base)), "owned link stays removed")
+
+	// Our own pid's claim may be actively judged by another
+	// thread: never recover it from under the claimer.
+	live_claim := fmt.tprintf("%s/.ubrew-remove-%d-3-opt-live", base, os.get_pid())
+	_ = os.symlink(foreign_target, live_claim)
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-live", base), keg), "live claim left alone, cleanup complete")
+	if _, lerr := os.read_link(live_claim, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "live claim untouched")
+	}
 }
 
 @(test)

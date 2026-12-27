@@ -354,6 +354,8 @@ selected_cask_source :: proc(src: string) -> string {
 	builder := strings.builder_make(context.temp_allocator)
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
+	logical_depth: Ruby_Logical_Depth
+	outer_locals: []string
 	in_selected := false
 	cask_depth := 0
 	excluded_from := -1 // depth before a helper opener, -1 = not excluded
@@ -386,7 +388,7 @@ selected_cask_source :: proc(src: string) -> string {
 		// not have another delimiter stripped here.
 		delta_code := code
 		masked := strings.trim_space(strip_quoted_literals(delta_code, context.temp_allocator, noncode.line_locals))
-		delta := ruby_block_depth_delta(masked)
+		delta := ruby_logical_depth_delta(&logical_depth, masked)
 		if header_pending {
 			if len(trimmed) == 0 {
 				if header_paren_depth > 0 {
@@ -435,6 +437,7 @@ selected_cask_source :: proc(src: string) -> string {
 					strings.write_string(&builder, pending_line)
 					strings.write_byte(&builder, '\n')
 				}
+				write_outer_local_bindings(&builder, outer_locals)
 				clear(&pending)
 				header_pending = false
 				header_paren_depth = 0
@@ -460,6 +463,7 @@ selected_cask_source :: proc(src: string) -> string {
 				if token, ok := parse_cask_header_line(trimmed); ok && token == selected {
 					strings.write_string(&builder, line)
 					strings.write_byte(&builder, '\n')
+					write_outer_local_bindings(&builder, noncode.line_locals)
 					depth += delta
 					if delta <= 0 {
 						break // one-line cask block
@@ -477,6 +481,7 @@ selected_cask_source :: proc(src: string) -> string {
 				   (trimmed == "cask \\" || strings.has_prefix(trimmed, "cask ") ||
 				    strings.has_prefix(trimmed, "cask(") || strings.has_prefix(trimmed, "cask\t"))) ||
 				   paren_depth > 0 {
+					outer_locals = noncode.line_locals
 					header_pending = true
 					header_token_known = false
 					header_paren_depth = paren_depth
@@ -582,6 +587,7 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	builder := strings.builder_make(context.temp_allocator)
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	depth := 0
+	logical_depth: Ruby_Logical_Depth
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
 	exclude_pending := false // split other-cask header, block not yet opened
 	exclude_paren_depth := 0
@@ -601,7 +607,7 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		}
 		trimmed := strings.trim_space(code)
 		masked := strings.trim_space(strip_quoted_literals(code, context.temp_allocator, noncode.line_locals))
-		delta := ruby_block_depth_delta(masked)
+		delta := ruby_logical_depth_delta(&logical_depth, masked)
 		if excluded_from >= 0 && exclude_pending && !exclude_token_known {
 			// A parenthesized header whose token had not arrived
 			// when exclusion started: the first quoted string
@@ -1815,6 +1821,81 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 		}
 	}
 	return delta
+}
+
+// Ruby_Logical_Depth carries a backslash-continued statement's
+// masked prefix across physical lines so scope depth is judged on
+// the logical statement: `value = "x" \` continued by `if true`
+// is a postfix conditional opening nothing, where the physical
+// `if true` line alone reads as a conditional block whose depth
+// never balances and swallows what follows the enclosing scope.
+// Each physical line contributes only the change in the joined
+// statement's delta, so openers already counted on an earlier
+// physical line are not counted again when the joined judgement
+// revises them.
+@(private)
+Ruby_Logical_Depth :: struct {
+	prefix:  string, // masked joined statement so far, continuation stripped
+	applied: int, // delta already contributed by earlier physical lines
+	pending: bool,
+}
+
+@(private)
+ruby_logical_depth_delta :: proc(state: ^Ruby_Logical_Depth, masked: string) -> int {
+	joined := masked
+	if state.pending {
+		joined = fmt.tprintf("%s %s", state.prefix, masked)
+	}
+	total := ruby_block_depth_delta(joined)
+	increment := total - state.applied
+	if strings.has_suffix(masked, "\\") {
+		state.prefix = strings.trim_space(joined[:len(joined) - 1])
+		state.applied = total
+		state.pending = true
+	} else {
+		state^ = {}
+	}
+	return increment
+}
+
+// write_outer_local_bindings emits one synthetic assignment line
+// binding the locals that were in scope outside the cask header,
+// so later scans of the filtered cask source judge `%`/`<<` by
+// the same locals Ruby had (`total %q+1` is modulo when total and
+// q are outer locals, an unterminated percent literal without
+// them, swallowing the checksum). The bindings ride inside an
+// array assignment under a name no directive extractor matches,
+// so a local named `arch`/`url`/`sha256` cannot shadow the real
+// directive, and no outside-cask directive is carried over.
+@(private)
+write_outer_local_bindings :: proc(builder: ^strings.Builder, locals: []string) {
+	wrote := false
+	for name, i in locals {
+		if !is_valid_identifier(name) || ruby_is_keyword(name) {
+			continue
+		}
+		duplicate := false
+		for earlier in locals[:i] {
+			if earlier == name {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		if !wrote {
+			strings.write_string(builder, "__ubrew_outer_locals__=[")
+			wrote = true
+		} else {
+			strings.write_byte(builder, ',')
+		}
+		strings.write_string(builder, name)
+		strings.write_string(builder, "=nil")
+	}
+	if wrote {
+		strings.write_string(builder, "]\n")
+	}
 }
 
 // Ruby_Comment_Scan_State is the resumable equivalent of
@@ -5250,6 +5331,15 @@ Ruby_Noncode_Tracker :: struct {
 	local_frames: [dynamic]Ruby_Local_Frame,
 	local_depth:  int,
 	line_locals:  []string,
+	// Backslash-continued statement state: the masked prefix
+	// joined so far and the depth delta its last segment
+	// contributed when judged alone, so the continuation line
+	// is judged as part of the logical statement (a continued
+	// postfix `if` opens no scope) without recounting the
+	// prefix. Temp-allocated prefix.
+	logical_prefix:          string,
+	logical_prefix_last_delta: int,
+	logical_pending:         bool,
 }
 
 @(private)
@@ -5310,25 +5400,62 @@ ruby_tracker_frame_add :: proc(frame: ^Ruby_Local_Frame, name: string) {
 @(private)
 ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 	masked := strip_quoted_literals(code, context.temp_allocator, tracker.line_locals)
-	for seg in strings.split(masked, ";", context.temp_allocator) {
+	// Join a backslash-continued statement before judging scope
+	// depth or openers: the continuation's first segment merges
+	// with the prefix's last segment, and only the change from
+	// that segment's earlier judgement is applied, so a continued
+	// postfix conditional opens no frame and an opener completed
+	// by the continuation opens exactly one. Segments entirely
+	// inside the prefix were recorded with their physical line.
+	joined := masked
+	prefix_boundary := 0 // joined offset where this physical line starts
+	if tracker.logical_pending {
+		joined = fmt.tprintf("%s %s", tracker.logical_prefix, masked)
+		prefix_boundary = len(tracker.logical_prefix) + 1
+	}
+	seg_start := 0
+	for seg_start <= len(joined) {
+		seg_end := seg_start
+		for seg_end < len(joined) && joined[seg_end] != ';' {
+			seg_end += 1
+		}
+		seg := joined[seg_start:seg_end]
+		this_start := seg_start
+		seg_start = seg_end + 1
+		if seg_end <= prefix_boundary {
+			continue // recorded with its physical line
+		}
 		if len(strings.trim_space(seg)) == 0 {
 			continue
 		}
 		delta := ruby_block_depth_delta(strings.trim_space(seg))
+		merged := this_start < prefix_boundary
+		if merged {
+			delta -= tracker.logical_prefix_last_delta
+		}
 		set: Ruby_Local_Set
 		ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
 		result := ruby_scan_local_assignments(seg, &set)
+		opener_in_prefix := merged && result.opener_pos >= 0 &&
+			this_start + result.opener_pos < prefix_boundary
+		// An opener already in the prefix pushed its frame with
+		// its physical line; a further positive delta is a new
+		// scope the continuation completes (`def f(a = \` /
+		// `begin`), soft unless the opener itself is new.
 		pushed := result.opener_pos >= 0 && delta > 0
 		if pushed {
 			append(&tracker.local_frames, Ruby_Local_Frame{
 				names = make([dynamic]string, 0, 4, context.temp_allocator),
 				depth = tracker.local_depth,
-				hard  = result.opener_hard,
+				hard  = result.opener_hard && !opener_in_prefix,
 			})
 		}
 		for entry in set.entries {
 			if entry.pos < 0 {
 				continue // known before this segment
+			}
+			if this_start + entry.pos < prefix_boundary {
+				continue // recorded with its physical line
 			}
 			switch {
 			case pushed && entry.pos < result.opener_pos:
@@ -5337,7 +5464,8 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 			case pushed:
 				ruby_tracker_frame_add(
 					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
-			case result.opener_pos >= 0 && entry.pos >= result.opener_pos:
+			case result.opener_pos >= 0 && entry.pos >= result.opener_pos &&
+			     !opener_in_prefix:
 				// Bound inside a scope that does not outlive
 				// the segment (endless def, closed block).
 			case:
@@ -5353,6 +5481,21 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 		    tracker.local_frames[len(tracker.local_frames) - 1].depth >= tracker.local_depth {
 			resize(&tracker.local_frames, len(tracker.local_frames) - 1)
 		}
+	}
+	if strings.has_suffix(strings.trim_space(masked), "\\") {
+		prefix := strings.trim_space(joined)
+		prefix = strings.trim_space(prefix[:len(prefix) - 1])
+		tracker.logical_prefix = prefix
+		last := prefix
+		if semi := strings.last_index_byte(prefix, ';'); semi >= 0 {
+			last = prefix[semi + 1:]
+		}
+		tracker.logical_prefix_last_delta = ruby_block_depth_delta(strings.trim_space(last))
+		tracker.logical_pending = true
+	} else {
+		tracker.logical_prefix = ""
+		tracker.logical_prefix_last_delta = 0
+		tracker.logical_pending = false
 	}
 }
 

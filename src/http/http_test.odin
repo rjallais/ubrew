@@ -332,6 +332,10 @@ fake_netrc_seen: bool
 fake_netrc_file_seen: bool
 @(private)
 fake_proxy_pin_seen: bool
+@(private)
+fake_use_ssl_seen: bool
+@(private)
+fake_use_ssl: c.long
 // Simulates pre-7.85 libcurl: PROTOCOLS_STR/REDIR_PROTOCOLS_STR
 // are unknown options, the legacy mask options are accepted and
 // their values captured. Guarded by fake_setopt_mutex like the
@@ -361,6 +365,12 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_netrc_file_seen = true
 	} else if opt == .PROXY_PINNEDPUBLICKEY {
 		fake_proxy_pin_seen = true
+	} else if opt == .USE_SSL {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		fake_use_ssl = intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		fake_use_ssl_seen = true
 	} else if opt == .PROTOCOLS || opt == .REDIR_PROTOCOLS {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
@@ -412,6 +422,36 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_rejected_option = .PROXY_PINNEDPUBLICKEY
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_PINNEDPUBLICKEY must refuse the transfer")
 	fake_reject_enabled = false
+	// ssl-reqd forwards as USE_SSL=CURLUSESSL_ALL (119/3) on the
+	// shared apply path: without it an FTP source refusing TLS
+	// still receives the forwarded USERPWD password in
+	// plaintext. A rejected USE_SSL refuses the transfer, and a
+	// later no-ssl-reqd forwards the explicit disable.
+	testing.expect_value(t, int(option.USE_SSL), 119)
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:secret\nssl-reqd\n", &cfg)
+	testing.expect(t, cfg.has_ssl_reqd && cfg.ssl_reqd, "ssl-reqd parsed")
+	fake_use_ssl_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted ssl-reqd applies cleanly")
+	testing.expect(t, fake_use_ssl_seen, "USE_SSL forwarded to libcurl handle")
+	testing.expect_value(t, fake_use_ssl, CURLUSESSL_ALL)
+	fake_reject_enabled = true
+	fake_rejected_option = .USE_SSL
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected USE_SSL must refuse the transfer")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("ssl-reqd\nno-ssl-reqd\n", &cfg)
+	testing.expect(t, cfg.has_ssl_reqd && !cfg.ssl_reqd, "no-ssl-reqd clears the requirement")
+	fake_use_ssl_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared ssl-reqd applies cleanly")
+	testing.expect(t, fake_use_ssl_seen, "USE_SSL disable forwarded")
+	testing.expect_value(t, fake_use_ssl, CURLUSESSL_NONE)
+	cfg = {}
+	parse_curlrc_proxy_into("ssl-reqd = false\n", &cfg)
+	testing.expect(t, cfg.has_ssl_reqd && !cfg.ssl_reqd, "ssl-reqd=false clears the requirement")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_ssl_reqd, "no ssl-reqd option means no USE_SSL forwarding")
 }
 
 @(test)

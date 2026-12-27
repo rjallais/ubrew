@@ -3229,6 +3229,19 @@ recover_marker_owned_kegs :: proc(
 		}
 	}
 
+	// Extraction stages of this attempt (version + PID) are
+	// recovery state too: a stage whose removal failed in the
+	// kernel/parent cleanup is retried here, under the formula
+	// lock, with the payload's original version and PID, and a
+	// still-failing removal keeps recovery incomplete so the
+	// payload is retained instead of consumed with the stage
+	// stranded under the dead attempt's name.
+	if len(version) > 0 && !strings.contains(name, "/") {
+		if !installer.cleanup_bottle_stages(cellar_dir, version, expected_pid) {
+			rec.incomplete = true
+		}
+	}
+
 	return rec
 }
 
@@ -3260,12 +3273,13 @@ drain_deferred_install_reaps :: proc() {
 	// Outside the lock: descendant cleanup + stage removal can do real I/O.
 	for reaped in reaped_entries {
 		entry := reaped.entry
+		stage_cleanup_failed := false
 		if !entry.child_reaped {
 			// Group cleanup already happened pre-reap in
 			// install_reap_child; signalling here, after the
 			// leader was reaped, could hit a reused group ID.
 			if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
-				installer.cleanup_bottle_stages(
+				stage_cleanup_failed = !installer.cleanup_bottle_stages(
 					fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
 					entry.version,
 					fmt.tprintf("%d", entry.pid),
@@ -3274,10 +3288,16 @@ drain_deferred_install_reaps :: proc() {
 		}
 		// Retry recovery skipped while the formula lock was held, now
 		// that the child is dead. A zombie that actually exited
-		// Installed/NoOp needs none. Lock still busy: re-queue with a
-		// bounded attempt count instead of dropping recovery.
+		// Installed/NoOp needs none, unless its stage cleanup
+		// failed: recovery (recover_marker_owned_kegs) retries
+		// the stage under the lock and retains the payload
+		// while it still fails, instead of dropping the entry
+		// with the stage stranded. Lock still busy: re-queue
+		// with a bounded attempt count instead of dropping
+		// recovery.
 		needs_recovery := !strings.contains(entry.name, "/") &&
-			(entry.has_recovery || install_outcome_of_status(reaped.status) == .Failed)
+			(entry.has_recovery || stage_cleanup_failed ||
+			 install_outcome_of_status(reaped.status) == .Failed)
 		if needs_recovery {
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
 			if !lock_acquired {
@@ -4783,7 +4803,12 @@ run_parallel_install_tina :: proc(
 		if install_parent_recovery_needed(outcomes[i], jobs[i].child_pid, jobs[i].name) {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
-			installer.cleanup_bottle_stages(cellar_dir, jobs[i].version, expected_pid)
+			// A failed stage removal here is retried by the
+			// recovery pass below (recover_marker_owned_kegs
+			// under the lock, keeping recovery incomplete
+			// while it fails) or, when the lock is busy, by
+			// the queued deferred recovery's consume.
+			_ = installer.cleanup_bottle_stages(cellar_dir, jobs[i].version, expected_pid)
 
 			// Recovery mutates the rack (target deletion, parked restore,
 			// link repair), so it needs the same per-formula lock the

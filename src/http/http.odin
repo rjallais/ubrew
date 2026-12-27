@@ -113,6 +113,7 @@ option :: enum c.int {
 	// libcurl (e.g. Ubuntu 22.04's 7.81) accepts.
 	PROTOCOLS        = OPTTYPE_LONG          + 181,
 	REDIR_PROTOCOLS  = OPTTYPE_LONG          + 182,
+	USE_SSL          = OPTTYPE_LONG          + 119,
 }
 
 INFO_LONG :: 0x200000
@@ -385,6 +386,15 @@ Curlrc_Proxy :: struct {
 	has_proto:       bool,
 	proto_redir:     string,
 	has_proto_redir: bool,
+	// Required TLS for cleartext-capable schemes (`ssl-reqd`),
+	// forwarded as CURLOPT_USE_SSL=CURLUSESSL_ALL. Without it an
+	// FTP source can refuse TLS and still receive the forwarded
+	// USERPWD password in plaintext, where the curl tool with
+	// ssl-reqd aborted before sending it. has_ssl_reqd stays set
+	// when a later no-ssl-reqd/=false clears the requirement, so
+	// the explicit disable is forwarded too.
+	ssl_reqd:        bool,
+	has_ssl_reqd:    bool,
 	preproxy:        string,
 	has_preproxy:    bool,
 	proxytunnel:     bool,
@@ -462,6 +472,9 @@ CURLPROXY_HTTP_1_0 :: c.long(1)
 CURL_NETRC_IGNORED  :: c.long(0)
 CURL_NETRC_OPTIONAL :: c.long(1)
 CURL_NETRC_REQUIRED :: c.long(2)
+// CURLUSESSL_* values from curl.h.
+CURLUSESSL_NONE :: c.long(0)
+CURLUSESSL_ALL  :: c.long(3)
 
 // curlrc_unquote decodes a config value: double-quoted values process
 // backslash escapes, single-quoted are literal, unquoted values stop
@@ -831,6 +844,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proto-redir":
 			cfg.proto_redir = curlrc_expand_protocols(value, true)
 			cfg.has_proto_redir = true
+		case "ssl-reqd", "no-ssl-reqd":
+			cfg.ssl_reqd = name == "ssl-reqd" && curlrc_bool_value(raw_value, true)
+			cfg.has_ssl_reqd = true
 		case "preproxy":
 			cfg.preproxy = value
 			cfg.has_preproxy = true
@@ -1144,7 +1160,8 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // treats an empty CAINFO as an error rather than a reset, so an
 // invalid empty config value must not break every download.
 // Returns false when a configured protocol restriction cannot be
-// applied (empty allowed set, or libcurl rejects the list) or a
+// applied (empty allowed set, or libcurl rejects the list), a
+// configured ssl-reqd requirement is rejected, or a
 // configured HTTP/proxy auth method is rejected by libcurl (e.g.
 // NTLM in a build without it): the caller must refuse the transfer
 // rather than proceed without the restriction the user configured,
@@ -1286,6 +1303,16 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	}
 	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, .REDIR_PROTOCOLS, proto_redir) {
 		return false
+	}
+	if cfg.has_ssl_reqd {
+		// Fail closed like the protocol restrictions: a libcurl
+		// that rejects USE_SSL would otherwise proceed without
+		// the TLS requirement and could send forwarded FTP
+		// credentials in plaintext.
+		use_ssl := CURLUSESSL_ALL if cfg.ssl_reqd else CURLUSESSL_NONE
+		if api.easy_setopt(h, .USE_SSL, use_ssl) != .E_OK {
+			return false
+		}
 	}
 	if cfg.has_preproxy {
 		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)
