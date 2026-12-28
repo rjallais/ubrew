@@ -490,6 +490,123 @@ test_cask_installed_fingerprint_detects_replacement :: proc(t: ^testing.T) {
 	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
 	_ = os.make_directory_all(fmt.tprintf("%s/2.0", dir), os.perm(0o755))
 	testing.expect(t, cask_installed_fingerprint(dir) != before, "version change must change fingerprint")
+
+	// Metadata-only install: the top level is just .metadata and
+	// the receipt provenance is unchanged, so only the validated
+	// metadata version entry separates 1.0 from its 2.0
+	// replacement.
+	meta_dir := fmt.tprintf("%s/meta", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata/1.0/20260101.000000/Casks", meta_dir), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/1.0/20260101.000000/Casks/meta.json", meta_dir), "{}\n")
+	meta_receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", meta_dir)
+	_ = os.write_entire_file_from_string(meta_receipt, `{"source":{"version":"1.0"}}`)
+	meta_before := cask_installed_fingerprint(meta_dir)
+	testing.expect_value(t, cask_installed_fingerprint(meta_dir), meta_before)
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata/2.0/20260102.000000/Casks", meta_dir), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/2.0/20260102.000000/Casks/meta.json", meta_dir), "{}\n")
+	_ = os.remove_all(fmt.tprintf("%s/.metadata/1.0", meta_dir))
+	meta_after := cask_installed_fingerprint(meta_dir)
+	testing.expect(t, meta_after != meta_before, "metadata version change must change fingerprint")
+	// An unvalidated metadata entry (another cask's caskfile) is
+	// not a version of this install and must not move it.
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata/9.9/20260103.000000/Casks", meta_dir), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/9.9/20260103.000000/Casks/other.json", meta_dir), "{}\n")
+	testing.expect_value(t, cask_installed_fingerprint(meta_dir), meta_after)
+	// Receipt state is part of the identity: corrupt and absent
+	// receipts do not fingerprint as the legacy receipt the plan
+	// was made against.
+	_ = os.write_entire_file_from_string(meta_receipt, "{not json")
+	testing.expect(t, cask_installed_fingerprint(meta_dir) != meta_after, "unreadable receipt must change fingerprint")
+	_ = os.remove(meta_receipt)
+	testing.expect(t, cask_installed_fingerprint(meta_dir) != meta_after, "absent receipt must differ from legacy")
+}
+
+// Absent and legacy receipts keep unknown-provenance compatibility
+// for qualified selection; an unreadable receipt refuses qualified
+// selection, conflict replacement, and upgrade selection, while a
+// plain uninstall of the exact directory still recovers.
+@(test)
+test_cask_receipt_state_distinguishes_unreadable :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-cask-receipt-state-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+	}
+	caskroom := installer.CASKROOM_DIR
+	app_dir := fmt.tprintf("%s/app", caskroom)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", app_dir), os.perm(0o755))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir)
+
+	// Absent receipt: unknown provenance, qualified selection and
+	// install classification keep legacy compatibility.
+	_, _, state := cask_receipt_source(app_dir)
+	testing.expect_value(t, state, Cask_Receipt_State.Absent)
+	testing.expect_value(t, cask_entry_installed_dir(caskroom, "alice/tools/app"), app_dir)
+	testing.expect_value(t, cask_install_conflict("alice/tools/app", "app", app_dir, "", "", state), Cask_Install_Conflict.None)
+
+	// Valid legacy receipt (no provenance recorded): same.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"version":"1.0"}}`)
+	_, _, state = cask_receipt_source(app_dir)
+	testing.expect_value(t, state, Cask_Receipt_State.Legacy)
+	testing.expect_value(t, cask_entry_installed_dir(caskroom, "alice/tools/app"), app_dir)
+	testing.expect_value(t, cask_install_conflict("alice/tools/app", "app", app_dir, "", "", state), Cask_Install_Conflict.None)
+
+	// Recorded provenance from another tap: identified conflict.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	recorded_tap, recorded_token, recorded_state := cask_receipt_source(app_dir)
+	testing.expect_value(t, recorded_state, Cask_Receipt_State.Recorded)
+	testing.expect_value(t, cask_entry_installed_dir(caskroom, "alice/tools/app"), "")
+	testing.expect_value(t, cask_install_conflict("alice/tools/app", "app", app_dir, recorded_tap, recorded_token, recorded_state), Cask_Install_Conflict.Replace)
+
+	// Corrupt receipt: unidentifiable, not legacy. Qualified
+	// selection, replacement, and upgrade selection all refuse;
+	// bundle cleanup preserves the directory it cannot identify.
+	_ = os.write_entire_file_from_string(receipt, "{not json")
+	_, _, state = cask_receipt_source(app_dir)
+	testing.expect_value(t, state, Cask_Receipt_State.Unreadable)
+	testing.expect_value(t, cask_entry_installed_dir(caskroom, "alice/tools/app"), "")
+	testing.expect_value(t, cask_entry_unreadable_candidate(caskroom, "alice/tools/app"), app_dir)
+	testing.expect(t, !cask_installed_form_provenance_matches("alice/tools/app", "app", app_dir), "unreadable receipt must not satisfy qualified entry")
+	testing.expect_value(t, cask_install_conflict("alice/tools/app", "app", app_dir, "", "", state), Cask_Install_Conflict.Unreadable)
+	kept := make(map[string]bool, context.temp_allocator)
+	add_cask_keep_forms(&kept, "alice/tools/app", caskroom)
+	testing.expect(t, kept["app"], "cleanup preserves unidentifiable directory")
+	_, upgrade_installed, _, _, upgrade_consistent := cask_upgrade_selection(caskroom, "app")
+	testing.expect_value(t, upgrade_installed, "app")
+	testing.expect(t, !upgrade_consistent, "upgrade refuses unreadable receipt")
+	testing.expect(t, !remove_conflicting_cask("app", "app", "bob/tools", "app"), "conflict removal refuses unreadable receipt")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "unidentifiable install left in place")
+	testing.expect(t, !remove_cask_by_token("alice/tools/app", true), "qualified uninstall refuses unreadable candidate even forced")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "qualified refusal leaves directory in place")
+
+	// Malformed provenance shapes are unreadable, not legacy.
+	_ = os.write_entire_file_from_string(receipt, `{"source":"bob/tools"}`)
+	_, _, state = cask_receipt_source(app_dir)
+	testing.expect_value(t, state, Cask_Receipt_State.Unreadable)
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":42,"token":"app"}}`)
+	_, _, state = cask_receipt_source(app_dir)
+	testing.expect_value(t, state, Cask_Receipt_State.Unreadable)
+
+	// Plain uninstall of the exact directory still recovers
+	// (directory-only), so a corrupt receipt cannot strand it.
+	testing.expect(t, remove_cask_by_token("app", false), "plain uninstall recovers unreadable-receipt directory")
+	testing.expect(t, !os.exists(app_dir), "recovered directory removed")
 }
 
 @(test)
@@ -714,6 +831,27 @@ test_install_fetched_cask_provenance_replacement :: proc(t: ^testing.T) {
 	testing.expect(t, install_fetched_cask(requested, "alice/tools/app", false), "same cask already installed")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "already-installed directory untouched")
 
+	// Cross-tap conflict without --force: replacement is not
+	// atomic and a failed install would not restore the
+	// displaced cask, so a plain qualified install must refuse
+	// and leave the other tap's cask in place. Only explicit
+	// --force authorizes the removal (host-checked first).
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", false), "conflict replacement without force refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "conflicting install left in place without force")
+	testing.expect(t, cask_replacement_needs_host_check(.Replace, false), "conflict checks host before force refusal")
+	testing.expect(t, cask_replacement_needs_host_check(.Replace, true), "forced conflict removal checks host first")
+	testing.expect(t, !cask_replacement_needs_host_check(.Unreadable, true), "unreadable occupant removes nothing")
+	testing.expect(t, !cask_replacement_needs_host_check(.Unverifiable, true), "unverifiable occupant removes nothing")
+
+	// Unreadable receipt: the occupant is unidentifiable, so
+	// replacement refuses even with --force.
+	_ = os.write_entire_file_from_string(receipt, "{not json")
+	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", false), "unreadable occupant refused")
+	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", true), "unreadable occupant refused even forced")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "unidentifiable install left in place")
+
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
 	when ODIN_OS == .Linux {
 		// Host-incompatible replacement is rejected before the
 		// forced removal, leaving the working install in place.

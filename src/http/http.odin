@@ -115,6 +115,10 @@ option :: enum c.int {
 	PROTOCOLS        = OPTTYPE_LONG          + 181,
 	REDIR_PROTOCOLS  = OPTTYPE_LONG          + 182,
 	USE_SSL          = OPTTYPE_LONG          + 119,
+	// TLS version floor/ceiling (`tlsv1*`/`tls-max`), encoded
+	// as CURL_SSLVERSION_* (floor in the low bits, ceiling
+	// shifted << 16). Number from curl.h.
+	SSLVERSION       = OPTTYPE_LONG          + 32,
 	// OCSP-stapling verification (`cert-status`) and CRL
 	// revocation lists (`crlfile`/`proxy-crlfile`); numbers
 	// from curl.h (CRLFILE/PROXY_CRLFILE are STRINGPOINT,
@@ -131,6 +135,9 @@ option :: enum c.int {
 	PROXY_SSLKEY      = OPTTYPE_OBJECTPOINT  + 256,
 	PROXY_SSLKEYTYPE  = OPTTYPE_OBJECTPOINT  + 257,
 	PROXY_KEYPASSWD   = OPTTYPE_OBJECTPOINT  + 258,
+	// HTTPS-proxy TLS version floor (`proxy-tlsv1`), separate
+	// from the origin SSLVERSION above. Number from curl.h.
+	PROXY_SSLVERSION  = OPTTYPE_LONG         + 250,
 	// HSTS cache (`hsts = <file>`): without forwarding, an HTTP
 	// URL the configured cache would upgrade to HTTPS instead
 	// sends forwarded origin credentials in plaintext.
@@ -425,6 +432,26 @@ Curlrc_Proxy :: struct {
 	// no-cert-status/=false clears it, like ssl_reqd above.
 	cert_status:     bool,
 	has_cert_status: bool,
+	// TLS version floor/ceiling (`tlsv1`/`-1`, `tlsv1.0` ..
+	// `tlsv1.3`, `tls-max`), forwarded as CURLOPT_SSLVERSION
+	// with the CURL_SSLVERSION_* encoding (floor in the low
+	// bits, ceiling << 16), so a later floor preserves an
+	// earlier ceiling and vice versa, as in the curl tool.
+	// Without it a configured TLS 1.2/1.3 floor (or a tls-max
+	// ceiling) is silently dropped and the transfer negotiates
+	// whatever libcurl defaults allow. An untranslatable
+	// tls-max value sets invalid_ssl_version and apply refuses
+	// the transfer rather than negotiate outside the configured
+	// bounds; a later valid tls-max clears it.
+	ssl_version:         c.long,
+	has_ssl_version:     bool,
+	invalid_ssl_version: bool,
+	// HTTPS-proxy TLS version floor (`proxy-tlsv1`, the only
+	// proxy spelling the curl tool has), forwarded as
+	// CURLOPT_PROXY_SSLVERSION, separate from the origin
+	// floor above.
+	proxy_ssl_version:     c.long,
+	has_proxy_ssl_version: bool,
 	// Redirect limit (`max-redirs`), forwarded verbatim as
 	// CURLOPT_MAXREDIRS (0 refuses redirects, -1 is libcurl's
 	// unlimited): an explicitly configured limit wins over
@@ -538,8 +565,13 @@ CURLAUTH_BASIC     :: c.long(1 << 0)
 CURLAUTH_DIGEST    :: c.long(1 << 1)
 CURLAUTH_NEGOTIATE :: c.long(1 << 2)
 CURLAUTH_NTLM      :: c.long(1 << 3)
+CURLAUTH_DIGEST_IE :: c.long(1 << 4)
 CURLAUTH_NTLM_WB   :: c.long(1 << 5)
-CURLAUTH_ANY       :: c.long(~u32(0))
+// CURLAUTH_ANY is every bit except DIGEST_IE in curl.h
+// ((~CURLAUTH_DIGEST_IE) & 0xffffffff): forwarding bit 4 would
+// enable the IE-flavoured Digest variant the curl tool's
+// anyauth/proxy-anyauth never selects.
+CURLAUTH_ANY       :: c.long(~u32(CURLAUTH_DIGEST_IE))
 CURLPROXY_HTTP_1_0 :: c.long(1)
 // CURL_NETRC_* values from curl.h.
 CURL_NETRC_IGNORED  :: c.long(0)
@@ -550,6 +582,15 @@ CURLUSESSL_NONE :: c.long(0)
 CURLUSESSL_ALL  :: c.long(3)
 // CURLHSTS_* values from curl.h.
 CURLHSTS_ENABLE :: c.long(1 << 0)
+// CURL_SSLVERSION_* values from curl.h. The tls-max ceiling is
+// the same enumeration shifted << 16 (CURL_SSLVERSION_MAX_*),
+// with `default` encoding as 1 << 16, not 0.
+CURL_SSLVERSION_TLSv1       :: c.long(1)
+CURL_SSLVERSION_TLSv1_0     :: c.long(4)
+CURL_SSLVERSION_TLSv1_1     :: c.long(5)
+CURL_SSLVERSION_TLSv1_2     :: c.long(6)
+CURL_SSLVERSION_TLSv1_3     :: c.long(7)
+CURL_SSLVERSION_MAX_DEFAULT :: c.long(1 << 16)
 
 // curlrc_unquote decodes a config value: double-quoted values process
 // backslash escapes, single-quoted are literal, unquoted values stop
@@ -597,7 +638,7 @@ curlrc_unquote :: proc(value: string) -> string {
 }
 
 // curlrc_option splits one config line into option name and raw
-// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`
+// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`/`-1`
 // forms, and whitespace/`=`/`:` separators. ok=false for blank,
 // comment, and unparseable lines.
 @(private)
@@ -628,6 +669,12 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "header"
 		case 'n':
 			name = "netrc"
+		case '1':
+			// `-1` is --tlsv1. `-2`/`-3` (sslv2/sslv3) stay
+			// unparsed: the modern curl tool ignores those
+			// instructions with a warning and negotiates its
+			// default TLS, so forwarding them would diverge.
+			name = "tlsv1"
 		case:
 			return "", "", false
 		}
@@ -858,6 +905,11 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			continue
 		}
 		value := curlrc_unquote(raw_value)
+		// The curl tool matches long option names
+		// case-insensitively (e.g. `TLSV1.2`); values keep
+		// their case. Short forms above stay case-sensitive
+		// (-U vs -u) and already map to lowercase names.
+		name = strings.to_lower(name, context.temp_allocator)
 		switch name {
 		case "proxy":
 			cfg.proxy = value
@@ -925,6 +977,58 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "cert-status", "no-cert-status":
 			cfg.cert_status = name == "cert-status" && curlrc_bool_value(raw_value, true)
 			cfg.has_cert_status = true
+		// TLS floor spellings are presence-only in the curl
+		// tool (no no-tlsv1.2 form; a trailing `= false` is
+		// warned about as garbage and the floor still
+		// applies), so the value is ignored. Each floor
+		// replaces only the low bits, preserving any tls-max
+		// ceiling already configured, and vice versa below.
+		// There is no `sslversion` curlrc option (the tool
+		// warns it is unknown), and sslv2/sslv3 are ignored
+		// by the modern tool, so neither is parsed here.
+		case "tlsv1", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3":
+			floor: c.long
+			switch name {
+			case "tlsv1":
+				floor = CURL_SSLVERSION_TLSv1
+			case "tlsv1.0":
+				floor = CURL_SSLVERSION_TLSv1_0
+			case "tlsv1.1":
+				floor = CURL_SSLVERSION_TLSv1_1
+			case "tlsv1.2":
+				floor = CURL_SSLVERSION_TLSv1_2
+			case "tlsv1.3":
+				floor = CURL_SSLVERSION_TLSv1_3
+			}
+			cfg.ssl_version = (cfg.ssl_version &~ c.long(0xffff)) | floor
+			cfg.has_ssl_version = true
+		case "tls-max":
+			ceiling: c.long
+			switch value {
+			case "default":
+				ceiling = CURL_SSLVERSION_MAX_DEFAULT
+			case "1.0":
+				ceiling = CURL_SSLVERSION_TLSv1_0 << 16
+			case "1.1":
+				ceiling = CURL_SSLVERSION_TLSv1_1 << 16
+			case "1.2":
+				ceiling = CURL_SSLVERSION_TLSv1_2 << 16
+			case "1.3":
+				ceiling = CURL_SSLVERSION_TLSv1_3 << 16
+			case:
+				// Untranslatable (the tool warns "badly
+				// used" and proceeds unbounded): flag it
+				// so apply refuses instead of negotiating
+				// past a ceiling the operator tried to set.
+				cfg.invalid_ssl_version = true
+				continue
+			}
+			cfg.ssl_version = (cfg.ssl_version & c.long(0xffff)) | ceiling
+			cfg.has_ssl_version = true
+			cfg.invalid_ssl_version = false
+		case "proxy-tlsv1":
+			cfg.proxy_ssl_version = CURL_SSLVERSION_TLSv1
+			cfg.has_proxy_ssl_version = true
 		case "max-redirs":
 			if parsed, parse_ok := strconv.parse_i64(value); parse_ok && parsed >= -1 {
 				cfg.max_redirs = c.long(parsed)
@@ -1068,7 +1172,7 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 @(private)
 curlrc_include_path :: proc(line: string) -> (string, bool) {
 	name, raw_value, ok := curlrc_option(line)
-	if !ok || name != "config" {
+	if !ok || strings.to_lower(name, context.temp_allocator) != "config" {
 		return "", false
 	}
 	path := curlrc_unquote(raw_value)
@@ -1283,9 +1387,10 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // invalid empty config value must not break every download.
 // Returns false when a configured protocol restriction cannot be
 // applied (empty allowed set, or libcurl rejects the list), a
-// configured ssl-reqd/cert-status requirement, CRL list, or
-// max-redirs limit is rejected (or max-redirs was unparseable), or a
-// configured HTTP/proxy auth method is rejected by libcurl (e.g.
+// configured ssl-reqd/cert-status requirement, TLS version
+// floor/ceiling, CRL list, or max-redirs limit is rejected (or
+// max-redirs/tls-max was unparseable), or a configured HTTP/proxy
+// auth method is rejected by libcurl (e.g.
 // NTLM in a build without it): the caller must refuse the transfer
 // rather than proceed without the restriction the user configured,
 // or send the forwarded credentials under libcurl's default Basic
@@ -1312,10 +1417,11 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// URL, never written back into cfg, so a shared parallel
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
-	if cfg.invalid_max_redirs {
+	if cfg.invalid_max_redirs || cfg.invalid_ssl_version {
 		// Fail closed before touching the handle: running with
-		// the default cap would silently loosen (or tighten)
-		// a limit the operator tried to configure.
+		// the default cap (or no TLS ceiling) would silently
+		// loosen (or tighten) a limit the operator tried to
+		// configure.
 		return false
 	}
 	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
@@ -1449,6 +1555,21 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		// accept a certificate the configured status check
 		// would have refused.
 		if api.easy_setopt(h, .SSL_VERIFYSTATUS, c.long(1) if cfg.cert_status else c.long(0)) != .E_OK {
+			return false
+		}
+	}
+	if cfg.has_ssl_version {
+		// Fail closed like ssl-reqd: a libcurl that rejects
+		// SSLVERSION (e.g. no TLS 1.3 support for a tlsv1.3
+		// floor) would otherwise negotiate below the
+		// configured floor or past the tls-max ceiling.
+		if api.easy_setopt(h, .SSLVERSION, cfg.ssl_version) != .E_OK {
+			return false
+		}
+	}
+	if cfg.has_proxy_ssl_version {
+		// As SSLVERSION above, for the HTTPS-proxy connection.
+		if api.easy_setopt(h, .PROXY_SSLVERSION, cfg.proxy_ssl_version) != .E_OK {
 			return false
 		}
 	}

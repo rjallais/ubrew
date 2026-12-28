@@ -428,34 +428,58 @@ cancellation_handler :: proc "c" (sig: posix.Signal) {
 	}
 }
 
-// Cancellation_Guard holds the dispositions install_cancellation_handler
-// replaced, so restore_cancellation_handler can put them back exactly
-// (a custom handler or SIG_IGN inherited from the launcher survives).
+// Cancellation_Guard holds the full dispositions
+// install_cancellation_handler replaced, so
+// restore_cancellation_handler can put them back exactly:
+// handler, signal mask, and flags (SA_RESETHAND, SA_SIGINFO,
+// SA_ONSTACK, ...) alike. Storing only the handler pointer and
+// restoring through signal() silently dropped the mask and
+// flags of a custom handler inherited from the launcher.
+// sigaction_t's field names (sa_handler/sa_mask/sa_flags) are
+// the same on Linux and Darwin in core:sys/posix -- Darwin
+// merely lacks Linux's sa_restorer -- and only those three
+// fields are touched here, as in the SIGCHLD reservation
+// above, so the same code compiles on both.
 Cancellation_Guard :: struct {
-	prev_int:  proc "c" (posix.Signal),
-	prev_term: proc "c" (posix.Signal),
+	prev_int:   posix.sigaction_t,
+	prev_term:  posix.sigaction_t,
 	int_armed:  bool,
 	term_armed: bool,
 }
 
-// install_cancellation_handler arms SIGINT/SIGTERM capture. A signal the
-// process was ignoring stays ignored: overriding SIG_IGN would turn a
-// deliberately detached batch into a cancellable one.
+// install_cancellation_for arms capture for one signal,
+// recording the replaced disposition in prev. A signal the
+// process was ignoring stays ignored, untouched: overriding
+// SIG_IGN would turn a deliberately detached batch into a
+// cancellable one. The installed action mirrors what signal()
+// set before (empty mask, SA_RESTART) rather than inheriting
+// the replaced flags: an inherited SA_RESETHAND would reset
+// the disposition to SIG_DFL on the first delivery, so the
+// second signal would kill the process instead of reaching
+// cancellation_handler's force-quit path, and SA_SIGINFO
+// would call the one-argument handler with three.
+@(private)
+install_cancellation_for :: proc(sig: posix.Signal, prev: ^posix.sigaction_t) -> bool {
+	if posix.sigaction(sig, nil, prev) != .OK {
+		return false
+	}
+	if transmute(rawptr)prev.sa_handler ==
+	   transmute(rawptr)(auto_cast posix.SIG_IGN) {
+		return false
+	}
+	act: posix.sigaction_t
+	act.sa_handler = cancellation_handler
+	posix.sigemptyset(&act.sa_mask)
+	act.sa_flags = {.RESTART}
+	return posix.sigaction(sig, &act, nil) == .OK
+}
+
+// install_cancellation_handler arms SIGINT/SIGTERM capture.
 install_cancellation_handler :: proc() -> Cancellation_Guard {
 	intrinsics.atomic_store(&cancellation_signal, i32(0))
 	guard: Cancellation_Guard
-	guard.prev_int = posix.signal(.SIGINT, cancellation_handler)
-	if transmute(rawptr)guard.prev_int == transmute(rawptr)(auto_cast posix.SIG_IGN) {
-		posix.signal(.SIGINT, guard.prev_int)
-	} else {
-		guard.int_armed = true
-	}
-	guard.prev_term = posix.signal(.SIGTERM, cancellation_handler)
-	if transmute(rawptr)guard.prev_term == transmute(rawptr)(auto_cast posix.SIG_IGN) {
-		posix.signal(.SIGTERM, guard.prev_term)
-	} else {
-		guard.term_armed = true
-	}
+	guard.int_armed = install_cancellation_for(.SIGINT, &guard.prev_int)
+	guard.term_armed = install_cancellation_for(.SIGTERM, &guard.prev_term)
 	return guard
 }
 
@@ -473,10 +497,12 @@ cancellation_requested :: proc() -> (posix.Signal, bool) {
 // one captured before is returned for the caller to re-raise.
 restore_cancellation_handler :: proc(guard: Cancellation_Guard) -> (posix.Signal, bool) {
 	if guard.int_armed {
-		posix.signal(.SIGINT, guard.prev_int)
+		prev := guard.prev_int
+		_ = posix.sigaction(.SIGINT, &prev, nil)
 	}
 	if guard.term_armed {
-		posix.signal(.SIGTERM, guard.prev_term)
+		prev := guard.prev_term
+		_ = posix.sigaction(.SIGTERM, &prev, nil)
 	}
 	return cancellation_requested()
 }

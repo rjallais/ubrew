@@ -2748,3 +2748,171 @@ test_parse_ruby_cask_rescue_binding_forms :: proc(t: ^testing.T) {
 	testing.expect(t, ruby_local_set_contains(&set, "x"), "assignment binds x")
 	testing.expect(t, !ruby_local_set_contains(&set, "v"), "hash value in modifier rescue does not bind")
 }
+
+@(test)
+test_ruby_cask_global_variable_tokens :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// Complete global tokens: punctuation specials and
+	// back-references, nth-references, $-x options, $name.
+	globals := []string {
+		`$/`, `$"`, `$'`, "$`", `$$`, `$?`, `$!`, `$@`, `$~`,
+		`$&`, `$+`, `$=`, `$<`, `$>`, `$.`, `$,`, `$;`, `$:`,
+		`$\`, `$0`, `$_`, `$*`, `$1`, `$9`, `$12`, `$-v`,
+		`$-W`, `$-0`, `$LOAD_PATH`, `$DEBUG`,
+	}
+	for token in globals {
+		testing.expect_value(t, ruby_global_var_end(token, 0), len(token))
+		testing.expect_value(
+			t,
+			ruby_global_var_end(strings.concatenate([]string{token, " / 2"}, context.temp_allocator), 0),
+			len(token),
+		)
+	}
+	// A '$' starting no global keeps the next byte's meaning.
+	for sample in ([]string{"$", "$%", "$#", "$-", "$- ", "$ /re/"}) {
+		testing.expect_value(t, ruby_global_var_end(sample, 0), -1)
+	}
+
+	// The reported fixture: `separator = $/` inside a helper
+	// opened multiline regexp state that swallowed the
+	// helper's `end` and the sha256 after it. Every
+	// punctuation global in that position must leave the
+	// checksum intact.
+	for token in globals {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n",
+			"    separator = ", token, "\n",
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "global-variable helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+
+	// Masking: the token becomes the operand placeholder, so
+	// no second byte survives as an opener and a following
+	// operator keeps its meaning (division, ternary braces).
+	testing.expect(t, !strings.contains(strip_quoted_literals(`separator = $/`), "/"), "global slash masked")
+	testing.expect(t, strings.contains(strip_quoted_literals(`quotient = $1 / 2; end`), "/ 2; end"), "division after global stays visible")
+	testing.expect(t, strings.contains(strip_quoted_literals(`x = $? ? {a: 1} : {}`), "{"), "ternary braces after global preserved")
+	testing.expect(t, !strings.contains(strip_quoted_literals(`check = $<<EOS`), "<<"), "global $< is not a heredoc shift")
+
+	// Controls: a genuine regexp still scans as a regexp
+	// (its '#' is content), including after a ternary '?',
+	// and a global inside interpolation opens nothing.
+	testing.expect_value(t, find_unquoted_comment_index(`pattern = /a#b/ # note`), 16)
+	interp_fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		`    note = "#{$/} #{$"}"` + "\n" +
+		"    pattern = cond ? /a#b/ : /c/\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(interp_fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "global-in-interpolation helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+
+	// The resumable comment scanner agrees with the
+	// whole-line scan on globals, interpolation included,
+	// and on a '$' that starts no global.
+	samples := []string {
+		`separator = $/ # comment`,
+		`marker = $" # comment`,
+		`marker = $' # comment`,
+		"marker = $` # comment",
+		`marker = $? # comment`,
+		`marker = $LOAD_PATH # comment`,
+		`marker = $-v # comment`,
+		`marker = $1 / 2 # comment`,
+		`note = "#{$/}" # comment`,
+		`note = "#{$"}" # comment`,
+		`note = "#{ $/ / 2 }" # comment`,
+		`pattern = /a#b/ # comment`,
+		`x = $ # comment`,
+	}
+	for sample in samples {
+		testing.expect_value(t, find_unquoted_comment_index(sample), len(sample) - len("# comment"))
+		state: Ruby_Comment_Scan_State
+		comment_idx := -1
+		for i in 0 ..< len(sample) {
+			if ruby_comment_scan_byte(&state, sample[i]) {
+				comment_idx = i
+				break
+			}
+		}
+		testing.expect_value(t, comment_idx, find_unquoted_comment_index(sample))
+	}
+}
+
+@(test)
+test_ruby_os_condition_boolean_precedence :: proc(t: ^testing.T) {
+	// Ruby precedence: `!` > `&&` > `||` > `not` > `and`/`or`
+	// (keyword pair at one left-associative level), evaluated
+	// for this host (linux true, mac false).
+	Case :: struct {
+		cond: string,
+		want: Ruby_Guard_Branch,
+	}
+	cases := []Case {
+		// Cited: mac? and (linux? || true); not (mac? && false).
+		{"OS.mac? and OS.linux? || true", .Inactive},
+		{"not OS.mac? && false", .Active},
+		// Keyword and/or share one left-associative level:
+		// (mac? or linux?) and mac?, not mac? or (linux? and mac?).
+		{"OS.mac? or OS.linux? and OS.mac?", .Inactive},
+		{"OS.linux? and OS.mac? or OS.linux?", .Active},
+		// `not` binds tighter than and/or, looser than ||/&&.
+		{"not OS.linux? or OS.linux?", .Active},
+		{"not OS.linux? || OS.linux?", .Inactive},
+		{"not OS.mac? and OS.linux?", .Active},
+		{"OS.linux? and not OS.mac? && false", .Active}, // linux? and not (mac? && false)
+		// Symbolic: && tighter than ||, ! tightest.
+		{"OS.linux? || OS.mac? && OS.mac?", .Active},
+		{"OS.mac? && OS.linux? || OS.linux?", .Active},
+		{"!OS.mac? && OS.linux?", .Active},
+		{"!OS.linux? || OS.linux?", .Active},
+		// Parentheses override every level.
+		{"(OS.mac? and OS.linux?) || true", .Active},
+		{"not (OS.mac? && false)", .Active},
+		// Three-valued: unknown atoms still degrade, but a
+		// provable verdict under correct grouping survives.
+		{"OS.mac? and RUBY_PLATFORM || true", .Inactive},
+		{"not RUBY_PLATFORM && false", .Active},
+		{"OS.linux? and RUBY_PLATFORM", .Unknown},
+		{"OS.mac? || RUBY_PLATFORM", .Unknown},
+	}
+	for c in cases {
+		testing.expectf(t, ruby_os_condition_branch(c.cond) == c.want, "%s: want %v", c.cond, c.want)
+	}
+
+	// Integration: the cited inactive guard must not supply
+	// the cask, and the cited active guard must.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	inactive_first := "if OS.mac? and OS.linux? || true\n" +
+		"  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nend\n" +
+		"if OS.linux?\n  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n" +
+		"    sha256 \"" + sha + "\"\n  end\nend\n"
+	c1, ok1 := parse_ruby_cask(inactive_first, "app")
+	defer destroy_ruby_cask(c1)
+	testing.expect(t, ok1, "precedence-inactive branch skipped")
+	testing.expect_value(t, c1.url, "https://example.com/linux.tar.gz")
+	testing.expect_value(t, c1.sha256, sha)
+
+	active_guard := "if not OS.mac? && false\n" +
+		"  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n" +
+		"    sha256 \"" + sha + "\"\n  end\nend\n"
+	c2, ok2 := parse_ruby_cask(active_guard, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "precedence-active branch kept")
+	testing.expect_value(t, c2.sha256, sha)
+}

@@ -1274,6 +1274,273 @@ test_stranded_claim_index_scans_directory_once :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(stranded), "stranded claim consumed")
 }
 
+// claim_leftovers counts claim and claim-metadata entries left in
+// dir, so a settled long-basename claim can be checked to have
+// cleaned up both halves.
+claim_leftovers :: proc(dir: string) -> int {
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	if err != nil {
+		return -1
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	count := 0
+	for info in infos {
+		if strings.has_prefix(info.name, ".ubrew-remove-") ||
+		   strings.has_prefix(info.name, ".ubrew-repair-") {
+			count += 1
+		}
+	}
+	return count
+}
+
+@(test)
+test_long_basename_stranded_claim_recovers_from_metadata :: proc(t: ^testing.T) {
+	// A 240-byte basename cannot be encoded in a claim name
+	// within NAME_MAX, so its claim uses the bounded name plus a
+	// durable metadata sibling recording the original basename,
+	// written before the entry is moved. A crash after the claim
+	// therefore still recovers: a stranded foreign entry is
+	// restored to the long destination, a stranded owned entry
+	// is removed, under either claim prefix, and the metadata
+	// record is cleaned up with the claim. Orphan metadata (the
+	// claim entry already settled or never landed) is removed
+	// without touching the destination, and an in-process
+	// long-basename claim leaves neither half behind.
+	base := test_cellar(t, "long-basename-stranded-claim")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0", base)
+	mkdir_p(t, foreign_target)
+	dead_pid := dead_claim_pid()
+	long_name := strings.repeat("a", 240, context.temp_allocator)
+	long_link := fmt.tprintf("%s/%s", base, long_name)
+	metadata := fmt.tprintf("ubrew-claim-meta-v1\n%s", long_name)
+
+	// Stranded foreign removal claim: restored to the long
+	// destination instead of the retry reporting complete with
+	// the entry hidden under its bounded claim name.
+	stranded := fmt.tprintf("%s/.ubrew-remove-%d-1", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	write_test_file(t, fmt.tprintf("%s.meta", stranded), metadata)
+	testing.expect(t, remove_owned_link(long_link, keg), "long-basename stranded foreign claim recovery complete")
+	target, terr := os.read_link(long_link, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded foreign entry restored to long destination")
+	testing.expect_value(t, claim_leftovers(base), 0)
+	_ = os.remove(long_link)
+
+	// Stranded owned removal claim: deleted, destination stays
+	// absent, metadata cleaned up.
+	stranded = fmt.tprintf("%s/.ubrew-remove-%d-2", base, dead_pid)
+	_ = os.symlink(keg, stranded)
+	write_test_file(t, fmt.tprintf("%s.meta", stranded), metadata)
+	testing.expect(t, remove_owned_link(long_link, keg), "long-basename stranded owned claim recovery complete")
+	testing.expect(t, !os.exists(long_link), "stranded owned entry stays removed")
+	testing.expect_value(t, claim_leftovers(base), 0)
+
+	// Stranded foreign repair claim: restored and preserved.
+	bin_dir := fmt.tprintf("%s/prefix/bin", base)
+	mkdir_p(t, bin_dir)
+	long_dst := fmt.tprintf("%s/%s", bin_dir, long_name)
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-3", bin_dir, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	write_test_file(t, fmt.tprintf("%s.meta", stranded), metadata)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	result, _ := claim_replaceable_link(long_dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(long_dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded foreign repair entry restored to long destination")
+	testing.expect_value(t, claim_leftovers(bin_dir), 0)
+	_ = os.remove(long_dst)
+
+	// Stranded replaceable repair claim: deleted and cleared.
+	// Fresh index: the shared one already scanned bin_dir.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-4", bin_dir, dead_pid)
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), stranded)
+	write_test_file(t, fmt.tprintf("%s.meta", stranded), metadata)
+	result, _ = claim_replaceable_link(long_dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Cleared)
+	testing.expect(t, !os.exists(long_dst), "stranded replaceable entry cleared")
+	testing.expect_value(t, claim_leftovers(bin_dir), 0)
+
+	// Orphan metadata with no claim entry: removed, and the
+	// absent destination is simply complete.
+	orphan_meta := fmt.tprintf("%s/.ubrew-remove-%d-5.meta", base, dead_pid)
+	write_test_file(t, orphan_meta, metadata)
+	testing.expect(t, remove_owned_link(long_link, keg), "orphan claim metadata cleanup complete")
+	testing.expect(t, !os.exists(orphan_meta), "orphan claim metadata removed")
+
+	// In-process long-basename claims settle both halves: owned
+	// removal and replaceable clearing leave no claim or
+	// metadata behind.
+	_ = os.symlink(keg, long_link)
+	testing.expect(t, remove_owned_link(long_link, keg), "long-basename owned removal complete")
+	testing.expect(t, !os.exists(long_link), "long-basename owned link removed")
+	testing.expect_value(t, claim_leftovers(base), 0)
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), long_dst)
+	result, _ = claim_replaceable_link(long_dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Cleared)
+	testing.expect(t, !os.exists(long_dst), "long-basename replaceable link cleared")
+	testing.expect_value(t, claim_leftovers(bin_dir), 0)
+
+	// A long foreign link claimed for replacement is restored
+	// in-process, again leaving neither half behind.
+	_ = os.symlink(foreign_target, long_dst)
+	result, _ = claim_replaceable_link(long_dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(long_dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "long foreign link preserved in-process")
+	testing.expect_value(t, claim_leftovers(bin_dir), 0)
+}
+
+@(test)
+test_unattributable_bounded_claim_reports_incomplete :: proc(t: ^testing.T) {
+	// A dead claimer's bounded claim whose metadata is missing
+	// (stranded by a version without metadata) or unreadable
+	// hides an entry beside some destination in the directory:
+	// recovery must report incomplete and retain the entry
+	// rather than complete with it hidden.
+	base := test_cellar(t, "unattributable-bounded-claim")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0", base)
+	mkdir_p(t, foreign_target)
+	dead_pid := dead_claim_pid()
+
+	legacy := fmt.tprintf("%s/.ubrew-remove-%d-1", base, dead_pid)
+	_ = os.symlink(foreign_target, legacy)
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/opt-app", base), keg),
+		"bounded claim without metadata is incomplete, not complete")
+	if _, lerr := os.read_link(legacy, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "unattributable claim retained")
+	}
+	_ = os.remove(legacy)
+
+	corrupt := fmt.tprintf("%s/.ubrew-remove-%d-2", base, dead_pid)
+	_ = os.symlink(foreign_target, corrupt)
+	write_test_file(t, fmt.tprintf("%s.meta", corrupt), "not claim metadata")
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/opt-app", base), keg),
+		"bounded claim with unreadable metadata is incomplete, not complete")
+	if _, lerr := os.read_link(corrupt, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "claim with unreadable metadata retained")
+	}
+}
+
+@(test)
+test_unlink_recovers_stranded_repair_claims :: proc(t: ^testing.T) {
+	// An owned link may be stranded under .ubrew-repair- (claimed
+	// for replacement by a process that died before deleting or
+	// restoring it), not only under .ubrew-remove-. Unlink
+	// recovery checks both prefixes judged by unlink ownership:
+	// an owned stranded repair entry is deleted, a foreign one
+	// is restored, one that cannot be settled reports
+	// incomplete, and an exact-keg removal restores another
+	// keg's link instead of deleting it as replaceable.
+	base := test_cellar(t, "unlink-stranded-repair-claim")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	write_test_file(t, foreign_target, "bar tool")
+	dead_pid := dead_claim_pid()
+
+	// Stranded owned repair claim, destination absent: deleted.
+	stranded := fmt.tprintf("%s/.ubrew-repair-%d-1-tool", base, dead_pid)
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), stranded)
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/tool", base), keg),
+		"stranded owned repair claim recovery complete")
+	testing.expect(t, !os.exists(stranded), "stranded owned repair claim removed")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/tool", base)), "owned link stays removed")
+
+	// Stranded foreign repair claim, destination absent:
+	// restored.
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-2-tool", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/tool", base), keg),
+		"stranded foreign repair claim recovery complete")
+	target, terr := os.read_link(fmt.tprintf("%s/tool", base), context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded foreign repair entry restored")
+	testing.expect(t, !os.exists(stranded), "stranded foreign repair claim consumed")
+
+	// Another stranded foreign repair entry while the restored
+	// destination is present: it cannot be settled, so cleanup
+	// is incomplete and both entries are retained.
+	other_target := fmt.tprintf("%s/Cellar/bar/1.0/bin/other", base)
+	write_test_file(t, other_target, "bar other")
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-3-tool", base, dead_pid)
+	_ = os.symlink(other_target, stranded)
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/tool", base), keg),
+		"unsettled stranded repair claim is incomplete")
+	target, terr = os.read_link(fmt.tprintf("%s/tool", base), context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "present foreign link preserved")
+	if _, lerr := os.read_link(stranded, context.temp_allocator); lerr != nil {
+		testing.expect(t, false, "unsettled stranded repair entry retained")
+	}
+	_ = os.remove(stranded)
+	_ = os.remove(fmt.tprintf("%s/tool", base))
+
+	// Exact-keg ownership: a stranded repair entry pointing at
+	// another keg of the same formula is foreign to this keg's
+	// removal and is restored, not deleted.
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-4-tool", base, dead_pid)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base), stranded)
+	testing.expect(t, remove_owned_link(fmt.tprintf("%s/tool", base), keg),
+		"other-keg stranded repair claim recovery complete")
+	target, terr = os.read_link(fmt.tprintf("%s/tool", base), context.temp_allocator)
+	testing.expect(t, terr == nil && target == fmt.tprintf("%s/Cellar/app/2.0/bin/tool", base),
+		"other-keg stranded repair entry restored, not deleted")
+	_ = os.remove(fmt.tprintf("%s/tool", base))
+
+	// The unlink-walk entry points check both prefixes too:
+	// absent-destination recovery restores a stranded foreign
+	// repair entry, and preserved-destination recovery deletes
+	// a stranded formula-owned repair entry.
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-5-tool", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	complete, removed := recover_absent_unlink_destination(&index, fmt.tprintf("%s/tool", base), formula_dir, "")
+	testing.expect(t, complete, "absent unlink destination repair recovery complete")
+	testing.expect_value(t, removed, 0)
+	target, terr = os.read_link(fmt.tprintf("%s/tool", base), context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "absent unlink destination repair entry restored")
+	_ = os.remove(fmt.tprintf("%s/tool", base))
+
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	stranded = fmt.tprintf("%s/.ubrew-repair-%d-6-tool", base, dead_pid)
+	_ = os.symlink(fmt.tprintf("%s/bin/tool", keg), stranded)
+	complete2, _, removed2 := recover_unlink_destination(&index, fmt.tprintf("%s/tool", base), formula_dir, "")
+	testing.expect(t, complete2, "preserved unlink destination repair recovery complete")
+	testing.expect_value(t, removed2, 1)
+	testing.expect(t, !os.exists(stranded), "stranded formula-owned repair claim removed")
+
+	// One stranded foreign entry under each prefix for one
+	// absent destination: only one can be restored, so the
+	// other prefix's entry makes recovery incomplete.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	stranded_remove := fmt.tprintf("%s/.ubrew-remove-%d-7-tool", base, dead_pid)
+	stranded_repair := fmt.tprintf("%s/.ubrew-repair-%d-8-tool", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded_remove)
+	_ = os.symlink(other_target, stranded_repair)
+	complete, removed = recover_absent_unlink_destination(&index, fmt.tprintf("%s/tool", base), formula_dir, "")
+	testing.expect(t, !complete, "foreign entries under both prefixes cannot both settle")
+	testing.expect(t, os.exists(fmt.tprintf("%s/tool", base)), "one stranded entry restored")
+	_, rerr := os.read_link(stranded_remove, context.temp_allocator)
+	_, perr := os.read_link(stranded_repair, context.temp_allocator)
+	testing.expect(t, rerr == nil || perr == nil, "unsettled stranded entry retained")
+}
+
 // rename_no_replace_unsupported_fake simulates a filesystem
 // without atomic no-replace rename (ENOSYS/EINVAL/EOPNOTSUPP).
 rename_no_replace_unsupported_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {

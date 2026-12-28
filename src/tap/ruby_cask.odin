@@ -461,12 +461,79 @@ ruby_os_cond_peek_word :: proc(st: ^Ruby_OS_Cond_State, word: string) -> bool {
 	}
 	if strings.has_prefix(st.c[p:], word) {
 		after := p + len(word)
-		if after >= len(st.c) || !(is_ident_start(st.c[after]) || (st.c[after] >= '0' && st.c[after] <= '9')) {
+		if after >= len(st.c) || !(is_ident_start(st.c[after]) || (st.c[after] >= '0' && st.c[after] <= '9') || st.c[after] == '?' || st.c[after] == '!') {
 			st.pos = after
 			return true
 		}
 	}
 	return false
+}
+
+// Ruby Boolean precedence, tightest first among the operators
+// modelled here: `!`, then `&&`, then `||`, then `not`, then the
+// keyword `and`/`or` at one shared, left-associative level. The
+// levels matter to the verdict: `OS.mac? and OS.linux? || true`
+// is `OS.mac? and (OS.linux? || true)` (inactive here), not
+// `(OS.mac? and OS.linux?) || true`, and `not OS.mac? && false`
+// is `not (OS.mac? && false)` (active), not
+// `(not OS.mac?) && false`. Folding every operator at one level
+// flipped both, skipping a live branch / keeping a dead one.
+@(private)
+ruby_os_cond_combine_and :: proc(left, right: Ruby_Guard_Branch) -> Ruby_Guard_Branch {
+	if left == .Inactive || right == .Inactive {
+		return .Inactive
+	}
+	if left == .Active && right == .Active {
+		return .Active
+	}
+	return .Unknown
+}
+
+@(private)
+ruby_os_cond_combine_or :: proc(left, right: Ruby_Guard_Branch) -> Ruby_Guard_Branch {
+	if left == .Active || right == .Active {
+		return .Active
+	}
+	if left == .Inactive && right == .Inactive {
+		return .Inactive
+	}
+	return .Unknown
+}
+
+// ruby_os_cond_parse_keyword parses the loosest level: keyword
+// `and`/`or`, same precedence, left-associative
+// (`a or b and c` is `(a or b) and c`).
+@(private)
+ruby_os_cond_parse_keyword :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	left := ruby_os_cond_parse_not(st)
+	for {
+		save := st.pos
+		if ruby_os_cond_peek_word(st, "and") {
+			left = ruby_os_cond_combine_and(left, ruby_os_cond_parse_not(st))
+			continue
+		}
+		st.pos = save
+		if ruby_os_cond_peek_word(st, "or") {
+			left = ruby_os_cond_combine_or(left, ruby_os_cond_parse_not(st))
+			continue
+		}
+		st.pos = save
+		break
+	}
+	return left
+}
+
+// ruby_os_cond_parse_not parses `not`, which binds looser than
+// `&&`/`||` but tighter than `and`/`or`: its operand is a whole
+// symbolic expression (`not a && b` is `not (a && b)`), while a
+// following keyword operator stays outside it
+// (`not a and b` is `(not a) and b`).
+@(private)
+ruby_os_cond_parse_not :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	if ruby_os_cond_peek_word(st, "not") {
+		return ruby_os_cond_negate(ruby_os_cond_parse_not(st))
+	}
+	return ruby_os_cond_parse_or(st)
 }
 
 @(private)
@@ -477,47 +544,11 @@ ruby_os_cond_parse_or :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
 		for p < len(st.c) && (st.c[p] == ' ' || st.c[p] == '\t') {
 			p += 1
 		}
-		if strings.has_prefix(st.c[p:], "||") {
-			st.pos = p + 2
-			right := ruby_os_cond_parse_and(st)
-			if left == .Active || right == .Active {
-				left = .Active
-			} else if left == .Inactive && right == .Inactive {
-				left = .Inactive
-			} else {
-				left = .Unknown
-			}
-			continue
+		if !strings.has_prefix(st.c[p:], "||") {
+			break
 		}
-		// Keyword and/or bind loosest; folding them here keeps
-		// `a and b or c` grouping close enough for a
-		// provably-inactive verdict.
-		save := st.pos
-		if ruby_os_cond_peek_word(st, "and") {
-			right := ruby_os_cond_parse_and(st)
-			if left == .Inactive || right == .Inactive {
-				left = .Inactive
-			} else if left == .Active && right == .Active {
-				left = .Active
-			} else {
-				left = .Unknown
-			}
-			continue
-		}
-		st.pos = save
-		if ruby_os_cond_peek_word(st, "or") {
-			right := ruby_os_cond_parse_and(st)
-			if left == .Active || right == .Active {
-				left = .Active
-			} else if left == .Inactive && right == .Inactive {
-				left = .Inactive
-			} else {
-				left = .Unknown
-			}
-			continue
-		}
-		st.pos = save
-		break
+		st.pos = p + 2
+		left = ruby_os_cond_combine_or(left, ruby_os_cond_parse_and(st))
 	}
 	return left
 }
@@ -530,32 +561,24 @@ ruby_os_cond_parse_and :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
 		for p < len(st.c) && (st.c[p] == ' ' || st.c[p] == '\t') {
 			p += 1
 		}
-		if strings.has_prefix(st.c[p:], "&&") {
-			st.pos = p + 2
-			right := ruby_os_cond_parse_unary(st)
-			if left == .Inactive || right == .Inactive {
-				left = .Inactive
-			} else if left == .Active && right == .Active {
-				left = .Active
-			} else {
-				left = .Unknown
-			}
-			continue
+		if !strings.has_prefix(st.c[p:], "&&") {
+			break
 		}
-		break
+		st.pos = p + 2
+		left = ruby_os_cond_combine_and(left, ruby_os_cond_parse_unary(st))
 	}
 	return left
 }
 
+// ruby_os_cond_parse_unary parses `!`, the tightest operator
+// modelled; `not` is handled a level up (see
+// ruby_os_cond_parse_not), so it must not be folded in here.
 @(private)
 ruby_os_cond_parse_unary :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
 	ruby_os_cond_skip_ws(st)
 	if st.pos < len(st.c) && st.c[st.pos] == '!' &&
 	   !(st.pos + 1 < len(st.c) && st.c[st.pos + 1] == '=') {
 		st.pos += 1
-		return ruby_os_cond_negate(ruby_os_cond_parse_unary(st))
-	}
-	if ruby_os_cond_peek_word(st, "not") {
 		return ruby_os_cond_negate(ruby_os_cond_parse_unary(st))
 	}
 	return ruby_os_cond_parse_atom(st)
@@ -569,7 +592,7 @@ ruby_os_cond_parse_atom :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
 	}
 	if st.c[st.pos] == '(' {
 		st.pos += 1
-		inner := ruby_os_cond_parse_or(st)
+		inner := ruby_os_cond_parse_keyword(st)
 		ruby_os_cond_skip_ws(st)
 		if st.pos < len(st.c) && st.c[st.pos] == ')' {
 			st.pos += 1
@@ -628,7 +651,7 @@ ruby_os_condition_branch :: proc(cond: string) -> Ruby_Guard_Branch {
 		}
 	}
 	st := Ruby_OS_Cond_State{c = c}
-	result := ruby_os_cond_parse_or(&st)
+	result := ruby_os_cond_parse_keyword(&st)
 	// Trailing material the model did not consume (comparison,
 	// ternary, method call tail) means the verdict is not proven.
 	ruby_os_cond_skip_ws(&st)
@@ -2376,6 +2399,10 @@ Ruby_Comment_Scan_Kind :: enum {
 	Char_Unicode_Brace, // '?\u{' seen, consuming through '}'
 	Char_Hex, // consuming bounded hex digits ('\xHH', '\uHHHH')
 	Char_Octal, // consuming bounded octal digits ('\ooo')
+	Global_Pending, // '$' seen, the deciding byte is next
+	Global_Name, // consuming a $name global's identifier bytes
+	Global_Nth, // consuming a $1.. nth-reference's digits
+	Global_Dash_Pending, // '$-' seen, an option byte would complete $-x
 }
 
 @(private)
@@ -2528,8 +2555,9 @@ ruby_comment_percent_local_operand :: proc(state: ^Ruby_Comment_Scan_State) -> b
 // ordinary interpolation code) and whether this byte completed a
 // nested literal. Frame kinds mirror the top-level kinds: 'i'
 // interpolation code, 'q'/'p'/'r' nested literals, 'P'
-// percent-pending, and 'c'/'e'/'C'/'B'/'u'/'U'/'h'/'o' character
-// literal substates.
+// percent-pending, 'c'/'e'/'C'/'B'/'u'/'U'/'h'/'o' character
+// literal substates, and 'g'/'G'/'N'/'D' global-variable
+// substates (pending/name/nth-reference/dash-pending).
 @(private)
 ruby_comment_stack_scan_byte :: proc(
 	state: ^Ruby_Comment_Scan_State,
@@ -2565,6 +2593,15 @@ ruby_comment_stack_scan_byte :: proc(
 					depth = 1,
 					interpolating = c != '\'',
 				},
+			)
+		case c == '$':
+			// A global token may start here; its deciding
+			// byte ($/, $", $?) is consumed by the 'g'
+			// substate, never as a literal opener.
+			_ = ruby_interp_stack_push(
+				&state.stack,
+				&state.stack_count,
+				Ruby_Interp_Frame{kind = 'g'},
 			)
 		case c == '%':
 			_ = ruby_interp_stack_push(
@@ -2714,6 +2751,42 @@ ruby_comment_stack_scan_byte :: proc(
 		}
 		state.stack_count -= 1
 		return true, false
+	case 'g':
+		// The byte after '$' decides the global form,
+		// mirroring ruby_global_var_end. A '$' that starts
+		// no global leaves c as ordinary interpolation code.
+		switch {
+		case is_ident_start(c):
+			f.kind = 'G'
+		case c >= '1' && c <= '9':
+			f.kind = 'N'
+		case c == '-':
+			f.kind = 'D'
+		case ruby_is_global_punct(c):
+			state.stack_count -= 1
+			return false, true
+		case:
+			state.stack_count -= 1
+			return true, false
+		}
+	case 'G', 'N':
+		if (f.kind == 'G' && is_ident_start(c)) ||
+		   (c >= '0' && c <= '9') {
+			// Still inside the global token.
+		} else {
+			state.stack_count -= 1
+			state.prev_literal_operand = true
+			return true, false
+		}
+	case 'D':
+		if is_ident_start(c) || (c >= '0' && c <= '9') {
+			state.stack_count -= 1
+			return false, true // $-x complete
+		}
+		// '$-' was no global: '-' was an operator and c is
+		// ordinary interpolation code.
+		state.stack_count -= 1
+		return true, false
 	case 'c':
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
 		   is_ident_start(c) || (c >= '0' && c <= '9') {
@@ -2859,6 +2932,12 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.regexp_in_class = false
 				state.regexp_class_first = false
 				state.regexp_pending_hash = false
+			} else if c == '$' {
+				// A global token may start here; its deciding
+				// byte ($/, $", $?) is consumed by the
+				// Global_* substates, never as a literal
+				// opener or comment.
+				state.kind = .Global_Pending
 			} else if c == '?' {
 				// A character literal may open here, judged
 				// by the immediately preceding byte as in
@@ -2964,6 +3043,44 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			} else {
 				state.kind = .Normal
 				state.prev_literal_operand = true
+				reprocess = true
+			}
+		case .Global_Pending:
+			// The byte after '$' decides the global form,
+			// mirroring ruby_global_var_end. A '$' that starts
+			// no global leaves c as ordinary code (a '#' is
+			// still the comment, a '%' still a literal).
+			switch {
+			case is_ident_start(c):
+				state.kind = .Global_Name
+			case c >= '1' && c <= '9':
+				state.kind = .Global_Nth
+			case c == '-':
+				state.kind = .Global_Dash_Pending
+			case ruby_is_global_punct(c):
+				state.kind = .Normal
+				literal_completed_at_byte = true
+			case:
+				state.kind = .Normal
+				reprocess = true
+			}
+		case .Global_Name, .Global_Nth:
+			if (state.kind == .Global_Name && is_ident_start(c)) ||
+			   (c >= '0' && c <= '9') {
+				// Still inside the global token.
+			} else {
+				state.kind = .Normal
+				state.prev_literal_operand = true
+				reprocess = true
+			}
+		case .Global_Dash_Pending:
+			if is_ident_start(c) || (c >= '0' && c <= '9') {
+				state.kind = .Normal
+				literal_completed_at_byte = true // $-x complete
+			} else {
+				// '$-' was no global: '-' was an operator
+				// and c is ordinary code.
+				state.kind = .Normal
 				reprocess = true
 			}
 		case .Quote:
@@ -3723,6 +3840,73 @@ extract_binary_and_artifact_directives :: proc(
 	}
 }
 
+// ruby_is_global_punct reports whether c is the single
+// punctuation byte of a Ruby global variable: the special
+// globals ($/, $\, $;, $,, $., $<, $>, $0, $", $:, $=, $~,
+// $*, $$, $?, $!, $@) and the back-reference globals
+// ($&, $`, $', $+). Several of these bytes are literal
+// openers or comment/ternary markers in their own right
+// ($/ a regexp, $" $' $` quotes, $? a character literal),
+// so every literal/comment scanner must consume the whole
+// token before judging its second byte: `separator = $/`
+// inside a helper otherwise opened multiline regexp state
+// that swallowed the helper's `end` and the sha256 after
+// it, leaving the checksum silently empty.
+@(private)
+ruby_is_global_punct :: proc(c: byte) -> bool {
+	switch c {
+	case '~', '*', '$', '?', '!', '@', '/', '\\', ';', ',', '.',
+	     '<', '>', '0', '"', ':', '=', '&', '`', '\'', '+':
+		return true
+	}
+	return false
+}
+
+// ruby_global_var_end returns the index just past a complete
+// Ruby global-variable token starting at s[i] == '$', or -1
+// when the '$' does not start one (`$` alone, `$%`, `$#`,
+// `$-` with no option byte: the following byte keeps its
+// ordinary meaning). Forms: $name ($LOAD_PATH, $_), the
+// punctuation globals above, nth-reference $1..$9... (all
+// digits; $0 is the punctuation form, the program name),
+// and the option globals $-x ($-v, $-W, $-0). A global is
+// a complete operand, so scanners record its end exactly
+// like a completed literal's: a following '/' is division,
+// '%' modulo, and '?' the ternary operator.
+@(private)
+ruby_global_var_end :: proc(s: string, i: int) -> int {
+	if i + 1 >= len(s) || s[i] != '$' {
+		return -1
+	}
+	c := s[i + 1]
+	if is_ident_start(c) {
+		j := i + 2
+		for j < len(s) && (is_ident_start(s[j]) || (s[j] >= '0' && s[j] <= '9')) {
+			j += 1
+		}
+		return j
+	}
+	if c >= '1' && c <= '9' {
+		j := i + 2
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j += 1
+		}
+		return j
+	}
+	if c == '-' {
+		// Option global $-x: exactly one identifier/digit byte.
+		if i + 2 < len(s) &&
+		   (is_ident_start(s[i + 2]) || (s[i + 2] >= '0' && s[i + 2] <= '9')) {
+			return i + 3
+		}
+		return -1
+	}
+	if ruby_is_global_punct(c) {
+		return i + 2
+	}
+	return -1
+}
+
 // ruby_percent_interpolating reports whether a percent literal
 // with the given type letter (0 for the bare form) interpolates:
 // %Q/%W/%I/%r/%x and bare %(...) do, %q/%w/%i/%s do not.
@@ -3797,6 +3981,16 @@ ruby_interp_end_depth :: proc(s: string, i, depth: int, locals: []string) -> (in
 	for j := i + 2; j < len(s); {
 		c := s[j]
 		switch {
+		case c == '$':
+			// A global token is a complete operand: its second
+			// byte ($/, $", $?) opens no literal, and a '/'
+			// after it is division.
+			if end := ruby_global_var_end(s, j); end > j {
+				last_literal_end = end
+				j = end
+			} else {
+				j += 1
+			}
 		case c == '#':
 			// A comment inside interpolation code runs to
 			// the physical line ending: its braces and
@@ -5079,7 +5273,23 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 	masked := make([]byte, len(s), context.temp_allocator)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
+		if c == '$' {
+			// Skip a complete global token before its second
+			// byte can open a literal ($/, $", $`): masked to
+			// the operand placeholder exactly as
+			// strip_quoted_literals masks it, so the masked
+			// prefix percent verdicts read stays in step.
+			if end := ruby_global_var_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					masked[k] = ' '
+				}
+				masked[end - 1] = '0'
+				last_literal_end = end
+				i = end - 1
+			} else {
+				masked[i] = c
+			}
+		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					masked[k] = ' '
@@ -5176,7 +5386,25 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
+		if c == '$' {
+			// Mask a complete global token to the operand
+			// placeholder: its second byte must not be read
+			// as a literal opener ($/, $", $'), a heredoc
+			// shift ($<<EOS is $< compared with EOS, not a
+			// heredoc), or a scope keyword ($begin), and the
+			// placeholder keeps a following '/' division,
+			// '%' modulo, and '?' ternary.
+			if end := ruby_global_var_end(s, i); end > i {
+				for k := i; k < end; k += 1 {
+					bytes[k] = ' '
+				}
+				bytes[end - 1] = '0'
+				last_literal_end = end
+				i = end - 1
+			} else {
+				bytes[i] = c
+			}
+		} else if c == '?' && !ruby_after_completed_literal(s, i, last_literal_end) {
 			if end := ruby_char_literal_end(s, i); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
@@ -5467,6 +5695,13 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 			f.prev_literal = false
 		}
 		switch {
+		case c == '$':
+			// A global token inside interpolation is a
+			// complete operand: $/ $" $? open no literal.
+			if end := ruby_global_var_end(s, i); end > i {
+				f.prev_literal = true
+				return end
+			}
 		case c == '#':
 			state.interp_comment_at = i
 			state.interp_comment_found = true
@@ -5705,6 +5940,19 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 		c := code[i]
 		if c == '#' {
 			return // comment text cannot open a literal
+		}
+		if c == '$' {
+			// Skip a complete global token so its second byte
+			// opens no multiline literal state: `separator =
+			// $/` taken as a regexp opener swallowed the
+			// helper's `end` and the sha256 after it. The
+			// token is a complete operand, so a following
+			// '/' is division, '%' modulo, '?' ternary.
+			if end := ruby_global_var_end(code, i); end > i {
+				last_literal_end = end
+				i = end - 1 // loop adds one more
+				continue
+			}
 		}
 		if c == '?' && !ruby_after_completed_literal(code, i, last_literal_end) {
 			// Skip a complete character literal (`?/`, `?'`,

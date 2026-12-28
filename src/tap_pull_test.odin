@@ -1073,9 +1073,65 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o' BatchMode=no`, "ssh"), `env -S ssh -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -i' key`, "ssh"), `env -S ssh -i key -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'plink -i' "$REVIEW_KEY"`, "plink"), `env -S plink -i "$REVIEW_KEY" -batch`)
-	// Expandable split body keeps its spelling; insertion goes
-	// after the identity operand, never between -i and it.
-	testing.expect_value(t, tap_ssh_command_transform(`env -S "ssh $OPTS -i" "$REVIEW_KEY"`, "ssh"), `env -S "ssh $OPTS -i" "$REVIEW_KEY" -o BatchMode=yes`)
+	// Expandable split body: the enforced option is inserted
+	// inside the body ahead of the expansion (which could itself
+	// introduce BatchMode=no, and OpenSSH keeps the first value),
+	// never between the pending -i and its operand.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "ssh $OPTS -i" "$REVIEW_KEY"`, "ssh"), `env -S "ssh -o BatchMode=yes $OPTS -i" "$REVIEW_KEY"`)
+	// A BatchMode=no inside the split-string body precedes anything
+	// appended after the operand and OpenSSH keeps the first
+	// value, so it is rewritten inside the body and no option is
+	// appended after it. Attached, separate, whitespace-separated
+	// (quoted as one env argument), clustered, and any keyword
+	// case all count; attached and long split spellings alike.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -oBatchMode=no'`, "ssh"), `env -S 'ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o BatchMode=no'`, "ssh"), `env -S 'ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o "BatchMode no"'`, "ssh"), `env -S 'ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o "BatchMode = no"'`, "ssh"), `env -S 'ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -obatchmode=no'`, "ssh"), `env -S 'ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -vo BATCHMODE=no'`, "ssh"), `env -S 'ssh -vo BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S'ssh -oBatchMode=no'`, "ssh"), `env -S'ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --split-string='ssh -o BatchMode=no'`, "ssh"), `env --split-string='ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -oBatchMode=yes'`, "ssh"), `env -S 'ssh -oBatchMode=yes'`)
+	// Words after the operand keep their place, a following
+	// BatchMode=no is still rewritten, and a body setting ahead
+	// of a pending option keeps that option on its operand.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -oBatchMode=no' -i key`, "ssh"), `env -S 'ssh -oBatchMode=yes' -i key`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -oBatchMode=no' -o BatchMode=no`, "ssh"), `env -S 'ssh -oBatchMode=yes' -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -oBatchMode=no -i' "$REVIEW_KEY"`, "ssh"), `env -S 'ssh -oBatchMode=yes' -i "$REVIEW_KEY"`)
+	// Env assignments and options in the body precede the program;
+	// an option operand in the body that merely looks like a
+	// setting is a config filename, not a setting.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S '-i ssh -oBatchMode=no'`, "ssh"), `env -S '-i ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'FOO=bar ssh -o BatchMode=no'`, "ssh"), `env -S 'FOO=bar ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -F -oBatchMode=no'`, "ssh"), `env -S 'ssh -F -oBatchMode=no' -o BatchMode=yes`)
+	// A terminator in the body bounds the option list: the
+	// enforced option goes inside, before it, and a setting after
+	// it is the destination, not a setting to rewrite.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -- -oBatchMode=no'`, "ssh"), `env -S 'ssh -o BatchMode=yes -- -oBatchMode=no'`)
+	// An expandable argument in the body could introduce
+	// BatchMode=no ahead of anything appended after the operand:
+	// env's own ${VARNAME} expansion and a shell expansion alike
+	// get the enforced option inserted inside the body, ahead of
+	// the expansion and of any later explicit setting, while an
+	// explicit setting already ahead of the expansion only needs
+	// its rewrite.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh ${OPTS}'`, "ssh"), `env -S 'ssh -o BatchMode=yes ${OPTS}'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "ssh $OPTS -oBatchMode=no"`, "ssh"), `env -S "ssh -o BatchMode=yes $OPTS -oBatchMode=yes"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "ssh -oBatchMode=no $OPTS"`, "ssh"), `env -S "ssh -oBatchMode=yes $OPTS"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -i ${KEY}'`, "ssh"), `env -S 'ssh -o BatchMode=yes -i ${KEY}'`)
+	// The same body inside a shell -c script: the rewrite lands
+	// inside the split body, ahead of the forwarded arguments.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "ssh -oBatchMode=no" "$@"' --`, "ssh"),
+		`sh -c 'exec env -S "ssh -oBatchMode=yes" "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "ssh -o BatchMode=no" "$@"' --`, "ssh"),
+		`sh -c 'exec env -S "ssh -o BatchMode=yes" "$@"' --`,
+	)
 	// The split-string boundary also locates the transport behind
 	// a setup command, and insertion stops at a following
 	// separator instead of landing on the next command.
@@ -1192,6 +1248,22 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		t,
 		tap_ssh_command_transform(`sh -c 'exec env -S "$MY_SSH_COMMAND" -o BatchMode=no "$@"' --`, "ssh"),
 		`sh -c 'exec env -S "$MY_SSH_COMMAND" -o BatchMode=yes "$@"' --`,
+	)
+	// Boundary: the pending split option's expandable operand is
+	// the script's last word, with no "$@" forwarding after it
+	// (the control above forwards). The enforced option is
+	// appended at the end of the script, past the operand, rather
+	// than indexing past the inner words; SSH still gets no
+	// destination and fails with its ordinary usage error.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "ssh -i" "$KEY"' --`, "ssh"),
+		`sh -c 'exec env -S "ssh -i" "$KEY" -o BatchMode=yes' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "ssh -i" "$KEY" "$@"' --`, "ssh"),
+		`sh -c 'exec env -S "ssh -i" "$KEY" -o BatchMode=yes "$@"' --`,
 	)
 	testing.expect_value(
 		t,

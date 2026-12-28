@@ -880,52 +880,74 @@ cask_entry_matches_installed :: proc(entry_name, installed_name: string) -> bool
 	return false
 }
 
+// Cask_Receipt_State distinguishes why a cask receipt carries no
+// provenance. Absent (no receipt file) and Legacy (a valid receipt
+// recording neither tap nor token, as older ubrew wrote) keep the
+// historical unknown-provenance compatibility: a qualified entry
+// may still match the directory. Unreadable (the receipt exists
+// but cannot be read or parsed, or its provenance fields are
+// malformed) must not: the directory may hold another tap's
+// same-named cask whose provenance is merely hidden, so qualified
+// selection and any replacement refuse it instead of treating it
+// as legacy. Recorded means at least one of tap/token is present.
+Cask_Receipt_State :: enum {
+	Absent,
+	Legacy,
+	Recorded,
+	Unreadable,
+}
+
 // cask_receipt_source returns the source tap and original token
 // recorded in a cask's install receipt
-// (.metadata/INSTALL_RECEIPT.json source.tap / source.token), each ""
-// when absent/unreadable. write_cask_metadata records fetch
-// provenance there; Homebrew receipts carry the tap too. Legacy ubrew
-// receipts recorded neither.
-cask_receipt_source :: proc(cask_dir: string) -> (tap, token: string) {
+// (.metadata/INSTALL_RECEIPT.json source.tap / source.token) and
+// the receipt state (see Cask_Receipt_State). write_cask_metadata
+// records fetch provenance there; Homebrew receipts carry the tap
+// too. Legacy ubrew receipts recorded neither.
+cask_receipt_source :: proc(cask_dir: string) -> (tap, token: string, state: Cask_Receipt_State) {
 	path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
 	data, rerr := os.read_entire_file(path, context.temp_allocator)
 	if rerr != nil {
-		return "", ""
+		if rerr == .Not_Exist {
+			return "", "", .Absent
+		}
+		return "", "", .Unreadable
 	}
 	defer delete(data, context.temp_allocator)
 	val, jerr := json.parse(data)
 	if jerr != nil {
-		return "", ""
+		return "", "", .Unreadable
 	}
 	defer json.destroy_value(val)
 	obj, ok := val.(json.Object)
 	if !ok {
-		return "", ""
+		return "", "", .Unreadable
 	}
 	source_val, has_source := obj["source"]
 	if !has_source {
-		return "", ""
+		return "", "", .Legacy
 	}
 	source, is_obj := source_val.(json.Object)
 	if !is_obj {
-		return "", ""
+		return "", "", .Unreadable
 	}
 	if tap_val, has_tap := source["tap"]; has_tap {
-		if tap_str, is_str := tap_val.(json.String); is_str {
-			tap = strings.clone(string(tap_str), context.temp_allocator)
+		tap_str, is_str := tap_val.(json.String)
+		if !is_str {
+			return "", "", .Unreadable
 		}
+		tap = strings.clone(string(tap_str), context.temp_allocator)
 	}
 	if token_val, has_token := source["token"]; has_token {
-		if token_str, is_str := token_val.(json.String); is_str {
-			token = strings.clone(string(token_str), context.temp_allocator)
+		token_str, is_str := token_val.(json.String)
+		if !is_str {
+			return "", "", .Unreadable
 		}
+		token = strings.clone(string(token_str), context.temp_allocator)
 	}
-	return tap, token
-}
-
-cask_receipt_tap :: proc(cask_dir: string) -> string {
-	tap, _ := cask_receipt_source(cask_dir)
-	return tap
+	if tap == "" && token == "" {
+		return "", "", .Legacy
+	}
+	return tap, token, .Recorded
 }
 
 // cask_entry_token_matches reports whether the original token
@@ -1003,7 +1025,10 @@ cask_entry_tap_matches :: proc(entry_name, recorded_tap: string) -> bool {
 // Caskroom directory at dir may satisfy qualified entry_name, based
 // on its receipt tap (see cask_entry_tap_matches).
 cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
-	recorded_tap, recorded_token := cask_receipt_source(dir)
+	recorded_tap, recorded_token, receipt_state := cask_receipt_source(dir)
+	if receipt_state == .Unreadable {
+		return false
+	}
 	return cask_entry_token_matches(entry_name, recorded_token) &&
 		cask_entry_tap_matches(entry_name, recorded_tap)
 }
@@ -1014,7 +1039,9 @@ cask_basename_provenance_matches :: proc(entry_name, dir: string) -> bool {
 // alice-app can be the bare token of a cask from bob/tools, not the
 // registry form of alice/tools/app, so every form — basename,
 // flattened, and user-name — is checked against its receipt.
-// Unknown provenance (legacy receipt) still matches. The user-name
+// Unknown provenance (absent or legacy receipt) still matches; an
+// unreadable receipt does not, since it may hide another tap's
+// provenance (see Cask_Receipt_State). The user-name
 // form of a three-part entry additionally accepts the registry
 // owner alone (alice for alice/tools/app, the alice/app install)
 // alongside the entry's own tap. A bare entry naming the exact
@@ -1026,7 +1053,10 @@ cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: 
 	if !strings.contains(entry_name, "/") && installed_name == entry_name {
 		return true
 	}
-	recorded_tap, recorded_token := cask_receipt_source(dir)
+	recorded_tap, recorded_token, receipt_state := cask_receipt_source(dir)
+	if receipt_state == .Unreadable {
+		return false
+	}
 	// The recorded token is checked even when the tap is unknown:
 	// a known token naming a different cask (alice-app for
 	// alice/tools/app) rejects the candidate outright.
@@ -1059,7 +1089,10 @@ cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: 
 // does not identify a different cask (legacy unknown provenance still
 // matches): a same-named or same-flattened cask from another tap does
 // not satisfy the entry, so cleanup must not preserve it on the
-// entry's behalf.
+// entry's behalf. An unreadable receipt is the exception: the
+// directory is unidentifiable rather than identified as another
+// cask, and cleanup must preserve what it cannot identify instead
+// of uninstalling it on a guess.
 add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name, caskroom_dir: string) {
 	kept[entry_name] = true
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
@@ -1077,16 +1110,19 @@ add_cask_keep_forms :: proc(kept: ^map[string]bool, entry_name, caskroom_dir: st
 			append(&forms, installer.flatten_token(user_name))
 		}
 		for form in forms {
-			if cask_installed_form_provenance_matches(entry_name, form, fmt.tprintf("%s/%s", caskroom_dir, form)) {
+			form_dir := fmt.tprintf("%s/%s", caskroom_dir, form)
+			if _, _, receipt_state := cask_receipt_source(form_dir); receipt_state == .Unreadable {
+				kept[form] = true
+			} else if cask_installed_form_provenance_matches(entry_name, form, form_dir) {
 				kept[form] = true
 			}
 		}
 	}
 }
 
-// cask_entry_installed_dir returns the existing Caskroom directory for a
-// Brewfile cask entry under any of its installed name forms, or "".
-cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
+// cask_entry_candidate_forms returns the Caskroom directory names a
+// cask entry may be installed under, most specific first.
+cask_entry_candidate_forms :: proc(entry_name: string) -> [4]string {
 	candidates := [4]string{entry_name, "", "", ""}
 	if idx := strings.last_index_byte(entry_name, '/'); idx >= 0 {
 		// Probe qualified forms before the ambiguous basename: with both
@@ -1099,6 +1135,35 @@ cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
 		}
 		candidates[3] = entry_name[idx + 1:]
 	}
+	return candidates
+}
+
+// cask_entry_unreadable_candidate returns the installed candidate
+// directory for a qualified entry whose receipt is unreadable, or
+// "". Selection refuses such a directory (it may be another tap's
+// cask), but callers that would otherwise report "not installed"
+// use this to name the real problem instead.
+cask_entry_unreadable_candidate :: proc(caskroom_dir, entry_name: string) -> string {
+	if !strings.contains(entry_name, "/") {
+		return ""
+	}
+	for cand in cask_entry_candidate_forms(entry_name) {
+		if !installer.cask_token_safe(cand) do continue
+		dir := fmt.tprintf("%s/%s", caskroom_dir, cand)
+		if !cask_dir_is_installed(dir, cand) {
+			continue
+		}
+		if _, _, receipt_state := cask_receipt_source(dir); receipt_state == .Unreadable {
+			return dir
+		}
+	}
+	return ""
+}
+
+// cask_entry_installed_dir returns the existing Caskroom directory for a
+// Brewfile cask entry under any of its installed name forms, or "".
+cask_entry_installed_dir :: proc(caskroom_dir, entry_name: string) -> string {
+	candidates := cask_entry_candidate_forms(entry_name)
 	for cand in candidates {
 		// Never select the Caskroom root (or a path escaping it): a
 		// path-only entry such as "/" would otherwise resolve to the
@@ -1177,8 +1242,11 @@ cask_dir_current_version :: proc(caskroom_dir, installed_name: string) -> string
 // revalidated afterwards; a change retries the whole capture a
 // bounded number of times. consistent is false when no stable
 // selection could be captured (installed_name still names the
-// last directory seen, "" when not installed at all): callers
-// skip or refuse that target rather than act on a torn pair.
+// last directory seen, "" when not installed at all), and also
+// when the selected directory's receipt is unreadable: an upgrade
+// is a replacement, and an unidentifiable install must not be
+// replaced on a guessed identity. Callers skip or refuse that
+// target rather than act on a torn pair.
 // The upgrade record carries the capture through the
 // confirmation prompt; removal revalidates the fingerprint (see
 // remove_cask_installed) so a concurrent replacement of the
@@ -1196,9 +1264,10 @@ cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name
 		}
 		fingerprint = cask_installed_fingerprint(dir)
 		current_version = cask_dir_current_version(caskroom_dir, installed_name)
-		recorded_tap, recorded_name := cask_receipt_source(dir)
+		recorded_tap, recorded_name, receipt_state := cask_receipt_source(dir)
 		lookup_name, _, _ = cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
-		if len(current_version) > 0 &&
+		if receipt_state != .Unreadable &&
+		   len(current_version) > 0 &&
 		   cask_installed_fingerprint(dir) == fingerprint &&
 		   cask_entry_installed_dir(caskroom_dir, entry_name) == dir {
 			return lookup_name, installed_name, fingerprint, current_version, true
@@ -3376,15 +3445,25 @@ cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_
 }
 
 // cask_installed_fingerprint identifies the installed cask a removal
-// plan was made for: recorded receipt provenance plus the sorted
-// top-level entry names (version dirs, .metadata). Removal metadata
-// is fetched before the per-cask lock is taken, so a concurrent
-// replacement of the same token could otherwise make the fetched
-// artifact list delete the replacement's links and Caskroom entry;
-// the fingerprint is re-read under the lock and removal aborts on
-// mismatch. Temp-allocated.
+// plan was made for: recorded receipt provenance and receipt state,
+// the sorted top-level entry names (version dirs, .metadata), and
+// the validated metadata version entries (.metadata/<version>
+// holding this cask's own caskfile, the same validation
+// get_all_versions_cask applies). The metadata versions matter for
+// metadata-only installs: replacing .metadata/1.0/... with
+// .metadata/2.0/... leaves the top level (just .metadata) and the
+// receipt provenance unchanged, so without them a concurrent
+// version replacement is invisible and the old version's removal
+// plan deletes the new install. The receipt state likewise keeps
+// a receipt that became unreadable (or appeared) from fingerprinting
+// as the legacy/absent state the plan was made against. Removal
+// metadata is fetched before the per-cask lock is taken, so a
+// concurrent replacement of the same token could otherwise make
+// the fetched artifact list delete the replacement's links and
+// Caskroom entry; the fingerprint is re-read under the lock and
+// removal aborts on mismatch. Temp-allocated.
 cask_installed_fingerprint :: proc(cask_dir: string) -> string {
-	tap, token := cask_receipt_source(cask_dir)
+	tap, token, receipt_state := cask_receipt_source(cask_dir)
 	names := make([dynamic]string, context.temp_allocator)
 	if infos, err := os.read_directory_by_path(cask_dir, -1, context.temp_allocator); err == nil {
 		for info in infos {
@@ -3392,7 +3471,22 @@ cask_installed_fingerprint :: proc(cask_dir: string) -> string {
 		}
 	}
 	slice.sort(names[:])
-	return fmt.tprintf("%s\x00%s\x00%s", tap, token, strings.join(names[:], "\x00", context.temp_allocator))
+	flat := strings.trim_suffix(cask_dir, "/")
+	if idx := strings.last_index_byte(flat, '/'); idx >= 0 {
+		flat = flat[idx + 1:]
+	}
+	meta_versions := make([dynamic]string, context.temp_allocator)
+	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
+	if infos, err := os.read_directory_by_path(meta_dir, -1, context.temp_allocator); err == nil {
+		for info in infos {
+			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
+			   cask_metadata_dir_has_caskfile(info.fullpath, flat) {
+				append(&meta_versions, info.name)
+			}
+		}
+	}
+	slice.sort(meta_versions[:])
+	return fmt.tprintf("%s\x00%s\x00%v\x00%s\x00.metadata\x00%s", tap, token, receipt_state, strings.join(names[:], "\x00", context.temp_allocator), strings.join(meta_versions[:], "\x00", context.temp_allocator))
 }
 
 // Cask_Metadata_Unavailable_Action decides what a failed metadata
@@ -3465,12 +3559,19 @@ cask_expected_provenance_matches :: proc(expected_tap, expected_token, metadata_
 
 // cask_dir_expected_provenance_matches is
 // cask_expected_provenance_matches against the receipt currently in
-// cask_dir.
+// cask_dir. A receipt that has become unreadable never matches a
+// recorded expectation: the directory can no longer be shown to
+// hold the cask the metadata plan was made for. With no
+// expectation it still matches here; remove_cask_installed gates
+// the unreadable state itself before fetching metadata.
 cask_dir_expected_provenance_matches :: proc(cask_dir, expected_tap, expected_token, metadata_basename: string) -> bool {
 	if expected_tap == "" && expected_token == "" {
 		return true
 	}
-	current_tap, current_token := cask_receipt_source(cask_dir)
+	current_tap, current_token, receipt_state := cask_receipt_source(cask_dir)
+	if receipt_state == .Unreadable {
+		return false
+	}
 	return cask_expected_provenance_matches(expected_tap, expected_token, metadata_basename, current_tap, current_token)
 }
 
@@ -3605,6 +3706,16 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	} else {
 		caskroom_cask_dir = cask_entry_installed_dir(installer.CASKROOM_DIR, cask_token)
 		if len(caskroom_cask_dir) == 0 {
+			// A qualified candidate with an unreadable receipt is
+			// refused selection, not absent: reporting "not
+			// installed" (or success under --force) would hide an
+			// unidentifiable directory that may be another tap's
+			// cask. Name it and refuse; uninstalling the bare
+			// directory name remains available.
+			if unreadable_dir := cask_entry_unreadable_candidate(installer.CASKROOM_DIR, cask_token); unreadable_dir != "" {
+				fmt.printf("ubrew: cannot identify installed cask at %s: its install receipt is unreadable; leaving it in place (uninstall the bare directory name to remove it)\n", unreadable_dir)
+				return false
+			}
 			if !force {
 				fmt.printf("ubrew: '%s' is not installed\n", cask_token)
 				return false
@@ -3629,6 +3740,31 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		return false
 	}
 
+	// An unreadable receipt makes the installed cask
+	// unidentifiable: fetching metadata by the requested token
+	// could remove a different cask's artifacts. A replacement
+	// (conflicting-cask removal, forced reinstall, upgrade)
+	// refuses and leaves it in place, --force included. A plain
+	// uninstall of the exact directory may still recover by
+	// removing that directory alone, with the usual warning that
+	// external artifacts may remain, so a corrupt receipt does
+	// not strand the install forever.
+	if _, _, receipt_state := cask_receipt_source(caskroom_cask_dir); receipt_state == .Unreadable {
+		if !allow_unavailable_metadata_recovery {
+			fmt.printf("ubrew: cannot identify installed cask %s: its install receipt is unreadable; leaving it in place\n", caskroom_cask_dir)
+			return false
+		}
+		cleanup_name := installed_name
+		if cleanup_name == "" {
+			cleanup_name = caskroom_cask_dir
+			if idx := strings.last_index_byte(cleanup_name, '/'); idx >= 0 {
+				cleanup_name = cleanup_name[idx + 1:]
+			}
+		}
+		fmt.printf("Warning: install receipt for %s is unreadable; removing its Caskroom directory only\n", cask_token)
+		return remove_cask_directory_only(caskroom_cask_dir, cleanup_name, cask_token, installed_fingerprint, expected_fingerprint, expected_recorded_tap, expected_recorded_token, removal_basename, lock_held)
+	}
+
 	if !require_artifact_cleanup {
 		// Resolve metadata from the selected directory's recorded
 		// provenance, not the requested token (see
@@ -3640,7 +3776,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		// plain uninstall may fall back to directory-only
 		// recovery when it cannot be fetched at all. Unknown
 		// provenance keeps the requested token and that fallback.
-		receipt_tap, receipt_token := cask_receipt_source(caskroom_cask_dir)
+		receipt_tap, receipt_token, _ := cask_receipt_source(caskroom_cask_dir)
 		planned_token, planned_basename, known := cask_installed_removal_metadata(cask_token, receipt_tap, receipt_token)
 		if !installer.cask_token_safe(planned_token) {
 			fmt.printf("ubrew: refusing to uninstall cask with unsafe recorded provenance: %s\n", planned_token)
@@ -5228,22 +5364,37 @@ install_formula_by_name :: proc(formula_name: string, build_from_source: bool, f
 // Cask_Install_Conflict classifies an installed Caskroom directory
 // occupying the requested cask's flattened name. Replace: known
 // receipt provenance identifies a different cask and names its tap,
-// so verified removal can replace it. Unverifiable: the recorded
+// so verified removal can replace it — but only under explicit
+// --force authorization (see install_fetched_cask): removal and
+// install are not atomic, and a failed install does not restore
+// the displaced cask, so a plain qualified install must not
+// silently delete another tap's cask. Unverifiable: the recorded
 // token alone identifies a different cask but no tap is recorded, so
 // artifact cleanup cannot be established — claiming "already
 // installed" would leave the requested cask permanently
 // unsatisfied, and deleting without cleanup would orphan the old
-// cask's artifacts. None: provenance matches, or both fields are
-// unknown (legacy install, compatibility preserved).
+// cask's artifacts. Unreadable: the receipt exists but cannot be
+// read or parsed, so the occupant is unidentifiable and a
+// qualified request must refuse rather than treat it as legacy.
+// None: provenance matches, or both fields are unknown (absent or
+// legacy receipt, compatibility preserved). A bare request names
+// the exact directory and never conflicts here; its forced
+// removal is gated on the receipt state in remove_cask_installed.
 Cask_Install_Conflict :: enum {
     None,
     Replace,
     Unverifiable,
+    Unreadable,
 }
 
-cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_name: string) -> Cask_Install_Conflict {
-    if !strings.contains(requested, "/") ||
-       cask_installed_form_provenance_matches(requested, flat, flat_dir) {
+cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_name: string, receipt_state: Cask_Receipt_State = .Recorded) -> Cask_Install_Conflict {
+    if !strings.contains(requested, "/") {
+        return .None
+    }
+    if receipt_state == .Unreadable {
+        return .Unreadable
+    }
+    if cask_installed_form_provenance_matches(requested, flat, flat_dir) {
         return .None
     }
     if recorded_tap == "" {
@@ -5255,14 +5406,17 @@ cask_install_conflict :: proc(requested, flat, flat_dir, recorded_tap, recorded_
 }
 
 // cask_replacement_needs_host_check reports whether this install
-// will remove the installed cask before installing the requested
+// may remove the installed cask before installing the requested
 // one (a cross-tap replacement, or a forced reinstall of the same
 // cask). Those branches must check host compatibility first:
 // install_cask rejects an incompatible format only after the
-// working installation would already be removed. An
+// working installation would already be removed. The check also
+// runs before a conflict is refused for lack of --force, so the
+// user learns the replacement cannot install on this host at all
+// rather than being told to re-run with --force. An
 // already-installed cask that is left in place, and an
-// unverifiable conflict that is refused, remove nothing and need
-// no check.
+// unverifiable or unreadable occupant that is refused, remove
+// nothing and need no check.
 cask_replacement_needs_host_check :: proc(conflict: Cask_Install_Conflict, force: bool) -> bool {
     return conflict == .Replace || (conflict == .None && force)
 }
@@ -5286,7 +5440,14 @@ install_cask_by_token :: proc(cask_token: string, force: bool = false) -> bool {
 // is the token the user asked for (it can differ from c.token for
 // qualified/registry forms) and drives conflict classification
 // against the installed receipt; force removes the installed
-// cask first, but always by its recorded provenance — a
+// cask first, but always by its recorded provenance, and a
+// provenance-conflict replacement (another tap's cask occupying
+// the directory) requires that explicit force: removal deletes
+// the old cask's external artifacts before the new install runs,
+// so a failed or interrupted install cannot restore it, and a
+// plain qualified install must not authorize that loss silently.
+// An occupant whose receipt is unreadable is refused outright,
+// force included. A
 // same-directory cask from another source is removed with its
 // own artifact list (or the replacement is refused when that
 // cleanup cannot be established), never silently overwritten
@@ -5324,26 +5485,39 @@ install_fetched_cask :: proc(c: cask.Cask, requested_token: string, force: bool)
         // same-named cask from a different tap (known receipt
         // provenance) is not "already installed": bundle check
         // rejects that basename, so claiming success here would
-        // leave the requested cask permanently unsatisfied.
-        // Replace the conflicting install with the requested one.
+        // leave the requested cask permanently unsatisfied. It
+        // is also not silently replaced: removing the occupant
+        // and installing the requested cask are not atomic, and
+        // a failed install would not restore the displaced
+        // cask, so replacement requires explicit --force.
         flat_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
-        recorded_tap, recorded_token := cask_receipt_source(flat_dir)
+        recorded_tap, recorded_token, receipt_state := cask_receipt_source(flat_dir)
         // Provenance includes the recorded token: alice-app from
         // alice/tools (token alice-app) is not alice/app or
         // alice/tools/app even though its tap matches both.
-        conflict := cask_install_conflict(requested_token, flat, flat_dir, recorded_tap, recorded_token)
-        if cask_replacement_needs_host_check(conflict, force) && !installer.cask_host_supported(c) {
-            // Reject before either removal branch below: the
-            // installed cask stays in place when the requested
-            // replacement cannot install on this host.
-            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", requested_token, flat)
+        conflict := cask_install_conflict(requested_token, flat, flat_dir, recorded_tap, recorded_token, receipt_state)
+        if conflict == .Unreadable {
+            fmt.printf("Error: cannot identify installed cask %s: its install receipt is unreadable; leaving it in place (repair the receipt or uninstall %s first)\n", flat, flat)
             return false
         }
         if conflict == .Unverifiable {
             fmt.printf("Error: %s conflicts with installed cask %s (recorded token %s, no recorded tap); cannot verify its removal, leaving it in place\n", requested_token, flat, recorded_token)
             return false
-        } else if conflict == .Replace {
-            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it\n", requested_token, flat, recorded_tap)
+        }
+        if cask_replacement_needs_host_check(conflict, force) && !installer.cask_host_supported(c) {
+            // Reject before either removal branch below (and
+            // before the --force refusal, so the user is not
+            // told to force a replacement that cannot install
+            // on this host): the installed cask stays in place.
+            fmt.printf("Error: %s is not supported on this host; leaving installed cask %s in place\n", requested_token, flat)
+            return false
+        }
+        if conflict == .Replace && !force {
+            fmt.printf("Error: %s conflicts with installed cask %s from %s; refusing to remove it without --force (replacement is not atomic: if the install then fails, the removed cask is not restored). Re-run with --force to replace it\n", requested_token, flat, recorded_tap)
+            return false
+        }
+        if conflict == .Replace {
+            fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it (--force)\n", requested_token, flat, recorded_tap)
             // Remove the old cask by its recorded provenance, not
             // the requested token: bare-token metadata (or the
             // offline fallback) would miss the old tap's artifacts
@@ -5930,14 +6104,16 @@ run_install :: proc(args: []string) {
 			// requested cask permanently unsatisfied, so only a
 			// provenance-matching occupant skips the job. A
 			// conflicting occupant goes through
-			// install_fetched_cask, which replaces it by its
-			// recorded provenance or refuses when that cleanup
-			// is unverifiable. Classification is repeated under
-			// the lock at install time; this check only decides
-			// whether a job exists at all.
+			// install_fetched_cask, which refuses to replace it
+			// without --force (and refuses an unreadable or
+			// unverifiable occupant outright) instead of
+			// silently removing another tap's cask.
+			// Classification is repeated under the lock at
+			// install time; this check only decides whether a
+			// job exists at all.
 			flat_dir := fmt.tprintf("%s/%s", installer.CASKROOM_DIR, flat)
-			recorded_tap, recorded_token := cask_receipt_source(flat_dir)
-			if cask_install_conflict(token, flat, flat_dir, recorded_tap, recorded_token) == .None {
+			recorded_tap, recorded_token, receipt_state := cask_receipt_source(flat_dir)
+			if cask_install_conflict(token, flat, flat_dir, recorded_tap, recorded_token, receipt_state) == .None {
 				api.destroy_cask(c)
 				continue
 			}

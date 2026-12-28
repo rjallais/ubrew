@@ -358,3 +358,86 @@ test_child_reservation_preserves_unreaped_leader_under_sigchld_ign :: proc(t: ^t
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0,
 		"reservation preserves leader, lost leader unsignalled, disposition restored (status %d)", status)
 }
+
+@(test)
+test_cancellation_guard_preserves_mask_and_flags :: proc(t: ^testing.T) {
+	// Fork: the child installs a custom SIGINT handler with a
+	// non-empty mask and SA_RESETHAND|SA_RESTART, and SIGTERM
+	// as SIG_IGN with its own mask/flags, then arms and
+	// restores the cancellation guard. Restore must put back
+	// handler, mask, and flags exactly (storing only the
+	// handler pointer and restoring via signal() dropped the
+	// mask and flags), and the ignored SIGTERM must be left
+	// untouched throughout. Forked because dispositions are
+	// process-wide and tests run in parallel.
+	pid := posix.fork()
+	if pid < 0 {
+		testing.expect(t, false, "fork failed")
+		return
+	}
+	if pid == 0 {
+		dummy :: proc "c" (sig: posix.Signal) {}
+		int_act: posix.sigaction_t
+		int_act.sa_handler = dummy
+		posix.sigemptyset(&int_act.sa_mask)
+		posix.sigaddset(&int_act.sa_mask, .SIGTERM)
+		posix.sigaddset(&int_act.sa_mask, .SIGUSR1)
+		int_act.sa_flags = {.RESETHAND, .RESTART}
+		if posix.sigaction(.SIGINT, &int_act, nil) != .OK {
+			posix._exit(2)
+		}
+		term_act: posix.sigaction_t
+		term_act.sa_handler = auto_cast posix.SIG_IGN
+		posix.sigemptyset(&term_act.sa_mask)
+		posix.sigaddset(&term_act.sa_mask, .SIGUSR2)
+		term_act.sa_flags = {.RESTART}
+		if posix.sigaction(.SIGTERM, &term_act, nil) != .OK {
+			posix._exit(3)
+		}
+
+		guard := install_cancellation_handler()
+		if !guard.int_armed || guard.term_armed {
+			posix._exit(4) // SIGINT armed, ignored SIGTERM left alone
+		}
+		// While armed, SIGINT is the capture handler without
+		// the inherited SA_RESETHAND, and SIGTERM is still
+		// the untouched SIG_IGN.
+		act: posix.sigaction_t
+		if posix.sigaction(.SIGINT, nil, &act) != .OK ||
+		   transmute(rawptr)act.sa_handler != transmute(rawptr)cancellation_handler ||
+		   .RESETHAND in act.sa_flags {
+			posix._exit(5)
+		}
+		if posix.sigaction(.SIGTERM, nil, &act) != .OK ||
+		   transmute(rawptr)act.sa_handler != transmute(rawptr)(auto_cast posix.SIG_IGN) ||
+		   posix.sigismember(&act.sa_mask, .SIGUSR2) != 1 ||
+		   !(.RESTART in act.sa_flags) {
+			posix._exit(6)
+		}
+
+		_, _ = restore_cancellation_handler(guard)
+		// Exact restore: handler, mask members, and flags.
+		// (Flag membership, not equality: the kernel may
+		// report extra bits such as SA_RESTORER on Linux.)
+		if posix.sigaction(.SIGINT, nil, &act) != .OK ||
+		   transmute(rawptr)act.sa_handler != transmute(rawptr)dummy ||
+		   posix.sigismember(&act.sa_mask, .SIGTERM) != 1 ||
+		   posix.sigismember(&act.sa_mask, .SIGUSR1) != 1 ||
+		   posix.sigismember(&act.sa_mask, .SIGUSR2) != 0 ||
+		   !(.RESETHAND in act.sa_flags) ||
+		   !(.RESTART in act.sa_flags) {
+			posix._exit(7)
+		}
+		if posix.sigaction(.SIGTERM, nil, &act) != .OK ||
+		   transmute(rawptr)act.sa_handler != transmute(rawptr)(auto_cast posix.SIG_IGN) ||
+		   posix.sigismember(&act.sa_mask, .SIGUSR2) != 1 ||
+		   !(.RESTART in act.sa_flags) {
+			posix._exit(8)
+		}
+		posix._exit(0)
+	}
+	status: c.int
+	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
+	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0,
+		"cancellation guard preserves mask and flags (status %d)", status)
+}

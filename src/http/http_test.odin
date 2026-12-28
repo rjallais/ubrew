@@ -348,6 +348,22 @@ fake_proxy_crlfile_seen: bool
 fake_maxredirs_seen: bool
 @(private)
 fake_maxredirs: c.long
+@(private)
+fake_http_auth_seen: bool
+@(private)
+fake_http_auth: c.long
+@(private)
+fake_proxy_auth_seen: bool
+@(private)
+fake_proxy_auth: c.long
+@(private)
+fake_ssl_version_seen: bool
+@(private)
+fake_ssl_version: c.long
+@(private)
+fake_proxy_ssl_version_seen: bool
+@(private)
+fake_proxy_ssl_version: c.long
 // Simulates pre-7.85 libcurl: PROTOCOLS_STR/REDIR_PROTOCOLS_STR
 // are unknown options, the legacy mask options are accepted and
 // their values captured. Guarded by fake_setopt_mutex like the
@@ -439,6 +455,25 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_maxredirs = intrinsics.c_va_arg(&ap, c.long)
 		intrinsics.c_va_end(&ap)
 		fake_maxredirs_seen = true
+	} else if opt == .HTTPAUTH || opt == .PROXYAUTH || opt == .SSLVERSION || opt == .PROXY_SSLVERSION {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		#partial switch opt {
+		case .HTTPAUTH:
+			fake_http_auth_seen = true
+			fake_http_auth = value
+		case .PROXYAUTH:
+			fake_proxy_auth_seen = true
+			fake_proxy_auth = value
+		case .SSLVERSION:
+			fake_ssl_version_seen = true
+			fake_ssl_version = value
+		case .PROXY_SSLVERSION:
+			fake_proxy_ssl_version_seen = true
+			fake_proxy_ssl_version = value
+		}
 	} else if opt == .PROTOCOLS || opt == .REDIR_PROTOCOLS {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
@@ -647,6 +682,140 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("max-redirs = abc\nmax-redirs = 5\n", &cfg)
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "later valid max-redirs replaces the invalid one")
 	testing.expect_value(t, fake_maxredirs, c.long(5))
+}
+
+@(test)
+test_apply_curlrc_config_anyauth_mask_and_tls_version :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	fake_reject_enabled = false
+	// CURLAUTH_ANY excludes DIGEST_IE (bit 4) in curl.h:
+	// (~(1 << 4)) & 0xffffffff, asserted as an independent
+	// numeric literal so redefining the constant cannot make
+	// this pass vacuously. anyauth/proxy-anyauth must forward
+	// exactly that mask, not all 32 bits.
+	testing.expect_value(t, CURLAUTH_ANY, c.long(4294967279))
+	testing.expect(t, CURLAUTH_ANY & c.long(1 << 4) == 0, "DIGEST_IE bit clear in CURLAUTH_ANY")
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("anyauth\nproxy-anyauth\n", &cfg)
+	fake_http_auth_seen = false
+	fake_proxy_auth_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "anyauth config applies cleanly")
+	testing.expect(t, fake_http_auth_seen, "HTTPAUTH forwarded to libcurl handle")
+	testing.expect_value(t, fake_http_auth, c.long(4294967279))
+	testing.expect(t, fake_proxy_auth_seen, "PROXYAUTH forwarded to libcurl handle")
+	testing.expect_value(t, fake_proxy_auth, c.long(4294967279))
+	// Excluding BASIC from anyauth keeps DIGEST_IE excluded.
+	cfg = {}
+	parse_curlrc_proxy_into("anyauth\nno-basic\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "anyauth/no-basic applies cleanly")
+	testing.expect_value(t, fake_http_auth, c.long(4294967278))
+	// TLS floor spellings forward as SSLVERSION (32) with the
+	// CURL_SSLVERSION_* values, asserted numerically: tlsv1/-1
+	// is 1, tlsv1.0..1.3 are 4..7. Long names are
+	// case-insensitive in the curl tool, and a trailing
+	// `= false` does not clear a presence-only floor.
+	testing.expect_value(t, int(option.SSLVERSION), 32)
+	testing.expect_value(t, int(option.PROXY_SSLVERSION), 250)
+	floors := []struct {
+		config:   string,
+		expected: c.long,
+	}{
+		{"tlsv1\n", 1},
+		{"-1\n", 1},
+		{"--tlsv1.0\n", 4},
+		{"tlsv1.1\n", 5},
+		{"tlsv1.2\n", 6},
+		{"TLSV1.3\n", 7},
+		{"tlsv1.2 = false\n", 6},
+		{"tlsv1.3\ntlsv1.2\n", 6}, // later floor wins
+	}
+	for floor in floors {
+		cfg = {}
+		parse_curlrc_proxy_into(floor.config, &cfg)
+		testing.expect(t, cfg.has_ssl_version, "TLS floor parsed")
+		fake_ssl_version_seen = false
+		testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "TLS floor applies cleanly")
+		testing.expect(t, fake_ssl_version_seen, "SSLVERSION forwarded to libcurl handle")
+		testing.expect_value(t, fake_ssl_version, floor.expected)
+	}
+	// tls-max encodes the ceiling << 16 (default is 1 << 16,
+	// not 0) and composes with the floor in either order;
+	// a later floor/ceiling replaces only its own half.
+	ceilings := []struct {
+		config:   string,
+		expected: c.long,
+	}{
+		{"tls-max = 1.0\n", 262144},
+		{"tls-max = 1.1\n", 327680},
+		{"tls-max = 1.2\n", 393216},
+		{"tls-max = 1.3\n", 458752},
+		{"tls-max = default\n", 65536},
+		{"tlsv1.2\ntls-max = 1.3\n", 458758},
+		{"tls-max = 1.3\ntlsv1.2\n", 458758},
+		{"tlsv1.2\ntls-max = default\n", 65542},
+		{"tlsv1.3\ntls-max = 1.2\ntlsv1.0\n", 393220},
+		{"tls-max = 1.3\ntlsv1.2\ntls-max = 1.2\n", 393222},
+	}
+	for ceiling in ceilings {
+		cfg = {}
+		parse_curlrc_proxy_into(ceiling.config, &cfg)
+		testing.expect(t, cfg.has_ssl_version && !cfg.invalid_ssl_version, "tls-max parsed")
+		fake_ssl_version_seen = false
+		testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "tls-max applies cleanly")
+		testing.expect(t, fake_ssl_version_seen, "SSLVERSION ceiling forwarded to libcurl handle")
+		testing.expect_value(t, fake_ssl_version, ceiling.expected)
+	}
+	// An untranslatable tls-max refuses the transfer (before
+	// touching the handle) instead of negotiating unbounded,
+	// unless a later valid tls-max replaces it.
+	invalids := []string{"tls-max = foo\n", "tls-max = 1\n", "tls-max = 1.4\n", "tls-max\n", "tls-max = DEFAULT\n", "tls-max = 1.3\ntls-max = foo\n"}
+	for invalid in invalids {
+		cfg = {}
+		parse_curlrc_proxy_into(invalid, &cfg)
+		testing.expect(t, cfg.invalid_ssl_version, "untranslatable tls-max flagged")
+		fake_ssl_version_seen = false
+		testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "untranslatable tls-max must refuse the transfer")
+		testing.expect(t, !fake_ssl_version_seen, "SSLVERSION not forwarded for invalid tls-max")
+	}
+	cfg = {}
+	parse_curlrc_proxy_into("tls-max = foo\ntls-max = 1.3\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "later valid tls-max replaces the invalid one")
+	testing.expect_value(t, fake_ssl_version, c.long(458752))
+	// A rejected SSLVERSION refuses rather than negotiating
+	// below the configured floor.
+	cfg = {}
+	parse_curlrc_proxy_into("tlsv1.3\n", &cfg)
+	fake_reject_enabled = true
+	fake_rejected_option = .SSLVERSION
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected SSLVERSION must refuse the transfer")
+	fake_reject_enabled = false
+	// proxy-tlsv1 forwards separately as PROXY_SSLVERSION,
+	// without setting the origin floor, and likewise refuses
+	// when rejected.
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-tlsv1\n", &cfg)
+	testing.expect(t, cfg.has_proxy_ssl_version && !cfg.has_ssl_version, "proxy-tlsv1 parsed separately")
+	fake_proxy_ssl_version_seen = false
+	fake_ssl_version_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "proxy-tlsv1 applies cleanly")
+	testing.expect(t, fake_proxy_ssl_version_seen, "PROXY_SSLVERSION forwarded to libcurl handle")
+	testing.expect_value(t, fake_proxy_ssl_version, c.long(1))
+	testing.expect(t, !fake_ssl_version_seen, "proxy-tlsv1 does not set origin SSLVERSION")
+	fake_reject_enabled = true
+	fake_rejected_option = .PROXY_SSLVERSION
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_SSLVERSION must refuse the transfer")
+	fake_reject_enabled = false
+	// Unconfigured means nothing forwarded; `sslversion` is
+	// not a curlrc option and sslv2/sslv3 are ignored by the
+	// modern curl tool, so neither sets a floor here.
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\nsslversion = 6\nsslv3\n-3\n", &cfg)
+	testing.expect(t, !cfg.has_ssl_version && !cfg.has_proxy_ssl_version, "no TLS floor means nothing forwarded")
+	fake_ssl_version_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "no TLS floor applies cleanly")
+	testing.expect(t, !fake_ssl_version_seen, "SSLVERSION not forwarded when unconfigured")
 }
 
 @(test)

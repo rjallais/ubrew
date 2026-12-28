@@ -1342,6 +1342,730 @@ tap_shell_encode_raw_edit :: proc(text: string, start_ctx, end_ctx: u8) -> strin
 	return strings.concatenate({body, string(suffix[:])}, context.temp_allocator)
 }
 
+// Tap_Ssh_Split_Body_Edit is one plain-text replacement inside an
+// env split-string body (`env -S 'ssh -oBatchMode=no'`): body
+// [start:end] is replaced by text. The text is not yet encoded for
+// any shell quoting context; callers map the span into the raw word
+// they are editing (the split operand itself, or a shell -c script
+// word containing it) and encode with tap_shell_encode_raw_edit
+// there. start_ctx/end_ctx are the operand word's quoting contexts
+// at the span, for the direct-operand caller.
+@(private)
+Tap_Ssh_Split_Body_Edit :: struct {
+	start:     int,
+	end:       int,
+	text:      string,
+	start_ctx: u8,
+	end_ctx:   u8,
+}
+
+// Tap_Env_Split_Token is one argument env's -S splitting produces
+// from a split-string body: its span in the body, its decoded value
+// (env quotes and escapes resolved), and whether a shell or env
+// expansion inside it could introduce further arguments (and where
+// in the value that expansion starts).
+@(private)
+Tap_Env_Split_Token :: struct {
+	start:            int,
+	end:              int,
+	value:            string,
+	expandable:       bool,
+	first_expandable: int,
+}
+
+// tap_env_split_escape decodes one env -S backslash escape letter
+// (the letter after the backslash). \_ (a separator) and \c
+// (truncate the string) are structural and handled by the caller;
+// any other letter is an invalid sequence env rejects before the
+// program starts.
+@(private)
+tap_env_split_escape :: proc(c: u8) -> (u8, bool) {
+	switch c {
+	case 'f':
+		return '\f', true
+	case 'n':
+		return '\n', true
+	case 'r':
+		return '\r', true
+	case 't':
+		return '\t', true
+	case 'v':
+		return 11, true
+	case '#', '$', '\'', '"', '\\':
+		return c, true
+	}
+	return 0, false
+}
+
+// tap_env_split_tokens tokenises an env split-string body the way
+// GNU env -S does: whitespace and \_ separate arguments, single and
+// double quotes group (only \' and \\ escape inside single quotes;
+// the tap_env_split_escape set plus \_ for a space inside double
+// quotes), # at the start of an argument comments out the rest,
+// \c truncates the string, and ${VARNAME} expands (except inside
+// single quotes or escaped). Shell expansions that survive into
+// the body are opaque spans: the shell expands them before env
+// splits the result, so spaces and quotes inside a substitution
+// are not env syntax, and the expansion can introduce whole
+// option arguments. Whether a $ or backtick in the body is a shell
+// expansion, an env expansion, or literal text depends on the
+// operand word's quoting at that byte (prefix_len locates the body
+// in the decoded operand; operand_starts/ends/ctx map decoded
+// operand bytes back to the raw word): inside shell single quotes
+// or shell-escaped it reaches env literally, where only ${VARNAME}
+// expands; otherwise the shell expands it first. ok=false when
+// env itself would reject the body (unterminated quote, invalid
+// escape): the caller then leaves the command for env to reject.
+@(private)
+tap_env_split_tokens :: proc(
+	body: string,
+	prefix_len: int,
+	raw_word: string,
+	operand_starts, operand_ends: []int,
+	operand_ctx: []u8,
+) -> ([dynamic]Tap_Env_Split_Token, bool) {
+	shell_expandable_at :: proc(
+		body_offset, prefix_len: int,
+		raw_word: string,
+		operand_starts, operand_ends: []int,
+		operand_ctx: []u8,
+	) -> bool {
+		d := prefix_len + body_offset
+		if d < 0 || d >= len(operand_ctx) {
+			return false
+		}
+		if operand_ctx[d] == '\'' {
+			return false
+		}
+		// A shell-escaped byte (\$ or \` in the raw word) reaches
+		// env literally.
+		if operand_ends[d] - operand_starts[d] > 1 &&
+		   operand_starts[d] >= 0 && operand_starts[d] < len(raw_word) &&
+		   raw_word[operand_starts[d]] == '\\' {
+			return false
+		}
+		return true
+	}
+	// env_var_end returns the index just past a ${VARNAME} env
+	// expansion starting at i, or i when none starts there.
+	env_var_end :: proc(body: string, i: int) -> int {
+		if i + 2 >= len(body) || body[i] != '$' || body[i + 1] != '{' {
+			return i
+		}
+		j := i + 2
+		if !(body[j] == '_' || body[j] >= 'a' && body[j] <= 'z' ||
+		   body[j] >= 'A' && body[j] <= 'Z') {
+			return i
+		}
+		j += 1
+		for j < len(body) && (body[j] == '_' || body[j] >= 'a' && body[j] <= 'z' ||
+		    body[j] >= 'A' && body[j] <= 'Z' || body[j] >= '0' && body[j] <= '9') {
+			j += 1
+		}
+		if j < len(body) && body[j] == '}' {
+			return j + 1
+		}
+		return i
+	}
+	is_space :: proc(c: u8) -> bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == '\f'
+	}
+
+	tokens := make([dynamic]Tap_Env_Split_Token, context.temp_allocator)
+	i := 0
+	truncated := false
+	for i < len(body) && !truncated {
+		for i < len(body) {
+			if is_space(body[i]) {
+				i += 1
+				continue
+			}
+			if body[i] == '\\' && i + 1 < len(body) && body[i + 1] == '_' {
+				i += 2
+				continue
+			}
+			if body[i] == '\\' && i + 1 < len(body) && body[i + 1] == 'c' {
+				truncated = true
+				i = len(body)
+			}
+			break
+		}
+		if i >= len(body) || body[i] == '#' {
+			break // end of body, or a comment running to its end
+		}
+		start := i
+		builder := strings.builder_make(context.temp_allocator)
+		value_len := 0
+		expandable := false
+		first_expandable := -1
+		env_quote: u8 = 0
+		token_end := -1
+		for i < len(body) {
+			c := body[i]
+			if env_quote == 0 && is_space(c) {
+				break
+			}
+			if c == '$' || c == '`' {
+				shell_exp := shell_expandable_at(i, prefix_len, raw_word, operand_starts, operand_ends, operand_ctx)
+				env_end := env_var_end(body, i) if c == '$' else i
+				env_exp := env_end > i && env_quote != '\''
+				if shell_exp || env_exp {
+					if !expandable {
+						expandable = true
+						first_expandable = value_len
+					}
+					end := i + 1
+					if shell_exp {
+						if sub_end := tap_shell_skip_substitution(body, i); sub_end > i {
+							end = sub_end
+						} else if c == '$' && i + 1 < len(body) &&
+						   (body[i + 1] == '\'' || body[i + 1] == '"') {
+							// $'...' / $"..." quoting: the
+							// quoted span is one expansion.
+							quote := body[i + 1]
+							end = i + 2
+							for end < len(body) && body[end] != quote {
+								if body[end] == '\\' && end + 1 < len(body) {
+									end += 1
+								}
+								end += 1
+							}
+							if end < len(body) {
+								end += 1
+							}
+						} else if c == '$' && i + 1 < len(body) {
+							n := body[i + 1]
+							if n == '_' || n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' {
+								end = i + 2
+								for end < len(body) && (body[end] == '_' ||
+								    body[end] >= 'a' && body[end] <= 'z' ||
+								    body[end] >= 'A' && body[end] <= 'Z' ||
+								    body[end] >= '0' && body[end] <= '9') {
+									end += 1
+								}
+							} else if n == '@' || n == '*' || n == '#' || n == '?' ||
+							   n == '-' || n == '$' || n == '!' ||
+							   n >= '0' && n <= '9' {
+								end = i + 2
+							}
+						}
+					} else {
+						end = env_end
+					}
+					strings.write_string(&builder, body[i:end])
+					value_len += end - i
+					i = end
+					continue
+				}
+				// Literal $ or backtick: fall through to the
+				// ordinary character handling below.
+			}
+			if env_quote == '\'' {
+				if c == '\'' {
+					env_quote = 0
+					i += 1
+					continue
+				}
+				if c == '\\' && i + 1 < len(body) &&
+				   (body[i + 1] == '\'' || body[i + 1] == '\\') {
+					strings.write_byte(&builder, body[i + 1])
+					value_len += 1
+					i += 2
+					continue
+				}
+				strings.write_byte(&builder, c)
+				value_len += 1
+				i += 1
+				continue
+			}
+			if env_quote == '"' {
+				if c == '"' {
+					env_quote = 0
+					i += 1
+					continue
+				}
+				if c == '\\' {
+					if i + 1 >= len(body) {
+						return tokens, false
+					}
+					if body[i + 1] == '_' {
+						strings.write_byte(&builder, ' ')
+						value_len += 1
+						i += 2
+						continue
+					}
+					decoded_escape, valid := tap_env_split_escape(body[i + 1])
+					if !valid {
+						return tokens, false
+					}
+					strings.write_byte(&builder, decoded_escape)
+					value_len += 1
+					i += 2
+					continue
+				}
+				strings.write_byte(&builder, c)
+				value_len += 1
+				i += 1
+				continue
+			}
+			if c == '\'' || c == '"' {
+				env_quote = c
+				i += 1
+				continue
+			}
+			if c == '\\' {
+				if i + 1 >= len(body) {
+					return tokens, false
+				}
+				if body[i + 1] == '_' {
+					token_end = i
+					i += 2
+					break
+				}
+				if body[i + 1] == 'c' {
+					token_end = i
+					truncated = true
+					i = len(body)
+					break
+				}
+				decoded_escape, valid := tap_env_split_escape(body[i + 1])
+				if !valid {
+					return tokens, false
+				}
+				strings.write_byte(&builder, decoded_escape)
+				value_len += 1
+				i += 2
+				continue
+			}
+			strings.write_byte(&builder, c)
+			value_len += 1
+			i += 1
+		}
+		if env_quote != 0 {
+			return tokens, false // unterminated quote: env rejects it
+		}
+		append(&tokens, Tap_Env_Split_Token{
+			start            = start,
+			end              = token_end if token_end >= 0 else i,
+			value            = strings.to_string(builder),
+			expandable       = expandable,
+			first_expandable = first_expandable,
+		})
+	}
+	return tokens, true
+}
+
+// tap_batch_mode_separator_index returns the index in s of the
+// separator character after the BatchMode keyword (the '=' or
+// whitespace in "BatchMode=no" / "BatchMode no", after any leading
+// whitespace and one leading '='), or -1 when s is not a BatchMode
+// assignment. An expansion after that index is the assignment's
+// value; one at or before it can change the keyword itself.
+@(private)
+tap_batch_mode_separator_index :: proc(s: string) -> int {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i += 1
+	}
+	if i < len(s) && s[i] == '=' {
+		i += 1
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i += 1
+		}
+	}
+	if i + len("batchmode") > len(s) ||
+	   strings.to_lower(s[i:i + len("batchmode")], context.temp_allocator) != "batchmode" {
+		return -1
+	}
+	return i + len("batchmode")
+}
+
+// tap_ssh_split_body_batch_mode_edits enforces BatchMode inside an
+// env split-string body when words[idx] is the split operand
+// (`env -S 'ssh -oBatchMode=no'`, attached `-S'ssh ...'` /
+// `--split-string='ssh ...'` alike): options appended after the
+// operand land after the body's own setting, and OpenSSH keeps the
+// first value, so a BatchMode assignment in the body (attached
+// `-oBatchMode=no`, separate `-o BatchMode=no`, quoted
+// `-o "BatchMode no"`, any keyword case) is rewritten in place, an
+// enforced option is inserted inside the body ahead of an
+// expandable argument that could introduce BatchMode=no (a shell
+// expansion the shell performs before env splits, or env's own
+// ${VARNAME} expansion), and ahead of a `--` terminator in the
+// body, after which an appended option would be the destination.
+// Returns the plain body edits, where the body starts in the
+// decoded operand, and the operand's decode mapping, with
+// enforced=true only when the edits now carry BatchMode=yes ahead
+// of anything appended after the operand; when the body needs no
+// edit (plain `ssh`, an expandable program naming the whole
+// command, a body env would reject) enforced=false and the caller
+// appends after the operand as before. Env assignments and options
+// in the body (`-i ssh ...`, `FOO=bar ssh ...`, a nested `env`)
+// are skipped to the program; a nested split-string in the body
+// is left alone rather than rewritten through two layers of env
+// quoting.
+@(private)
+tap_ssh_split_body_batch_mode_edits :: proc(
+	words: []string,
+	idx: int,
+) -> (
+	[dynamic]Tap_Ssh_Split_Body_Edit,
+	int,
+	[]int,
+	[]int,
+	[]u8,
+	bool,
+) {
+	edits := make([dynamic]Tap_Ssh_Split_Body_Edit, context.temp_allocator)
+	if idx < 0 || idx >= len(words) {
+		return edits, 0, nil, nil, nil, false
+	}
+	raw_word := words[idx]
+	decoded, operand_starts, operand_ends, operand_ctx := tap_shell_decode_mapped(raw_word)
+	prefix_len := -1
+	if idx > 0 {
+		prev := tap_shell_decode(words[idx - 1])
+		separate := prev == "-S" || prev == "--split-string"
+		if !separate && len(prev) > 2 && prev[0] == '-' && prev[1] != '-' &&
+		   prev[len(prev) - 1] == 'S' {
+			separate = true
+			for j := 1; j < len(prev) - 1; j += 1 {
+				if prev[j] != 'i' && prev[j] != '0' {
+					separate = false
+				}
+			}
+		}
+		if separate {
+			prefix_len = 0
+		}
+	}
+	if prefix_len < 0 {
+		if strings.has_prefix(decoded, "--split-string=") {
+			prefix_len = len("--split-string=")
+		} else if len(decoded) > 2 && decoded[0] == '-' && decoded[1] != '-' {
+			for j := 1; j < len(decoded); j += 1 {
+				if decoded[j] == 'S' {
+					prefix_len = j + 1
+					break
+				}
+				if decoded[j] != 'i' && decoded[j] != '0' {
+					break
+				}
+			}
+		}
+	}
+	if prefix_len < 0 || prefix_len >= len(decoded) {
+		return edits, 0, nil, nil, nil, false
+	}
+	body := decoded[prefix_len:]
+	tokens, valid := tap_env_split_tokens(body, prefix_len, raw_word, operand_starts, operand_ends, operand_ctx)
+	if !valid || len(tokens) == 0 {
+		return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+	}
+	append_edit :: proc(
+		edits: ^[dynamic]Tap_Ssh_Split_Body_Edit,
+		body: string,
+		prefix_len: int,
+		operand_ctx: []u8,
+		start, end: int,
+		text: string,
+	) {
+		start_ctx: u8 = 0
+		if prefix_len + start < len(operand_ctx) {
+			start_ctx = operand_ctx[prefix_len + start]
+		} else if len(operand_ctx) > 0 {
+			start_ctx = operand_ctx[len(operand_ctx) - 1]
+		}
+		end_ctx := start_ctx
+		if end > start && prefix_len + end - 1 < len(operand_ctx) {
+			end_ctx = operand_ctx[prefix_len + end - 1]
+		}
+		append(edits, Tap_Ssh_Split_Body_Edit{
+			start     = start,
+			end       = end,
+			text      = text,
+			start_ctx = start_ctx,
+			end_ctx   = end_ctx,
+		})
+	}
+
+	// Skip env's own assignments and options in the body to the
+	// program; a nested env restarts the same skipping.
+	program_idx := -1
+	i := 0
+	prefix_loop: for i < len(tokens) {
+		tok := tokens[i]
+		value := tok.value
+		if value == "--" && !tok.expandable {
+			i += 1
+			if i >= len(tokens) {
+				break prefix_loop
+			}
+			tok = tokens[i]
+			value = tok.value
+			program_idx = i
+			i += 1
+			if !tok.expandable && tap_env_split_is_env(value) {
+				program_idx = -1
+				continue prefix_loop
+			}
+			break prefix_loop
+		}
+		if value == "--split-string" || strings.has_prefix(value, "--split-string=") {
+			return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+		}
+		if tap_shell_assignment_shaped(value) {
+			eq := strings.index_byte(value, '=')
+			if tok.first_expandable < 0 || tok.first_expandable > eq {
+				i += 1
+				continue prefix_loop
+			}
+		}
+		switch value {
+		case "-i", "--ignore-environment", "-0", "--null", "-", "-v", "--debug":
+			i += 1
+			continue prefix_loop
+		case "-u", "--unset", "-C", "--chdir":
+			i += 2
+			continue prefix_loop
+		}
+		if strings.has_prefix(value, "--unset=") || strings.has_prefix(value, "--chdir=") {
+			i += 1
+			continue prefix_loop
+		}
+		if len(value) > 1 && value[0] == '-' && value[1] != '-' && !tok.expandable {
+			consumed_next := false
+			valid_cluster := true
+			for j := 1; j < len(value); j += 1 {
+				switch value[j] {
+				case 'i', '0', 'v':
+				case 'u', 'C':
+					consumed_next = j == len(value) - 1
+					j = len(value)
+				case 'S':
+					// Nested split-string: leave both layers
+					// for env rather than rewrite through them.
+					return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+				case:
+					valid_cluster = false
+					j = len(value)
+				}
+			}
+			if valid_cluster {
+				i += 2 if consumed_next else 1
+				continue prefix_loop
+			}
+		}
+		program_idx = i
+		i += 1
+		if !tok.expandable && tap_env_split_is_env(value) {
+			program_idx = -1
+			continue prefix_loop
+		}
+		break prefix_loop
+	}
+	if program_idx < 0 {
+		return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+	}
+
+	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
+	found_at := -1
+	expandable_at := -1
+	expandable_insert_at := -1
+	terminator_at := -1
+	for i < len(tokens) {
+		tok := tokens[i]
+		value := tok.value
+		if value == "--" && !tok.expandable {
+			terminator_at = i
+			break
+		}
+		if len(value) < 2 || value[0] != '-' || value[1] == '-' {
+			if tok.expandable && expandable_at < 0 {
+				expandable_at = i
+				expandable_insert_at = i
+			}
+			i += 1
+			continue
+		}
+		consumed_next := false
+		handled := false
+		for j := 1; j < len(value); j += 1 {
+			if tok.first_expandable >= 0 && j >= tok.first_expandable {
+				// The expansion sits inside the cluster before
+				// any -o or operand-taking letter settled what
+				// this argument is.
+				if expandable_at < 0 {
+					expandable_at = i
+					expandable_insert_at = i
+				}
+				handled = true
+				break
+			}
+			if value[j] == 'o' {
+				rest := value[j + 1:]
+				if len(rest) == 0 {
+					if i + 1 < len(tokens) {
+						next := tokens[i + 1]
+						if tap_is_batch_mode_assignment(next.value) {
+							sep := tap_batch_mode_separator_index(next.value)
+							if next.first_expandable < 0 || next.first_expandable > sep {
+								append_edit(&edits, body, prefix_len, operand_ctx,
+									next.start, next.end, "BatchMode=yes")
+								if found_at < 0 {
+									found_at = i
+								}
+							} else if expandable_at < 0 {
+								expandable_at = i + 1
+								expandable_insert_at = i
+							}
+						} else if next.expandable && expandable_at < 0 {
+							expandable_at = i + 1
+							expandable_insert_at = i
+						}
+						consumed_next = true
+					}
+					// A trailing -o awaits the following shell
+					// word as its operand; nothing in the body
+					// settles BatchMode.
+				} else if tap_is_batch_mode_assignment(rest) {
+					sep := j + 1 + tap_batch_mode_separator_index(rest)
+					if tok.first_expandable < 0 || tok.first_expandable > sep {
+						append_edit(&edits, body, prefix_len, operand_ctx,
+							tok.start, tok.end,
+							strings.concatenate({value[:j + 1], "BatchMode=yes"}, context.temp_allocator))
+						if found_at < 0 {
+							found_at = i
+						}
+					} else if expandable_at < 0 {
+						expandable_at = i
+						expandable_insert_at = i
+					}
+				} else if tok.expandable && expandable_at < 0 {
+					expandable_at = i
+					expandable_insert_at = i
+				}
+				handled = true
+				break
+			}
+			if strings.index_byte(ssh_operand_opts, value[j]) >= 0 {
+				if j == len(value) - 1 {
+					if i + 1 < len(tokens) {
+						if tokens[i + 1].expandable && expandable_at < 0 {
+							expandable_at = i + 1
+							expandable_insert_at = i
+						}
+						consumed_next = true
+					}
+				} else if tok.expandable && expandable_at < 0 {
+					expandable_at = i
+					expandable_insert_at = i
+				}
+				handled = true
+				break
+			}
+		}
+		if !handled && tok.expandable && expandable_at < 0 {
+			expandable_at = i
+			expandable_insert_at = i
+		}
+		i += 2 if consumed_next else 1
+	}
+
+	enforced := false
+	if expandable_insert_at >= 0 && !(found_at >= 0 && found_at < expandable_at) {
+		at := tokens[expandable_insert_at].start
+		append_edit(&edits, body, prefix_len, operand_ctx, at, at, "-o BatchMode=yes ")
+		enforced = true
+	} else if found_at >= 0 {
+		enforced = true
+	} else if terminator_at >= 0 {
+		at := tokens[terminator_at].start
+		append_edit(&edits, body, prefix_len, operand_ctx, at, at, "-o BatchMode=yes ")
+		enforced = true
+	}
+	if !enforced {
+		return make([dynamic]Tap_Ssh_Split_Body_Edit, context.temp_allocator),
+			prefix_len, operand_starts, operand_ends, operand_ctx, false
+	}
+	return edits, prefix_len, operand_starts, operand_ends, operand_ctx, true
+}
+
+// tap_env_split_is_env reports whether a split-body program token
+// names env itself, whose own assignments and options then precede
+// the real program in the body.
+@(private)
+tap_env_split_is_env :: proc(value: string) -> bool {
+	program := strings.to_lower(value, context.temp_allocator)
+	if idx := strings.last_index_byte(program, '/'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	if idx := strings.last_index_byte(program, '\\'); idx >= 0 {
+		program = program[idx + 1:]
+	}
+	return program == "env" || program == "env.exe"
+}
+
+// tap_shell_apply_raw_edits applies raw edits to a raw shell word,
+// rightmost first so earlier spans keep their offsets; at a shared
+// start (an insertion ahead of a rewritten span) the wider
+// replacement goes first, leaving the insertion before it.
+@(private)
+tap_shell_apply_raw_edits :: proc(raw_word: string, edits: [dynamic]Tap_Shell_Raw_Edit) -> string {
+	for i := 1; i < len(edits); i += 1 {
+		for j := i; j > 0; j -= 1 {
+			a, b := edits[j - 1], edits[j]
+			if a.start > b.start || (a.start == b.start && a.end >= b.end) {
+				break
+			}
+			edits[j - 1], edits[j] = b, a
+		}
+	}
+	result := raw_word
+	for edit in edits {
+		result = strings.concatenate(
+			{result[:edit.start], edit.text, result[edit.end:]},
+			context.temp_allocator,
+		)
+	}
+	return result
+}
+
+// tap_ssh_apply_split_body_edits applies split-body edits to the
+// split operand word itself, mapping each body span through the
+// operand's decode mapping and encoding the replacement for the
+// quoting context it lands in, so expansions elsewhere in the word
+// keep their original quoting.
+@(private)
+tap_ssh_apply_split_body_edits :: proc(
+	words: ^[dynamic]string,
+	idx: int,
+	edits: []Tap_Ssh_Split_Body_Edit,
+	prefix_len: int,
+	operand_starts, operand_ends: []int,
+) {
+	raw_edits := make([dynamic]Tap_Shell_Raw_Edit, context.temp_allocator)
+	for edit in edits {
+		raw_start, raw_end: int
+		if edit.end > edit.start {
+			raw_start = operand_starts[prefix_len + edit.start]
+			raw_end = operand_ends[prefix_len + edit.end - 1]
+		} else if prefix_len + edit.start < len(operand_starts) {
+			raw_start = operand_starts[prefix_len + edit.start]
+			raw_end = raw_start
+		} else {
+			raw_start = operand_ends[len(operand_ends) - 1]
+			raw_end = raw_start
+		}
+		append(&raw_edits, Tap_Shell_Raw_Edit{
+			start = raw_start,
+			end   = raw_end,
+			text  = tap_shell_encode_raw_edit(edit.text, edit.start_ctx, edit.end_ctx),
+		})
+	}
+	words[idx] = tap_shell_apply_raw_edits(words[idx], raw_edits)
+}
+
 // tap_ssh_rewrite_embedded_batch_mode enforces BatchMode at the SSH
 // invocation inside a shell -c wrapper script (`sh -c 'exec ssh -o
 // BatchMode=no "$@"' --`): options inserted after the $0 placeholder
@@ -1423,6 +2147,55 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	if invocation := tap_ssh_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
 		program_idx = invocation
 	}
+	// A split-string body at the invocation (`exec env -S
+	// 'ssh -oBatchMode=no' "$@"`) carries its setting ahead of
+	// the forwarded arguments: enforce BatchMode inside the body
+	// and map those edits through both quoting layers (the body
+	// span's raw offset in the operand word is its offset in the
+	// decoded script, which the script mapping then takes to the
+	// raw script word).
+	split_edits, split_prefix, split_starts, split_ends, _, split_enforced :=
+		tap_ssh_split_body_batch_mode_edits(inner[:], program_idx)
+	if split_enforced {
+		for edit in split_edits {
+			op_start, op_end: int
+			if edit.end > edit.start {
+				op_start = split_starts[split_prefix + edit.start]
+				op_end = split_ends[split_prefix + edit.end - 1]
+			} else if split_prefix + edit.start < len(split_starts) {
+				op_start = split_starts[split_prefix + edit.start]
+				op_end = op_start
+			} else {
+				op_start = split_ends[len(split_ends) - 1]
+				op_end = op_start
+			}
+			script_start := inner_offsets[program_idx] + op_start
+			script_end := inner_offsets[program_idx] + op_end
+			raw_start, raw_end: int
+			ctx_start, ctx_end: u8
+			if script_start < len(script) {
+				raw_start = raw_starts[script_start]
+				ctx_start = raw_ctx[script_start]
+			} else {
+				raw_start = raw_ends[len(script) - 1]
+				ctx_start = raw_ctx[len(script) - 1]
+			}
+			if script_end > script_start {
+				raw_end = raw_ends[script_end - 1]
+				ctx_end = raw_ctx[script_end - 1]
+			} else {
+				raw_end = raw_start
+				ctx_end = ctx_start
+			}
+			append(&edits, Tap_Shell_Raw_Edit{
+				start = raw_start,
+				end   = raw_end,
+				text  = tap_shell_encode_raw_edit(edit.text, ctx_start, ctx_end),
+			})
+		}
+		words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)
+		return true
+	}
 	insert_at, is_operand := tap_ssh_scan(inner, false, program_idx)
 	// Positional forwarding ("$@", "$0", "${0}", ...) ends the
 	// embedded option list: words after it land after the forwarded
@@ -1486,35 +2259,50 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		}
 	}
 	if expandable_at >= 0 && !(found && found_at < expandable_at) {
-		at := inner_offsets[expandable_insert_at]
-		append(&edits, Tap_Shell_Raw_Edit{
-			start = raw_starts[at],
-			end   = raw_starts[at],
-			text  = tap_shell_encode_raw_edit("-o BatchMode=yes ", raw_ctx[at], raw_ctx[at]),
-		})
+		if expandable_insert_at >= len(inner) {
+			// The expandable word is the pending split option's
+			// operand and the script's last word (`exec env -S
+			// "ssh -i" "$KEY"` with nothing forwarded after it):
+			// the first safe slot is the end of the script, past
+			// the operand, so the option is appended there
+			// instead of indexing a word that does not exist.
+			// SSH still gets no destination and fails with its
+			// ordinary usage error, exactly as unmodified.
+			at := inner_offsets[len(inner) - 1] + len(inner[len(inner) - 1])
+			raw_pos: int
+			ctx_pos: u8
+			if at < len(script) {
+				raw_pos = raw_starts[at]
+				ctx_pos = raw_ctx[at]
+			} else {
+				raw_pos = raw_ends[at - 1]
+				ctx_pos = raw_ctx[at - 1]
+			}
+			append(&edits, Tap_Shell_Raw_Edit{
+				start = raw_pos,
+				end   = raw_pos,
+				text  = tap_shell_encode_raw_edit(" -o BatchMode=yes", ctx_pos, ctx_pos),
+			})
+		} else {
+			at := inner_offsets[expandable_insert_at]
+			text := "-o BatchMode=yes "
+			if at > 0 && script[at - 1] != ' ' && script[at - 1] != '\t' {
+				// Glued to the preceding word or separator
+				// (`"$KEY"&&echo done`): without a leading
+				// space the option would join that word and
+				// become part of its operand.
+				text = " -o BatchMode=yes "
+			}
+			append(&edits, Tap_Shell_Raw_Edit{
+				start = raw_starts[at],
+				end   = raw_starts[at],
+				text  = tap_shell_encode_raw_edit(text, raw_ctx[at], raw_ctx[at]),
+			})
+		}
 	} else if !found {
 		return false
 	}
-	// Apply rightmost first so earlier spans keep their offsets; at
-	// a shared start (insertion ahead of a rewritten word) the
-	// wider replacement goes first, leaving the insertion before it.
-	for i := 1; i < len(edits); i += 1 {
-		for j := i; j > 0; j -= 1 {
-			a, b := edits[j - 1], edits[j]
-			if a.start > b.start || (a.start == b.start && a.end >= b.end) {
-				break
-			}
-			edits[j - 1], edits[j] = b, a
-		}
-	}
-	result := raw_script
-	for edit in edits {
-		result = strings.concatenate(
-			{result[:edit.start], edit.text, result[edit.end:]},
-			context.temp_allocator,
-		)
-	}
-	words[script_idx] = result
+	words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)
 	return true
 }
 
@@ -1551,6 +2339,20 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	// An embedded BatchMode=no inside the wrapper script precedes
 	// anything forwarded after $0; rewrite it in place first.
 	embedded_batch_yes := tap_ssh_rewrite_embedded_batch_mode(&words, script_idx)
+	// Likewise a BatchMode=no inside a split-string body precedes
+	// anything appended after the operand (`env -S
+	// 'ssh -oBatchMode=no' -o BatchMode=yes` would stay
+	// interactive, OpenSSH keeping the first value): enforce it
+	// inside the body before scanning the following words.
+	split_batch_yes := false
+	if script_idx < 0 {
+		split_edits, split_prefix, split_starts, split_ends, _, split_enforced :=
+			tap_ssh_split_body_batch_mode_edits(words[:], scan_idx)
+		if split_enforced {
+			tap_ssh_apply_split_body_edits(&words, scan_idx, split_edits[:], split_prefix, split_starts, split_ends)
+			split_batch_yes = true
+		}
+	}
 	insert_at, is_operand := tap_ssh_scan(words, false, scan_idx)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
@@ -1615,11 +2417,11 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			}
 		}
 	}
-	if !embedded_batch_yes && expandable_at >= 0 && !(found && found_at < expandable_at) {
+	if !embedded_batch_yes && !split_batch_yes && expandable_at >= 0 && !(found && found_at < expandable_at) {
 		// The expansion may introduce BatchMode=no ahead of any
 		// explicit setting; the enforced value must come first.
 		inject_at(&words, expandable_insert_at, "-o", "BatchMode=yes")
-	} else if !found && !embedded_batch_yes {
+	} else if !found && !embedded_batch_yes && !split_batch_yes {
 		if needs_placeholder {
 			// No $0 word yet: without a placeholder the
 			// inserted option would become $0 and only its

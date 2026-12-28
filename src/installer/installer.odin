@@ -1135,47 +1135,225 @@ owned_link_target :: proc(abs_target, owner_dir, canon_dir: string, exact_keg: b
 }
 
 // claim_entry_name names a claim sibling so the displaced entry's
-// original path is recoverable from the name alone:
-// `<prefix><pid>-<seq>-<basename>`. A near-NAME_MAX basename that
-// would push the claim name past the filesystem limit falls back
-// to the unencoded form, whose claim still completes in-process;
-// only its interruption recovery is unavailable.
-claim_entry_name :: proc(prefix, path: string, seq: i64) -> string {
+// original path is recoverable after an interruption. The usual
+// form encodes it in the name alone:
+// `<prefix><pid>-<seq>-<basename>` (encoded=true). A near-NAME_MAX
+// basename that would push that name past the filesystem limit
+// instead gets the bounded form `<prefix><pid>-<seq>`
+// (encoded=false), which does not embed the basename at all: the
+// original basename is then persisted in a durable metadata
+// sibling (`<claim name>.meta`, see write_claim_metadata) before
+// the entry is moved, and the recovery scanner rejoins the two.
+claim_entry_name :: proc(prefix, path: string, seq: i64) -> (name: string, encoded: bool) {
 	base := path
 	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
 		base = path[idx + 1:]
 	}
-	name := fmt.tprintf("%s%d-%d-%s", prefix, os.get_pid(), seq, base)
+	name = fmt.tprintf("%s%d-%d-%s", prefix, os.get_pid(), seq, base)
 	if len(name) > 255 {
-		return fmt.tprintf("%s%d-%d", prefix, os.get_pid(), seq)
+		return fmt.tprintf("%s%d-%d", prefix, os.get_pid(), seq), false
 	}
-	return name
+	return name, true
 }
 
-// parse_claim_entry_name splits a claim name into claiming pid and
-// original basename. The unencoded fallback form reports ok=false.
+// claim_name_read_number reads a decimal run at the start of s.
+claim_name_read_number :: proc(s: string) -> (value, consumed: int, valid: bool) {
+	for consumed < len(s) && s[consumed] >= '0' && s[consumed] <= '9' {
+		value = value * 10 + int(s[consumed] - '0')
+		consumed += 1
+	}
+	return value, consumed, consumed > 0
+}
+
+// parse_claim_entry_name splits an encoded claim name into
+// claiming pid and original basename. The bounded (metadata)
+// form reports ok=false; parse_claim_stem_name recognises it.
 parse_claim_entry_name :: proc(prefix, name: string) -> (pid: int, base: string, ok: bool) {
 	if !strings.has_prefix(name, prefix) {
 		return 0, "", false
 	}
 	rest := name[len(prefix):]
-	read_number :: proc(s: string) -> (value, consumed: int, valid: bool) {
-		for consumed < len(s) && s[consumed] >= '0' && s[consumed] <= '9' {
-			value = value * 10 + int(s[consumed] - '0')
-			consumed += 1
-		}
-		return value, consumed, consumed > 0
-	}
-	pid_value, n, valid := read_number(rest)
+	pid_value, n, valid := claim_name_read_number(rest)
 	if !valid || n >= len(rest) || rest[n] != '-' {
 		return 0, "", false
 	}
 	rest = rest[n + 1:]
-	_, n, valid = read_number(rest)
+	_, n, valid = claim_name_read_number(rest)
 	if !valid || n >= len(rest) || rest[n] != '-' || n + 1 >= len(rest) {
 		return 0, "", false
 	}
 	return pid_value, rest[n + 1:], true
+}
+
+// parse_claim_stem_name recognises exactly the bounded claim form
+// `<prefix><pid>-<seq>` (nothing after the sequence), returning
+// the claiming pid. A metadata sibling is this name plus
+// CLAIM_METADATA_SUFFIX, so stripping that suffix and parsing the
+// stem identifies the claim a metadata file belongs to — and an
+// encoded claim for a basename ending in ".meta" never parses as
+// a stem, so the two forms cannot be confused.
+parse_claim_stem_name :: proc(prefix, name: string) -> (pid: int, ok: bool) {
+	if !strings.has_prefix(name, prefix) {
+		return 0, false
+	}
+	rest := name[len(prefix):]
+	pid_value, n, valid := claim_name_read_number(rest)
+	if !valid || n >= len(rest) || rest[n] != '-' {
+		return 0, false
+	}
+	rest = rest[n + 1:]
+	_, n, valid = claim_name_read_number(rest)
+	if !valid || n != len(rest) {
+		return 0, false
+	}
+	return pid_value, true
+}
+
+// Claim metadata for bounded (long-basename) claims: a sibling
+// file `<claim name>.meta` holding a header line followed by the
+// original basename verbatim (a basename may itself contain
+// newlines, so everything after the header is the basename).
+CLAIM_METADATA_SUFFIX :: ".meta"
+CLAIM_METADATA_HEADER :: "ubrew-claim-meta-v1\n"
+
+// claim_destination_dir splits path into its directory ("." for a
+// bare basename, "/" for a root entry) and basename.
+claim_destination_dir :: proc(path: string) -> (dir, base: string) {
+	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
+		return path[:idx] if idx > 0 else "/", path[idx + 1:]
+	}
+	return ".", path
+}
+
+// sync_claim_dir fsyncs dir so a directory entry created or
+// renamed within it (claim metadata, the claim itself) is durable,
+// not merely visible to a later process after a crash.
+sync_claim_dir :: proc(dir: string) -> os.Error {
+	fd, err := os.open(dir)
+	if err != nil {
+		return err
+	}
+	defer os.close(fd)
+	return os.sync(fd)
+}
+
+// claim_sync_unsupported reports whether a sync failure means the
+// filesystem offers no fsync at all (some FUSE/NFS mounts reject
+// directory fsync with EINVAL), as opposed to a real I/O failure.
+// The written metadata still survives a process crash — the
+// interruption recovery exists for — so an unsupported sync does
+// not block the claim, exactly as encoded claims never synced;
+// any other sync failure aborts before the entry is moved.
+claim_sync_unsupported :: proc(err: os.Error) -> bool {
+	if err == .Unsupported {
+		return true
+	}
+	code, is_platform := os.is_platform_error(err)
+	if !is_platform {
+		return false
+	}
+	return code == i32(posix.Errno.EINVAL) ||
+	       code == i32(posix.Errno.ENOTSUP) ||
+	       code == i32(posix.Errno.EOPNOTSUPP) ||
+	       code == i32(posix.Errno.ENOSYS)
+}
+
+// write_claim_metadata durably records base as the original
+// basename of the bounded claim at meta_path, before the claimed
+// entry is moved: the file is created exclusively (an existing
+// metadata file means the claim name is taken, reported as
+// .Exist so the caller picks the next sequence rather than
+// overwriting another claim's record), written, fsynced, and the
+// directory fsynced, so a crash at any later point leaves a
+// recovery record at least as durable as the claim rename that
+// follows it (where the filesystem offers no fsync, the written
+// record still survives a process crash; see
+// claim_sync_unsupported). On any other failure the partial file
+// is removed and the caller must not move the entry.
+write_claim_metadata :: proc(meta_path, dir, base: string) -> os.Error {
+	fd, err := os.open(meta_path, os.O_WRONLY | os.O_CREATE | os.O_EXCL, os.Permissions_Default_File)
+	if err != nil {
+		return err
+	}
+	content := fmt.tprintf("%s%s", CLAIM_METADATA_HEADER, base)
+	written := 0
+	for written < len(content) {
+		n, werr := os.write(fd, transmute([]byte)content[written:])
+		if werr != nil {
+			_ = os.close(fd)
+			_ = os.remove(meta_path)
+			return werr
+		}
+		if n <= 0 {
+			_ = os.close(fd)
+			_ = os.remove(meta_path)
+			return .Invalid_Write
+		}
+		written += n
+	}
+	if serr := os.sync(fd); serr != nil && !claim_sync_unsupported(serr) {
+		_ = os.close(fd)
+		_ = os.remove(meta_path)
+		return serr
+	}
+	if cerr := os.close(fd); cerr != nil {
+		_ = os.remove(meta_path)
+		return cerr
+	}
+	if derr := sync_claim_dir(dir); derr != nil && !claim_sync_unsupported(derr) {
+		_ = os.remove(meta_path)
+		return derr
+	}
+	return nil
+}
+
+// read_claim_metadata reads and validates a claim metadata file,
+// returning the recorded original basename (temp-allocated).
+// Anything else — unreadable, not a regular file, wrong header,
+// or a basename that is empty, contains a separator or NUL, or
+// is "." or ".." — reports ok=false: such a record cannot name
+// the destination its claim displaced.
+read_claim_metadata :: proc(meta_path: string) -> (base: string, ok: bool) {
+	if fi, ferr := os.lstat(meta_path, context.temp_allocator); ferr == nil {
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return "", false
+		}
+	} else {
+		return "", false
+	}
+	data, rerr := os.read_entire_file(meta_path, context.temp_allocator)
+	if rerr != nil {
+		return "", false
+	}
+	defer delete(data, context.temp_allocator)
+	content := string(data)
+	if !strings.has_prefix(content, CLAIM_METADATA_HEADER) {
+		return "", false
+	}
+	base = content[len(CLAIM_METADATA_HEADER):]
+	if len(base) == 0 || len(base) > 4096 || base == "." || base == ".." ||
+	   strings.contains(base, "/") || strings.contains(base, "\x00") {
+		return "", false
+	}
+	return strings.clone(base, context.temp_allocator), true
+}
+
+// remove_claim_metadata deletes a settled claim's metadata file
+// ("" for encoded claims, which have none). Confirmed absence is
+// success — a concurrent recoverer may have cleaned it — while
+// any other failure reports false so the pass stays incomplete
+// and a retry's orphan-metadata recovery can finish the cleanup.
+remove_claim_metadata :: proc(meta_path: string) -> bool {
+	if len(meta_path) == 0 {
+		return true
+	}
+	if rerr := os.remove(meta_path); rerr != nil && rerr != .Not_Exist {
+		fmt.eprintf("Warning: could not remove claim metadata %s: %v\n", meta_path, rerr)
+		return false
+	}
+	return true
 }
 
 // claim_pid_alive reports whether pid may still be running its
@@ -1202,10 +1380,14 @@ Claim_Recovery_Mode :: enum {
 
 // Stranded_Claim is one dead claimer's claim found by a directory
 // scan, indexed by destination directory, claim prefix and the
-// original basename encoded in the claim name.
+// original basename — encoded in the claim name, or recorded in
+// its metadata sibling for a bounded long-basename claim (whose
+// claim entry may already be gone, leaving orphan metadata that
+// recovery settles by removing the record).
 Stranded_Claim :: struct {
 	dir:        string, // owned clone
 	claim_path: string, // owned clone
+	meta_path:  string, // owned clone, "" for encoded claims
 	prefix:     string, // claim-name prefix literal
 	base:       string, // owned clone of the original basename
 	settled:    bool,   // deleted, restored, or confirmed vanished
@@ -1233,6 +1415,14 @@ Stranded_Claim_Index :: struct {
 	// directory, claim prefix and original basename, so recovery
 	// consults only the claims for its own path.
 	claims_by_destination: map[string][dynamic]int,
+	// unattributable_claims holds "dir\x00prefix" keys where the
+	// scan found a dead claimer's bounded claim whose original
+	// basename cannot be recovered (metadata missing — a claim
+	// stranded by a version without metadata — or unreadable).
+	// Such an entry is hidden beside some destination in that
+	// directory, so recovery there reports incomplete rather
+	// than complete until it is removed by hand.
+	unattributable_claims: map[string]bool,
 	dir_scans:    int,
 	// rename_no_replace is the atomic-claim primitive; nil means
 	// platform.rename_no_replace. It is a field, not a global, so
@@ -1247,15 +1437,21 @@ stranded_claim_index_init :: proc(index: ^Stranded_Claim_Index) {
 	index.probed_dirs = make(map[string]bool)
 	index.claims = make([dynamic]Stranded_Claim)
 	index.claims_by_destination = make(map[string][dynamic]int)
+	index.unattributable_claims = make(map[string]bool)
 }
 
 stranded_claim_index_destroy :: proc(index: ^Stranded_Claim_Index) {
 	for claim in index.claims {
 		delete(claim.dir)
 		delete(claim.claim_path)
+		delete(claim.meta_path)
 		delete(claim.base)
 	}
 	delete(index.claims)
+	for key in index.unattributable_claims {
+		delete(key)
+	}
+	delete(index.unattributable_claims)
 	for key, indices in index.claims_by_destination {
 		delete(key)
 		delete(indices)
@@ -1343,12 +1539,135 @@ restore_claim :: proc(index: ^Stranded_Claim_Index, claim_path, dst_path: string
 	return false
 }
 
+// Claim_Destination_Result is the outcome of claim_destination.
+Claim_Destination_Result :: enum {
+	Claimed,     // entry moved to claim_path; caller judges and settles it
+	Unsupported, // no atomic claim on this filesystem; caller falls back
+	Failed,      // claim could not complete; caller re-inspects the destination
+	Exhausted,   // every claim name tried was taken
+}
+
+// claim_destination atomically claims the entry at path under a
+// unique sibling name (see claim_entry_name), for both owned
+// removal (.ubrew-remove-) and replacement (.ubrew-repair-). A
+// long basename's bounded claim name cannot carry the original
+// basename, so its metadata sibling is persisted durably first
+// (write_claim_metadata) and only then is the entry moved: a
+// crash after the move leaves claim and record together for the
+// recovery scanner, and a metadata failure moves nothing. On
+// Claimed the caller owns meta_path ("" for encoded claims): it
+// removes the record once the claimed entry is settled, and
+// keeps it when the entry is retained at claim_path so recovery
+// can still attribute it. Every other outcome removes any
+// metadata written here, since nothing was displaced.
+claim_destination :: proc(index: ^Stranded_Claim_Index, prefix, path: string) -> (claim_path, meta_path: string, result: Claim_Destination_Result) {
+	dir, base := claim_destination_dir(path)
+	for _ in 0 ..< 16 {
+		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
+		claim_name, encoded := claim_entry_name(prefix, path, seq)
+		switch dir {
+		case ".":
+			claim_path = claim_name
+		case "/":
+			claim_path = fmt.tprintf("/%s", claim_name)
+		case:
+			claim_path = fmt.tprintf("%s/%s", dir, claim_name)
+		}
+		meta_path = ""
+		if !encoded {
+			meta_path = fmt.tprintf("%s%s", claim_path, CLAIM_METADATA_SUFFIX)
+			if merr := write_claim_metadata(meta_path, dir, base); merr != nil {
+				if merr == .Exist {
+					continue // claim name taken; try the next sequence
+				}
+				fmt.eprintf("Warning: could not persist claim metadata %s for %s: %v\n", meta_path, path, merr)
+				return "", "", .Failed
+			}
+		}
+		switch claim_rename(index, path, claim_path) {
+		case .Ok:
+			if len(meta_path) > 0 {
+				// Best effort: the metadata record is already
+				// durable, so recovery can attribute the claim
+				// even if this directory sync fails; the entry
+				// is moved either way and must be judged.
+				_ = sync_claim_dir(dir)
+			}
+			return claim_path, meta_path, .Claimed
+		case .Exists:
+			_ = remove_claim_metadata(meta_path)
+			continue // claim name taken; try the next sequence
+		case .Unsupported:
+			_ = remove_claim_metadata(meta_path)
+			return "", "", .Unsupported
+		case .Failed:
+			_ = remove_claim_metadata(meta_path)
+			return "", "", .Failed
+		}
+	}
+	return "", "", .Exhausted
+}
+
+// settle_stranded_claim marks a stranded claim settled once its
+// metadata record (if any) is removed. A metadata removal
+// failure leaves the claim unsettled so repeat consultation
+// retries the cleanup, and reports false so the pass stays
+// incomplete meanwhile.
+settle_stranded_claim :: proc(claim: ^Stranded_Claim) -> bool {
+	if !remove_claim_metadata(claim.meta_path) {
+		return false
+	}
+	claim.settled = true
+	return true
+}
+
+// index_stranded_claim records one dead claimer's claim in the
+// index under its destination directory, prefix and basename.
+index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta_name, prefix, base: string) {
+	append(&index.claims, Stranded_Claim{
+		dir = strings.clone(dir),
+		claim_path = strings.clone(fmt.tprintf("%s/%s", dir, claim_name)),
+		meta_path = strings.clone(fmt.tprintf("%s/%s", dir, meta_name)) if len(meta_name) > 0 else "",
+		prefix = prefix,
+		base = strings.clone(base),
+	})
+	key := fmt.tprintf("%s\x00%s%s", dir, prefix, base)
+	indices, indexed := index.claims_by_destination[key]
+	append(&indices, len(index.claims) - 1)
+	if indexed {
+		index.claims_by_destination[key] = indices
+	} else {
+		index.claims_by_destination[strings.clone(key)] = indices
+	}
+}
+
+// note_unattributable_claim records that dir holds a dead
+// claimer's bounded claim under prefix whose original basename
+// cannot be recovered, warning once per directory and prefix:
+// recovery there must report incomplete (see
+// unattributable_claims) instead of complete with the displaced
+// entry hidden beside its destination.
+note_unattributable_claim :: proc(index: ^Stranded_Claim_Index, dir, prefix, claim_name: string) {
+	key := fmt.tprintf("%s\x00%s", dir, prefix)
+	if key in index.unattributable_claims {
+		return
+	}
+	index.unattributable_claims[strings.clone(key)] = true
+	fmt.eprintf("Warning: stranded claim %s/%s has no readable claim metadata; its original destination cannot be recovered automatically\n", dir, claim_name)
+}
+
 // ensure_stranded_claims_scanned enumerates dir once per pass and
-// indexes every dead claimer's claim in it (both prefixes). It
-// returns false when enumeration was inconclusive: recovery for
-// paths in dir is then unknown and reported incomplete, and the
-// directory is not rescanned within the pass — a retry pass gets
-// a fresh index. Confirmed absence is conclusive: no claim can be
+// indexes every dead claimer's claim in it (both prefixes): an
+// encoded claim by the basename in its name, a bounded
+// long-basename claim by the basename in its metadata sibling
+// (indexed even when the claim entry itself is already gone, so
+// recovery removes the orphan record). A bounded claim whose
+// metadata is missing or unreadable cannot be attributed to a
+// destination and is noted as unattributable. It returns false
+// when enumeration was inconclusive: recovery for paths in dir
+// is then unknown and reported incomplete, and the directory is
+// not rescanned within the pass — a retry pass gets a fresh
+// index. Confirmed absence is conclusive: no claim can be
 // stranded in a directory that does not exist.
 ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string) -> bool {
 	if conclusive, scanned := index.scanned_dirs[dir]; scanned {
@@ -1363,29 +1682,56 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
 	index.scanned_dirs[strings.clone(dir)] = true
+	// Presence set for rejoining bounded claims with their
+	// metadata siblings, whichever the scan reaches first.
+	present := make(map[string]bool, context.temp_allocator)
+	defer delete(present)
+	for info in infos {
+		present[info.name] = true
+	}
 	prefixes := [2]string{".ubrew-remove-", ".ubrew-repair-"}
 	for info in infos {
 		for prefix in prefixes {
-			pid, claim_base, ok := parse_claim_entry_name(prefix, info.name)
-			if !ok || claim_pid_alive(pid) {
-				continue
-			}
 			// A live claimer's claim (including this process's
 			// own, possibly active on another thread) is never
 			// indexed, so recovery can never touch it.
-			append(&index.claims, Stranded_Claim{
-				dir = strings.clone(dir),
-				claim_path = strings.clone(fmt.tprintf("%s/%s", dir, info.name)),
-				prefix = prefix,
-				base = strings.clone(claim_base),
-			})
-			key := fmt.tprintf("%s\x00%s%s", dir, prefix, claim_base)
-			indices, indexed := index.claims_by_destination[key]
-			append(&indices, len(index.claims) - 1)
-			if indexed {
-				index.claims_by_destination[key] = indices
-			} else {
-				index.claims_by_destination[strings.clone(key)] = indices
+			if strings.has_suffix(info.name, CLAIM_METADATA_SUFFIX) {
+				stem := info.name[:len(info.name) - len(CLAIM_METADATA_SUFFIX)]
+				if pid, stem_ok := parse_claim_stem_name(prefix, stem); stem_ok {
+					if claim_pid_alive(pid) {
+						continue
+					}
+					base, meta_ok := read_claim_metadata(fmt.tprintf("%s/%s", dir, info.name))
+					if meta_ok {
+						index_stranded_claim(index, dir, stem, info.name, prefix, base)
+					} else if stem in present {
+						// A displaced entry whose record cannot be
+						// read: unattributable. Without the claim
+						// entry it is only a partial record from a
+						// crash before the move, and nothing is
+						// hidden, so it is left alone.
+						note_unattributable_claim(index, dir, prefix, stem)
+					}
+					continue
+				}
+				// Not a metadata stem: an encoded claim for a
+				// basename ending in the metadata suffix, judged
+				// by the encoded parse below.
+			}
+			if pid, claim_base, ok := parse_claim_entry_name(prefix, info.name); ok {
+				if !claim_pid_alive(pid) {
+					index_stranded_claim(index, dir, info.name, "", prefix, claim_base)
+				}
+				continue
+			}
+			if pid, stem_ok := parse_claim_stem_name(prefix, info.name); stem_ok {
+				if claim_pid_alive(pid) {
+					continue
+				}
+				if fmt.tprintf("%s%s", info.name, CLAIM_METADATA_SUFFIX) in present {
+					continue // indexed (or noted) via its metadata
+				}
+				note_unattributable_claim(index, dir, prefix, info.name)
 			}
 		}
 	}
@@ -1395,10 +1741,15 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 // recover_stranded_claims finishes claims for path that a dead
 // process left behind (interrupted before restoration, or
 // restoration refused because the destination was recreated):
-// the claim name encodes the original basename and claiming pid,
-// so a claim whose pid is provably dead can be judged exactly as
-// its claimer would have — a deletable entry is removed, any
-// other entry is renamed back no-replace. Claims come from the
+// the claim name (or, for a bounded long-basename claim, its
+// metadata sibling) records the original basename and claiming
+// pid, so a claim whose pid is provably dead can be judged
+// exactly as its claimer would have — a deletable entry is
+// removed, any other entry is renamed back no-replace, and the
+// metadata record is removed once the claim settles. An
+// unattributable bounded claim in the same directory and prefix
+// also reports incomplete: it hides some destination there, and
+// this path cannot be proven not to be it. Claims come from the
 // per-pass index (one scan per destination directory), and
 // settled claims are marked so repeat consultation for the same
 // path in the same pass is a no-op. Returns complete=false when a
@@ -1413,16 +1764,11 @@ recover_stranded_claims :: proc(
 	exact_keg: bool,
 	repair_failed_dir, repair_canon: string,
 ) -> (complete, restored: bool, removed: int) {
-	dir := "."
-	base := path
-	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
-		dir = path[:idx] if idx > 0 else "/"
-		base = path[idx + 1:]
-	}
+	dir, base := claim_destination_dir(path)
 	if !ensure_stranded_claims_scanned(index, dir) {
 		return false, false, 0
 	}
-	complete = true
+	complete = fmt.tprintf("%s\x00%s", dir, prefix) not_in index.unattributable_claims
 	indices := index.claims_by_destination[fmt.tprintf("%s\x00%s%s", dir, prefix, base)]
 	for claim_index in indices {
 		claim := &index.claims[claim_index]
@@ -1442,10 +1788,16 @@ recover_stranded_claims :: proc(
 			}
 			if deletable {
 				if rerr := os.remove(claim_path); rerr == nil {
-					claim.settled = true
+					if !settle_stranded_claim(claim) {
+						complete = false
+					}
 					removed += 1
 				} else if rerr == .Not_Exist {
-					claim.settled = true // a concurrent recoverer settled it
+					// A concurrent recoverer settled it; only
+					// the metadata record may remain.
+					if !settle_stranded_claim(claim) {
+						complete = false
+					}
 				} else {
 					fmt.eprintf("Warning: could not remove stranded claim %s for %s: %v\n", claim_path, path, rerr)
 					complete = false
@@ -1462,24 +1814,61 @@ recover_stranded_claims :: proc(
 				uninspectable = fi.type == .Symlink
 				os.file_info_delete(fi, context.temp_allocator)
 			} else if ferr == .Not_Exist {
-				claim.settled = true
+				// Already vanished (a concurrent recoverer, or
+				// orphan metadata whose claim never landed or
+				// was settled before a crash): removing the
+				// metadata record settles it.
+				if !settle_stranded_claim(claim) {
+					complete = false
+				}
 				continue
 			} else {
 				uninspectable = true
 			}
 		}
 		if restore_claim(index, claim_path, path) {
-			claim.settled = true
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
 			restored = true
 			if uninspectable {
 				complete = false
 			}
 		} else if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr == .Not_Exist {
-			claim.settled = true
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
 		} else {
 			fmt.eprintf("Warning: stranded claim for %s retained at %s\n", path, claim_path)
 			complete = false
 		}
+	}
+	return complete, restored, removed
+}
+
+// recover_unlink_stranded_claims settles stranded claims for an
+// unlink destination under both claim prefixes, judged by unlink
+// ownership: an owned link may be stranded under .ubrew-repair-
+// (claimed for replacement by a process that died before
+// deleting or restoring it) just as under .ubrew-remove-, and
+// checking only the removal prefix would report cleanup complete
+// with the owned link hidden beside its destination. A stranded
+// entry owned by the unlink scope is deleted, any other entry
+// is restored, and complete is false when either prefix holds an
+// entry that could not be settled.
+recover_unlink_stranded_claims :: proc(
+	index: ^Stranded_Claim_Index,
+	path, owner_dir, canon_dir: string,
+	exact_keg: bool,
+) -> (complete, restored: bool, removed: int) {
+	prefixes := [2]string{".ubrew-remove-", ".ubrew-repair-"}
+	complete = true
+	for prefix in prefixes {
+		recovered, prefix_restored, stranded_removed := recover_stranded_claims(
+			index, path, prefix, .Owned_Remove, owner_dir, canon_dir, exact_keg, "", "")
+		complete = complete && recovered
+		restored = restored || prefix_restored
+		removed += stranded_removed
 	}
 	return complete, restored, removed
 }
@@ -1494,7 +1883,9 @@ recover_stranded_claims :: proc(
 // removing or preserving the entry actually there. Returns
 // complete=false when a stranded entry could not be settled; the
 // caller must then fail the entry rather than link, walk or skip
-// over the hidden entry.
+// over the hidden entry. An unlink destination (Owned_Remove)
+// settles both claim prefixes under unlink ownership (see
+// recover_unlink_stranded_claims), not only the prefix passed.
 recover_absent_destination :: proc(
 	index: ^Stranded_Claim_Index,
 	path, prefix: string,
@@ -1508,6 +1899,11 @@ recover_absent_destination :: proc(
 		return true, 0
 	} else if ferr != .Not_Exist {
 		return true, 0
+	}
+	if mode == .Owned_Remove {
+		recovered, _, stranded_removed := recover_unlink_stranded_claims(
+			index, path, owner_dir, canon_dir, exact_keg)
+		return recovered, stranded_removed
 	}
 	recovered, _, stranded_removed := recover_stranded_claims(
 		index, path, prefix, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
@@ -1528,10 +1924,11 @@ recover_absent_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, 
 	return recover_absent_destination(index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
 }
 
-// recover_unlink_destination settles stranded removal claims for
-// an unlink destination being preserved.
+// recover_unlink_destination settles stranded claims for an
+// unlink destination being preserved, under both claim prefixes
+// judged by unlink ownership (see recover_unlink_stranded_claims).
 recover_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon: string) -> (complete, restored: bool, removed: int) {
-	return recover_stranded_claims(index, dst_path, ".ubrew-remove-", .Owned_Remove, formula_dir, canon, false, "", "")
+	return recover_unlink_stranded_claims(index, dst_path, formula_dir, canon, false)
 }
 
 // recover_absent_unlink_destination is recover_absent_destination
@@ -1594,7 +1991,9 @@ recover_preserved_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_p
 }
 
 // remove_owned_link_matching removes the owned link at link_path
-// and settles any dead claimer's stranded claim for the same path,
+// and settles any dead claimer's stranded claim for the same path
+// under either claim prefix (an owned link stranded under
+// .ubrew-repair- is judged by the same unlink ownership),
 // consulting the per-pass index instead of rescanning the
 // destination directory. stranded_removed counts stranded entries
 // deleted as owned, for the caller's unlink counters.
@@ -1603,8 +2002,8 @@ remove_owned_link_matching :: proc(link_path, owner_dir, canon_dir: string, exac
 	// Settle any dead claimer's stranded claim for this path too:
 	// removing the current entry first frees the destination a
 	// stranded foreign entry needs for restoration.
-	recovered, _, stranded := recover_stranded_claims(
-		index, link_path, ".ubrew-remove-", .Owned_Remove, owner_dir, canon_dir, exact_keg, "", "")
+	recovered, _, stranded := recover_unlink_stranded_claims(
+		index, link_path, owner_dir, canon_dir, exact_keg)
 	return removed && recovered, stranded
 }
 
@@ -1672,43 +2071,26 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 	if !owned_link_target(resolve_link_absolute(link_path, target), owner_dir, canon_dir, exact_keg) {
 		return true
 	}
-	claim_path := ""
-	claimed := false
-	for _ in 0 ..< 16 {
-		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
-		claim_name := claim_entry_name(".ubrew-remove-", link_path, seq)
-		if idx := strings.last_index_byte(link_path, '/'); idx >= 0 {
-			claim_path = fmt.tprintf("%s/%s", link_path[:idx], claim_name)
-		} else {
-			claim_path = claim_name
-		}
-		result := claim_rename(index, link_path, claim_path)
-		if claim_fallback_allowed(result) {
-			return remove_owned_link_unsupported_fallback(link_path, owner_dir, canon_dir, exact_keg, index)
-		}
-		switch result {
-		case .Ok:
-			claimed = true
-		case .Exists:
-			continue // claim name taken; try the next sequence
-		case .Unsupported, .Failed:
-			// No atomic claim: a plain remove could delete a
-			// competitor's replacement. Re-inspect: confirmed
-			// absence or foreign ownership is complete, anything
-			// else retains the keg for retry.
-			if current, cerr := os.read_link(link_path, context.temp_allocator); cerr == nil {
-				if !owned_link_target(resolve_link_absolute(link_path, current), owner_dir, canon_dir, exact_keg) {
-					return true
-				}
-			} else if _, ferr := os.lstat(link_path, context.temp_allocator); ferr == .Not_Exist {
+	claim_path, meta_path, claim_result := claim_destination(index, ".ubrew-remove-", link_path)
+	switch claim_result {
+	case .Claimed:
+	case .Unsupported:
+		return remove_owned_link_unsupported_fallback(link_path, owner_dir, canon_dir, exact_keg, index)
+	case .Failed:
+		// No atomic claim: a plain remove could delete a
+		// competitor's replacement. Re-inspect: confirmed
+		// absence or foreign ownership is complete, anything
+		// else retains the keg for retry.
+		if current, cerr := os.read_link(link_path, context.temp_allocator); cerr == nil {
+			if !owned_link_target(resolve_link_absolute(link_path, current), owner_dir, canon_dir, exact_keg) {
 				return true
 			}
-			fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
-			return false
+		} else if _, ferr := os.lstat(link_path, context.temp_allocator); ferr == .Not_Exist {
+			return true
 		}
-		break
-	}
-	if !claimed {
+		fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
+		return false
+	case .Exhausted:
 		fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
 		return false
 	}
@@ -1717,16 +2099,18 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 	   owned_link_target(resolve_link_absolute(link_path, claimed_target), owner_dir, canon_dir, exact_keg) {
 		if rerr := os.remove(claim_path); rerr != nil {
 			fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", link_path, claim_path, rerr)
-			// Restore the owned link to link_path: left at the claim
-			// name it is undiscoverable (.ubrew-remove-* is never
-			// scanned), and a retry would see link_path missing and
-			// report completion with the claimed symlink stranded.
-			if !restore_claim(index, claim_path, link_path) {
+			// Restore the owned link to link_path so the retry
+			// judges it at its destination; if restoration also
+			// fails, the claim (and its metadata record, for a
+			// long basename) is retained for stranded recovery.
+			if restore_claim(index, claim_path, link_path) {
+				_ = remove_claim_metadata(meta_path)
+			} else {
 				fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
 			}
 			return false
 		}
-		return true
+		return remove_claim_metadata(meta_path)
 	}
 	// The entry actually claimed is foreign, a non-symlink, or
 	// uninspectable: it was never proven this keg's to delete. Put it
@@ -1745,8 +2129,10 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 		}
 	}
 	if restore_claim(index, claim_path, link_path) {
-		return !uninspectable
+		return !uninspectable && remove_claim_metadata(meta_path)
 	}
+	// Retained at the claim name: keep the metadata record so
+	// stranded recovery can still attribute the entry.
 	fmt.eprintf("Warning: link %s changed during owned removal; displaced entry retained at %s\n", link_path, claim_path)
 	return false
 }
@@ -1783,44 +2169,27 @@ Claim_Replaceable_Link_Result :: enum {
 // rechecking replaceability immediately before a plain unlink
 // (see claim_replaceable_link_unsupported_fallback).
 claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> Claim_Replaceable_Link_Result {
-	claim_path := ""
-	claimed := false
-	for _ in 0 ..< 16 {
-		seq := intrinsics.atomic_add(&remove_owned_link_claim_counter, i64(1))
-		claim_name := claim_entry_name(".ubrew-repair-", dst_path, seq)
-		if idx := strings.last_index_byte(dst_path, '/'); idx >= 0 {
-			claim_path = fmt.tprintf("%s/%s", dst_path[:idx], claim_name)
-		} else {
-			claim_path = claim_name
-		}
-		result := claim_rename(index, dst_path, claim_path)
-		if claim_fallback_allowed(result) {
-			return claim_replaceable_link_unsupported_fallback(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
-		}
-		switch result {
-		case .Ok:
-			claimed = true
-		case .Exists:
-			continue // claim name taken; try the next sequence
-		case .Unsupported, .Failed:
-			// No atomic claim: a plain remove could delete a
-			// competitor's replacement. Re-inspect: confirmed
-			// absence is cleared, a proven non-replaceable link
-			// is preserved, anything else fails for retry.
-			if current, cerr := os.read_link(dst_path, context.temp_allocator); cerr == nil {
-				_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, current), formula_dir, canon, repair_failed_dir, repair_canon)
-				if !replaceable {
-					return .Preserved
-				}
-			} else if _, ferr := os.lstat(dst_path, context.temp_allocator); ferr == .Not_Exist {
-				return .Cleared
+	claim_path, meta_path, claim_result := claim_destination(index, ".ubrew-repair-", dst_path)
+	switch claim_result {
+	case .Claimed:
+	case .Unsupported:
+		return claim_replaceable_link_unsupported_fallback(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
+	case .Failed:
+		// No atomic claim: a plain remove could delete a
+		// competitor's replacement. Re-inspect: confirmed
+		// absence is cleared, a proven non-replaceable link
+		// is preserved, anything else fails for retry.
+		if current, cerr := os.read_link(dst_path, context.temp_allocator); cerr == nil {
+			_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, current), formula_dir, canon, repair_failed_dir, repair_canon)
+			if !replaceable {
+				return .Preserved
 			}
-			fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
-			return .Failed
+		} else if _, ferr := os.lstat(dst_path, context.temp_allocator); ferr == .Not_Exist {
+			return .Cleared
 		}
-		break
-	}
-	if !claimed {
+		fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
+		return .Failed
+	case .Exhausted:
 		fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
 		return .Failed
 	}
@@ -1830,12 +2199,16 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 		if replaceable {
 			if rerr := os.remove(claim_path); rerr != nil {
 				fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", dst_path, claim_path, rerr)
-				if !restore_claim(index, claim_path, dst_path) {
+				if restore_claim(index, claim_path, dst_path) {
+					_ = remove_claim_metadata(meta_path)
+				} else {
+					// Retained at the claim name, with its
+					// metadata record, for stranded recovery.
 					fmt.eprintf("Warning: claimed link retained at %s\n", claim_path)
 				}
 				return .Failed
 			}
-			return .Cleared
+			return .Cleared if remove_claim_metadata(meta_path) else .Failed
 		}
 	}
 	// The entry actually claimed is not proven replaceable: put it
@@ -1850,8 +2223,13 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 		}
 	}
 	if restore_claim(index, claim_path, dst_path) {
-		return .Failed if uninspectable else .Preserved
+		if uninspectable || !remove_claim_metadata(meta_path) {
+			return .Failed
+		}
+		return .Preserved
 	}
+	// Retained at the claim name: keep the metadata record so
+	// stranded recovery can still attribute the entry.
 	fmt.eprintf("Warning: link %s changed during replacement claim; displaced entry retained at %s\n", dst_path, claim_path)
 	return .Failed
 }
