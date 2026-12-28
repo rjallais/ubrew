@@ -763,6 +763,39 @@ test_promote_staged_bottle_rejects_nested_rack_as_keg :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_promote_staged_bottle_fallback_stripped_keg_root :: proc(t: ^testing.T) {
+	// Fallback extraction (--strip-components=2) turns
+	// foo/1.0/bin/tool into fallback/bin/tool: the fallback
+	// directory itself is the keg root, with several top-level
+	// directories or only bin/.
+	base := test_cellar(t, "fallback-stripped-root")
+	defer os.remove_all(base)
+	stage := fmt.tprintf("%s/stage", base)
+	dest := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", stage))
+	mkdir_p(t, fmt.tprintf("%s/lib", stage))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/bin/tool", stage), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage, "foo", "1.0", dest, already_stripped = true), "stripped fallback root promoted")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest)), "promoted keg keeps bin/tool")
+
+	stage2 := fmt.tprintf("%s/stage2", base)
+	dest2 := fmt.tprintf("%s/Cellar/bar/2.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", stage2))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/bin/tool", stage2), "tool")
+	testing.expect(t, promote_staged_bottle_keg(stage2, "bar", "2.0", dest2, already_stripped = true), "bin-only stripped root promoted")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/bin/tool", dest2)), "bin-only keg promoted")
+
+	// Without the stripped flag the same layout is not a keg,
+	// and an empty stripped stage promotes nothing.
+	stage3 := fmt.tprintf("%s/stage3", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", stage3))
+	testing.expect(t, !promote_staged_bottle_keg(stage3, "foo", "1.0", fmt.tprintf("%s/Cellar/foo/1.0", base)), "unstripped bin-only stage rejected")
+	stage4 := fmt.tprintf("%s/stage4", base)
+	mkdir_p(t, stage4)
+	testing.expect(t, !promote_staged_bottle_keg(stage4, "foo", "1.0", fmt.tprintf("%s/Cellar/foo/1.0", base), already_stripped = true), "empty stripped stage rejected")
+}
+
+@(test)
 test_holds_only_version_dirs :: proc(t: ^testing.T) {
 	base := test_cellar(t, "holds-only-version-dirs")
 	defer os.remove_all(base)
@@ -1105,6 +1138,22 @@ test_remove_owned_link_recovers_stranded_claim :: proc(t: ^testing.T) {
 	testing.expect(t, remove_owned_link(fmt.tprintf("%s/opt-live", base), keg), "live claim left alone, cleanup complete")
 	if _, lerr := os.read_link(live_claim, context.temp_allocator); lerr != nil {
 		testing.expect(t, false, "live claim untouched")
+	}
+
+	// A claim this process retained after its operation
+	// completed (restoration refused: a competitor recreated
+	// the destination) is abandoned, not active: a same-process
+	// cleanup retry recovers it even though its pid is alive,
+	// preserving the competitor entry at the destination.
+	abandoned_claim := fmt.tprintf("%s/.ubrew-remove-%d-4-opt-abandoned", base, os.get_pid())
+	_ = os.symlink(keg, abandoned_claim)
+	note_claim_operation_complete(abandoned_claim, "")
+	competitor := fmt.tprintf("%s/opt-abandoned", base)
+	_ = os.symlink(foreign_target, competitor)
+	testing.expect(t, remove_owned_link(competitor, keg), "abandoned same-process claim recovery complete")
+	testing.expect(t, !os.exists(abandoned_claim), "abandoned owned claim removed on retry")
+	if target, lerr := os.read_link(competitor, context.temp_allocator); lerr != nil || target != foreign_target {
+		testing.expect(t, false, "competitor entry preserved during abandoned-claim recovery")
 	}
 }
 

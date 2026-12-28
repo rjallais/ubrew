@@ -2187,10 +2187,18 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 				raw_end = raw_start
 				ctx_end = ctx_start
 			}
+			// Encode for the split operand's quoting contexts
+			// first (the replacement may cross the operand's
+			// own quote boundary, e.g. `env -S "ssh
+			// -oBatchMode="no` inside a single-quoted script:
+			// dropping the operand's closing double quote
+			// leaves the script unterminated), then for the
+			// outer script word's contexts.
+			operand_text := tap_shell_encode_raw_edit(edit.text, edit.start_ctx, edit.end_ctx)
 			append(&edits, Tap_Shell_Raw_Edit{
 				start = raw_start,
 				end   = raw_end,
-				text  = tap_shell_encode_raw_edit(edit.text, ctx_start, ctx_end),
+				text  = tap_shell_encode_raw_edit(operand_text, ctx_start, ctx_end),
 			})
 		}
 		words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)

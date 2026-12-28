@@ -507,6 +507,15 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh -oBatchMode=no "$@"' wrapper`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh -oBatchMode=yes "$@"' wrapper`,
 	)
+	// Split-body replacement crossing the operand's own quote
+	// boundary inside the script: both quoting layers apply,
+	// so the operand's closing double quote is preserved and
+	// the script stays terminated.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec env -S "ssh -oBatchMode="no "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec env -S "ssh -oBatchMode=yes" "$@"' --`,
+	)
 	// An embedded expandable word could introduce BatchMode=no
 	// ahead of the forwarded arguments: enforce inside the script,
 	// before the expansion.

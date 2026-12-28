@@ -605,7 +605,12 @@ capture_test_pid_running :: proc(pid: int) -> bool {
 		stat_path := fmt.tprintf("/proc/%d/stat", pid)
 		data, err := os.read_entire_file(stat_path, context.allocator)
 		if err != nil {
-			return false
+			// kill(pid, 0) just succeeded, so the process
+			// exists; a stat read error (race, permissions)
+			// proves nothing about termination. Report
+			// running/unknown and let the next poll's
+			// kill(pid, 0) confirm disappearance.
+			return true
 		}
 		defer delete(data, context.allocator)
 		text := string(data)

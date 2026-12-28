@@ -1,6 +1,7 @@
 package installer
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -13,6 +14,7 @@ import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:time"
+import "core:sync"
 import "../cask"
 import "../formula"
 import "../kernel"
@@ -816,7 +818,34 @@ name_looks_like_version :: proc(name: string) -> bool {
 // another top-level rack name, a wrong-named inner version directory, or
 // place <version>/ directly at the archive root. Extraction runs without
 // --strip-components so a leading "./" cannot leave an extra nesting level.
-promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: string) -> bool {
+promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: string, already_stripped := false) -> bool {
+	if promote_staged_bottle_keg_wrapped(stage_dir, formula_name, version, keg_dir) {
+		return true
+	}
+	if !already_stripped {
+		return false
+	}
+	// Fallback extraction used --strip-components=2, so a
+	// foo/1.0/bin/tool archive lands as stage/bin/tool: the
+	// stage directory itself is already the keg root. Wrapped
+	// layouts were tried above; promote the root when it holds
+	// keg contents (not an empty dir, not a bare rack of
+	// version directories).
+	infos, rerr := os.read_directory_by_path(stage_dir, -1, context.allocator)
+	if rerr != nil || len(infos) == 0 {
+		if rerr == nil {
+			os.file_info_slice_delete(infos, context.allocator)
+		}
+		return false
+	}
+	os.file_info_slice_delete(infos, context.allocator)
+	if holds_only_version_dirs(stage_dir) {
+		return false
+	}
+	return promote_staged_keg(stage_dir, keg_dir, stage_dir)
+}
+
+promote_staged_bottle_keg_wrapped :: proc(stage_dir, formula_name, version, keg_dir: string) -> bool {
 	if len(stage_dir) == 0 || len(version) == 0 || len(keg_dir) == 0 {
 		return false
 	}
@@ -1373,6 +1402,86 @@ claim_pid_alive :: proc(pid: int) -> bool {
 	return posix.errno() != .ESRCH
 }
 
+// Abandoned claims: claims this process created whose operation
+// has completed while the claim (or its metadata record) is
+// still retained beside its destination, e.g. restoration
+// refused because a competitor recreated the destination. A
+// live PID alone does not prove a claim operation is still
+// active, so the stranded-claim scanner must distinguish these
+// from claims another thread is still judging: only claims
+// registered here (keyed by claim basename, unique by pid+seq)
+// may be recovered while their pid is this process. Active
+// claims are never registered, so recovery can never touch one.
+@(private)
+abandoned_claims_mu: sync.Mutex
+@(private)
+abandoned_claims: map[string]bool
+
+@(private)
+claim_basename :: proc(path: string) -> string {
+	if idx := strings.last_index_byte(path, '/'); idx >= 0 {
+		return path[idx + 1:]
+	}
+	return path
+}
+
+// note_claim_operation_complete registers claim_path as abandoned
+// when the completed operation retained it (or its metadata), and
+// unregisters it when nothing remains. Deferred by the claiming
+// operations so every return path is covered.
+@(private)
+note_claim_operation_complete :: proc(claim_path, meta_path: string) {
+	retained := false
+	if _, err := os.lstat(claim_path, context.temp_allocator); err != .Not_Exist {
+		retained = true
+	}
+	if len(meta_path) > 0 {
+		if _, err := os.lstat(meta_path, context.temp_allocator); err != .Not_Exist {
+			retained = true
+		}
+	}
+	sync.guard(&abandoned_claims_mu)
+	if abandoned_claims == nil {
+		// Process-lifetime registry: heap allocator, not the
+		// caller's (test-tracked) context allocator.
+		abandoned_claims = make(map[string]bool, runtime.heap_allocator())
+	}
+	name := claim_basename(claim_path)
+	if retained {
+		if name not_in abandoned_claims {
+			abandoned_claims[strings.clone(name, runtime.heap_allocator())] = true
+		}
+	} else if name in abandoned_claims {
+		for key in abandoned_claims {
+			if key == name {
+				delete_key(&abandoned_claims, key)
+				delete(key, runtime.heap_allocator())
+				break
+			}
+		}
+	}
+}
+
+// claim_abandoned_by_this_process reports whether the claim named
+// claim_name (a basename or metadata stem) was retained by a
+// completed operation in this process.
+@(private)
+claim_abandoned_by_this_process :: proc(claim_name: string) -> bool {
+	sync.guard(&abandoned_claims_mu)
+	return claim_name in abandoned_claims
+}
+
+// claim_recoverable_pid reports whether a claim by pid may be
+// recovered now: the claimer is dead, or it is this process and
+// the claim was abandoned by a completed operation.
+@(private)
+claim_recoverable_pid :: proc(pid: int, claim_name: string) -> bool {
+	if pid == os.get_pid() {
+		return claim_abandoned_by_this_process(claim_name)
+	}
+	return !claim_pid_alive(pid)
+}
+
 Claim_Recovery_Mode :: enum {
 	Owned_Remove,
 	Replaceable,
@@ -1618,6 +1727,7 @@ settle_stranded_claim :: proc(claim: ^Stranded_Claim) -> bool {
 		return false
 	}
 	claim.settled = true
+	note_claim_operation_complete(claim.claim_path, claim.meta_path)
 	return true
 }
 
@@ -1698,7 +1808,7 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 			if strings.has_suffix(info.name, CLAIM_METADATA_SUFFIX) {
 				stem := info.name[:len(info.name) - len(CLAIM_METADATA_SUFFIX)]
 				if pid, stem_ok := parse_claim_stem_name(prefix, stem); stem_ok {
-					if claim_pid_alive(pid) {
+					if !claim_recoverable_pid(pid, stem) {
 						continue
 					}
 					base, meta_ok := read_claim_metadata(fmt.tprintf("%s/%s", dir, info.name))
@@ -1719,13 +1829,13 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 				// by the encoded parse below.
 			}
 			if pid, claim_base, ok := parse_claim_entry_name(prefix, info.name); ok {
-				if !claim_pid_alive(pid) {
+				if claim_recoverable_pid(pid, info.name) {
 					index_stranded_claim(index, dir, info.name, "", prefix, claim_base)
 				}
 				continue
 			}
 			if pid, stem_ok := parse_claim_stem_name(prefix, info.name); stem_ok {
-				if claim_pid_alive(pid) {
+				if !claim_recoverable_pid(pid, info.name) {
 					continue
 				}
 				if fmt.tprintf("%s%s", info.name, CLAIM_METADATA_SUFFIX) in present {
@@ -2094,6 +2204,10 @@ remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact
 		fmt.eprintf("Warning: could not claim link %s for owned removal; retaining keg for retry\n", link_path)
 		return false
 	}
+	// Function-scope defer (a case-scoped one would run at the
+	// switch): register the claim as abandoned iff this
+	// operation completes with it retained.
+	defer note_claim_operation_complete(claim_path, meta_path)
 	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
 	if claimed_err == nil &&
 	   owned_link_target(resolve_link_absolute(link_path, claimed_target), owner_dir, canon_dir, exact_keg) {
@@ -2193,6 +2307,10 @@ claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_fail
 		fmt.eprintf("Warning: could not claim link %s for replacement; retaining for retry\n", dst_path)
 		return .Failed
 	}
+	// Function-scope defer (a case-scoped one would run at the
+	// switch): register the claim as abandoned iff this
+	// operation completes with it retained.
+	defer note_claim_operation_complete(claim_path, meta_path)
 	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
 	if claimed_err == nil {
 		_, replaceable := link_target_replaceable(resolve_link_absolute(dst_path, claimed_target), formula_dir, canon, repair_failed_dir, repair_canon)
@@ -3390,7 +3508,23 @@ cleanup_bottle_stages :: proc(rack, version, pid: string) -> bool {
 	return complete
 }
 
-install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> bool {
+// note_bottle_stage_cleanup removes an extraction stage and
+// records failure in complete (when given) instead of discarding
+// it: a successful install whose stage removal failed must
+// retain a cleanup obligation (see the caller in main.odin),
+// or the stage strands with no retry. Confirmed absence (the
+// stage was promoted as the keg root) is complete.
+@(private)
+note_bottle_stage_cleanup :: proc(dir: string, complete: ^bool) {
+	if err := os.remove_all(dir); err != nil && err != .Not_Exist {
+		fmt.eprintf("Warning: failed to remove extraction stage %s: %v\n", dir, err)
+		if complete != nil {
+			complete^ = false
+		}
+	}
+}
+
+install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool, stage_cleanup_complete: ^bool = nil) -> bool {
 	fmt.printf("==> Installing bottle: %s %s\n", f.name, f.version)
 
 	if len(f.bottle_url) == 0 {
@@ -3464,7 +3598,7 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		stage_pid := fmt.tprintf("%d", os.get_pid())
 		stage_dir := fmt.tprintf("%s/%s%d", formula_cellar_dir, bottle_stage_prefix(f.version, stage_pid, false), u32(time.time_to_unix(time.now())))
 		_ = os.remove_all(stage_dir)
-		defer _ = os.remove_all(stage_dir)
+		defer note_bottle_stage_cleanup(stage_dir, stage_cleanup_complete)
 		fmt.printf("==> Unpacking to: %s\n", cellar_dir)
 		stage_ok := false
 		if ensure_dir(stage_dir) {
@@ -3476,9 +3610,9 @@ install_bottle :: proc(f: formula.Formula, prefix: string, on_request: bool) -> 
 		if !stage_ok {
 			fallback_dir := fmt.tprintf("%s/%s%d", formula_cellar_dir, bottle_stage_prefix(f.version, stage_pid, true), u32(time.time_to_unix(time.now())))
 			_ = os.remove_all(fallback_dir)
-			defer _ = os.remove_all(fallback_dir)
+			defer note_bottle_stage_cleanup(fallback_dir, stage_cleanup_complete)
 			if ensure_dir(fallback_dir) && platform.exec_cmd("tar", []string{"tar", "-xzf", dl_path, "--strip-components=2", "-C", fallback_dir}) {
-				stage_ok = promote_staged_bottle_keg(fallback_dir, f.name, f.version, keg_dir)
+				stage_ok = promote_staged_bottle_keg(fallback_dir, f.name, f.version, keg_dir, already_stripped = true)
 			}
 			if !stage_ok {
 				fmt.println("Error: Extraction failed.")
@@ -4287,6 +4421,21 @@ acquire_cask_lock_at :: proc(root, flat: string) -> (posix.FD, bool) {
 		}
 	}
 	return fd, true
+}
+
+// prefetch_cask_archive downloads and checksum-verifies the
+// cask's archive into the cache exactly as the install paths
+// will (same URL, sha256, and cache path, so install reuses
+// it). Upgrade calls it under the cask locks before removing
+// the installed cask, so a failed download or checksum leaves
+// the working installation intact instead of removed.
+prefetch_cask_archive :: proc(c: cask.Cask) -> bool {
+	if len(c.url) == 0 {
+		fmt.println("Error: Cask has no download URL.")
+		return false
+	}
+	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
+	return download_or_cache(c.url, c.sha256, cask_download_path(c))
 }
 
 // install_cask serializes same-cask installs/removals on the

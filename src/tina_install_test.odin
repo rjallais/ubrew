@@ -2192,6 +2192,17 @@ test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T)
 	testing.expect(t, !deferred_recovery_third_selection(payload), "owned parked backup blocks third-selection discard")
 	_ = os.write_entire_file_from_string(bak_marker, "9999\n")
 	testing.expect(t, deferred_recovery_third_selection(payload), "healthy third selection supersedes with no owned markers")
+	// A leftover extraction stage of this attempt is retried
+	// before supersession discards the payload (the only
+	// record naming it); same for the superseded-target check.
+	stage := fmt.tprintf("%s/.ubrew_stage_3.0_4242_123", foo_cellar)
+	_ = os.make_directory_all(stage, os.perm(0o755))
+	testing.expect(t, deferred_recovery_third_selection(payload), "third selection supersedes after stage cleanup")
+	testing.expect(t, !os.exists(stage), "attempt stage removed before supersession discard")
+	stage4 := fmt.tprintf("%s/.ubrew_stage_4.0_4242_124", foo_cellar)
+	_ = os.make_directory_all(stage4, os.perm(0o755))
+	testing.expect(t, deferred_recovery_superseded("foo", "4.0", 4242), "committed target supersedes after stage cleanup")
+	testing.expect(t, !os.exists(stage4), "attempt stage removed before superseded discard")
 	_ = os.write_entire_file_from_string(bak_marker, "4242\n")
 
 	// Consuming recovery restores the parked 1.0 keg, keeps the

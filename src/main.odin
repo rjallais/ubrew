@@ -3696,6 +3696,8 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	installed_name := installed_name
 	recorded_tap := recorded_tap
 	require_artifact_cleanup := require_artifact_cleanup
+	expected_recorded_tap := expected_recorded_tap
+	expected_recorded_token := expected_recorded_token
 	caskroom_cask_dir: string
 	if installed_name != "" {
 		caskroom_cask_dir = fmt.tprintf("%s/%s", installer.CASKROOM_DIR, installed_name)
@@ -3721,6 +3723,33 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 				return false
 			}
 			return true
+		}
+	}
+
+	// Qualified plain uninstall: selection checked the
+	// directory's provenance against the requested token, but
+	// returned only a path. A successor from another source
+	// landing after selection and before fingerprinting would
+	// otherwise supply both the fingerprint baseline and the
+	// removal metadata, and pass every under-lock check
+	// against itself. Capture the selected identity now:
+	// known provenance must still match the requested token,
+	// and it becomes the expected provenance revalidated
+	// before metadata resolution and again under the lock.
+	if installed_name == "" && strings.contains(cask_token, "/") &&
+	   expected_recorded_tap == "" && expected_recorded_token == "" {
+		sel_tap, sel_token, sel_state := cask_receipt_source(caskroom_cask_dir)
+		if sel_state == .Recorded && (sel_tap != "" || sel_token != "") {
+			sel_name := caskroom_cask_dir
+			if idx := strings.last_index_byte(sel_name, '/'); idx >= 0 {
+				sel_name = sel_name[idx + 1:]
+			}
+			if !cask_installed_form_provenance_matches(cask_token, sel_name, caskroom_cask_dir) {
+				fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
+				return false
+			}
+			expected_recorded_tap = sel_tap
+			expected_recorded_token = sel_token
 		}
 	}
 
@@ -5133,8 +5162,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     }
 
     install_ok := false
+    stage_cleanup_complete := true
     if is_bottle_install {
-        install_ok = installer.install_bottle(f, installer.PREFIX, on_request)
+        install_ok = installer.install_bottle(f, installer.PREFIX, on_request, &stage_cleanup_complete)
     } else if len(f.source_url) > 0 {
         install_ok = installer.install_source(f, installer.PREFIX, on_request)
     } else {
@@ -5339,12 +5369,18 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
     }
     _ = persist_committed_evidence(rep, f.version)
+    // A failed extraction-stage removal in install_bottle
+    // likewise retains the payload (passed as
+    // parked_cleanup_pending below): consume retries the stage
+    // cleanup for this version/PID before discarding it, so a
+    // successful install does not strand the stage with no
+    // retry record.
     // Replacement committed; retire the pre-mutation payload into
     // the durable pending-history obligation the recorder
     // acknowledges under the formula lock (see
     // retire_standalone_recovery). Unconditional: an attempt that
     // persisted nothing before mutation still owes the obligation.
-    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending)
+    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending || !stage_cleanup_complete)
     return .Success
 }
 
@@ -9807,6 +9843,14 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 	if install_flat != pkg.cask_installed_name &&
 	   cask_replacement_dir_occupied(fmt.tprintf("%s/%s", installer.CASKROOM_DIR, install_flat)) {
 		fmt.eprintf("Error: replacement directory %s for cask %s is already occupied; leaving installed cask %s in place\n", install_flat, pkg.lookup_name, pkg.cask_installed_name)
+		return false
+	}
+	// Fetch and verify the replacement archive into the cache
+	// under the held locks before removing anything: a failed
+	// download or checksum check then leaves the installed
+	// cask intact instead of removed with no replacement.
+	if !installer.prefetch_cask_archive(replacement) {
+		fmt.printf("Error: Failed to download replacement for cask %s; leaving installed cask in place\n", pkg.name)
 		return false
 	}
 	// Remove exactly the directory selected for upgrade,

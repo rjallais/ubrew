@@ -135,6 +135,12 @@ option :: enum c.int {
 	PROXY_SSLKEY      = OPTTYPE_OBJECTPOINT  + 256,
 	PROXY_SSLKEYTYPE  = OPTTYPE_OBJECTPOINT  + 257,
 	PROXY_KEYPASSWD   = OPTTYPE_OBJECTPOINT  + 258,
+	// Cipher restrictions (`ciphers`/`tls13-ciphers`/
+	// `proxy-ciphers`): origin TLS <=1.2, origin TLS 1.3, and
+	// HTTPS-proxy TLS <=1.2 lists. Numbers from curl.h.
+	SSL_CIPHER_LIST       = OPTTYPE_OBJECTPOINT + 83,
+	PROXY_SSL_CIPHER_LIST = OPTTYPE_OBJECTPOINT + 259,
+	TLS13_CIPHERS         = OPTTYPE_OBJECTPOINT + 276,
 	// HTTPS-proxy TLS version floor (`proxy-tlsv1`), separate
 	// from the origin SSLVERSION above. Number from curl.h.
 	PROXY_SSLVERSION  = OPTTYPE_LONG         + 250,
@@ -452,6 +458,20 @@ Curlrc_Proxy :: struct {
 	// floor above.
 	proxy_ssl_version:     c.long,
 	has_proxy_ssl_version: bool,
+	// Cipher restrictions (`ciphers` for TLS <=1.2,
+	// `tls13-ciphers` for TLS 1.3, `proxy-ciphers` for the
+	// HTTPS-proxy connection), forwarded as
+	// CURLOPT_SSL_CIPHER_LIST / CURLOPT_TLS13_CIPHERS /
+	// CURLOPT_PROXY_SSL_CIPHER_LIST. Without forwarding, a
+	// suite the operator excluded can be negotiated when
+	// libcurl's defaults permit it; the TLS version bounds
+	// above do not enforce cipher policy.
+	ciphers:           string,
+	has_ciphers:       bool,
+	tls13_ciphers:     string,
+	has_tls13_ciphers: bool,
+	proxy_ciphers:     string,
+	has_proxy_ciphers: bool,
 	// Redirect limit (`max-redirs`), forwarded verbatim as
 	// CURLOPT_MAXREDIRS (0 refuses redirects, -1 is libcurl's
 	// unlimited): an explicitly configured limit wins over
@@ -1029,6 +1049,15 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-tlsv1":
 			cfg.proxy_ssl_version = CURL_SSLVERSION_TLSv1
 			cfg.has_proxy_ssl_version = true
+		case "ciphers":
+			cfg.ciphers = value
+			cfg.has_ciphers = true
+		case "tls13-ciphers":
+			cfg.tls13_ciphers = value
+			cfg.has_tls13_ciphers = true
+		case "proxy-ciphers":
+			cfg.proxy_ciphers = value
+			cfg.has_proxy_ciphers = true
 		case "max-redirs":
 			if parsed, parse_ok := strconv.parse_i64(value); parse_ok && parsed >= -1 {
 				cfg.max_redirs = c.long(parsed)
@@ -1620,6 +1649,20 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	}
 	if cfg.has_proxy_pinned_pubkey &&
 	   !apply_checked_string(api, h, .PROXY_PINNEDPUBLICKEY, cfg.proxy_pinned_pubkey) {
+		return false
+	}
+	// Cipher restrictions fail closed like the pins: a list
+	// libcurl rejects (unknown suite, TLS backend without
+	// cipher control) must refuse rather than negotiate a
+	// suite the operator excluded. Empty values clear
+	// (forward nothing on a fresh handle, like cacert).
+	if cfg.has_ciphers && !apply_checked_string(api, h, .SSL_CIPHER_LIST, cfg.ciphers) {
+		return false
+	}
+	if cfg.has_tls13_ciphers && !apply_checked_string(api, h, .TLS13_CIPHERS, cfg.tls13_ciphers) {
+		return false
+	}
+	if cfg.has_proxy_ciphers && !apply_checked_string(api, h, .PROXY_SSL_CIPHER_LIST, cfg.proxy_ciphers) {
 		return false
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {

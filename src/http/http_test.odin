@@ -381,6 +381,12 @@ fake_redir_protocols_mask_seen: bool
 @(private)
 fake_proxy_cert_seen: bool
 @(private)
+fake_ciphers_seen: bool
+@(private)
+fake_tls13_ciphers_seen: bool
+@(private)
+fake_proxy_ciphers_seen: bool
+@(private)
 fake_proxy_key_seen: bool
 @(private)
 fake_hsts_seen: bool
@@ -445,6 +451,12 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 				fake_hsts_value_len += 1
 			}
 		}
+	} else if opt == .SSL_CIPHER_LIST {
+		fake_ciphers_seen = true
+	} else if opt == .TLS13_CIPHERS {
+		fake_tls13_ciphers_seen = true
+	} else if opt == .PROXY_SSL_CIPHER_LIST {
+		fake_proxy_ciphers_seen = true
 	} else if opt == .CRLFILE {
 		fake_crlfile_seen = true
 	} else if opt == .PROXY_CRLFILE {
@@ -629,6 +641,31 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_proxy_crlfile_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared crlfile applies cleanly")
 	testing.expect(t, !fake_crlfile_seen && !fake_proxy_crlfile_seen, "empty crlfile forwards no CRL list")
+	// ciphers/tls13-ciphers/proxy-ciphers forward as
+	// SSL_CIPHER_LIST (10083) / TLS13_CIPHERS (10276) /
+	// PROXY_SSL_CIPHER_LIST (10259); any list libcurl rejects
+	// refuses rather than negotiating an excluded suite.
+	testing.expect_value(t, int(option.SSL_CIPHER_LIST), 10083)
+	testing.expect_value(t, int(option.TLS13_CIPHERS), 10276)
+	testing.expect_value(t, int(option.PROXY_SSL_CIPHER_LIST), 10259)
+	cfg = {}
+	parse_curlrc_proxy_into("ciphers = ECDHE-RSA-AES128-GCM-SHA256\ntls13-ciphers = TLS_AES_128_GCM_SHA256\nproxy-ciphers = ECDHE-ECDSA-AES256-GCM-SHA384\n", &cfg)
+	testing.expect(t, cfg.has_ciphers && cfg.ciphers == "ECDHE-RSA-AES128-GCM-SHA256", "ciphers parsed")
+	testing.expect(t, cfg.has_tls13_ciphers && cfg.tls13_ciphers == "TLS_AES_128_GCM_SHA256", "tls13-ciphers parsed")
+	testing.expect(t, cfg.has_proxy_ciphers && cfg.proxy_ciphers == "ECDHE-ECDSA-AES256-GCM-SHA384", "proxy-ciphers parsed")
+	fake_ciphers_seen = false
+	fake_tls13_ciphers_seen = false
+	fake_proxy_ciphers_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "accepted cipher lists apply cleanly")
+	testing.expect(t, fake_ciphers_seen && fake_tls13_ciphers_seen && fake_proxy_ciphers_seen, "all cipher lists forwarded")
+	fake_reject_enabled = true
+	fake_rejected_option = .SSL_CIPHER_LIST
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected SSL_CIPHER_LIST must refuse the transfer")
+	fake_rejected_option = .TLS13_CIPHERS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected TLS13_CIPHERS must refuse the transfer")
+	fake_rejected_option = .PROXY_SSL_CIPHER_LIST
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_SSL_CIPHER_LIST must refuse the transfer")
+	fake_reject_enabled = false
 	// max-redirs forwards verbatim as MAXREDIRS (68) from the
 	// shared apply (the only place it is set, so a stricter
 	// configured limit is not overwritten by the default cap

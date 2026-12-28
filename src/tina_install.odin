@@ -2008,6 +2008,25 @@ keg_selection_committed :: proc(name, version: string) -> bool {
 		opt_links_point_to_keg(name, keg)
 }
 
+// attempt_stage_cleanup_complete retries removal of this
+// attempt's extraction stages (version + PID). Supersession must
+// not discard the payload while a stage removal is still
+// failing: the payload is the only record naming that stage.
+// Returning false keeps recovery alive, and the recovery pass
+// (recover_marker_owned_kegs) retries the same cleanup and
+// retains the payload while it fails.
+@(private)
+attempt_stage_cleanup_complete :: proc(name, version: string, pid: posix.pid_t) -> bool {
+	if len(version) == 0 || strings.contains(name, "/") {
+		return true
+	}
+	return installer.cleanup_bottle_stages(
+		fmt.tprintf("%s/%s", installer.CELLAR_DIR, name),
+		version,
+		fmt.tprintf("%d", pid),
+	)
+}
+
 // deferred_recovery_third_selection reports whether a healthy third
 // version — neither this attempt's target, its old version, nor its
 // snapshot's linked version — is now selected and no marker of this
@@ -2059,7 +2078,8 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 	if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {
 		return false
 	}
-	return keg_selection_committed(name, linked)
+	return keg_selection_committed(name, linked) &&
+		attempt_stage_cleanup_complete(name, payload.version, posix.pid_t(payload.pid))
 }
 
 // deferred_recovery_superseded reports whether recovery for this
@@ -2080,7 +2100,8 @@ deferred_recovery_superseded :: proc(name, version: string, pid: posix.pid_t) ->
 	if owned, unknown := deferred_recovery_markers_owned(name, pid); owned || unknown {
 		return false
 	}
-	return keg_selection_committed(name, version)
+	return keg_selection_committed(name, version) &&
+		attempt_stage_cleanup_complete(name, version, pid)
 }
 
 // queue_deferred_recovery retains recovery for a failed child whose

@@ -573,6 +573,10 @@ test_cask_receipt_state_distinguishes_unreadable :: proc(t: ^testing.T) {
 	testing.expect_value(t, recorded_state, Cask_Receipt_State.Recorded)
 	testing.expect_value(t, cask_entry_installed_dir(caskroom, "alice/tools/app"), "")
 	testing.expect_value(t, cask_install_conflict("alice/tools/app", "app", app_dir, recorded_tap, recorded_token, recorded_state), Cask_Install_Conflict.Replace)
+	// A qualified uninstall must not remove another source's
+	// cask occupying the basename directory.
+	testing.expect(t, !remove_cask_by_token("alice/tools/app", false), "qualified uninstall leaves other source's cask in place")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "other source's install untouched")
 
 	// Corrupt receipt: unidentifiable, not legacy. Qualified
 	// selection, replacement, and upgrade selection all refuse;

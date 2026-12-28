@@ -1791,6 +1791,20 @@ ruby_word_token_start :: proc(s, word: string) -> int {
 	return -1
 }
 
+// ruby_receiver_dot_before reports whether the token at s[i] is
+// receiver-qualified: the previous non-space byte is '.', as in
+// both `obj.end` and `obj. end` (Ruby permits whitespace after
+// the receiver separator, and the spaced form is still a method
+// name, never a block keyword).
+@(private)
+ruby_receiver_dot_before :: proc(s: string, i: int) -> bool {
+	j := i - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	return j >= 0 && s[j] == '.'
+}
+
 // ruby_do_boundary_before reports whether the `do` at s[i] is
 // bounded before by a token boundary: the start of the text,
 // whitespace, `;`, a closing parenthesis (`cask("app")do`), or a
@@ -1801,6 +1815,9 @@ ruby_word_token_start :: proc(s, word: string) -> int {
 // the letters of a longer identifier (`undo`, `dodo`).
 @(private)
 ruby_do_boundary_before :: proc(s: string, i: int) -> bool {
+	if ruby_receiver_dot_before(s, i) {
+		return false // `obj. do` is a method call, not a block
+	}
 	if i == 0 {
 		return true
 	}
@@ -2123,10 +2140,13 @@ ruby_end_closer_count :: proc(s: string) -> int {
 		   (start >= 3 && (s[start - 3:start] == "<<~" || s[start - 3:start] == "<<-")) {
 			continue
 		}
+		if ruby_receiver_dot_before(s, start) {
+			continue // `obj. end` is a method call, not a closer
+		}
 		if start > 0 {
 			switch s[start - 1] {
-			case '.', ':', '@', '$':
-				continue // method call, symbol, or variable
+			case ':', '@', '$':
+				continue // symbol or variable
 			}
 			// `def end` names a method; it closes nothing.
 			j := start - 1
@@ -2430,6 +2450,8 @@ Ruby_Comment_Scan_State :: struct {
 	stack:                  [32]Ruby_Interp_Frame,
 	stack_count:            int,
 	char_remaining:         int,  // Char_Hex/Char_Octal: digits still allowed
+	char_lowercase_c:       bool, // Char_Escape_Prefix: lowercase \c (no dash required)
+	regexp_command_pending: bool, // Regexp opened as a command argument; next byte decides
 	prev_nonspace:          byte, // last non-space/tab byte, 0 at line start
 	prev_word_len:          int,  // word ending at prev_nonspace, capped past the buffer
 	prev_word:              [128]byte,
@@ -2494,15 +2516,30 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 		return true
 	}
 	if is_ident_start(prev) || (prev >= '0' && prev <= '9') {
-		if state.prev_word_len > 6 {
-			return false
-		}
-		switch string(state.prev_word[:state.prev_word_len]) {
+		word := string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))])
+		switch word {
 		case "return", "if", "elsif", "unless", "while", "until",
 		     "when", "case", "and", "or", "not":
-			return true
+			return state.prev_word_len <= 6
 		}
-		return false
+		// Command-style method call (`puts /{/`): a lowercase
+		// method name that is not a known local, separated
+		// from the slash by whitespace. The byte after the
+		// slash decides (regexp_command_pending): whitespace
+		// or '=' there makes it division after all.
+		if state.prev_word_len == 0 || state.prev_word_len > len(state.prev_word) {
+			return false
+		}
+		if !(state.last_byte == ' ' || state.last_byte == '\t') {
+			return false
+		}
+		if word[0] < 'a' || word[0] > 'z' || ruby_is_keyword(word) {
+			return false
+		}
+		if state.prev_word_before == '.' {
+			return true // receiver-qualified method name
+		}
+		return !ruby_comment_percent_local_operand(state)
 	}
 	switch prev {
 	case ')', ']', '}', '"', '\'', '`', '.':
@@ -2616,6 +2653,15 @@ ruby_comment_stack_scan_byte :: proc(
 			)
 		case c == '/':
 			if !state.prev_literal_operand && ruby_comment_scan_regexp_opener(state) {
+				command_pending := false
+				if is_ident_start(state.prev_nonspace) {
+					switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
+					case "return", "if", "elsif", "unless", "while", "until",
+					     "when", "case", "and", "or", "not":
+					case:
+						command_pending = true
+					}
+				}
 				_ = ruby_interp_stack_push(
 					&state.stack,
 					&state.stack_count,
@@ -2625,6 +2671,7 @@ ruby_comment_stack_scan_byte :: proc(
 						close = '/',
 						depth = 1,
 						interpolating = true,
+						pending_letter = command_pending,
 					},
 				)
 			}
@@ -2656,6 +2703,15 @@ ruby_comment_stack_scan_byte :: proc(
 			}
 		}
 	case 'q', 'p', 'r':
+		if f.kind == 'r' && f.pending_letter {
+			f.pending_letter = false
+			if c == ' ' || c == '\t' || c == '=' {
+				// Division after all (`a / b` in
+				// interpolation); c is ordinary code.
+				state.stack_count -= 1
+				return true, false
+			}
+		}
 		if f.escaped {
 			f.escaped = false
 			f.class_first = false
@@ -2802,6 +2858,7 @@ ruby_comment_stack_scan_byte :: proc(
 		switch {
 		case c == 'C' || c == 'M' || c == 'c':
 			f.kind = 'C'
+			f.char_lowercase_c = c == 'c'
 		case c == 'u':
 			f.kind = 'u'
 		case c == 'x':
@@ -2815,7 +2872,15 @@ ruby_comment_stack_scan_byte :: proc(
 			return false, true
 		}
 	case 'C':
+		if f.char_lowercase_c && c != '-' {
+			// `?\c{`: lowercase \c needs no dash; c is the
+			// literal body, judged as an escape body.
+			f.char_lowercase_c = false
+			f.kind = 'e'
+			return true, false
+		}
 		if c == '-' {
+			f.char_lowercase_c = false
 			f.kind = 'B'
 		} else {
 			state.stack_count -= 1
@@ -2928,6 +2993,15 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			} else if c == '/' && !state.prev_literal_operand &&
 			   ruby_comment_scan_regexp_opener(state) {
 				state.kind = .Regexp
+				state.regexp_command_pending = false
+				if is_ident_start(state.prev_nonspace) {
+					switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
+					case "return", "if", "elsif", "unless", "while", "until",
+					     "when", "case", "and", "or", "not":
+					case:
+						state.regexp_command_pending = true
+					}
+				}
 				state.escaped = false
 				state.regexp_in_class = false
 				state.regexp_class_first = false
@@ -2974,6 +3048,7 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			switch {
 			case c == 'C' || c == 'M' || c == 'c':
 				state.kind = .Char_Escape_Prefix
+				state.char_lowercase_c = c == 'c'
 			case c == 'u':
 				state.kind = .Char_Unicode_Pending
 			case c == 'x':
@@ -2987,7 +3062,14 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				literal_completed_at_byte = true
 			}
 		case .Char_Escape_Prefix:
-			if c == '-' {
+			if state.char_lowercase_c && c != '-' {
+				// `?\c{`: lowercase \c needs no dash; c is
+				// the literal body.
+				state.char_lowercase_c = false
+				state.kind = .Char_Escape
+				reprocess = true
+			} else if c == '-' {
+				state.char_lowercase_c = false
 				state.kind = .Char_Prefix_Body
 			} else {
 				// `?\C` alone was the whole literal; c is code.
@@ -3189,6 +3271,16 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				}
 			}
 		case .Regexp:
+			if state.regexp_command_pending {
+				state.regexp_command_pending = false
+				if c == ' ' || c == '\t' || c == '=' {
+					// `a / b`: division, not a command
+					// argument; c is ordinary code.
+					state.kind = .Normal
+					reprocess = true
+					continue
+				}
+			}
 			interp_open := false
 			if state.regexp_pending_hash {
 				state.regexp_pending_hash = false
@@ -4432,8 +4524,11 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			suffix = s[i]
 			i += 1
 		}
+		// A receiver dot may be spaced (`obj. end` is still a
+		// method name); '@'/'$'/':' qualify only glued
+		// (`key: begin` is a hash value, not a symbol).
 		glued_prev := start > 0 && prev_char != 0 &&
-			(s[start - 1] == '.' || s[start - 1] == '@' ||
+			(prev_char == '.' || s[start - 1] == '@' ||
 			 s[start - 1] == '$' || s[start - 1] == ':')
 		// A label (`total: 1`) names a key; `::` is a constant path.
 		is_label := suffix == 0 && i < len(s) && s[i] == ':' &&
@@ -5082,7 +5177,28 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> 
 				}
 			}
 			if !is_keyword {
-				return -1
+				// Command-style method call: `puts /{/` takes
+				// the regexp as an argument. The word must be
+				// a method name (lowercase, not a known local
+				// -- `total /x/` with total assigned is
+				// division), separated from the slash by
+				// whitespace, and the slash must not be
+				// followed by whitespace or '=' (`a / b` and
+				// `a /= b` are division/assignment).
+				command_arg := k + 1 < i && i + 1 < len(s) &&
+					s[i + 1] != ' ' && s[i + 1] != '\t' && s[i + 1] != '=' &&
+					word[0] >= 'a' && word[0] <= 'z' &&
+					!ruby_is_keyword(word)
+				if command_arg {
+					receiver := start >= 0 && s[start] == '.'
+					if receiver || !ruby_prefix_has_local(s[:start + 1], word, locals) {
+						// fall through: regexp literal
+					} else {
+						return -1
+					}
+				} else {
+					return -1
+				}
 			}
 		} else if p == ')' || p == ']' || p == '}' || p == '"' || p == '\'' || p == '`' || p == '.' {
 			return -1
@@ -5180,11 +5296,30 @@ ruby_char_literal_end :: proc(s: string, i: int) -> int {
 	if j >= len(s) {
 		return -1
 	}
-	for j + 1 < len(s) && (s[j] == 'C' || s[j] == 'M' || s[j] == 'c') && s[j + 1] == '-' {
-		j += 2
-		if j < len(s) && s[j] == '\\' {
-			j += 1 // `?\C-\M-a`: the second prefix carries its own '\'
+	for j < len(s) {
+		if s[j] == 'c' {
+			// Lowercase \c is a control prefix without a
+			// dash (`?\c{` is one character literal; the
+			// dash form `?\c-a` also occurs). Consume it
+			// and judge the following byte as the body.
+			j += 1
+			if j < len(s) && s[j] == '-' {
+				j += 1
+			}
+			if j < len(s) && s[j] == '\\' {
+				j += 1 // `?\c\M-a`: chained prefix
+				continue
+			}
+			break
 		}
+		if (s[j] == 'C' || s[j] == 'M') && j + 1 < len(s) && s[j + 1] == '-' {
+			j += 2
+			if j < len(s) && s[j] == '\\' {
+				j += 1 // `?\C-\M-a`: the second prefix carries its own '\'
+			}
+			continue
+		}
+		break
 	}
 	if j >= len(s) {
 		return len(s)
@@ -5624,6 +5759,7 @@ Ruby_Interp_Frame :: struct {
 	prev_literal:   bool,
 	pending_local:  bool, // '%' followed a known local (modulo)
 	char_remaining: int,
+	char_lowercase_c: bool, // 'C' frame: lowercase \c (no dash required)
 }
 
 @(private)
@@ -5757,6 +5893,15 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 		}
 		return i + 1
 	case 'q', 'p', 'r':
+		if f.kind == 'r' && f.pending_letter {
+			f.pending_letter = false
+			if c == ' ' || c == '\t' || c == '=' {
+				// Division after all (`a / b` in
+				// interpolation); c is ordinary code.
+				state.stack_count -= 1
+				return i
+			}
+		}
 		if f.escaped {
 			f.escaped = false
 			f.class_first = false

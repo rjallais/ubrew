@@ -2916,3 +2916,45 @@ test_ruby_os_condition_boolean_precedence :: proc(t: ^testing.T) {
 	testing.expect(t, ok2, "precedence-active branch kept")
 	testing.expect_value(t, c2.sha256, sha)
 }
+
+@(test)
+test_ruby_cask_spaced_receiver_regexp_command_and_control_escape :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// Helper bodies that must not disturb block depth or the
+	// sha256 after the helper: spaced receiver-qualified
+	// keyword method names, a regexp as a command argument,
+	// and a lowercase control character literal.
+	bodies := []string{
+		"    result = obj. end\n",
+		"    result = obj. do\n",
+		"    puts /{/\n",
+		"    marker = ?\\c{\n",
+	}
+	for body in bodies {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  binary \"app\"\n",
+			"  def helper\n",
+			body,
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+	// Controls: division after an assigned local and after a
+	// spaced slash stays division; genuine do/end still count.
+	testing.expect_value(t, regexp_literal_end("x = a / b", 6), -1)
+	testing.expect(t, regexp_literal_end("puts /{/", 5) > 5, "command-argument regexp recognized")
+	testing.expect_value(t, ruby_char_literal_end("marker = ?\\c{", 9), 13)
+	testing.expect_value(t, ruby_end_closer_count("result = obj. end"), 0)
+	testing.expect_value(t, ruby_end_closer_count("end"), 1)
+	count, _ := ruby_do_token_counts("result = obj. do")
+	testing.expect_value(t, count, 0)
+	count, _ = ruby_do_token_counts("items.each do")
+	testing.expect_value(t, count, 1)
+}
