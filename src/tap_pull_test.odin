@@ -1064,6 +1064,18 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_SSH_COMMAND" -o BatchMode=no`, "ssh"), `env -S "$MY_SSH_COMMAND" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform("env -S ssh -o BatchMode=no", "ssh"), "env -S ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform(`env -S "$MY_PLINK"`, "plink"), `env -S "$MY_PLINK" -batch`)
+	// A split body ending in an operand-awaiting option keeps that
+	// option attached to the following word: the enforced option
+	// must never become the identity operand.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -i' "$REVIEW_KEY"`, "ssh"), `env -S ssh -o BatchMode=yes -i "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S'ssh -i' "$REVIEW_KEY"`, "ssh"), `env -Sssh -o BatchMode=yes -i "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --split-string='ssh -vi' "$REVIEW_KEY"`, "ssh"), `env --split-string=ssh -o BatchMode=yes -vi "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o' BatchMode=no`, "ssh"), `env -S ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -i' key`, "ssh"), `env -S ssh -i key -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'plink -i' "$REVIEW_KEY"`, "plink"), `env -S plink -i "$REVIEW_KEY" -batch`)
+	// Expandable split body keeps its spelling; insertion goes
+	// after the identity operand, never between -i and it.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S "ssh $OPTS -i" "$REVIEW_KEY"`, "ssh"), `env -S "ssh $OPTS -i" "$REVIEW_KEY" -o BatchMode=yes`)
 	// The split-string boundary also locates the transport behind
 	// a setup command, and insertion stops at a following
 	// separator instead of landing on the next command.

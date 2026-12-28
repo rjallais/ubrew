@@ -123,6 +123,13 @@ Deferred_Install_Reap :: struct {
 	// keg (see Deferred_Recovery_Payload.target_committed); the
 	// drain must preserve the keg, not remove it as incomplete.
 	target_committed: bool,
+	// removal_in_progress: the kernel persisted recovery before a
+	// forced same-version removal and had not yet recorded its
+	// completion: the original keg may be partially unlinked while
+	// receipt/record/opt links still look committed. Such an entry
+	// is neither superseded nor a committed replacement until link
+	// repair runs (or is retained pending).
+	removal_in_progress: bool,
 	// result_file: the child's result report retained because the
 	// parent could not read it (see parse_install_result_file): it
 	// may carry the only committed evidence for a fresh install,
@@ -277,6 +284,13 @@ Deferred_Recovery_Payload :: struct {
 	// still restoring any owned parked backups. Absent in older
 	// payloads (false).
 	target_committed:             bool   `json:"target_committed"`,
+	// removal_in_progress mirrors Deferred_Install_Reap's phase
+	// flag: persisted before a forced same-version removal starts,
+	// cleared by the first persist after it completes. While set,
+	// the unchanged original selection must not be read as a
+	// superseding/committed replacement — its command links may
+	// already be removed. Absent in older payloads (false).
+	removal_in_progress:          bool   `json:"removal_in_progress"`,
 	// snapshot_inspection_failed mirrors
 	// Keg_Repair_Snapshots.inspection_failed for the persisted
 	// snapshot; absent in older payloads (false).
@@ -892,7 +906,8 @@ deferred_supplement_worthy :: proc(payload: Deferred_Recovery_Payload) -> bool {
 	return payload.history_install_pending || payload.history_uninstall_pending ||
 		payload.history_install_settled || payload.history_uninstall_settled ||
 		len(payload.result_file) > 0 || payload.target_retained ||
-		payload.target_committed || payload.attempt_mutated
+		payload.target_committed || payload.attempt_mutated ||
+		payload.removal_in_progress
 }
 
 // persist_deferred_supplement publishes payload as a new supplement
@@ -1088,6 +1103,7 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 	dst.target_retained = dst.target_retained || src.target_retained
 	dst.target_committed = dst.target_committed || src.target_committed
 	dst.attempt_mutated = dst.attempt_mutated || src.attempt_mutated
+	dst.removal_in_progress = dst.removal_in_progress || src.removal_in_progress
 	dst.force = dst.force || src.force
 	if len(dst.snapshot_name) == 0 && len(src.snapshot_name) > 0 {
 		delete(dst.snapshot_name)
@@ -1515,8 +1531,9 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 				retained_report_evidence(payload.result_file, payload.version)
 		}
 		history_pending := payload.history_install_pending || payload.history_uninstall_pending
-		if deferred_recovery_superseded(name, payload.version, posix.pid_t(payload.pid)) ||
-		   deferred_recovery_third_selection(payload) {
+		if !payload.removal_in_progress &&
+		   (deferred_recovery_superseded(name, payload.version, posix.pid_t(payload.pid)) ||
+		    deferred_recovery_third_selection(payload)) {
 			// A competitor already applied this attempt's recovery
 			// and committed a healthy selection (the target version,
 			// or a third version this attempt never touched), and
@@ -1608,13 +1625,13 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			payload.target_retained, payload.target_committed,
 			&payload, payload.target_retained,
 		)
-		attempt_mutated := payload.attempt_mutated || rec.removed_target ||
+		attempt_mutated := payload.attempt_mutated || payload.removal_in_progress || rec.removed_target ||
 			rec.restored_backup || rec.target_marker_owned || rec.parked_marker_owned
 		repair_pending := false
 		// While an incomplete target keg is retained, prefix repair must
 		// wait: recreating its opt links/record would let the next
 		// recovery pass mistake it for a committed replacement.
-		if attempt_mutated && !rec.incomplete && !install_committed(name, payload.version, "", rec) {
+		if attempt_mutated && !rec.incomplete && !install_committed_unless_removal(name, payload.version, "", rec, payload.removal_in_progress) {
 			repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
 				name = name,
 				failed_version = payload.snapshot_failed_version,
@@ -2006,6 +2023,12 @@ keg_selection_committed :: proc(name, version: string) -> bool {
 // false so recovery is retained. Caller must hold the formula lock.
 @(private)
 deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) -> bool {
+	if payload.removal_in_progress {
+		// Link repair for the partially unlinked original keg is
+		// still owed; repair itself preserves a third selection,
+		// so discarding the payload here would lose that work.
+		return false
+	}
 	name := payload.name
 	if len(name) == 0 || strings.contains(name, "/") {
 		return false
@@ -2114,6 +2137,10 @@ queue_deferred_recovery :: proc(
 	// child reused the PID), queueing must not merge into,
 	// overwrite, or retire that newer attempt's records.
 	attempt_result_file := "",
+	// removal_in_progress: forced same-version removal phase (see
+	// Deferred_Install_Reap); OR-merged with existing/supplement
+	// evidence so queueing never clears a pending link repair.
+	removal_in_progress := false,
 ) {
 	held := lock_held
 	// The acquired descriptor lives at function scope: a defer
@@ -2151,6 +2178,7 @@ queue_deferred_recovery :: proc(
 	effective_mutated := attempt_mutated
 	effective_retained := target_retained
 	effective_committed := target_committed
+	effective_removal_in_progress := removal_in_progress
 	effective_result_file := result_file
 	// Attempt identity for every record merged/retired below and
 	// for the queued entry: the attempt report even when the
@@ -2213,6 +2241,7 @@ queue_deferred_recovery :: proc(
 			effective_retained = effective_retained || src.target_retained
 			effective_committed = effective_committed || src.target_committed
 			effective_mutated = effective_mutated || src.attempt_mutated
+			effective_removal_in_progress = effective_removal_in_progress || src.removal_in_progress
 			if len(effective_removed_version) == 0 && len(src.removed_version) > 0 {
 				effective_removed_version = src.removed_version
 				effective_removed_owned = src.removed_ubrew_owned
@@ -2224,7 +2253,7 @@ queue_deferred_recovery :: proc(
 				effective_history_event_id = src.history_event_id
 			}
 		}
-		if !lock_held && !existing_ok && !existing_read_failed &&
+		if !lock_held && !existing_ok && !existing_read_failed && !effective_removal_in_progress &&
 		   deferred_recovery_superseded(name, version, pid) {
 			// A competitor already consumed this attempt's recovery
 			// and committed the same version; queueing the parent's
@@ -2290,6 +2319,7 @@ queue_deferred_recovery :: proc(
 		effective_retained = effective_retained || existing.target_retained
 		effective_committed = effective_committed || existing.target_committed
 		effective_mutated = effective_mutated || existing.attempt_mutated
+		effective_removal_in_progress = effective_removal_in_progress || existing.removal_in_progress
 		effective_history_install_pending, effective_history_install_settled = merge_history_flags(
 			effective_history_install_pending, effective_history_install_settled,
 			existing.history_install_pending, existing.history_install_settled)
@@ -2354,6 +2384,7 @@ queue_deferred_recovery :: proc(
 		snapshot_old_version = effective_snapshot.old_version,
 		target_retained = effective_retained,
 		target_committed = effective_committed,
+		removal_in_progress = effective_removal_in_progress,
 		snapshot_inspection_failed = effective_snapshot.inspection_failed,
 		snapshot_selection_generation = effective_snapshot.selection_generation,
 		result_file = payload_result_file,
@@ -2467,6 +2498,7 @@ queue_deferred_recovery :: proc(
 			entry.attempt_mutated = effective_mutated
 			entry.target_retained = entry.target_retained || effective_retained
 			entry.target_committed = entry.target_committed || effective_committed
+			entry.removal_in_progress = entry.removal_in_progress || effective_removal_in_progress
 			entry.history_install_pending, entry.history_install_settled = merge_history_flags(
 				entry.history_install_pending, entry.history_install_settled,
 				effective_history_install_pending, effective_history_install_settled)
@@ -2509,6 +2541,7 @@ queue_deferred_recovery :: proc(
 		attempt_mutated = effective_mutated,
 		target_retained = effective_retained,
 		target_committed = effective_committed,
+		removal_in_progress = effective_removal_in_progress,
 		result_file = strings.clone(effective_result_file, context.allocator),
 		attempt_result_file = strings.clone(expected_attempt_file, context.allocator),
 		history_install_pending = effective_history_install_pending,
@@ -2581,6 +2614,7 @@ deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recover
 		snapshot_old_version = entry.snapshot.old_version,
 		target_retained = entry.target_retained,
 		target_committed = entry.target_committed,
+		removal_in_progress = entry.removal_in_progress,
 		snapshot_inspection_failed = entry.snapshot.inspection_failed,
 		snapshot_selection_generation = entry.snapshot.selection_generation,
 		result_file = result_file,
@@ -2650,6 +2684,20 @@ install_committed :: proc(name, version, version_file: string, rec: Marker_Recov
 		opt_links_point_to_keg(name, target_keg)
 	return (linked_ok || keg_only_ok) && os.is_dir(target_keg) &&
 		os.is_file(fmt.tprintf("%s/INSTALL_RECEIPT.json", target_keg))
+}
+
+// install_committed_unless_removal is install_committed for the
+// removal-in-progress phase: while a forced same-version removal
+// may have partially unlinked the original keg, its surviving
+// receipt/record/opt links prove nothing about a replacement, so
+// only attempt-owned commitment evidence (committed marker state,
+// or the post-success version report) suppresses link repair.
+@(private)
+install_committed_unless_removal :: proc(name, version, version_file: string, rec: Marker_Recovery, removal_in_progress: bool) -> bool {
+	if !removal_in_progress {
+		return install_committed(name, version, version_file, rec)
+	}
+	return rec.committed_target || version_report_matches(version_file, version)
 }
 
 
@@ -3495,6 +3543,7 @@ drain_deferred_install_reaps :: proc() {
 					entry.target_retained = entry.target_retained || existing.target_retained
 					entry.target_committed = entry.target_committed || existing.target_committed
 					entry.attempt_mutated = entry.attempt_mutated || existing.attempt_mutated
+					entry.removal_in_progress = entry.removal_in_progress || existing.removal_in_progress
 					entry.history_install_pending, entry.history_install_settled = merge_history_flags(
 						entry.history_install_pending, entry.history_install_settled,
 						existing.history_install_pending, existing.history_install_settled)
@@ -3586,6 +3635,7 @@ drain_deferred_install_reaps :: proc() {
 				entry.target_retained = entry.target_retained || src.target_retained
 				entry.target_committed = entry.target_committed || src.target_committed
 				entry.attempt_mutated = entry.attempt_mutated || src.attempt_mutated
+				entry.removal_in_progress = entry.removal_in_progress || src.removal_in_progress
 				if len(entry.result_file) == 0 && len(src.result_file) > 0 {
 					entry.result_file = strings.clone(src.result_file, context.allocator)
 				}
@@ -3702,7 +3752,7 @@ drain_deferred_install_reaps :: proc() {
 				destroy_deferred_entry(&entry)
 				continue
 			}
-			if entry.has_recovery &&
+			if entry.has_recovery && !entry.removal_in_progress &&
 			   (deferred_recovery_superseded(entry.name, entry.version, entry.pid) ||
 			    deferred_recovery_third_selection(deferred_entry_payload(entry))) {
 				// Same supersession checks as consume, under
@@ -3877,10 +3927,10 @@ drain_deferred_install_reaps :: proc() {
 			} else if rec.retained_target {
 				entry.target_retained = true
 			}
-			attempt_mutated := entry.attempt_mutated || rec.removed_target || rec.restored_backup ||
+			attempt_mutated := entry.attempt_mutated || entry.removal_in_progress || rec.removed_target || rec.restored_backup ||
 				rec.target_marker_owned || rec.parked_marker_owned
 			repair_pending := false
-			if entry.has_recovery && attempt_mutated && !rec.incomplete && !install_committed(entry.name, entry.version, "", rec) {
+			if entry.has_recovery && attempt_mutated && !rec.incomplete && !install_committed_unless_removal(entry.name, entry.version, "", rec, entry.removal_in_progress) {
 				repair_pending = !repair_prefix_links_after_failure(entry.snapshot)
 			}
 			if rec.incomplete || repair_pending {
@@ -4978,6 +5028,7 @@ run_parallel_install_tina :: proc(
 				// as committed before queueing ever merges it.
 				child_target_retained := false
 				child_target_committed := commit_reported
+				child_removal_in_progress := false
 				effective_snapshot := repair_snapshots[i]
 				// effective_snapshot may borrow existing's strings;
 				// freed manually after repair/queue below.
@@ -4997,6 +5048,7 @@ run_parallel_install_tina :: proc(
 					deferred_attempt_report_mismatch(existing.result_file, jobs[i].result_file)
 				if existing_ok && !identity_mismatch {
 					child_target_retained = existing.target_retained
+					child_removal_in_progress = existing.removal_in_progress
 					child_target_committed = child_target_committed || existing.target_committed
 					// Preserve any history settlement already
 					// recorded on the existing payload: the
@@ -5044,7 +5096,8 @@ run_parallel_install_tina :: proc(
 				repair_complete := child_report.repair_complete
 				if protocol_failed {
 					repair_complete = existing_ok && !identity_mismatch &&
-						!existing.attempt_mutated && !existing.target_retained
+						!existing.attempt_mutated && !existing.target_retained &&
+						!existing.removal_in_progress
 				}
 				rec: Marker_Recovery
 				if identity_mismatch {
@@ -5141,6 +5194,7 @@ run_parallel_install_tina :: proc(
 						snapshot_old_version = effective_snapshot.old_version,
 						target_retained = child_target_retained,
 						target_committed = child_target_committed,
+						removal_in_progress = child_removal_in_progress,
 						snapshot_inspection_failed = effective_snapshot.inspection_failed,
 						snapshot_selection_generation = effective_snapshot.selection_generation,
 						result_file = evidence_result_file,
@@ -5186,6 +5240,7 @@ run_parallel_install_tina :: proc(
 				// report predates cleanup, so the durable
 				// payload's attempt_mutated stands in for it.
 				attempt_mutated :=
+					child_removal_in_progress ||
 					rec.removed_target ||
 					rec.restored_backup ||
 					rec.target_marker_owned ||
@@ -5203,7 +5258,7 @@ run_parallel_install_tina :: proc(
 				// unlink) that landed before the child took the
 				// lock. Parent repair remains for killed or
 				// incomplete children, which never report it.
-				if attempt_mutated && !repair_complete && !identity_mismatch && !rec.incomplete && !install_committed(jobs[i].name, jobs[i].version, jobs[i].version_file, rec) {
+				if attempt_mutated && !repair_complete && !identity_mismatch && !rec.incomplete && !install_committed_unless_removal(jobs[i].name, jobs[i].version, jobs[i].version_file, rec, child_removal_in_progress) {
 					if effective_snapshot.inspection_failed {
 						// Never replay an incomplete snapshot: it
 						// could discard the uninspected selection.
@@ -5240,6 +5295,7 @@ run_parallel_install_tina :: proc(
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
 						attempt_result_file = jobs[i].result_file,
+						removal_in_progress = child_removal_in_progress,
 					)
 					recovery_queued = true
 					report_retained = len(retained_result_file) > 0 && (!rec.removed_target || history_uninstall_pending)
@@ -5269,6 +5325,7 @@ run_parallel_install_tina :: proc(
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
 						attempt_result_file = jobs[i].result_file,
+						removal_in_progress = child_removal_in_progress,
 					)
 					recovery_queued = true
 					report_retained = len(retained_result_file) > 0
@@ -5324,6 +5381,10 @@ run_parallel_install_tina :: proc(
 			// history must not guess, and the acknowledgement
 			// must not retire the payload (recovery_queued).
 			history_deferred = true
+			// History remains unsettled at batch end (payload/report
+			// retained for retry), so the batch is incomplete even
+			// though the child itself installed successfully.
+			failed = true
 			if unknown_removal_deferred && !report_read_failed {
 				fmt.eprintf("Warning: install report for %s lost after an owned removal; deferring history until the deferred payload supplies the removal facts\n", jobs[i].name)
 			} else {
@@ -5342,6 +5403,7 @@ run_parallel_install_tina :: proc(
 			// acknowledgement must not retire the payload
 			// carrying them.
 			history_deferred = true
+			failed = true
 		}
 
 		if report_retained {

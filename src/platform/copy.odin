@@ -878,9 +878,11 @@ kill_live_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) 
 }
 
 // kill_orphaned_process_group cleans up descendants after the group leader
-// has been reaped. It signals the group only and never the numeric PID,
-// which may already have been reused by an unrelated process. Returns false
-// when no group members remain.
+// has exited. It signals the group only and never the numeric PID.
+// Callers must keep the leader unreaped until this returns (or have
+// otherwise reserved the group ID), so the ID cannot have been
+// reused by an unrelated group. Returns false when no group
+// members remain.
 kill_orphaned_process_group :: proc(pid: posix.pid_t, sig: posix.Signal = .SIGKILL) -> bool {
 	if pid <= 0 {
 		return false
@@ -960,25 +962,37 @@ Child_Exit_Peek :: enum {
 // callers retire the slot/registration without signalling the PID or
 // its group, since either may have been reused.
 peek_child_exit :: proc(pid: posix.pid_t) -> Child_Exit_Peek {
+	peek, _ := peek_child_exit_status(pid)
+	return peek
+}
+
+// peek_child_exit_status is peek_child_exit plus the exit code
+// (-1 unless the child exited normally), read without reaping so
+// the leader's PID/process-group ID stays reserved until the
+// caller finishes any group cleanup and reaps it.
+peek_child_exit_status :: proc(pid: posix.pid_t) -> (Child_Exit_Peek, int) {
 	if pid <= 0 {
-		return .Lost
+		return .Lost, -1
 	}
 	info: posix.siginfo_t
 	// si_pid is zeroed when WNOHANG finds no state change.
 	info.si_pid = 0
 	if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOHANG, .NOWAIT}) != 0 {
 		if posix.errno() == .EINTR {
-			return .Running
+			return .Running, -1
 		}
-		return .Lost
+		return .Lost, -1
 	}
 	if info.si_pid != pid {
-		return .Running
+		return .Running, -1
 	}
-	if info.si_code.chld == .EXITED && info.si_status == 0 {
-		return .Exited_Ok
+	if info.si_code.chld == .EXITED {
+		if info.si_status == 0 {
+			return .Exited_Ok, 0
+		}
+		return .Exited_Failed, int(info.si_status)
 	}
-	return .Exited_Failed
+	return .Exited_Failed, -1
 }
 
 // move_fd_above_stdio relocates a setup descriptor (capture pipe
@@ -1275,6 +1289,11 @@ exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, 
 	start := time.tick_now()
 	total := 0
 	eof := false
+	// exited: leader confirmed exited via WNOWAIT peek but NOT yet
+	// reaped — its zombie keeps the process-group ID reserved, so
+	// deadline cleanup of a stdout-holding descendant can never
+	// signal a reused group ID. Reaped only after cleanup/EOF.
+	exited := false
 	reaped := false
 	// lost: ownership of the leader is gone (ECHILD — an inherited
 	// SIGCHLD=SIG_IGN auto-reaped it), so its numeric PID/group may
@@ -1304,20 +1323,21 @@ exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, 
 			// reservation, closing the window where the leader
 			// exits and auto-reaps between this peek and the
 			// signal.
-			if !reaped && peek_child_exit(pid) == .Lost {
+			if !exited && peek_child_exit(pid) == .Lost {
 				lost = true
+				exited = true
 				reaped = true
 				_, _ = try_reap_pid(pid) // unregister; ECHILD expected
 			}
 			if lost {
 				// Signal neither PID nor group (see above).
-			} else if !reaped {
+			} else if !exited {
 				kill_live_process_group(pid, .SIGKILL)
 			} else if !eof {
-				// Leader reaped but a background helper still owns
-				// stdout past the deadline: kill its process group
-				// (group only, never the possibly reused numeric
-				// PID) so it does not outlive the capture.
+				// Leader exited but is still unreaped (see exited
+				// above), so its group ID cannot have been reused:
+				// kill the stdout-holding helper's group (group
+				// only, never the numeric PID) before reaping.
 				kill_orphaned_process_group(pid, .SIGKILL)
 			}
 			reap_start := time.tick_now()
@@ -1363,19 +1383,20 @@ exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, 
 				}
 			}
 		}
-		if !reaped {
-			done, reap_status := try_reap_pid_status(pid)
-			if done {
-				reaped = true
-				if reap_status != -1 && posix.WIFEXITED(reap_status) {
-					exit_code = int(posix.WEXITSTATUS(reap_status))
-				}
-				if reap_status == -1 {
-					// ECHILD, not a reap: ownership was lost
-					// (auto-reaped under SIGCHLD=SIG_IGN), so the
-					// deadline path must not signal the group
+		if !exited {
+			peek, peek_code := peek_child_exit_status(pid)
+			if peek != .Running {
+				exited = true
+				exit_code = peek_code
+				if peek == .Lost {
+					// ECHILD, not an exit we own: ownership was
+					// lost (auto-reaped under SIGCHLD=SIG_IGN), so
+					// the deadline path must not signal the group
 					// even though a helper may still own stdout.
+					// Unregister now; nothing remains to reap.
 					lost = true
+					reaped = true
+					_, _ = try_reap_pid(pid)
 				}
 				// Drain whatever the child wrote before exiting;
 				// the pipe is nonblocking, so this terminates.
@@ -1422,10 +1443,27 @@ exec_cmd_capture_bounded_status :: proc(bin: string, args: []string, buf: []u8, 
 				}
 			}
 		}
-		if eof && reaped {
+		if eof && exited {
 			break
 		}
 		time.sleep(2 * time.Millisecond)
+	}
+	// EOF reached (or the leader was lost): now reap the leader,
+	// which stayed unreaped through any group cleanup above.
+	// exit_code was captured by the WNOWAIT peek, so a reap error
+	// here does not lose it.
+	if !reaped {
+		for _ in 0 ..< 100 {
+			done, _ := try_reap_pid(pid)
+			if done {
+				reaped = true
+				break
+			}
+			time.sleep(2 * time.Millisecond)
+		}
+		if !reaped {
+			defer_capture_reap_pid(pid)
+		}
 	}
 	if !exec_failed {
 		err_byte: u8

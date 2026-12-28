@@ -515,10 +515,21 @@ test_cask_upgrade_removal_aborts_on_replacement :: proc(t: ^testing.T) {
 	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", dir)
 	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
 
-	lookup_name, installed_name, fingerprint := cask_upgrade_selection(base, "alice/tools/app")
+	lookup_name, installed_name, fingerprint, current_version, consistent := cask_upgrade_selection(base, "alice/tools/app")
 	testing.expect_value(t, lookup_name, "alice/tools/app")
 	testing.expect_value(t, installed_name, "app")
 	testing.expect(t, fingerprint != "", "selection captures a fingerprint")
+	// Version comes from the same selected directory as the
+	// fingerprint, revalidated after the read.
+	testing.expect_value(t, current_version, "1.0")
+	testing.expect(t, consistent, "stable selection is consistent")
+	// A newer version dir is the current version of the same
+	// selection, paired with its new fingerprint.
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", dir), os.perm(0o755))
+	_, _, fingerprint2, current_version2, consistent2 := cask_upgrade_selection(base, "alice/tools/app")
+	testing.expect_value(t, current_version2, "2.0")
+	testing.expect(t, consistent2 && fingerprint2 != fingerprint, "newer install captured as one selection")
+	_ = os.remove_all(fmt.tprintf("%s/2.0", dir))
 
 	old := installer.CASKROOM_DIR
 	defer {
@@ -858,18 +869,27 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 	testing.expect(t, persist_deferred_recovery(base, payload), "seed history-only obligation")
 	testing.expect(t, deferred_history_only("foo"), "seeded payload is history-only")
 
-	// History unwritable (db dir read-only; the deferred-recovery
-	// subdir stays writable for the queued Uninstall). Pre-create
-	// db/locks too: remove_formula must still acquire the formula
-	// lock, and a read-only db cannot create the lock directory —
-	// as root this is invisible (chmod does not bind), but on a
-	// non-root CI runner the lock acquisition fails and removal
-	// is refused before history is even attempted.
+	// History unwritable deterministically, independent of
+	// privileges: a directory at HISTORY_FILE cannot be read as
+	// history (load_checked fails, writers refuse) even as root,
+	// where chmod 0555 would not bind. db/ itself stays writable
+	// so deferred recovery and the formula lock still work.
+	// Preserve any existing history file and restore it before
+	// draining.
 	_ = os.make_directory_all(fmt.tprintf("%s/db/locks", base), os.perm(0o755))
-	_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o555))
+	history_backup := fmt.tprintf("%s/db/history.json.preserved", base)
+	had_history := os.exists(history.HISTORY_FILE)
+	if had_history {
+		testing.expect(t, os.rename(history.HISTORY_FILE, history_backup) == nil, "preserve existing history file")
+	}
+	testing.expect(t, os.make_directory_all(history.HISTORY_FILE, os.perm(0o755)) == nil, "obstruct history path with directory")
 	testing.expect(t, remove_formula("foo", false), "history-only failure does not block keg removal")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo", base)), "keg removed despite unwritable history")
-	_ = os.chmod(fmt.tprintf("%s/db", base), os.perm(0o755))
+	testing.expect(t, has_pending_deferred_recovery("foo"), "history remains pending while obstructed")
+	_ = os.remove_all(history.HISTORY_FILE)
+	if had_history {
+		testing.expect(t, os.rename(history_backup, history.HISTORY_FILE) == nil, "restore preserved history file")
+	}
 
 	testing.expect(t, consume_deferred_recovery("foo"), "obligations drain once history is writable")
 	names, entries := history.load(context.allocator)

@@ -92,6 +92,22 @@ test_peek_child_exit_does_not_reap :: proc(t: ^testing.T) {
 	// auto-reap) is Lost, not a confirmed failed exit: callers must
 	// retire it without signalling a possibly reused PID/group.
 	testing.expect(t, peek_child_exit(posix.getpid()) == .Lost, "non-child pid must peek as Lost")
+	// The status variant reports the exit code without reaping.
+	pid2, fork_ok2 := exec_cmd_async("sh", []string{"sh", "-c", "exit 7"})
+	testing.expect(t, fork_ok2, "fork of sh must succeed")
+	if fork_ok2 {
+		peek2 := Child_Exit_Peek.Running
+		code2 := -1
+		for _ in 0 ..< 2000 {
+			peek2, code2 = peek_child_exit_status(pid2)
+			if peek2 != .Running do break
+			time.sleep(1 * time.Millisecond)
+		}
+		testing.expect(t, peek2 == .Exited_Failed, "peek status must report failed exit")
+		testing.expect_value(t, code2, 7)
+		done2, _ := try_reap_pid(pid2)
+		testing.expect(t, done2, "child must still reap after status peek")
+	}
 }
 
 @(test)
@@ -331,6 +347,32 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 		testing.expect(t, descendant_terminated, "timeout must kill the leader's descendant")
 		_ = os.remove_all(dir)
 		delete(dir)
+	}
+	// Leader exits while a background helper still owns stdout:
+	// the leader stays unreaped (reserving its group ID) until
+	// the deadline cleanup kills the helper's group, then is
+	// reaped. The helper must terminate, not outlive the bound.
+	dir2, derr2 := os.make_directory_temp("", "ubrew-capture-orphan-*", context.allocator)
+	testing.expect(t, derr2 == nil, "make_directory_temp orphan")
+	if derr2 == nil {
+		pid_file2 := fmt.tprintf("%s/pids", dir2)
+		start2 := time.tick_now()
+		_, _, completed_orphan := exec_cmd_capture_bounded(
+			"sh",
+			[]string{"sh", "-c", `sleep 30 & printf '%s %s' "$$" "$!" > "$1"; exit 7`, "sh", pid_file2},
+			buf[:],
+			1 * time.Second,
+		)
+		testing.expect(t, !completed_orphan, "stdout-holding helper does not complete")
+		testing.expect(t, time.tick_since(start2) < 5 * time.Second, "orphan timeout returns promptly")
+		leader2, helper2 := capture_test_read_pids(pid_file2)
+		testing.expectf(t, leader2 > 0 && helper2 > 0 && leader2 != helper2, "leader/helper pids recorded, got %d/%d", leader2, helper2)
+		leader_term2, helper_term2 := capture_test_wait_terminated(leader2, helper2)
+		capture_test_cleanup_pids(leader2, helper2, reap_leader = true)
+		testing.expect(t, leader_term2, "exited leader is reaped after cleanup")
+		testing.expect(t, helper_term2, "deadline must kill stdout-holding helper")
+		_ = os.remove_all(dir2)
+		delete(dir2)
 	}
 	// Raw capture preserves significant whitespace, as git config
 	// values require.

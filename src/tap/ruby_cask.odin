@@ -333,26 +333,49 @@ ruby_line_opens_helper_scope :: proc(masked: string) -> bool {
 
 // Ruby_Cask_Guard_Scopes tracks, per enclosing block scope,
 // whether that scope is a top-level OS conditional (`if
-// OS.linux?`, `unless OS.mac?`, `if OS.linux? && ...`): a cask
-// declaration directly inside such a guard still executes when
-// the file loads on the matching OS, so it counts as the file's
-// cask, where a header nested in a helper def/class/module (or
-// any other block) declares nothing at load time and must not
-// shadow the real Casks/<name>.rb. A guard only qualifies when
-// every enclosing scope is itself such a guard, so a conditional
-// inside a helper or a generic `if` never re-admits a header.
+// OS.linux?`, `unless OS.mac?`, `if OS.linux? && ...`) and
+// whether its current branch is active on this host (the cask
+// parser's host is Linux, see current_cask_host): a cask
+// declaration directly inside a host-active guard still executes
+// when the file loads, so it counts as the file's cask, where a
+// header in a host-inactive branch (`if OS.mac?` on Linux, the
+// `else` of `if OS.linux?`, an `elsif` after a taken branch)
+// declares nothing here and must not shadow the host-active
+// declaration that follows, and a header nested in a helper
+// def/class/module (or any other block) declares nothing at load
+// time. A guard only qualifies when every enclosing scope is
+// itself such a guard, so a conditional inside a helper or a
+// generic `if` never re-admits a header. Branch activity is
+// three-valued: a condition the parser cannot prove false for
+// this host (`OS.linux? && RUBY_PLATFORM...`) stays admissible,
+// only a provably inactive branch is skipped.
+@(private)
+Ruby_Guard_Branch :: enum {
+	Active,
+	Inactive,
+	Unknown,
+}
+
+@(private)
+Ruby_Cask_Guard_Scope :: struct {
+	guard:         bool, // OS guard scope (vs plain block)
+	branch:        Ruby_Guard_Branch,
+	prior_active:  bool, // an earlier branch was provably active
+	prior_unknown: bool, // an earlier branch may have been active
+}
+
 @(private)
 Ruby_Cask_Guard_Scopes :: struct {
-	stack: [dynamic]bool, // true = OS guard, innermost last
+	stack: [dynamic]Ruby_Cask_Guard_Scope, // innermost last
 }
 
 // ruby_guard_scopes_allow_cask reports whether a cask header at
 // the current scope counts: at top level, or inside OS guards
-// only.
+// whose current branches are not provably inactive on this host.
 @(private)
 ruby_guard_scopes_allow_cask :: proc(scopes: ^Ruby_Cask_Guard_Scopes) -> bool {
-	for guard in scopes.stack {
-		if !guard {
+	for scope in scopes.stack {
+		if !scope.guard || scope.branch == .Inactive {
 			return false
 		}
 	}
@@ -396,29 +419,308 @@ ruby_segment_is_os_guard :: proc(seg: string) -> bool {
 	return false
 }
 
+// ruby_os_condition_branch evaluates a masked guard condition
+// (the text after if/unless/elsif) for this host with
+// three-valued logic: OS.linux?/OS.posix? are true, OS.mac?/
+// OS.macos?/OS.windows? false, every other atom unknown, combined
+// through !/not, &&/and, ||/or and parentheses. Anything the
+// parser cannot model (comparisons, method arguments, ternaries)
+// degrades to Unknown rather than a guessed verdict, so only a
+// provably inactive branch is ever skipped.
+@(private)
+Ruby_OS_Cond_State :: struct {
+	c:   string,
+	pos: int,
+}
+
+@(private)
+ruby_os_cond_negate :: proc(b: Ruby_Guard_Branch) -> Ruby_Guard_Branch {
+	switch b {
+	case .Active:
+		return .Inactive
+	case .Inactive:
+		return .Active
+	case .Unknown:
+		return .Unknown
+	}
+	return .Unknown
+}
+
+@(private)
+ruby_os_cond_skip_ws :: proc(st: ^Ruby_OS_Cond_State) {
+	for st.pos < len(st.c) && (st.c[st.pos] == ' ' || st.c[st.pos] == '\t') {
+		st.pos += 1
+	}
+}
+
+@(private)
+ruby_os_cond_peek_word :: proc(st: ^Ruby_OS_Cond_State, word: string) -> bool {
+	p := st.pos
+	for p < len(st.c) && (st.c[p] == ' ' || st.c[p] == '\t') {
+		p += 1
+	}
+	if strings.has_prefix(st.c[p:], word) {
+		after := p + len(word)
+		if after >= len(st.c) || !(is_ident_start(st.c[after]) || (st.c[after] >= '0' && st.c[after] <= '9')) {
+			st.pos = after
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+ruby_os_cond_parse_or :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	left := ruby_os_cond_parse_and(st)
+	for {
+		p := st.pos
+		for p < len(st.c) && (st.c[p] == ' ' || st.c[p] == '\t') {
+			p += 1
+		}
+		if strings.has_prefix(st.c[p:], "||") {
+			st.pos = p + 2
+			right := ruby_os_cond_parse_and(st)
+			if left == .Active || right == .Active {
+				left = .Active
+			} else if left == .Inactive && right == .Inactive {
+				left = .Inactive
+			} else {
+				left = .Unknown
+			}
+			continue
+		}
+		// Keyword and/or bind loosest; folding them here keeps
+		// `a and b or c` grouping close enough for a
+		// provably-inactive verdict.
+		save := st.pos
+		if ruby_os_cond_peek_word(st, "and") {
+			right := ruby_os_cond_parse_and(st)
+			if left == .Inactive || right == .Inactive {
+				left = .Inactive
+			} else if left == .Active && right == .Active {
+				left = .Active
+			} else {
+				left = .Unknown
+			}
+			continue
+		}
+		st.pos = save
+		if ruby_os_cond_peek_word(st, "or") {
+			right := ruby_os_cond_parse_and(st)
+			if left == .Active || right == .Active {
+				left = .Active
+			} else if left == .Inactive && right == .Inactive {
+				left = .Inactive
+			} else {
+				left = .Unknown
+			}
+			continue
+		}
+		st.pos = save
+		break
+	}
+	return left
+}
+
+@(private)
+ruby_os_cond_parse_and :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	left := ruby_os_cond_parse_unary(st)
+	for {
+		p := st.pos
+		for p < len(st.c) && (st.c[p] == ' ' || st.c[p] == '\t') {
+			p += 1
+		}
+		if strings.has_prefix(st.c[p:], "&&") {
+			st.pos = p + 2
+			right := ruby_os_cond_parse_unary(st)
+			if left == .Inactive || right == .Inactive {
+				left = .Inactive
+			} else if left == .Active && right == .Active {
+				left = .Active
+			} else {
+				left = .Unknown
+			}
+			continue
+		}
+		break
+	}
+	return left
+}
+
+@(private)
+ruby_os_cond_parse_unary :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	ruby_os_cond_skip_ws(st)
+	if st.pos < len(st.c) && st.c[st.pos] == '!' &&
+	   !(st.pos + 1 < len(st.c) && st.c[st.pos + 1] == '=') {
+		st.pos += 1
+		return ruby_os_cond_negate(ruby_os_cond_parse_unary(st))
+	}
+	if ruby_os_cond_peek_word(st, "not") {
+		return ruby_os_cond_negate(ruby_os_cond_parse_unary(st))
+	}
+	return ruby_os_cond_parse_atom(st)
+}
+
+@(private)
+ruby_os_cond_parse_atom :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
+	ruby_os_cond_skip_ws(st)
+	if st.pos >= len(st.c) {
+		return .Unknown
+	}
+	if st.c[st.pos] == '(' {
+		st.pos += 1
+		inner := ruby_os_cond_parse_or(st)
+		ruby_os_cond_skip_ws(st)
+		if st.pos < len(st.c) && st.c[st.pos] == ')' {
+			st.pos += 1
+			return inner
+		}
+		return .Unknown
+	}
+	if !is_ident_start(st.c[st.pos]) {
+		// Literal/operator the model does not cover: consume
+		// one byte so callers make progress.
+		st.pos += 1
+		return .Unknown
+	}
+	start := st.pos
+	for st.pos < len(st.c) {
+		ch := st.c[st.pos]
+		if is_ident_start(ch) || (ch >= '0' && ch <= '9') || ch == '?' || ch == '!' {
+			st.pos += 1
+			continue
+		}
+		// Method/constant chains: OS.linux?, OS::Mac,
+		// RUBY_PLATFORM.include? (arguments degrade the atom
+		// to Unknown via the trailing '(' check).
+		if (ch == '.' || ch == ':') && st.pos + 1 < len(st.c) &&
+		   (is_ident_start(st.c[st.pos + 1]) || st.c[st.pos + 1] == ':') {
+			st.pos += 1
+			continue
+		}
+		break
+	}
+	atom := st.c[start:st.pos]
+	ruby_os_cond_skip_ws(st)
+	if st.pos < len(st.c) && st.c[st.pos] == '(' {
+		// Call with arguments: not a bare OS predicate.
+		return .Unknown
+	}
+	switch atom {
+	case "OS.linux?", "OS.posix?", "true":
+		return .Active
+	case "OS.mac?", "OS.macos?", "OS.windows?", "false", "nil":
+		return .Inactive
+	}
+	return .Unknown
+}
+
+@(private)
+ruby_os_condition_branch :: proc(cond: string) -> Ruby_Guard_Branch {
+	c := strings.trim_space(cond)
+	// A trailing `then`/`do` keyword introduces the branch body.
+	for kw in ([]string{"then", "do"}) {
+		if strings.has_suffix(c, kw) {
+			before := c[:len(c) - len(kw)]
+			if len(before) == 0 || before[len(before) - 1] == ' ' || before[len(before) - 1] == '\t' {
+				c = strings.trim_space(before)
+			}
+		}
+	}
+	st := Ruby_OS_Cond_State{c = c}
+	result := ruby_os_cond_parse_or(&st)
+	// Trailing material the model did not consume (comparison,
+	// ternary, method call tail) means the verdict is not proven.
+	ruby_os_cond_skip_ws(&st)
+	if st.pos < len(st.c) {
+		return .Unknown
+	}
+	return result
+}
+
+// ruby_guard_segment_branch returns the branch activity a guard
+// segment (`if ...` / `unless ...`) opens, and whether it is an
+// OS guard at all.
+@(private)
+ruby_guard_segment_branch :: proc(seg: string) -> (Ruby_Guard_Branch, bool) {
+	if !ruby_segment_is_os_guard(seg) {
+		return .Unknown, false
+	}
+	s := strings.trim_space(seg)
+	if strings.has_prefix(s, "unless") {
+		branch := ruby_os_condition_branch(s[len("unless"):])
+		switch branch {
+		case .Active:
+			return .Inactive, true
+		case .Inactive:
+			return .Active, true
+		case .Unknown:
+			return .Unknown, true
+		}
+	}
+	return ruby_os_condition_branch(s[len("if"):]), true
+}
+
 // ruby_guard_scopes_apply folds one masked logical line's block
 // scopes into the stack, segment by segment so a closer and an
 // opener sharing a line (`end; if OS.linux?`) pop and push in
 // order. A segment opening several scopes at once (`if
 // OS.linux? then begin`) marks only the outermost as the guard:
 // the inner scope is a plain block, so a header inside both is
-// still rejected. `else`/`elsif` open nothing and leave the
-// guard in place for the branch they introduce.
+// still rejected. `else`/`elsif` open nothing; they move the
+// innermost guard to its next branch: provably active only when
+// every earlier branch was provably inactive (and, for elsif,
+// its own condition is active), provably inactive when an
+// earlier branch was taken or its condition is inactive.
 @(private)
 ruby_guard_scopes_apply :: proc(scopes: ^Ruby_Cask_Guard_Scopes, masked: string) {
 	if scopes.stack == nil {
-		scopes.stack = make([dynamic]bool, 0, 8, context.temp_allocator)
+		scopes.stack = make([dynamic]Ruby_Cask_Guard_Scope, 0, 8, context.temp_allocator)
 	}
 	for seg in strings.split(masked, ";", context.temp_allocator) {
 		s := strings.trim_space(seg)
 		if len(s) == 0 {
 			continue
 		}
+		// else/elsif transition on the innermost scope, before
+		// any opener sharing the segment folds in.
+		if len(scopes.stack) > 0 && scopes.stack[len(scopes.stack) - 1].guard {
+			top := &scopes.stack[len(scopes.stack) - 1]
+			is_else := s == "else" || strings.has_prefix(s, "else ") || strings.has_prefix(s, "else\t")
+			is_elsif := strings.has_prefix(s, "elsif ") || strings.has_prefix(s, "elsif\t") || strings.has_prefix(s, "elsif(")
+			if is_else || is_elsif {
+				prior_active := top.prior_active || top.branch == .Active
+				prior_unknown := top.prior_unknown || top.branch == .Unknown
+				branch := Ruby_Guard_Branch.Unknown
+				if prior_active {
+					branch = .Inactive
+				} else if is_else {
+					branch = .Unknown if prior_unknown else .Active
+				} else {
+					cond := ruby_os_condition_branch(s[len("elsif"):])
+					if cond == .Inactive {
+						branch = .Inactive
+					} else if prior_unknown {
+						branch = .Unknown
+					} else {
+						branch = cond
+					}
+				}
+				top.branch = branch
+				top.prior_active = prior_active
+				top.prior_unknown = prior_unknown
+			}
+		}
 		delta := ruby_block_depth_delta(s)
 		if delta > 0 {
-			guard := ruby_segment_is_os_guard(s) && ruby_guard_scopes_allow_cask(scopes)
+			branch, is_guard := ruby_guard_segment_branch(s)
+			guard := is_guard && ruby_guard_scopes_allow_cask(scopes)
 			for k in 0 ..< delta {
-				append(&scopes.stack, k == 0 && guard)
+				scope := Ruby_Cask_Guard_Scope{guard = k == 0 && guard, branch = .Unknown}
+				if k == 0 && guard {
+					scope.branch = branch
+				}
+				append(&scopes.stack, scope)
 			}
 		} else if delta < 0 {
 			for _ in 0 ..< min(-delta, len(scopes.stack)) {
@@ -1789,6 +2091,13 @@ ruby_end_closer_count :: proc(s: string) -> int {
 			i += 1 // predicate/bang method name, not the keyword
 		}
 		if s[start:i] != "end" {
+			continue
+		}
+		// A keyword glued to a heredoc opener (`<<end`, `<<~end`,
+		// `<<-end`) is the terminator name, not a closer; a spaced
+		// shovel cannot take the `end` keyword as an operand.
+		if (start >= 2 && s[start - 2:start] == "<<") ||
+		   (start >= 3 && (s[start - 3:start] == "<<~" || s[start - 3:start] == "<<-")) {
 			continue
 		}
 		if start > 0 {
@@ -3730,12 +4039,25 @@ Ruby_Local_Scan_Frame :: struct {
 	prev_visible_from: int,
 	truncate:         bool, // hard/block scope: its locals die at the close
 	endless:          bool, // endless def: scope ends at the segment end
+	opener_pos:       int, // hard/block opener position, -1 if none
+	opener_hard:      bool,
+}
+
+@(private)
+Ruby_Local_Opener :: struct {
+	pos:  int,
+	hard: bool,
 }
 
 @(private)
 Ruby_Local_Scan_Result :: struct {
 	opener_pos:  int, // first hard/block opener in the text, -1 if none
 	opener_hard: bool,
+	// Hard/block scopes still open at the end of the text, in
+	// opening order: same-segment nested blocks (`each do |a|
+	// each do |b|`) each keep their own frame so the inner
+	// bindings expire at the inner `end`. Temp-allocated.
+	openers: []Ruby_Local_Opener,
 }
 
 // ruby_scan_local_assignments records the locals masked code s
@@ -3763,12 +4085,15 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 		set: ^Ruby_Local_Set,
 		depth: int,
 		truncate, hard: bool,
+		opener_pos := -1,
 	) {
 		append(frames, Ruby_Local_Scan_Frame{
 			depth_before      = depth,
 			base_len          = len(set.entries),
 			prev_visible_from = set.visible_from,
 			truncate          = truncate,
+			opener_pos        = opener_pos,
+			opener_hard       = hard,
 		})
 		if hard {
 			set.visible_from = len(set.entries)
@@ -3827,7 +4152,7 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 				result.opener_pos = i
 				result.opener_hard = false
 			}
-			push_frame(&frames, set, depth, is_block, false)
+			push_frame(&frames, set, depth, is_block, false, i if is_block else -1)
 			depth += 1
 			statement_start = true
 			prev_word = ""
@@ -3934,7 +4259,7 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 				result.opener_pos = start
 				result.opener_hard = true
 			}
-			push_frame(&frames, set, depth, true, true)
+			push_frame(&frames, set, depth, true, true, start)
 			depth += 1
 			if len(segment_primary) == 0 {
 				segment_primary = word
@@ -4022,7 +4347,7 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 					result.opener_pos = start
 					result.opener_hard = false
 				}
-				push_frame(&frames, set, depth, true, false)
+				push_frame(&frames, set, depth, true, false, start)
 				depth += 1
 				if has_params {
 					if end := strings.index_byte(s[j + 1:], '|'); end >= 0 {
@@ -4234,6 +4559,13 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 		prev_word = word
 		prev_char = s[i - 1]
 	}
+	openers := make([dynamic]Ruby_Local_Opener, 0, len(frames), context.temp_allocator)
+	for frame in frames {
+		if frame.truncate && frame.opener_pos >= 0 {
+			append(&openers, Ruby_Local_Opener{pos = frame.opener_pos, hard = frame.opener_hard})
+		}
+	}
+	result.openers = openers[:]
 	return result
 }
 
@@ -5635,7 +5967,27 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 		// scope the continuation completes (`def f(a = \` /
 		// `begin`), soft unless the opener itself is new.
 		pushed := result.opener_pos >= 0 && delta > 0
-		if pushed {
+		// Same-segment nested blocks each keep their own frame
+		// (`each do |outer| each do |inner|`): grouping both
+		// parameters under the outer frame kept the inner
+		// binding alive past the inner `end`, so a later
+		// `inner %q{` read as modulo and its literal body (an
+		// `=begin` line) swallowed the rest of the cask. Only
+		// when every opener contributes a depth level: an
+		// endless def plus a block in its body has more
+		// openers than delta and keeps the single-frame path.
+		multi := pushed && !merged && len(result.openers) > 1 &&
+			len(result.openers) <= delta
+		base_frames := len(tracker.local_frames)
+		if multi {
+			for opener, k in result.openers {
+				append(&tracker.local_frames, Ruby_Local_Frame{
+					names = make([dynamic]string, 0, 4, context.temp_allocator),
+					depth = tracker.local_depth + k,
+					hard  = opener.hard,
+				})
+			}
+		} else if pushed {
 			append(&tracker.local_frames, Ruby_Local_Frame{
 				names = make([dynamic]string, 0, 4, context.temp_allocator),
 				depth = tracker.local_depth,
@@ -5648,6 +6000,19 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 			}
 			if this_start + entry.pos < prefix_boundary {
 				continue // recorded with its physical line
+			}
+			if multi {
+				// Innermost opener at or before the binding
+				// owns it; bindings before the first opener
+				// stay in the enclosing frame.
+				owner := base_frames - 1
+				for opener, k in result.openers {
+					if entry.pos >= opener.pos {
+						owner = base_frames + k
+					}
+				}
+				ruby_tracker_frame_add(&tracker.local_frames[owner], entry.name)
+				continue
 			}
 			switch {
 			case pushed && entry.pos < result.opener_pos:

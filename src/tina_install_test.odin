@@ -3095,6 +3095,83 @@ test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_consume_removal_in_progress_repairs_partially_unlinked_keg :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// Forced same-version reinstall whose removal failed partway:
+	// staging-bin link already removed, shared-prefix cleanup
+	// failed before opt/record changed, so the original keg still
+	// carries receipt + linked record + opt link and looks like a
+	// committed replacement. The removal_in_progress payload must
+	// not be discarded as superseded; consume must restore the
+	// missing command link instead.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-removal-in-progress-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/bin", keg), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/bin/foo", keg), "#!/bin/sh\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/1.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+	staging_link := fmt.tprintf("%s/prefix/bin/foo", base)
+	testing.expect(t, !os.exists(staging_link), "staging link missing before consume")
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		old_version = "1.0",
+		force = true,
+		attempt_mutated = true,
+		removal_in_progress = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		snapshot_old_linked_version = "1.0",
+		snapshot_old_prefix_opt = keg,
+		snapshot_old_hb_opt = keg,
+		snapshot_old_version = "1.0",
+	}
+	testing.expect(t, !deferred_recovery_third_selection(payload), "removal phase is not a third selection")
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist removal-in-progress payload")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok && loaded.removal_in_progress, "removal phase round-trips")
+	if loaded_ok do destroy_deferred_recovery_payload(&loaded)
+
+	testing.expect(t, consume_deferred_recovery("foo"), "consume completes after repair")
+	link_target, link_err := os.read_link(staging_link, context.temp_allocator)
+	testing.expect(t, link_err == nil && link_target == fmt.tprintf("%s/bin/foo", keg), "staging link restored by consume")
+	testing.expect(t, os.is_dir(keg), "original keg preserved")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "1.0")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed after repair")
+}
+
+@(test)
 test_successful_child_unreadable_report_defers_history :: proc(t: ^testing.T) {
 	testing.expect(t, successful_report_history_deferred(.Installed, true, 4242, "foo"), "installed + unreadable report defers")
 	testing.expect(t, !successful_report_history_deferred(.Installed, false, 4242, "foo"), "readable report records at batch end")

@@ -362,6 +362,22 @@ fake_redir_protocols_mask: c.long
 fake_protocols_mask_seen: bool
 @(private)
 fake_redir_protocols_mask_seen: bool
+@(private)
+fake_proxy_cert_seen: bool
+@(private)
+fake_proxy_key_seen: bool
+@(private)
+fake_hsts_seen: bool
+@(private)
+fake_hsts_ctrl_seen: bool
+@(private)
+fake_hsts_ctrl: c.long
+// Captured HSTS cache path (copied: the setopt cstring is freed
+// by the caller right after the call).
+@(private)
+fake_hsts_value: [256]u8
+@(private)
+fake_hsts_value_len: int
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -389,6 +405,30 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_cert_status = intrinsics.c_va_arg(&ap, c.long)
 		intrinsics.c_va_end(&ap)
 		fake_cert_status_seen = true
+	} else if opt == .PROXY_SSLCERT {
+		fake_proxy_cert_seen = true
+	} else if opt == .PROXY_SSLKEY {
+		fake_proxy_key_seen = true
+	} else if opt == .HSTS_CTRL {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		fake_hsts_ctrl = intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		fake_hsts_ctrl_seen = true
+	} else if opt == .HSTS {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, cstring)
+		intrinsics.c_va_end(&ap)
+		fake_hsts_seen = true
+		fake_hsts_value_len = 0
+		if value != nil {
+			bytes := cast([^]u8)value
+			for fake_hsts_value_len < len(fake_hsts_value) && bytes[fake_hsts_value_len] != 0 {
+				fake_hsts_value[fake_hsts_value_len] = bytes[fake_hsts_value_len]
+				fake_hsts_value_len += 1
+			}
+		}
 	} else if opt == .CRLFILE {
 		fake_crlfile_seen = true
 	} else if opt == .PROXY_CRLFILE {
@@ -607,6 +647,85 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("max-redirs = abc\nmax-redirs = 5\n", &cfg)
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "later valid max-redirs replaces the invalid one")
 	testing.expect_value(t, fake_maxredirs, c.long(5))
+}
+
+@(test)
+test_apply_curlrc_config_proxy_cert_and_hsts :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	// HTTPS-proxy client certificate settings parse separately
+	// from the origin cert/key and forward as the
+	// CURLOPT_PROXY_SSL* family (10254-10258); proxy-cert
+	// file:password splits into the proxy key password, a later
+	// proxy-pass wins, and a bare later proxy-cert keeps it.
+	testing.expect_value(t, int(option.PROXY_SSLCERT), 10254)
+	testing.expect_value(t, int(option.PROXY_SSLCERTTYPE), 10255)
+	testing.expect_value(t, int(option.PROXY_SSLKEY), 10256)
+	testing.expect_value(t, int(option.PROXY_SSLKEYTYPE), 10257)
+	testing.expect_value(t, int(option.PROXY_KEYPASSWD), 10258)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into(
+		"cert = /etc/origin.pem\n" +
+		"proxy-cert = /etc/proxy.pem:first\n" +
+		"proxy-cert-type = PEM\n" +
+		"proxy-key = \"/etc/proxy key.pem\"\n" +
+		"proxy-key-type = DER\n" +
+		"proxy-pass = second\n",
+		&cfg,
+	)
+	testing.expect(t, cfg.has_proxy_cert && cfg.proxy_cert == "/etc/proxy.pem", "proxy-cert parsed without password")
+	testing.expect(t, cfg.has_proxy_key_passwd && cfg.proxy_key_passwd == "second", "later proxy-pass wins")
+	testing.expect(t, cfg.has_proxy_cert_type && cfg.proxy_cert_type == "PEM", "proxy-cert-type parsed")
+	testing.expect(t, cfg.has_proxy_key && cfg.proxy_key == "/etc/proxy key.pem", "proxy-key parsed")
+	testing.expect(t, cfg.has_proxy_key_type && cfg.proxy_key_type == "DER", "proxy-key-type parsed")
+	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/origin.pem" && !cfg.has_key_passwd, "origin cert stays separate from proxy cert")
+	fake_reject_enabled = false
+	fake_proxy_cert_seen = false
+	fake_proxy_key_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/app.tar.gz"), "proxy cert config applies")
+	testing.expect(t, fake_proxy_cert_seen, "PROXY_SSLCERT forwarded to libcurl handle")
+	testing.expect(t, fake_proxy_key_seen, "PROXY_SSLKEY forwarded to libcurl handle")
+	fake_reject_enabled = true
+	fake_rejected_option = .PROXY_SSLCERT
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/app.tar.gz"), "rejected PROXY_SSLCERT must refuse the transfer")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_cert && !cfg.has_proxy_key && !cfg.has_proxy_key_passwd, "no proxy-cert options means nothing forwarded")
+
+	// Explicit HSTS cache forwards as HSTS_CTRL=CURLHSTS_ENABLE
+	// (299/1) plus HSTS=<cache> (10300) on the shared apply
+	// path both download paths use, so a matching unexpired
+	// entry upgrades the HTTP URL before the forwarded origin
+	// credentials are sent. Rejection refuses rather than
+	// sending them over plaintext.
+	testing.expect_value(t, int(option.HSTS_CTRL), 299)
+	testing.expect_value(t, int(option.HSTS), 10300)
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:secret\nhsts = /etc/curl/hsts-cache\n", &cfg)
+	testing.expect(t, cfg.has_hsts && cfg.hsts == "/etc/curl/hsts-cache", "hsts cache parsed")
+	fake_hsts_seen = false
+	fake_hsts_ctrl_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "hsts config applies")
+	testing.expect(t, fake_hsts_ctrl_seen, "HSTS_CTRL forwarded to libcurl handle")
+	testing.expect_value(t, fake_hsts_ctrl, CURLHSTS_ENABLE)
+	testing.expect(t, fake_hsts_seen, "HSTS cache forwarded to libcurl handle")
+	testing.expect_value(t, string(fake_hsts_value[:fake_hsts_value_len]), "/etc/curl/hsts-cache")
+	fake_reject_enabled = true
+	fake_rejected_option = .HSTS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "rejected HSTS must refuse credential-bearing HTTP")
+	fake_rejected_option = .HSTS_CTRL
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "rejected HSTS_CTRL must refuse credential-bearing HTTP")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("hsts = /etc/curl/hsts-cache\nno-hsts\n", &cfg)
+	fake_hsts_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "cleared hsts applies cleanly")
+	testing.expect(t, !fake_hsts_seen, "no-hsts forwards no cache")
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_hsts, "no hsts option means no HSTS forwarding")
 }
 
 @(test)

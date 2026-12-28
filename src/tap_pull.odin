@@ -818,6 +818,122 @@ tap_shell_redirection :: proc(word: string) -> (is_redirection, attached_target:
 	return true, i < len(word)
 }
 
+// tap_ssh_split_pending_option reports whether words[idx] is an
+// env split-string operand (`env -S 'ssh -i'`, attached
+// `-S'ssh -i'` / `--split-string='ssh -i'`) whose split body ends
+// with an option still awaiting its operand, so the NEXT shell
+// word is that operand (`env -S 'ssh -i' "$KEY"`): inserting
+// enforced options between the split operand and that word would
+// make the inserted option the identity/config operand. Returns
+// the trailing token, the split prefix (`-S`, `--split-string=`,
+// or "" for a separate operand), and the body without the token.
+@(private)
+tap_ssh_split_pending_option :: proc(words: []string, idx: int, plink: bool) -> (token, prefix, body: string, pending: bool) {
+	if idx < 0 || idx >= len(words) {
+		return "", "", "", false
+	}
+	decoded := tap_shell_decode(words[idx])
+	body = decoded
+	if idx > 0 {
+		prev := tap_shell_decode(words[idx - 1])
+		// Separate operand: previous word is the split option
+		// itself (or a cluster ending in S with nothing attached).
+		separate := prev == "-S" || prev == "--split-string"
+		if !separate && len(prev) > 2 && prev[0] == '-' && prev[1] != '-' && prev[len(prev) - 1] == 'S' {
+			separate = true
+			for j := 1; j < len(prev) - 1; j += 1 {
+				if prev[j] != 'i' && prev[j] != '0' {
+					separate = false
+				}
+			}
+		}
+		if !separate {
+			// Attached forms carry the body in this word.
+			if strings.has_prefix(decoded, "--split-string=") {
+				prefix = "--split-string="
+				body = decoded[len(prefix):]
+			} else if len(decoded) > 2 && decoded[0] == '-' && decoded[1] != '-' {
+				attached := false
+				for j := 1; j < len(decoded); j += 1 {
+					if decoded[j] == 'S' {
+						prefix = decoded[:j + 1]
+						body = decoded[j + 1:]
+						attached = true
+						break
+					}
+					if decoded[j] != 'i' && decoded[j] != '0' {
+						break
+					}
+				}
+				if !attached {
+					return "", "", "", false
+				}
+			} else {
+				return "", "", "", false
+			}
+		}
+	} else {
+		return "", "", "", false
+	}
+	trimmed := strings.trim_right(body, " \t")
+	if len(trimmed) == 0 {
+		return "", "", "", false
+	}
+	start := len(trimmed)
+	for start > 0 && trimmed[start - 1] != ' ' && trimmed[start - 1] != '\t' {
+		start -= 1
+	}
+	token = trimmed[start:]
+	// A quoted trailing token ('-i' / "-i" in env's split syntax)
+	// is the same option once env splits it.
+	if len(token) >= 2 && (token[0] == '\'' || token[0] == '"') && token[len(token) - 1] == token[0] {
+		token = token[1:len(token) - 1]
+	}
+	if plink {
+		switch strings.to_lower(token, context.temp_allocator) {
+		case "-p", "-l", "-pw", "-i", "-m", "-load", "-proxycmd", "-nc", "-d", "-l2", "-r", "-log", "-sshlog", "-sessionlog":
+			return token, prefix, strings.trim_right(trimmed[:start], " \t"), true
+		}
+		return "", "", "", false
+	}
+	if is_redirection, attached := tap_shell_redirection(token); is_redirection && !attached {
+		return token, prefix, strings.trim_right(trimmed[:start], " \t"), true
+	}
+	if len(token) < 2 || token[0] != '-' || token[1] == '-' {
+		return "", "", "", false
+	}
+	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
+	for j := 1; j < len(token); j += 1 {
+		if strings.index_byte(ssh_operand_opts, token[j]) >= 0 {
+			if j == len(token) - 1 {
+				return token, prefix, strings.trim_right(trimmed[:start], " \t"), true
+			}
+			return "", "", "", false // earlier letter consumes the rest
+		}
+	}
+	return "", "", "", false
+}
+
+// tap_ssh_expose_split_pending_option rewrites a split operand
+// ending in an operand-awaiting option into the same command with
+// that option as a following shell word (`env -S 'ssh -i' "$KEY"`
+// -> `env -S ssh -i "$KEY"`), so the ordinary option scan keeps
+// the option attached to its operand and enforced options insert
+// before it, never between it and the operand. Only when the raw
+// operand word carries no shell expansion: requoting the decoded
+// body would otherwise move expansions between quoting contexts.
+// Expandable operands keep their spelling; tap_ssh_scan still
+// marks the following word as the pending option's operand.
+@(private)
+tap_ssh_expose_split_pending_option :: proc(words: ^[dynamic]string, idx: int, plink: bool) {
+	token, prefix, body, pending := tap_ssh_split_pending_option(words[:], idx, plink)
+	if !pending || len(body) == 0 || tap_shell_word_expandable(words[idx]) {
+		return
+	}
+	words[idx] = tap_shell_quote(strings.concatenate({prefix, body}, context.temp_allocator))
+	inject_at(words, idx + 1, token)
+}
+
 @(private)
 tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (insert_at: int, is_operand: []bool) {
 	is_operand = make([]bool, len(words), context.temp_allocator)
@@ -827,6 +943,12 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 	// the next word.
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
 	i := program_idx + 1
+	// env -S 'ssh -i' "$KEY": the word after the split operand is
+	// the trailing option's operand, not a free argument.
+	if _, _, _, pending := tap_ssh_split_pending_option(words[:], program_idx, plink); pending && i < len(words) && !tap_shell_is_separator(words[i]) {
+		is_operand[i] = true
+		i += 1
+	}
 	for i < len(words) {
 		if tap_shell_is_separator(words[i]) {
 			insert_at = i
@@ -1325,6 +1447,11 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		if tap_shell_word_expandable(inner[i]) {
 			expandable_at = i
 			expandable_insert_at = i - 1 if is_operand[i] else i
+			if is_operand[i] && i == program_idx + 1 {
+				if _, _, _, pending := tap_ssh_split_pending_option(inner[:], program_idx, false); pending {
+					expandable_insert_at = i + 1
+				}
+			}
 			break
 		}
 	}
@@ -1418,6 +1545,9 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			scan_idx = invocation
 		}
 	}
+	if script_idx < 0 {
+		tap_ssh_expose_split_pending_option(&words, scan_idx, false)
+	}
 	// An embedded BatchMode=no inside the wrapper script precedes
 	// anything forwarded after $0; rewrite it in place first.
 	embedded_batch_yes := tap_ssh_rewrite_embedded_batch_mode(&words, script_idx)
@@ -1438,6 +1568,17 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			// cases insertion goes before the preceding word, never
 			// between operator/option and operand.
 			expandable_insert_at = i - 1 if is_operand[i] else i
+			if is_operand[i] && i == scan_idx + 1 {
+				if _, _, _, pending := tap_ssh_split_pending_option(words[:], scan_idx, false); pending {
+					// The option lives inside the split string;
+					// inserting before the split operand would
+					// hand the option to env, and between the
+					// operand and this word would make it the
+					// pending option's operand. After the
+					// operand word is the first safe slot.
+					expandable_insert_at = i + 1
+				}
+			}
 			break
 		}
 	}
@@ -1541,6 +1682,9 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 			program_idx = invocation
 			scan_idx = invocation
 		}
+	}
+	if script_idx < 0 {
+		tap_ssh_expose_split_pending_option(&words, scan_idx, true)
 	}
 	insert_at, is_operand := tap_ssh_scan(words, true, scan_idx)
 	for i in scan_idx + 1 ..< insert_at {

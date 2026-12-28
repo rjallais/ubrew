@@ -2649,6 +2649,67 @@ test_parse_ruby_cask_os_guard_header :: proc(t: ^testing.T) {
 		"'\n"
 	_, found = top_level_cask_token(literal)
 	testing.expect(t, !found, "OS-guarded header inside a literal does not count")
+
+	// Host-inactive branches are skipped for the host-active
+	// declaration, including else/elsif transitions.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	branch_fixtures := []string{
+		"if OS.mac?\n  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nend\n" +
+		"if OS.linux?\n  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n    sha256 \"" + sha + "\"\n  end\nend\n",
+		"if OS.mac?\n  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nelse\n" +
+		"  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n    sha256 \"" + sha + "\"\n  end\nend\n",
+		"if OS.mac?\n  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nelsif OS.linux?\n" +
+		"  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n    sha256 \"" + sha + "\"\n  end\nend\n",
+		"if OS.linux?\n  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n    sha256 \"" + sha + "\"\n  end\nelse\n" +
+		"  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nend\n",
+		"unless OS.linux?\n  cask \"app\" do\n    url \"https://example.com/mac.zip\"\n  end\nelse\n" +
+		"  cask \"app\" do\n    url \"https://example.com/linux.tar.gz\"\n    sha256 \"" + sha + "\"\n  end\nend\n",
+	}
+	for fixture in branch_fixtures {
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "host-active branch cask parses")
+		testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+}
+
+@(test)
+test_parse_ruby_cask_heredoc_end_delimiter :: proc(t: ^testing.T) {
+	// `caveats <<end`: the delimiter is not a block closer, so
+	// the selected source extends through the checksum.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  caveats <<end\nnotes\nend\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "heredoc-end cask parses")
+	testing.expect_value(t, c.sha256, sha)
+}
+
+@(test)
+test_parse_ruby_cask_nested_do_local_frames :: proc(t: ^testing.T) {
+	// Same-line nested do blocks: the inner parameter expires
+	// at the inner end, so `caveats %q{` after it is a percent
+	// literal, not modulo, and the checksum survives.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    [1].each do |outer| [1].each do |caveats|\n" +
+		"    end\n" +
+		"    caveats %q{\n=begin\n    }\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "nested-do helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
 }
 
 @(test)

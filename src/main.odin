@@ -1138,27 +1138,73 @@ cask_entry_installed_versions :: proc(caskroom_dir, entry_name: string) -> []str
 	return get_all_versions_cask(base, caskroom_dir)
 }
 
+// cask_dir_current_version reads the installed version from one
+// selected Caskroom directory, by the same rule list_installed_
+// casks_in applies per directory: the newest numeric version dir,
+// else the metadata/named-version fallback. Temp-allocated;
+// "" when the directory carries no version.
+cask_dir_current_version :: proc(caskroom_dir, installed_name: string) -> string {
+	versions := get_all_versions_cask(installed_name, caskroom_dir)
+	defer {
+		for v in versions {
+			delete(v, context.allocator)
+		}
+		delete(versions, context.allocator)
+	}
+	latest := ""
+	for v in versions {
+		if is_version_dir(v) && (latest == "" || is_newer(v, latest)) {
+			latest = v
+		}
+	}
+	if latest == "" && len(versions) > 0 {
+		latest = versions[len(versions) - 1]
+	}
+	return strings.clone(latest, context.temp_allocator)
+}
+
 // cask_upgrade_selection captures the installed cask an upgrade
 // selected: its metadata lookup identity, its exact Caskroom
-// directory name, and a fingerprint of its receipt provenance and
-// top-level entries at selection time. The upgrade record carries
-// all three through the confirmation prompt; removal revalidates
-// the fingerprint (see remove_cask_installed) so a concurrent
-// replacement of the directory is not removed and then replaced
-// by the originally selected cask. Temp-allocated.
-cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name, installed_name, fingerprint: string) {
-	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
-	if len(dir) == 0 {
-		return entry_name, "", ""
+// directory name, its current version, and a fingerprint of its
+// receipt provenance and top-level entries — all from one
+// consistent selection. Version and fingerprint must describe
+// the same install: reading the version first and fingerprinting
+// afterwards pairs an old current_version with a concurrent
+// replacement's fingerprint, the removal revalidation then
+// passes, and an already-current cask is removed and
+// reinstalled. So the directory is selected first, the version
+// read from it, and the fingerprint (and selected directory)
+// revalidated afterwards; a change retries the whole capture a
+// bounded number of times. consistent is false when no stable
+// selection could be captured (installed_name still names the
+// last directory seen, "" when not installed at all): callers
+// skip or refuse that target rather than act on a torn pair.
+// The upgrade record carries the capture through the
+// confirmation prompt; removal revalidates the fingerprint (see
+// remove_cask_installed) so a concurrent replacement of the
+// directory is not removed and then replaced by the originally
+// selected cask. Temp-allocated.
+cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name, installed_name, fingerprint, current_version: string, consistent: bool) {
+	for _ in 0 ..< 3 {
+		dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+		if len(dir) == 0 {
+			return entry_name, "", "", "", false
+		}
+		installed_name = dir
+		if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+			installed_name = dir[idx + 1:]
+		}
+		fingerprint = cask_installed_fingerprint(dir)
+		current_version = cask_dir_current_version(caskroom_dir, installed_name)
+		recorded_tap, recorded_name := cask_receipt_source(dir)
+		lookup_name, _, _ = cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
+		if len(current_version) > 0 &&
+		   cask_installed_fingerprint(dir) == fingerprint &&
+		   cask_entry_installed_dir(caskroom_dir, entry_name) == dir {
+			return lookup_name, installed_name, fingerprint, current_version, true
+		}
 	}
-	installed_name = dir
-	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
-		installed_name = dir[idx + 1:]
-	}
-	fingerprint = cask_installed_fingerprint(dir)
-	recorded_tap, recorded_name := cask_receipt_source(dir)
-	lookup_name, _, _ = cask_installed_removal_metadata(entry_name, recorded_tap, recorded_name)
-	return lookup_name, installed_name, fingerprint
+	return lookup_name, installed_name, fingerprint, current_version, false
 }
 
 // cask_upgrade_lookup_token resolves the metadata identity of the
@@ -1172,7 +1218,7 @@ cask_upgrade_selection :: proc(caskroom_dir, entry_name: string) -> (lookup_name
 // and reinstall. Unknown provenance keeps the requested name.
 // Temp-allocated.
 cask_upgrade_lookup_token :: proc(caskroom_dir, entry_name: string) -> string {
-	lookup_name, _, _ := cask_upgrade_selection(caskroom_dir, entry_name)
+	lookup_name, _, _, _, _ := cask_upgrade_selection(caskroom_dir, entry_name)
 	return lookup_name
 }
 
@@ -4103,7 +4149,7 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // is set only by the successful-commit update below; pre-mutation
 // and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false, history_event_id := "") -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false, history_event_id := "", removal_in_progress := false) -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
@@ -4119,6 +4165,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         snapshot_old_version = snap.old_version,
         target_committed = target_committed,
         target_retained = target_retained,
+        removal_in_progress = removal_in_progress,
         snapshot_inspection_failed = snap.inspection_failed,
         snapshot_selection_generation = snap.selection_generation,
         result_file = result_file,
@@ -4583,8 +4630,16 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // a kill during/after it (before mark_removed_existing)
                 // otherwise leaves no payload for the next install to
                 // repair links/record from. Abort before mutating if
-                // the evidence cannot be persisted.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                // the evidence cannot be persisted. The payload is
+                // marked removal_in_progress until the first persist
+                // after the removal completes: a removal that fails
+                // partway (staging links already removed, shared-
+                // prefix cleanup failing) leaves the original keg
+                // looking committed (receipt/record/opt intact), and
+                // recovery must repair its links instead of reading
+                // that unchanged selection as a superseding
+                // replacement and discarding the payload.
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removal_in_progress = true) {
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
@@ -9747,6 +9802,9 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			found_cask := false
 			formula_ver := ""
 			cask_ver := ""
+			cask_lookup_name := ""
+			cask_installed_name := ""
+			cask_fingerprint := ""
 
 			if select_formula {
 				if keg_path, ok := exec_formula_latest_keg(name); ok {
@@ -9763,9 +9821,25 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 			// entry is the exception: select_cask is false for it, so
 			// an unlisted same-named cask is never upgraded.
 			if select_cask {
-				if c_vers := cask_entry_installed_versions(installer.CASKROOM_DIR, name); len(c_vers) > 0 {
+				// Version and fingerprint from one consistent
+				// selection (see cask_upgrade_selection): a
+				// concurrent install between a version read and
+				// a later fingerprint capture would pair the
+				// old version with the new install's
+				// fingerprint and remove/reinstall an
+				// already-current cask.
+				lookup_name, installed_name, fingerprint, version, consistent :=
+					cask_upgrade_selection(installer.CASKROOM_DIR, name)
+				if len(installed_name) > 0 && !consistent {
+					fmt.printf("Error: cask '%s' changed while it was being selected; retry\n", name)
+					os.exit(1)
+				}
+				if consistent {
 					found_cask = true
-					cask_ver = c_vers[len(c_vers)-1]
+					cask_ver = version
+					cask_lookup_name = lookup_name
+					cask_installed_name = installed_name
+					cask_fingerprint = fingerprint
 				}
 			}
 
@@ -9784,8 +9858,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 				append(&targets, Upgrade_Target{name = name, lookup_name = name, is_cask = false, current_version = formula_ver})
 			}
 			if found_cask {
-				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, name)
-				append(&targets, Upgrade_Target{name = name, lookup_name = lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
+				append(&targets, Upgrade_Target{name = name, lookup_name = cask_lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = cask_installed_name, cask_fingerprint = cask_fingerprint})
 			}
 		}
 	} else {
@@ -9809,8 +9882,20 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					fmt.printf("==> Skipping pinned cask %s\n", c.name)
 					continue
 				}
-				lookup_name, installed_name, fingerprint := cask_upgrade_selection(installer.CASKROOM_DIR, c.name)
-				append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = c.version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
+				// Re-capture version+fingerprint from one
+				// consistent selection: c.version dates from
+				// the list_installed_casks scan, and pairing
+				// it with a fingerprint taken now could
+				// describe two different installs. A cask
+				// that changed (or vanished) since the scan
+				// is skipped this run.
+				lookup_name, installed_name, fingerprint, version, consistent :=
+					cask_upgrade_selection(installer.CASKROOM_DIR, c.name)
+				if !consistent {
+					fmt.printf("==> Skipping cask %s: changed while being selected\n", c.name)
+					continue
+				}
+				append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
 			}
 		}
 	}

@@ -122,6 +122,20 @@ option :: enum c.int {
 	SSL_VERIFYSTATUS = OPTTYPE_LONG          + 232,
 	CRLFILE          = OPTTYPE_OBJECTPOINT   + 169,
 	PROXY_CRLFILE    = OPTTYPE_OBJECTPOINT   + 260,
+	// HTTPS-proxy client certificate (`proxy-cert`/`proxy-key`
+	// and types/password), separate from the origin SSLCERT
+	// family above: an HTTPS proxy requiring mutual TLS rejects
+	// the transfer without them. Numbers from curl.h.
+	PROXY_SSLCERT     = OPTTYPE_OBJECTPOINT  + 254,
+	PROXY_SSLCERTTYPE = OPTTYPE_OBJECTPOINT  + 255,
+	PROXY_SSLKEY      = OPTTYPE_OBJECTPOINT  + 256,
+	PROXY_SSLKEYTYPE  = OPTTYPE_OBJECTPOINT  + 257,
+	PROXY_KEYPASSWD   = OPTTYPE_OBJECTPOINT  + 258,
+	// HSTS cache (`hsts = <file>`): without forwarding, an HTTP
+	// URL the configured cache would upgrade to HTTPS instead
+	// sends forwarded origin credentials in plaintext.
+	HSTS_CTRL         = OPTTYPE_LONG         + 299,
+	HSTS              = OPTTYPE_OBJECTPOINT  + 300,
 }
 
 INFO_LONG :: 0x200000
@@ -495,6 +509,28 @@ Curlrc_Proxy :: struct {
 	// would have withheld.
 	proxy_pinned_pubkey:     string,
 	has_proxy_pinned_pubkey: bool,
+	// HTTPS-proxy client-certificate settings (`proxy-cert`/
+	// `proxy-key`, their types, and `proxy-pass` / the password
+	// half of `proxy-cert file:pass`), forwarded as the
+	// CURLOPT_PROXY_SSL* family, separate from the origin
+	// cert/key above so proxy credentials apply only to the
+	// proxy connection.
+	proxy_cert:            string,
+	has_proxy_cert:        bool,
+	proxy_cert_type:       string,
+	has_proxy_cert_type:   bool,
+	proxy_key:             string,
+	has_proxy_key:         bool,
+	proxy_key_type:        string,
+	has_proxy_key_type:    bool,
+	proxy_key_passwd:      string,
+	has_proxy_key_passwd:  bool,
+	// HSTS cache file (`hsts`), forwarded as CURLOPT_HSTS with
+	// CURLOPT_HSTS_CTRL=CURLHSTS_ENABLE: the curl tool upgraded
+	// an HTTP URL with a matching unexpired cache entry to
+	// HTTPS before sending forwarded origin credentials.
+	hsts:     string,
+	has_hsts: bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -512,6 +548,8 @@ CURL_NETRC_REQUIRED :: c.long(2)
 // CURLUSESSL_* values from curl.h.
 CURLUSESSL_NONE :: c.long(0)
 CURLUSESSL_ALL  :: c.long(3)
+// CURLHSTS_* values from curl.h.
+CURLHSTS_ENABLE :: c.long(1 << 0)
 
 // curlrc_unquote decodes a config value: double-quoted values process
 // backslash escapes, single-quoted are literal, unquoted values stop
@@ -970,6 +1008,36 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "pass":
 			cfg.key_passwd = value
 			cfg.has_key_passwd = true
+		case "proxy-cert":
+			// As `cert`: `proxy-cert file:password` splits at
+			// the first colon into the proxy key password; a
+			// later bare proxy-cert keeps an earlier password.
+			if idx := strings.index_byte(value, ':'); idx >= 0 {
+				cfg.proxy_cert = value[:idx]
+				cfg.proxy_key_passwd = value[idx + 1:]
+				cfg.has_proxy_key_passwd = true
+			} else {
+				cfg.proxy_cert = value
+			}
+			cfg.has_proxy_cert = true
+		case "proxy-cert-type":
+			cfg.proxy_cert_type = value
+			cfg.has_proxy_cert_type = true
+		case "proxy-key":
+			cfg.proxy_key = value
+			cfg.has_proxy_key = true
+		case "proxy-key-type":
+			cfg.proxy_key_type = value
+			cfg.has_proxy_key_type = true
+		case "proxy-pass":
+			cfg.proxy_key_passwd = value
+			cfg.has_proxy_key_passwd = true
+		case "hsts":
+			cfg.hsts = value
+			cfg.has_hsts = true
+		case "no-hsts":
+			cfg.hsts = ""
+			cfg.has_hsts = true
 		case "proxy-header":
 			if cfg.proxy_headers.allocator.procedure == nil {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
@@ -1482,6 +1550,46 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	}
 	if cfg.has_key_passwd && len(cfg.key_passwd) > 0 {
 		set_string_option(api, h, .KEYPASSWD, cfg.key_passwd)
+	}
+	// HTTPS-proxy client certificate/key, separate from the
+	// origin settings above. Checked like the pins: a libcurl
+	// that rejects these (built without HTTPS-proxy support)
+	// must refuse rather than connect to the proxy without the
+	// configured mutual-TLS identity. Empty values clear
+	// (forward nothing on a fresh handle, like cacert).
+	if cfg.has_proxy_cert && !apply_checked_string(api, h, .PROXY_SSLCERT, cfg.proxy_cert) {
+		return false
+	}
+	if cfg.has_proxy_cert_type && !apply_checked_string(api, h, .PROXY_SSLCERTTYPE, cfg.proxy_cert_type) {
+		return false
+	}
+	if cfg.has_proxy_key && !apply_checked_string(api, h, .PROXY_SSLKEY, cfg.proxy_key) {
+		return false
+	}
+	if cfg.has_proxy_key_type && !apply_checked_string(api, h, .PROXY_SSLKEYTYPE, cfg.proxy_key_type) {
+		return false
+	}
+	if cfg.has_proxy_key_passwd && !apply_checked_string(api, h, .PROXY_KEYPASSWD, cfg.proxy_key_passwd) {
+		return false
+	}
+	// HSTS cache: enable and forward the configured file so a
+	// matching unexpired entry upgrades HTTP to HTTPS before
+	// forwarded origin credentials are sent, as the curl tool
+	// did. Fail closed when libcurl rejects either option
+	// (pre-7.74 has no HSTS): proceeding would send those
+	// credentials over plaintext HTTP. An empty value (cleared
+	// by no-hsts or `hsts = ""`) forwards nothing on a fresh
+	// handle. Loopback fixtures skip it like the protocol
+	// restriction (see curlrc_ensure_loopback_bypass): a
+	// developer cache entry for localhost must not upgrade the
+	// plain-HTTP fixture server to TLS.
+	if cfg.has_hsts && len(cfg.hsts) > 0 && !loopback_fixture {
+		if api.easy_setopt(h, .HSTS_CTRL, CURLHSTS_ENABLE) != .E_OK {
+			return false
+		}
+		if !apply_checked_string(api, h, .HSTS, cfg.hsts) {
+			return false
+		}
 	}
 	if len(cfg.proxy_headers) > 0 {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {
