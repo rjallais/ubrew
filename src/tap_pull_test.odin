@@ -1383,4 +1383,83 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`sh -c 'cd "$HOME"&&env -S "$MY_SSH_COMMAND" "$@"' --`, "ssh"),
 		`sh -c 'cd "$HOME"&&env -S "$MY_SSH_COMMAND" "$@"' -- -o BatchMode=yes`,
 	)
+	// A $0 the script only logs is not forwarded to SSH: the
+	// placeholder is still injected ahead of the options, or -o
+	// becomes $0 and BatchMode=yes shifts into SSH's arguments.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'echo "$0"; exec ssh "$@"'`, "ssh"),
+		`sh -c 'echo "$0"; exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	// An unquoted # at the start of a word comments out the rest
+	// of the line: appended options must land before it, not
+	// inside the comment, while an embedded # stays argument
+	// content and the command after the newline is untouched.
+	testing.expect_value(t, tap_ssh_command_transform(`ssh # comment`, "ssh"), `ssh -o BatchMode=yes`)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("ssh host#tag # comment\necho done", "ssh"),
+		"ssh host#tag -o BatchMode=yes \n echo done",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec ssh "$@" # comment'`, "ssh"),
+		`sh -c 'exec ssh "$@" # comment' -- -o BatchMode=yes`,
+	)
+	// A comment inside the script does not hide the embedded
+	// setting before it, and the raw edit leaves it untouched.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("sh -c 'exec ssh -o BatchMode=no # note\necho done' --", "ssh"),
+		"sh -c 'exec ssh -o BatchMode=yes # note\necho done' --",
+	)
+	// Split-body replacement crossing the operand's quote
+	// boundary inside a double-quoted script: the operand's
+	// closing quote is escaped for the outer double quotes, so
+	// the script word stays terminated.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c "exec env -S \"ssh -oBatchMode=\"no \"\$@\"" --`, "ssh"),
+		`sh -c "exec env -S \"ssh -oBatchMode=yes\" \"\$@\"" --`,
+	)
+	// A glued redirection in the embedded setting keeps its raw
+	// spelling: re-encoding the whole word escaped the outer
+	// shell's $LOG and moved its expansion into the inner shell.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c "exec ssh -oBatchMode=no>$LOG \"\$@\"" --`, "ssh"),
+		`sh -c "exec ssh -oBatchMode=yes>$LOG \"\$@\"" --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c "exec ssh -o BatchMode=no>$LOG \"\$@\"" --`, "ssh"),
+		`sh -c "exec ssh -o BatchMode=yes>$LOG \"\$@\"" --`,
+	)
+	// An expandable redirection target ahead of a pending split
+	// option's operand: insertion goes after that operand, never
+	// before the split string (env would consume -o as its split
+	// operand) and never between the pending option and its key.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -S "$BODY -i" 2> "$LOG" "$KEY"`, "ssh"),
+		`env -S "$BODY -i" 2> "$LOG" "$KEY" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "$BODY -i" 2> "$LOG" "$KEY" "$@"' --`, "ssh"),
+		`sh -c 'exec env -S "$BODY -i" 2> "$LOG" "$KEY" -o BatchMode=yes "$@"' --`,
+	)
+	// plink's -pw consumes the following word, so a $0 there is
+	// the password, not a forwarded argument: the placeholder is
+	// still injected, or -batch becomes the password.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec plink -pw "$0" "$@"'`, "plink"),
+		`sh -c 'exec plink -pw "$0" "$@"' -- -batch`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec plink -pw "$0" "$@"' --`, "plink"),
+		`sh -c 'exec plink -pw "$0" "$@"' -- -batch`,
+	)
 }

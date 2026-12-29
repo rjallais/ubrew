@@ -1325,7 +1325,34 @@ tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
 	if invocation < 0 {
 		invocation = 0
 	}
-	_, is_operand, _ := tap_ssh_scan(inner, false, invocation)
+	// The operand grammar is the transport's own: plink's -pw
+	// consumes the following word, so `plink -pw "$0"` spends $0
+	// as the password and still needs the placeholder, where
+	// OpenSSH rules read -pw as -p with attached operand "w" and
+	// $0 as forwarded. A split-string operand names the transport
+	// in its body (`env -S 'plink -pw' "$0"`).
+	plink := false
+	switch tap_program_basename(inner[invocation]) {
+	case "plink", "plink.exe", "putty", "putty.exe", "tortoiseplink", "tortoiseplink.exe":
+		plink = true
+	case:
+		body := tap_shell_decode(inner[invocation])
+		for prefix in ([]string{"--split-string=", "-S"}) {
+			if strings.has_prefix(body, prefix) {
+				body = body[len(prefix):]
+				break
+			}
+		}
+		body = strings.trim_left(body, " \t")
+		if end := strings.index_any(body, " \t"); end >= 0 {
+			body = body[:end]
+		}
+		switch tap_program_basename(body) {
+		case "plink", "plink.exe", "putty", "putty.exe", "tortoiseplink", "tortoiseplink.exe":
+			plink = true
+		}
+	}
+	_, is_operand, _ := tap_ssh_scan(inner, plink, invocation)
 	for i := invocation; i < len(inner); i += 1 {
 		if tap_shell_is_separator(inner[i]) {
 			break
@@ -2260,7 +2287,7 @@ tap_ssh_split_body_batch_mode_edits :: proc(
 	}
 
 	enforced := false
-	if expandable_insert_at >= 0 && !(found_at >= 0 && found_at < expandable_at) {
+	if expandable_insert_at >= 0 && !(found_at >= 0 && found_at <= expandable_at) {
 		at := tokens[expandable_insert_at].start
 		append_edit(&edits, body, prefix_len, operand_ctx, at, at, "-o BatchMode=yes ")
 		enforced = true
@@ -2395,8 +2422,21 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	inner_offsets := make([]int, len(inner), context.temp_allocator)
 	pos := 0
 	for word, idx in inner {
-		for pos < len(script) && (script[pos] == ' ' || script[pos] == '\t') {
-			pos += 1
+		// Skip the whitespace and #-comments tap_shell_words
+		// dropped between words; the newline ending a comment
+		// is itself a separator word and must not be skipped.
+		for pos < len(script) {
+			if script[pos] == ' ' || script[pos] == '\t' {
+				pos += 1
+				continue
+			}
+			if script[pos] == '#' {
+				for pos < len(script) && script[pos] != '\n' {
+					pos += 1
+				}
+				continue
+			}
+			break
 		}
 		if pos + len(word) > len(script) || script[pos:pos + len(word)] != word {
 			return false // cannot map the edit back to the raw word
@@ -2404,8 +2444,13 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		inner_offsets[idx] = pos
 		pos += len(word)
 	}
-	// append_word_edit records the raw replacement of inner word
-	// idx's whole decoded span by plain text.
+	// append_word_edit records the raw replacement of the first
+	// span_len bytes of inner word idx by plain text. Only the
+	// option prefix is replaced when a redirection is glued to
+	// the word (`-oBatchMode=no>$LOG`): re-encoding the whole
+	// word escaped an outer-shell expansion in the redirection
+	// target and moved it into the inner shell, so the raw
+	// redirection span is left byte-for-byte untouched.
 	edits := make([dynamic]Tap_Shell_Raw_Edit, context.temp_allocator)
 	append_word_edit :: proc(
 		edits: ^[dynamic]Tap_Shell_Raw_Edit,
@@ -2414,10 +2459,11 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		raw_starts, raw_ends: []int,
 		raw_ctx: []u8,
 		idx: int,
+		span_len: int,
 		text: string,
 	) {
 		start := inner_offsets[idx]
-		last := start + len(inner[idx]) - 1
+		last := start + span_len - 1
 		append(edits, Tap_Shell_Raw_Edit{
 			start = raw_starts[start],
 			end   = raw_ends[last],
@@ -2529,9 +2575,24 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 			// (`ssh -i 2>/dev/null "$KEY"`), never between
 			// the redirection and the operand.
 			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
-			if is_operand[i] && expandable_insert_at == program_idx && tap_operand_index(inner, operand_owner, program_idx) == i {
+			if is_operand[i] && expandable_insert_at == program_idx {
 				if _, _, _, pending := tap_ssh_split_pending_option(inner[:], program_idx, false); pending {
-					expandable_insert_at = i + 1
+					// The consuming option lives inside the
+					// split string, so the root owner is the
+					// split operand itself: inserting there
+					// hands -o to env as its split string.
+					// The first safe slot is after the pending
+					// option's actual operand, which may sit
+					// past this expandable word when it is a
+					// redirection target in between
+					// (`env -S "$BODY -i" 2> "$LOG" "$KEY"`),
+					// or the end of the script when that
+					// operand never arrives.
+					if operand_idx := tap_operand_index(inner, operand_owner, program_idx); operand_idx >= 0 {
+						expandable_insert_at = operand_idx + 1
+					} else {
+						expandable_insert_at = len(inner)
+					}
 				}
 			}
 			break
@@ -2543,10 +2604,11 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		}
 		// A redirection glued to the option word in the script
 		// (`ssh -oBatchMode=no>& 1 "$@"`) is not part of the
-		// setting: judge the prefix and reattach the raw
-		// redirection spelling to the replacement, or its
-		// target becomes SSH's destination.
-		option_raw, redirection := tap_shell_split_glued_redirection(inner[i])
+		// setting: judge and replace only the prefix, leaving
+		// the raw redirection span untouched (see
+		// append_word_edit), or its target becomes SSH's
+		// destination / its expansion changes shell.
+		option_raw, _ := tap_shell_split_glued_redirection(inner[i])
 		word := tap_shell_decode(option_raw)
 		if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 			continue
@@ -2556,17 +2618,17 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 				rest := word[j + 1:]
 				if len(rest) == 0 {
 					if operand_idx := tap_operand_index(inner, operand_owner, i); operand_idx >= 0 {
-						operand_raw, operand_redirection := tap_shell_split_glued_redirection(inner[operand_idx])
+						operand_raw, _ := tap_shell_split_glued_redirection(inner[operand_idx])
 						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
 							append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, operand_idx,
-								strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator))
+								len(operand_raw), "BatchMode=yes")
 							found = true
 							found_at = i
 						}
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
 					append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i,
-						strings.concatenate({word[:j + 1], "BatchMode=yes", redirection}, context.temp_allocator))
+						len(option_raw), strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
 					found = true
 					found_at = i
 				}
@@ -2577,7 +2639,7 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 			}
 		}
 	}
-	if expandable_at >= 0 && !(found && found_at < expandable_at) {
+	if expandable_at >= 0 && !(found && found_at <= expandable_at) {
 		if expandable_insert_at >= len(inner) {
 			// The expandable word is the pending split option's
 			// operand and the script's last word (`exec env -S
@@ -2704,15 +2766,25 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			// redirections (`ssh -i 2>/dev/null "$KEY"`), never
 			// between a redirection and the operand.
 			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
-			if is_operand[i] && expandable_insert_at == scan_idx && tap_operand_index(words, operand_owner, scan_idx) == i {
+			if is_operand[i] && expandable_insert_at == scan_idx {
 				if _, _, _, pending := tap_ssh_split_pending_option(words[:], scan_idx, false); pending {
 					// The option lives inside the split string;
 					// inserting before the split operand would
 					// hand the option to env, and between the
-					// operand and this word would make it the
-					// pending option's operand. After the
-					// operand word is the first safe slot.
-					expandable_insert_at = i + 1
+					// split operand and the pending option's
+					// operand would make it that operand.
+					// After the pending option's actual operand
+					// is the first safe slot; it may sit past
+					// this expandable word when that word is a
+					// redirection target in between
+					// (`env -S "$BODY -i" 2> "$LOG" "$KEY"`),
+					// and when it never arrives the end of the
+					// command is the only slot past it.
+					if operand_idx := tap_operand_index(words, operand_owner, scan_idx); operand_idx >= 0 {
+						expandable_insert_at = operand_idx + 1
+					} else {
+						expandable_insert_at = len(words)
+					}
 				}
 			}
 			break
@@ -2763,7 +2835,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			}
 		}
 	}
-	if !embedded_batch_yes && !split_batch_yes && expandable_at >= 0 && !(found && found_at < expandable_at) {
+	if !embedded_batch_yes && !split_batch_yes && expandable_at >= 0 && !(found && found_at <= expandable_at) {
 		// The expansion may introduce BatchMode=no ahead of any
 		// explicit setting; the enforced value must come first.
 		inject_at(&words, expandable_insert_at, "-o", "BatchMode=yes")
@@ -2953,7 +3025,13 @@ tap_shell_skip_substitution :: proc(command: string, start: int) -> int {
 // content (`-o 'ProxyCommand=echo a&&b'`, `host\&`), as do the
 // separator characters inside redirection spellings (2>&1, &>file).
 // Words keep their original quoting; joining with single spaces
-// preserves meaning for the option rewriting above.
+// preserves meaning for the option rewriting above. An unquoted
+// # at the start of a word comments out the rest of the line
+// (`ssh # comment`): the comment is dropped and tokenization
+// resumes at the newline separator, so appended options land
+// before the comment instead of inside it, where SSH would
+// never see them. A quoted, escaped, or embedded # (`host#tag`,
+// `'#tag'`) is argument content and stays.
 @(private)
 tap_shell_words :: proc(command: string) -> [dynamic]string {
 	words := make([dynamic]string, context.temp_allocator)
@@ -2964,6 +3042,12 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 		}
 		if i >= len(command) {
 			break
+		}
+		if command[i] == '#' {
+			for i < len(command) && command[i] != '\n' {
+				i += 1
+			}
+			continue
 		}
 		if sep_len := tap_shell_separator_len(command, i); sep_len > 0 {
 			append(&words, command[i:i + sep_len])
