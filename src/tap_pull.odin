@@ -818,6 +818,70 @@ tap_shell_redirection :: proc(word: string) -> (is_redirection, attached_target:
 	return true, i < len(word)
 }
 
+// tap_shell_split_glued_redirection splits a raw shell word at a
+// redirection glued to it (`-oBatchMode=no>& 1`,
+// `-oBatchMode=no>log`, `BatchMode=no&>log`): tap_shell_words
+// keeps the operator in the option word (only separators split
+// out), so judging or replacing the whole word would read the
+// operator as part of the BatchMode value and then delete it,
+// leaving its target (`1`, `log`) as SSH's destination. The
+// prefix is the argument proper, to judge and rewrite; the
+// suffix is the raw redirection spelling from the operator on,
+// to reattach verbatim so its target keeps its quoting and
+// expansion context. A quoted or escaped operator
+// (`-o'BatchMode=no>&'`, `-oBatchMode=no\>log`) and one inside a
+// substitution are argument content, not a redirection, and
+// stay in the prefix. With no glued redirection the suffix is
+// empty.
+@(private)
+tap_shell_split_glued_redirection :: proc(word: string) -> (prefix, suffix: string) {
+	quote: u8 = 0
+	i := 0
+	for i < len(word) {
+		c := word[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i + 1 < len(word) {
+				i += 2
+				continue
+			}
+			if end := tap_shell_skip_substitution(word, i); end > i {
+				i = end
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if end := tap_shell_skip_substitution(word, i); end > i {
+			i = end
+			continue
+		}
+		if c == '\\' && i + 1 < len(word) {
+			i += 2
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '>' || c == '<' || (c == '&' && i + 1 < len(word) && word[i + 1] == '>') {
+			return word[:i], word[i:]
+		}
+		i += 1
+	}
+	return word, ""
+}
+
 // tap_ssh_split_pending_option reports whether words[idx] is an
 // env split-string operand (`env -S 'ssh -i'`, attached
 // `-S'ssh -i'` / `--split-string='ssh -i'`) whose split body ends
@@ -1311,23 +1375,64 @@ Tap_Shell_Raw_Edit :: struct {
 	text:  string,
 }
 
-// tap_shell_encode_raw_edit encodes plain replacement text (a
-// BatchMode assignment or an inserted `-o BatchMode=yes `, neither
-// of which contains quotes, `$`, backticks, or backslashes) for
+// tap_shell_encode_raw_edit encodes literal replacement text for
 // insertion into a raw shell word at a span whose first decoded
 // byte sat in start_ctx and whose last sat in end_ctx (0 =
 // unquoted, '\'' or '"' = inside that quote; for an insertion both
-// are the context at the insertion point). Inside quotes the text
-// is literal as-is; unquoted, text containing spaces is wrapped in
-// single quotes so it stays part of the same outer word. When the
-// span crossed a quote boundary, the start quote is closed and the
-// end quote reopened after the text, so the raw bytes following
-// the span keep the quoting context they originally had.
+// are the context at the insertion point), so decoding the raw
+// word yields exactly text at that span. The text is usually a
+// plain BatchMode assignment or an inserted `-o BatchMode=yes `,
+// but a second encoding layer can hand it quotes of its own: the
+// split-body insertion inside a shell -c script is first encoded
+// for the split operand's context (unquoted there, so the option
+// arrives single-quoted, `'-o BatchMode=yes '`), and those quotes
+// are literal script bytes that must survive the script word's
+// own quoting — left bare inside a single-quoted script they
+// would terminate it (`'exec env -S ssh\ '-o BatchMode=yes
+// '${OPTS} "$@"'` splits the script word and moves ${OPTS} out
+// of the script). So inside single quotes a `'` in the text is
+// written `'\''` (close, escaped quote, reopen, leaving the
+// following bytes in single quotes and their expansions with the
+// inner shell), inside double quotes `"`, `$`, backtick and `\`
+// are backslash-escaped, and unquoted text that is not a plain
+// word is single-quoted with the same `'\''` escape. When the
+// span crossed a quote boundary, the start quote is closed and
+// the end quote reopened after the text, so the raw bytes
+// following the span keep the quoting context they originally
+// had.
 @(private)
 tap_shell_encode_raw_edit :: proc(text: string, start_ctx, end_ctx: u8) -> string {
 	body := text
-	if start_ctx == 0 && strings.contains(text, " ") {
-		body = strings.concatenate({"'", text, "'"}, context.temp_allocator)
+	switch start_ctx {
+	case '\'':
+		if strings.contains(text, "'") {
+			escaped, _ := strings.replace_all(text, "'", "'\\''", context.temp_allocator)
+			body = escaped
+		}
+	case '"':
+		builder := strings.builder_make(context.temp_allocator)
+		for i := 0; i < len(text); i += 1 {
+			if text[i] == '"' || text[i] == '$' || text[i] == '`' || text[i] == '\\' {
+				strings.write_byte(&builder, '\\')
+			}
+			strings.write_byte(&builder, text[i])
+		}
+		body = strings.to_string(builder)
+	case:
+		plain := len(text) > 0
+		for i := 0; i < len(text); i += 1 {
+			c := text[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			   c == '_' || c == '@' || c == '%' || c == '+' || c == '=' ||
+			   c == ':' || c == ',' || c == '.' || c == '/' || c == '-') {
+				plain = false
+				break
+			}
+		}
+		if !plain {
+			escaped, _ := strings.replace_all(text, "'", "'\\''", context.temp_allocator)
+			body = strings.concatenate({"'", escaped, "'"}, context.temp_allocator)
+		}
 	}
 	if start_ctx == end_ctx {
 		return body
@@ -2240,7 +2345,13 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		if is_operand[i] {
 			continue
 		}
-		word := tap_shell_decode(inner[i])
+		// A redirection glued to the option word in the script
+		// (`ssh -oBatchMode=no>& 1 "$@"`) is not part of the
+		// setting: judge the prefix and reattach the raw
+		// redirection spelling to the replacement, or its
+		// target becomes SSH's destination.
+		option_raw, redirection := tap_shell_split_glued_redirection(inner[i])
+		word := tap_shell_decode(option_raw)
 		if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 			continue
 		}
@@ -2248,14 +2359,18 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 			if word[j] == 'o' {
 				rest := word[j + 1:]
 				if len(rest) == 0 {
-					if i + 1 < len(inner) && tap_is_batch_mode_assignment(tap_shell_decode(inner[i + 1])) {
-						append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i + 1, "BatchMode=yes")
-						found = true
-						found_at = i
+					if i + 1 < len(inner) {
+						operand_raw, operand_redirection := tap_shell_split_glued_redirection(inner[i + 1])
+						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
+							append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i + 1,
+								strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator))
+							found = true
+							found_at = i
+						}
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
 					append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i,
-						strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
+						strings.concatenate({word[:j + 1], "BatchMode=yes", redirection}, context.temp_allocator))
 					found = true
 					found_at = i
 				}
@@ -2396,7 +2511,13 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		if is_operand[i] {
 			continue
 		}
-		word := tap_shell_decode(words[i])
+		// A redirection glued to the option word
+		// (`ssh -oBatchMode=no>& 1`) is not part of the
+		// setting: judge the prefix and reattach the raw
+		// redirection spelling to the replacement, or its
+		// target becomes SSH's destination.
+		option_raw, redirection := tap_shell_split_glued_redirection(words[i])
+		word := tap_shell_decode(option_raw)
 		if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 			continue
 		}
@@ -2408,13 +2529,19 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			if word[j] == 'o' {
 				rest := word[j + 1:]
 				if len(rest) == 0 {
-					if i + 1 < len(words) && tap_is_batch_mode_assignment(tap_shell_decode(words[i + 1])) {
-						words[i + 1] = "BatchMode=yes"
-						found = true
-						found_at = i
+					if i + 1 < len(words) {
+						operand_raw, operand_redirection := tap_shell_split_glued_redirection(words[i + 1])
+						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
+							words[i + 1] = strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator)
+							found = true
+							found_at = i
+						}
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
-					words[i] = tap_shell_quote(strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
+					words[i] = strings.concatenate({
+						tap_shell_quote(strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator)),
+						redirection,
+					}, context.temp_allocator)
 					found = true
 					found_at = i
 				}

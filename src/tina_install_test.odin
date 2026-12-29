@@ -128,6 +128,12 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 	testing.expect(t, !ops.uninstall && !ops.record, "pending records nothing")
 	ops = install_history_ops(.Running, true, false)
 	testing.expect(t, !ops.uninstall && !ops.record, "running records nothing")
+	// Successful child, version unknown: the owed Install record
+	// is skipped, so the batch fails even though the outcome is
+	// Installed; with a version (or nothing owed) it does not.
+	testing.expect(t, unknown_version_history_failed(true, false), "owed record, unknown version fails batch")
+	testing.expect(t, !unknown_version_history_failed(true, true), "owed record with version ok")
+	testing.expect(t, !unknown_version_history_failed(false, false), "nothing owed, unknown version ok")
 }
 
 @(test)

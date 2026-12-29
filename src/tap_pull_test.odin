@@ -1008,6 +1008,18 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
+	// A redirection glued to the BatchMode word itself stays a
+	// redirection when the setting is rewritten: deleting the
+	// operator would leave its target as SSH's destination
+	// (`ssh -oBatchMode=yes 1`). Attached and separate targets,
+	// attached and separate -o operands, and the &> form alike;
+	// a quoted operator is part of the value, not a redirection.
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -oBatchMode=no>& 1`, "ssh"), `ssh -oBatchMode=yes>& 1`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -oBatchMode=no>&1`, "ssh"), `ssh -oBatchMode=yes>&1`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -o BatchMode=no>ssh.log`, "ssh"), `ssh -o BatchMode=yes>ssh.log`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -oBatchMode=no&>ssh.log`, "ssh"), `ssh -oBatchMode=yes&>ssh.log`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -o>ssh.log BatchMode=no`, "ssh"), `ssh -o>ssh.log BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -o'BatchMode=no>&' host`, "ssh"), `ssh -oBatchMode=yes host`)
 	// Leading redirections are not the program: options belong
 	// after ssh, with the operator and its quoted target kept
 	// in place (inserting after `2>` would redirect stderr to
@@ -1140,6 +1152,40 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		t,
 		tap_ssh_command_transform(`sh -c 'exec env -S "ssh -o BatchMode=no" "$@"' --`, "ssh"),
 		`sh -c 'exec env -S "ssh -o BatchMode=yes" "$@"' --`,
+	)
+	// An expandable split body whose operand is unquoted in the
+	// script (`ssh\ ${OPTS}`, OPTS=-oBatchMode=no): the enforced
+	// option inserted inside the body is single-quoted for the
+	// operand's context, and those generated quotes must be
+	// encoded for the script word's single quotes too — left
+	// bare they would terminate the script word, splitting it
+	// and moving ${OPTS} out of the inner shell's expansion.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S ssh\ ${OPTS} "$@"' --`, "ssh"),
+		`sh -c 'exec env -S ssh\ '\''-o BatchMode=yes '\''${OPTS} "$@"' --`,
+	)
+	// In a double-quoted script the generated single quotes are
+	// literal as they stand, and \${OPTS} stays the inner
+	// shell's expansion.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c "exec env -S ssh\\ \${OPTS} \"\$@\"" --`, "ssh"),
+		`sh -c "exec env -S ssh\\ '-o BatchMode=yes '\${OPTS} \"\$@\"" --`,
+	)
+	// A redirection glued to the embedded BatchMode word stays
+	// a redirection inside the script, as at the top level:
+	// deleting the operator would leave its target as SSH's
+	// destination ahead of the forwarded arguments.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec ssh -oBatchMode=no>& 1 "$@"' --`, "ssh"),
+		`sh -c 'exec ssh -oBatchMode=yes>& 1 "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec ssh -o BatchMode=no>ssh.log "$@"' --`, "ssh"),
+		`sh -c 'exec ssh -o BatchMode=yes>ssh.log "$@"' --`,
 	)
 	// The split-string boundary also locates the transport behind
 	// a setup command, and insertion stops at a following

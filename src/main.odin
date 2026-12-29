@@ -1293,22 +1293,22 @@ cask_upgrade_lookup_token :: proc(caskroom_dir, entry_name: string) -> string {
 
 // cask_entry_latest_installed_version returns the newest installed
 // version for a Brewfile cask entry ("" when not installed), resolving
-// metadata-only installs through cask_entry_installed_versions so the
-// Brewfile lock records their actual version instead of "latest".
+// metadata-only installs so the Brewfile lock records their actual
+// version instead of "latest". Selection reuses
+// cask_dir_current_version's numeric-first rule (the listing/upgrade
+// rule): a populated named dir (stable) beside a numeric version
+// must not outrank it in the lock, while metadata-only and
+// named-only installs keep their fallback version.
 cask_entry_latest_installed_version :: proc(caskroom_dir, entry_name: string) -> string {
-	versions := cask_entry_installed_versions(caskroom_dir, entry_name)
-	latest := ""
-	for v in versions {
-		if latest == "" || is_newer(v, latest) {
-			latest = v
-		}
+	dir := cask_entry_installed_dir(caskroom_dir, entry_name)
+	if len(dir) == 0 {
+		return ""
 	}
-	result := strings.clone(latest, context.temp_allocator)
-	for v in versions {
-		delete(v, context.allocator)
+	installed_name := dir
+	if idx := strings.last_index_byte(dir, '/'); idx >= 0 {
+		installed_name = dir[idx + 1:]
 	}
-	delete(versions, context.allocator)
-	return result
+	return cask_dir_current_version(caskroom_dir, installed_name)
 }
 
 bundle_check_entries :: proc(entries: []Brewfile_Entry) -> bool {
@@ -9676,13 +9676,21 @@ finalize_formula_upgrade :: proc(name, old_version, new_version: string) -> bool
 	old_keg_dir := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, lock_name, old_version)
 	// Clean up old-only prefix links before deleting the keg,
 	// scoped to the exact old keg so new-version links survive.
+	unlinked, unlinked_failed := 0, 0
 	{
 		old_root := fmt.tprintf("%s/", old_keg_dir)
-		unlinked, unlinked_failed := 0, 0
 		installer.unlink_keg_files(old_keg_dir, installer.HOMEBREW_PREFIX, old_root, false, &unlinked, &unlinked_failed)
 		if installer.PREFIX != installer.HOMEBREW_PREFIX {
 			installer.unlink_keg_files(old_keg_dir, installer.PREFIX, old_root, false, &unlinked, &unlinked_failed)
 		}
+	}
+	if unlinked_failed > 0 {
+		// An old-only prefix link could not be removed:
+		// deleting the keg would leave it dangling while
+		// finalization reports success. Retain the old keg
+		// so a retry can finish unlinking it.
+		fmt.printf("Error: could not unlink %d file(s) of %s %s; retaining the old keg\n", unlinked_failed, name, old_version)
+		return false
 	}
 	_ = os.remove_all(old_keg_dir)
 	return true

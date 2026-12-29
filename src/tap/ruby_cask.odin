@@ -321,10 +321,15 @@ ruby_line_opens_helper_scope :: proc(masked: string) -> bool {
 	}
 	keywords := []string{"def", "class", "module"}
 	for kw in keywords {
+		// `class::Helper` / `module::Helper` name a top-level
+		// constant with no space after the keyword, exactly
+		// like the spaced `class ::Helper` form.
 		if seg == kw || strings.has_prefix(seg, fmt.tprintf("%s ", kw)) ||
 		   strings.has_prefix(seg, fmt.tprintf("%s\t", kw)) ||
 		   strings.has_prefix(seg, fmt.tprintf("%s(", kw)) ||
-		   strings.has_prefix(seg, fmt.tprintf("%s<<", kw)) {
+		   strings.has_prefix(seg, fmt.tprintf("%s<<", kw)) ||
+		   ((kw == "class" || kw == "module") &&
+		    strings.has_prefix(seg, fmt.tprintf("%s::", kw))) {
 			return true
 		}
 	}
@@ -753,6 +758,55 @@ ruby_guard_scopes_apply :: proc(scopes: ^Ruby_Cask_Guard_Scopes, masked: string)
 	}
 }
 
+// write_ruby_excluded_literal_suffix writes the real code after
+// the closing delimiter of a multiline literal an excluded
+// helper line opened (`def helper = %q{` ... `}; sha256 "..."`):
+// the literal body and its closing delimiter are dropped with
+// the helper, but the suffix is cask code. code is the suffix
+// ruby_effective_code_line returned, comment already stripped
+// and prefixed with its `0` completed-literal placeholder.
+// Semicolon segments become separate lines so a directive after
+// the delimiter (`; sha256 ...`) starts a line the downstream
+// scanners recognize, instead of hiding behind the placeholder;
+// semicolons inside literals do not split (judged on the masked
+// suffix). A suffix opening a heredoc stays one line: its body
+// follows the whole physical line, so moving a later segment
+// ahead of that body would desync the downstream tracker.
+@(private)
+write_ruby_excluded_literal_suffix :: proc(
+	builder: ^strings.Builder,
+	code: string,
+	locals: []string,
+	opens_heredoc: bool,
+) {
+	if len(strings.trim_space(code)) == 0 {
+		return
+	}
+	suffix := code
+	if suffix[0] == '0' {
+		suffix = suffix[1:] // completed-literal placeholder
+	}
+	if opens_heredoc {
+		if trimmed := strings.trim_space(suffix); len(trimmed) > 0 {
+			strings.write_string(builder, trimmed)
+			strings.write_byte(builder, '\n')
+		}
+		return
+	}
+	masked := strip_quoted_literals(suffix, context.temp_allocator, locals)
+	seg_start := 0
+	for i := 0; i <= len(suffix); i += 1 {
+		if i < len(suffix) && masked[i] != ';' {
+			continue
+		}
+		if segment := strings.trim_space(suffix[seg_start:i]); len(segment) > 0 {
+			strings.write_string(builder, segment)
+			strings.write_byte(builder, '\n')
+		}
+		seg_start = i + 1
+	}
+}
+
 // selected_cask_source returns the source of the cask selected by
 // top_level_cask_token — its header through the matching end —
 // with helper def/class/module bodies removed, so download-field
@@ -782,6 +836,11 @@ selected_cask_source :: proc(src: string) -> string {
 	in_selected := false
 	cask_depth := 0
 	excluded_from := -1 // depth before a helper opener, -1 = not excluded
+	// An excluded helper line with no block depth of its own
+	// (an endless def) that leaves a multiline literal or
+	// heredoc open: its body lines are helper text, not cask
+	// source, even though excluded_from never engaged.
+	excluded_literal := false
 	// A header split over backslash continuations or inside
 	// unmatched parentheses is buffered until its token proves
 	// it is the selected cask: a split header for another token
@@ -794,9 +853,18 @@ selected_cask_source :: proc(src: string) -> string {
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
-			if in_selected && excluded_from < 0 {
+			if in_selected && excluded_from < 0 && !excluded_literal {
 				strings.write_string(&builder, line)
 				strings.write_byte(&builder, '\n')
+			}
+			if excluded_literal && !noncode.literal.active &&
+			   noncode.heredoc_count == 0 {
+				// The heredoc terminator was consumed as
+				// a non-code line; the next line is
+				// ordinary code again. (A literal
+				// instead closes on a code line, whose
+				// suffix is handled below.)
+				excluded_literal = false
 			}
 			continue
 		}
@@ -974,12 +1042,42 @@ selected_cask_source :: proc(src: string) -> string {
 			}
 			continue
 		}
+		if excluded_literal {
+			// This code line closes the excluded helper's
+			// multiline literal: drop the closing
+			// delimiter with the body already skipped,
+			// keep only the real code after it. Clearing
+			// the state first means a literal or heredoc
+			// the suffix itself opens is preserved with
+			// its body, in sync for downstream scans.
+			excluded_literal = false
+			write_ruby_excluded_literal_suffix(
+				&builder,
+				code,
+				noncode.line_locals,
+				noncode.heredoc_count > 0,
+			)
+			depth += delta
+			if depth < cask_depth {
+				break
+			}
+			continue
+		}
 		if ruby_line_opens_helper_scope(masked) {
 			// Helper body: drop it (a one-line or endless def
 			// drops only its own line). Platform blocks are
-			// not helper scopes and stay for the caller.
+			// not helper scopes and stay for the caller. An
+			// endless helper opening a multiline literal
+			// (`def helper = %q{`) has delta 0, so
+			// excluded_from never engages and the literal
+			// body would leak into the selected source as
+			// code, its sha256 line overriding the real
+			// checksum; excluded_literal skips the body
+			// and closing line instead.
 			if delta > 0 {
 				excluded_from = depth
+			} else if noncode.literal.active || noncode.heredoc_count > 0 {
+				excluded_literal = true
 			}
 			depth += delta
 			if depth < cask_depth {
@@ -1028,15 +1126,20 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	logical_depth: Ruby_Logical_Depth
 	guard_scopes: Ruby_Cask_Guard_Scopes
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
+	excluded_literal := false // endless helper's open literal/heredoc body
 	exclude_pending := false // split other-cask header, block not yet opened
 	exclude_paren_depth := 0
 	exclude_token_known := false
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
-			if excluded_from < 0 {
+			if excluded_from < 0 && !excluded_literal {
 				strings.write_string(&builder, line)
 				strings.write_byte(&builder, '\n')
+			}
+			if excluded_literal && !noncode.literal.active &&
+			   noncode.heredoc_count == 0 {
+				excluded_literal = false // heredoc terminator consumed
 			}
 			continue
 		}
@@ -1100,6 +1203,25 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			}
 			continue
 		}
+		if excluded_literal {
+			// Closing line of an endless helper's multiline
+			// literal, as in selected_cask_source: keep
+			// only the real code after the delimiter, so
+			// an assignment inside the literal cannot
+			// supply interpolation values.
+			excluded_literal = false
+			write_ruby_excluded_literal_suffix(
+				&builder,
+				code,
+				noncode.line_locals,
+				noncode.heredoc_count > 0,
+			)
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
 		// Another cask's body at top level (or inside a top-level
 		// OS guard, like the selected cask itself) is out of
 		// scope, including a header split over backslash
@@ -1149,6 +1271,8 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		if ruby_line_opens_helper_scope(masked) {
 			if delta > 0 {
 				excluded_from = depth
+			} else if noncode.literal.active || noncode.heredoc_count > 0 {
+				excluded_literal = true
 			}
 			depth += delta
 			if depth < 0 {
@@ -2075,7 +2199,9 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 		if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
 		   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
 		   strings.has_prefix(s, fmt.tprintf("%s(", kw)) ||
-		   (kw == "class" && strings.has_prefix(s, "class<<")) {
+		   (kw == "class" && strings.has_prefix(s, "class<<")) ||
+		   ((kw == "class" || kw == "module") &&
+		    strings.has_prefix(s, fmt.tprintf("%s::", kw))) {
 			if kw == "def" {
 				if prefix, inner, endless := ruby_def_endless_parts(s); endless {
 					return ruby_nested_expr_opener_count(prefix) +
@@ -2214,11 +2340,15 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			// `class<<self` is a compact singleton-class opener:
 			// ruby_line_opens_helper_scope already treats it as a
 			// helper scope, so depth must count it or its `end`
-			// closes the enclosing cask early.
+			// closes the enclosing cask early. Likewise
+			// `class::Helper` / `module::Helper`, the compact
+			// top-level-constant forms of `class ::Helper`.
 			if s == kw || strings.has_prefix(s, fmt.tprintf("%s ", kw)) ||
 			   strings.has_prefix(s, fmt.tprintf("%s\t", kw)) ||
 			   strings.has_prefix(s, fmt.tprintf("%s(", kw)) ||
-			   (kw == "class" && strings.has_prefix(s, "class<<")) {
+			   (kw == "class" && strings.has_prefix(s, "class<<")) ||
+			   ((kw == "class" || kw == "module") &&
+			    strings.has_prefix(s, fmt.tprintf("%s::", kw))) {
 				anchored = kw
 				break
 			}
@@ -4982,12 +5112,12 @@ ruby_prefix_has_local :: proc(prefix, name: string, locals: []string) -> bool {
 // prefix the caller has already masked left-to-right
 // (strip_quoted_literals, find_unquoted_comment_index): the
 // assignment scan runs on the masked bytes in hand instead of
-// remasking the whole prefix, whose percent literals would each
-// re-enter this check on a shorter prefix — exponential in the
-// number of percent literals on the line (`values = [(note
-// %q{x}), (note %q{x}), ...]` with note not a local). Scanning
-// assignments in the masked prefix is linear per percent
-// literal, so the whole line stays polynomial.
+// remasking the whole prefix, whose percent or command-argument
+// regexp literals would each re-enter this check on a shorter
+// prefix — exponential in the number of such literals on the
+// line (`values = [(note %q{x}), (note /x/), ...]` with note
+// not a local). Scanning assignments in the masked prefix is
+// linear per literal, so the whole line stays polynomial.
 @(private)
 ruby_masked_prefix_has_local :: proc(masked, name: string, locals: []string) -> bool {
 	if ruby_locals_contains(locals, name) {
@@ -5003,14 +5133,16 @@ ruby_masked_prefix_has_local :: proc(masked, name: string, locals: []string) -> 
 	return ruby_local_set_contains(&set, name)
 }
 
-// ruby_percent_operand_local_override computes the
-// operand-is-local verdict for a '%' at s[i] from the masked
-// prefix the caller built while scanning s left-to-right, for
-// percent_literal_end_depth's override: -1 when no identifier
-// operand precedes (the override is then irrelevant), else
-// 0/1. masked must hold the masked form of s[:i].
+// ruby_operand_local_override computes the
+// operand-is-local verdict for a '%' or '/' at s[i] from the
+// masked prefix the caller built while scanning s
+// left-to-right, for percent_literal_end_depth's and
+// regexp_literal_end_depth's override: -1 when no identifier
+// operand precedes (the override is then irrelevant, and the
+// recognizer falls back to its own prefix check), else 0/1.
+// masked must hold the masked form of s[:i].
 @(private)
-ruby_percent_operand_local_override :: proc(s: string, i: int, masked: string, locals: []string) -> int {
+ruby_operand_local_override :: proc(s: string, i: int, masked: string, locals: []string) -> int {
 	name, start, ok := ruby_local_operand_before(s, i)
 	if !ok {
 		return -1
@@ -5154,7 +5286,7 @@ regexp_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
 }
 
 @(private)
-regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> int {
+regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, operand_local_override := -1) -> int {
 	k := i - 1
 	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 		k -= 1
@@ -5191,9 +5323,21 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string) -> 
 					!ruby_is_keyword(word)
 				if command_arg {
 					receiver := start >= 0 && s[start] == '.'
-					if receiver || !ruby_prefix_has_local(s[:start + 1], word, locals) {
+					if receiver {
 						// fall through: regexp literal
-					} else {
+					} else if operand_local_override >= 0 {
+						// Caller scanning left-to-right
+						// already judged the operand
+						// from its masked prefix;
+						// remasking here recursed
+						// exponentially through the
+						// earlier command-argument
+						// regexps (see
+						// ruby_masked_prefix_has_local).
+						if operand_local_override == 1 {
+							return -1 // division by a known local
+						}
+					} else if ruby_prefix_has_local(s[:start + 1], word, locals) {
 						return -1
 					}
 				} else {
@@ -5453,7 +5597,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			override := ruby_percent_operand_local_override(s, i, string(masked[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(masked[:i]), locals)
 			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
 				letter, open, close, body_start := ruby_percent_opener(s, i)
 				if ruby_percent_interpolating(letter) {
@@ -5571,7 +5715,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			// already built: percent_literal_end remasking
 			// it recursed exponentially in the number of
 			// earlier percent literals.
-			override := ruby_percent_operand_local_override(s, i, string(bytes[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals)
 			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '

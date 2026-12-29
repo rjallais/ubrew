@@ -136,11 +136,13 @@ option :: enum c.int {
 	PROXY_SSLKEYTYPE  = OPTTYPE_OBJECTPOINT  + 257,
 	PROXY_KEYPASSWD   = OPTTYPE_OBJECTPOINT  + 258,
 	// Cipher restrictions (`ciphers`/`tls13-ciphers`/
-	// `proxy-ciphers`): origin TLS <=1.2, origin TLS 1.3, and
-	// HTTPS-proxy TLS <=1.2 lists. Numbers from curl.h.
+	// `proxy-ciphers`/`proxy-tls13-ciphers`): origin TLS
+	// <=1.2, origin TLS 1.3, HTTPS-proxy TLS <=1.2, and
+	// HTTPS-proxy TLS 1.3 lists. Numbers from curl.h.
 	SSL_CIPHER_LIST       = OPTTYPE_OBJECTPOINT + 83,
 	PROXY_SSL_CIPHER_LIST = OPTTYPE_OBJECTPOINT + 259,
 	TLS13_CIPHERS         = OPTTYPE_OBJECTPOINT + 276,
+	PROXY_TLS13_CIPHERS   = OPTTYPE_OBJECTPOINT + 277,
 	// HTTPS-proxy TLS version floor (`proxy-tlsv1`), separate
 	// from the origin SSLVERSION above. Number from curl.h.
 	PROXY_SSLVERSION  = OPTTYPE_LONG         + 250,
@@ -459,10 +461,11 @@ Curlrc_Proxy :: struct {
 	proxy_ssl_version:     c.long,
 	has_proxy_ssl_version: bool,
 	// Cipher restrictions (`ciphers` for TLS <=1.2,
-	// `tls13-ciphers` for TLS 1.3, `proxy-ciphers` for the
-	// HTTPS-proxy connection), forwarded as
-	// CURLOPT_SSL_CIPHER_LIST / CURLOPT_TLS13_CIPHERS /
-	// CURLOPT_PROXY_SSL_CIPHER_LIST. Without forwarding, a
+	// `tls13-ciphers` for TLS 1.3, `proxy-ciphers` and
+	// `proxy-tls13-ciphers` for the HTTPS-proxy connection),
+	// forwarded as CURLOPT_SSL_CIPHER_LIST /
+	// CURLOPT_TLS13_CIPHERS / CURLOPT_PROXY_SSL_CIPHER_LIST /
+	// CURLOPT_PROXY_TLS13_CIPHERS. Without forwarding, a
 	// suite the operator excluded can be negotiated when
 	// libcurl's defaults permit it; the TLS version bounds
 	// above do not enforce cipher policy.
@@ -470,8 +473,10 @@ Curlrc_Proxy :: struct {
 	has_ciphers:       bool,
 	tls13_ciphers:     string,
 	has_tls13_ciphers: bool,
-	proxy_ciphers:     string,
-	has_proxy_ciphers: bool,
+	proxy_ciphers:        string,
+	has_proxy_ciphers:    bool,
+	proxy_tls13_ciphers:     string,
+	has_proxy_tls13_ciphers: bool,
 	// Redirect limit (`max-redirs`), forwarded verbatim as
 	// CURLOPT_MAXREDIRS (0 refuses redirects, -1 is libcurl's
 	// unlimited): an explicitly configured limit wins over
@@ -991,8 +996,14 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proto-redir":
 			cfg.proto_redir = curlrc_expand_protocols(value, true)
 			cfg.has_proto_redir = true
-		case "ssl-reqd", "no-ssl-reqd":
-			cfg.ssl_reqd = name == "ssl-reqd" && curlrc_bool_value(raw_value, true)
+		case "ssl-reqd", "no-ssl-reqd", "ftp-ssl-reqd", "no-ftp-ssl-reqd":
+			// `ftp-ssl-reqd` is the former name of
+			// `ssl-reqd`; existing .curlrc files can
+			// still use it, and dropping it would send
+			// forwarded FTP credentials in cleartext.
+			cfg.ssl_reqd =
+				(name == "ssl-reqd" || name == "ftp-ssl-reqd") &&
+				curlrc_bool_value(raw_value, true)
 			cfg.has_ssl_reqd = true
 		case "cert-status", "no-cert-status":
 			cfg.cert_status = name == "cert-status" && curlrc_bool_value(raw_value, true)
@@ -1058,6 +1069,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proxy-ciphers":
 			cfg.proxy_ciphers = value
 			cfg.has_proxy_ciphers = true
+		case "proxy-tls13-ciphers":
+			cfg.proxy_tls13_ciphers = value
+			cfg.has_proxy_tls13_ciphers = true
 		case "max-redirs":
 			if parsed, parse_ok := strconv.parse_i64(value); parse_ok && parsed >= -1 {
 				cfg.max_redirs = c.long(parsed)
@@ -1663,6 +1677,10 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		return false
 	}
 	if cfg.has_proxy_ciphers && !apply_checked_string(api, h, .PROXY_SSL_CIPHER_LIST, cfg.proxy_ciphers) {
+		return false
+	}
+	if cfg.has_proxy_tls13_ciphers &&
+	   !apply_checked_string(api, h, .PROXY_TLS13_CIPHERS, cfg.proxy_tls13_ciphers) {
 		return false
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {

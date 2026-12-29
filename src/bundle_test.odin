@@ -436,6 +436,12 @@ test_cask_entry_latest_installed_version_metadata_only :: proc(t: ^testing.T) {
 	_ = os.write_entire_file_from_string(strings.concatenate({base, "/named/stable/app.bin"}, context.temp_allocator), "x")
 	_ = os.make_directory_all(strings.concatenate({base, "/named/unknown"}, context.temp_allocator), os.perm(0o755))
 	testing.expect_value(t, cask_entry_latest_installed_version(base, "named"), "stable")
+	// Numeric-first, like listing/upgrade: a populated stable/
+	// beside a numeric version does not outrank it in the lock.
+	_ = os.make_directory_all(strings.concatenate({base, "/mixed/0.9"}, context.temp_allocator), os.perm(0o755))
+	_ = os.make_directory_all(strings.concatenate({base, "/mixed/stable"}, context.temp_allocator), os.perm(0o755))
+	_ = os.write_entire_file_from_string(strings.concatenate({base, "/mixed/stable/app.bin"}, context.temp_allocator), "x")
+	testing.expect_value(t, cask_entry_latest_installed_version(base, "mixed"), "0.9")
 }
 
 @(test)

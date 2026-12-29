@@ -812,6 +812,171 @@ name_looks_like_version :: proc(name: string) -> bool {
 	return (name[0] == 'v' || name[0] == 'V') && len(name) > 1 && name[1] >= '0' && name[1] <= '9'
 }
 
+// known_keg_top_level reports whether name is a directory a keg
+// root itself holds (bin/, lib/, share/, ...), as opposed to a
+// rack or version directory wrapping a keg root.
+@(private)
+known_keg_top_level :: proc(name: string) -> bool {
+	names := [?]string{"bin", "sbin", "lib", "libexec", "include", "share", "etc", "var", "Frameworks", ".bottle"}
+	for known in names {
+		if name == known {
+			return true
+		}
+	}
+	return false
+}
+
+// dir_has_known_keg_entry reports whether dir directly holds a
+// keg-root entry: a known keg directory (or a symlink standing in
+// for one, e.g. bin -> libexec/bin), or the install receipt a keg
+// root carries.
+@(private)
+dir_has_known_keg_entry :: proc(dir: string) -> bool {
+	infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
+	if rerr != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	for info in infos {
+		if info.name == "INSTALL_RECEIPT.json" {
+			return true
+		}
+		if known_keg_top_level(info.name) && (info.type == .Directory || info.type == .Symlink) {
+			return true
+		}
+	}
+	return false
+}
+
+// single_inner_is_wrapped_version_dir reports whether rack's sole
+// visible subdirectory is plausibly a wrong-named version
+// directory wrapping a keg root: its name looks like a version, or
+// it itself holds keg-root entries (bin/, lib/, ...). A sole inner
+// directory that is itself a keg directory (bin/, lib/, ...) or
+// holds no keg entries (pkgconfig/, doc/) is keg content, not a
+// version directory: normalizing it away would discard everything
+// beside it in the rack.
+@(private)
+single_inner_is_wrapped_version_dir :: proc(rack: string) -> bool {
+	infos, rerr := os.read_directory_by_path(rack, -1, context.allocator)
+	if rerr != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	inner_count := 0
+	inner_name := ""
+	inner_path := ""
+	for info in infos {
+		if info.type != .Directory || strings.has_prefix(info.name, ".") {
+			continue
+		}
+		inner_count += 1
+		inner_name = info.name
+		inner_path = info.fullpath
+	}
+	if inner_count != 1 || known_keg_top_level(inner_name) {
+		return false
+	}
+	if name_looks_like_version(inner_name) {
+		return true
+	}
+	return dir_has_known_keg_entry(strings.clone(inner_path, context.temp_allocator))
+}
+
+// stripped_stage_is_keg_root reports whether a --strip-components=2
+// stage directory is itself the keg root, so it must be promoted
+// whole before any rack normalization can discard part of it. The
+// strip already removed <formula>/<version>, so a stage holding a
+// keg directory at its top level (lib/libfoo.so beside
+// lib/pkgconfig/foo.pc) is a keg root, not a rack named "lib" whose
+// sole inner directory "pkgconfig" could be normalized into the
+// version directory, losing libfoo.so. Likewise a stage with no
+// recognizable wrapped marker — no direct <version> directory, no
+// <formula> rack holding <version> or a plausible wrong-named
+// version directory, and no sole rack holding either — has no
+// evidence of an extra wrapper layer, and promoting the root
+// preserves all of it. A stage carrying one of those markers is
+// genuinely wrapped (an extra archive layer survived the strip)
+// and is left to promote_staged_bottle_keg_wrapped, as is a bare
+// rack of version directories.
+@(private)
+stripped_stage_is_keg_root :: proc(stage_dir, formula_name, version: string) -> bool {
+	infos, rerr := os.read_directory_by_path(stage_dir, -1, context.allocator)
+	if rerr != nil || len(infos) == 0 {
+		if rerr == nil {
+			os.file_info_slice_delete(infos, context.allocator)
+		}
+		return false
+	}
+	dir_count := 0
+	sole_rack := ""
+	for info in infos {
+		if info.name == "INSTALL_RECEIPT.json" ||
+		   (known_keg_top_level(info.name) && (info.type == .Directory || info.type == .Symlink)) {
+			os.file_info_slice_delete(infos, context.allocator)
+			return true
+		}
+		if info.type == .Directory {
+			dir_count += 1
+			sole_rack = strings.clone(info.fullpath, context.temp_allocator)
+		}
+	}
+	os.file_info_slice_delete(infos, context.allocator)
+	if holds_only_version_dirs(stage_dir) {
+		return false
+	}
+	if os.is_dir(fmt.tprintf("%s/%s", stage_dir, version)) {
+		return false
+	}
+	if len(formula_name) > 0 {
+		formula_rack := fmt.tprintf("%s/%s", stage_dir, formula_name)
+		if os.is_dir(formula_rack) &&
+		   (os.is_dir(fmt.tprintf("%s/%s", formula_rack, version)) ||
+			   single_inner_is_wrapped_version_dir(formula_rack)) {
+			return false
+		}
+	}
+	if dir_count == 1 &&
+	   (os.is_dir(fmt.tprintf("%s/%s", sole_rack, version)) ||
+		   single_inner_is_wrapped_version_dir(sole_rack)) {
+		return false
+	}
+	return true
+}
+
+// sole_version_like_keg_dir returns the stage's only entry when it
+// is a wrong-named version directory holding keg-root entries
+// directly (stage/9.9/lib/libfoo.so for version 1.0): that
+// directory is the keg root. Without this, rack normalization
+// would treat 9.9 as a rack and normalize its sole inner
+// directory (lib/) into the version directory, discarding the
+// lib/ prefix and anything beside it. A version directory holding
+// the exact version (stage/9.9/1.0/...) is a rack instead and is
+// left to the wrapped promotion. Temp-allocated; "" when the stage
+// has no such sole directory.
+@(private)
+sole_version_like_keg_dir :: proc(stage_dir, version: string) -> string {
+	infos, rerr := os.read_directory_by_path(stage_dir, -1, context.allocator)
+	if rerr != nil {
+		return ""
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	if len(infos) != 1 || infos[0].type != .Directory {
+		return ""
+	}
+	if infos[0].name == version || !name_looks_like_version(infos[0].name) {
+		return ""
+	}
+	sole := strings.clone(infos[0].fullpath, context.temp_allocator)
+	if os.is_dir(fmt.tprintf("%s/%s", sole, version)) {
+		return ""
+	}
+	if !dir_has_known_keg_entry(sole) {
+		return ""
+	}
+	return sole
+}
+
 // promote_staged_bottle_keg locates the extracted keg inside stage_dir and
 // moves it to keg_dir. Bottle archives normally contain
 // <formula>/<version>/... (optionally prefixed with "./"), but some use
@@ -819,18 +984,32 @@ name_looks_like_version :: proc(name: string) -> bool {
 // place <version>/ directly at the archive root. Extraction runs without
 // --strip-components so a leading "./" cannot leave an extra nesting level.
 promote_staged_bottle_keg :: proc(stage_dir, formula_name, version, keg_dir: string, already_stripped := false) -> bool {
+	if already_stripped {
+		// Fallback extraction used --strip-components=2, so a
+		// foo/1.0/bin/tool archive lands as stage/bin/tool: the
+		// stage directory itself is already the keg root.
+		// Recognize that root before the wrapped promotion's
+		// arbitrary rack normalization can mistake a keg
+		// directory for a rack (stage/lib/pkgconfig beside
+		// stage/lib/libfoo.so) and promote only part of the keg.
+		// A stage still carrying a formula/version wrapped
+		// marker falls through to the wrapped promotion below.
+		if stripped_stage_is_keg_root(stage_dir, formula_name, version) {
+			return promote_staged_keg(stage_dir, keg_dir, stage_dir)
+		}
+		if sole := sole_version_like_keg_dir(stage_dir, version); len(sole) > 0 {
+			return promote_staged_keg(sole, keg_dir, stage_dir)
+		}
+	}
 	if promote_staged_bottle_keg_wrapped(stage_dir, formula_name, version, keg_dir) {
 		return true
 	}
 	if !already_stripped {
 		return false
 	}
-	// Fallback extraction used --strip-components=2, so a
-	// foo/1.0/bin/tool archive lands as stage/bin/tool: the
-	// stage directory itself is already the keg root. Wrapped
-	// layouts were tried above; promote the root when it holds
-	// keg contents (not an empty dir, not a bare rack of
-	// version directories).
+	// The wrapped layouts did not match either; promote the root
+	// when it holds keg contents (not an empty dir, not a bare
+	// rack of version directories).
 	infos, rerr := os.read_directory_by_path(stage_dir, -1, context.allocator)
 	if rerr != nil || len(infos) == 0 {
 		if rerr == nil {
@@ -1848,6 +2027,82 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 	return true
 }
 
+// vanished_claim_destination reclassifies path after a stranded
+// claim for it vanished mid-recovery. Vanishing does not prove the
+// entry was deleted: another formula's recovery, judging the same
+// claim foreign to itself, may have restored it to path between
+// this pass reading the claim and removing it, and accepting the
+// vanished claim as settled would report cleanup complete with an
+// owned link back at the destination — the caller could then
+// delete the keg and leave that link dangling. So the destination
+// is judged afresh under this pass's mode: confirmed absence is
+// settled; a present entry is restored, and is complete only when
+// it is proven not this pass's to delete (a foreign or
+// non-replaceable link, or a non-symlink), which a replacement
+// caller reports as preserved rather than failed. A present
+// owned/replaceable link, an uninspectable symlink, or an
+// uninspectable destination keeps cleanup incomplete for retry.
+@(private)
+vanished_claim_destination :: proc(
+	path: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool) {
+	if target, lerr := os.read_link(path, context.temp_allocator); lerr == nil {
+		abs := resolve_link_absolute(path, target)
+		deletable := false
+		switch mode {
+		case .Owned_Remove:
+			deletable = owned_link_target(abs, owner_dir, canon_dir, exact_keg)
+		case .Replaceable:
+			_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
+		}
+		return !deletable, true
+	}
+	if fi, ferr := os.lstat(path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		// A non-symlink entry is external state to preserve; a
+		// symlink whose target cannot be read may still be this
+		// pass's owned link.
+		return !is_symlink, true
+	} else if ferr == .Not_Exist {
+		return true, false
+	}
+	return false, false
+}
+
+// settle_vanished_stranded_claim settles a claim that vanished
+// mid-recovery only once vanished_claim_destination proves the
+// destination settled or preserved. When an entry this pass must
+// still settle remains at the destination, the claim (and its
+// metadata record, if any) is left unsettled so a repeat
+// consultation in the same pass reclassifies the destination
+// instead of reporting complete over the restored owned link, and
+// the next pass judges that link at its destination.
+@(private)
+settle_vanished_stranded_claim :: proc(
+	claim: ^Stranded_Claim,
+	path: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool) {
+	complete, restored = vanished_claim_destination(
+		path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+	if !complete {
+		fmt.eprintf("Warning: stranded claim for %s vanished but the destination could not be proven settled; retaining for retry\n", path)
+		return false, restored
+	}
+	if !settle_stranded_claim(claim) {
+		return false, restored
+	}
+	return true, restored
+}
+
 // recover_stranded_claims finishes claims for path that a dead
 // process left behind (interrupted before restoration, or
 // restoration refused because the destination was recreated):
@@ -1862,10 +2117,15 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 // this path cannot be proven not to be it. Claims come from the
 // per-pass index (one scan per destination directory), and
 // settled claims are marked so repeat consultation for the same
-// path in the same pass is a no-op. Returns complete=false when a
-// stranded entry could not be settled and remains beside path,
-// restored=true when an entry was put back at path, and the count
-// of stranded entries deleted as deletable.
+// path in the same pass is a no-op. A claim that vanishes
+// mid-recovery is not accepted as settled on that evidence alone:
+// a concurrent recoverer may have restored its entry to path
+// instead of deleting it, so the destination is reclassified
+// first (settle_vanished_stranded_claim). Returns complete=false
+// when a stranded entry could not be settled and remains beside
+// path, or a vanished claim's entry remains at path still owned
+// by this pass, restored=true when an entry was put back at path,
+// and the count of stranded entries deleted as deletable.
 recover_stranded_claims :: proc(
 	index: ^Stranded_Claim_Index,
 	path, prefix: string,

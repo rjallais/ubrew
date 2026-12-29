@@ -4242,6 +4242,18 @@ install_outcome_failed :: proc(outcome: Install_Outcome, protocol_failed: bool) 
 	return outcome != .Installed && outcome != .NoOp
 }
 
+// unknown_version_history_failed reports whether a successful
+// child's Install/Upgrade history record was skipped because
+// neither its version report nor the validated target keg yielded
+// a version. The record stays unacknowledged (the child's durable
+// payload and the retained report carry the obligation for the
+// deferred consumer), but the batch must not report success for a
+// history event it could not record.
+@(private)
+unknown_version_history_failed :: proc(record_owed, have_version: bool) -> bool {
+	return record_owed && !have_version
+}
+
 // install_parent_recovery_needed reports whether the batch parent
 // must run (or queue) marker-owned recovery for a finished child.
 // Every Failed child qualifies, including report-write failures
@@ -5614,6 +5626,9 @@ run_parallel_install_tina :: proc(
 			}
 		}
 		if install_outcome_failed(outcomes[i], protocol_failed) {
+			failed = true
+		}
+		if unknown_version_history_failed(ops.record, have_version) {
 			failed = true
 		}
 	}
