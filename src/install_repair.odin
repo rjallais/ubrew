@@ -47,13 +47,31 @@ Keg_Repair_Snapshots :: struct {
 // reporting absence, making every snapshot incomplete) and let
 // distinct names such as org/repo_a/b and org/repo/a_b share a
 // marker. 255 is NAME_MAX; the marker has no suffix. Encoded
-// markers live in their own encoded/ subdirectory: in the shared
-// directory foo_bar's encoded name (foo_5fbar) is also the legacy
-// filename of the distinct formula foo_5fbar, whose legacy
-// fallback then read foo_bar's generation as its own and skipped
-// a required link restoration.
+// markers live in their own directory beside the legacy one:
+// in the shared directory foo_bar's encoded name (foo_5fbar) is
+// also the legacy filename of the distinct formula foo_5fbar,
+// whose legacy fallback then read foo_bar's generation as its
+// own and skipped a required link restoration. The namespace is
+// a sibling directory, not an encoded/ subdirectory of the
+// legacy one: a legacy marker for the valid formula `encoded`
+// occupies db/selection-generation/encoded as a regular file,
+// and a subdirectory there made every namespaced read fail
+// ENOTDIR and every bump fail to create the directory, blocking
+// generation updates for unrelated formulas.
 @(private)
 selection_generation_path :: proc(root, name: string) -> string {
+	return fmt.tprintf("%s/db/selection-generation-encoded/%s", root, installer.lock_key_encode(name, 255))
+}
+
+// selection_generation_prev_namespace_path is where encoded
+// markers lived before the sibling namespace: an encoded/
+// subdirectory of the legacy directory. Reads fall back to it
+// so a generation bumped there still invalidates snapshots
+// taken before the move; writes never use it. When the legacy
+// `encoded` marker occupies that path as a regular file, no
+// marker can live under it and the fallback is absent.
+@(private)
+selection_generation_prev_namespace_path :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/db/selection-generation/encoded/%s", root, installer.lock_key_encode(name, 255))
 }
 
@@ -64,7 +82,7 @@ selection_generation_path :: proc(root, name: string) -> string {
 // still invalidates snapshots taken before the namespace move;
 // writes never use it, so the foo_bar/foo_5fbar collision can
 // only persist for a marker already written there, and ends at
-// either formula's next bump (which lands in encoded/).
+// either formula's next bump (which lands in the namespace).
 @(private)
 selection_generation_prev_encoded_path :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/db/selection-generation/%s", root, installer.lock_key_encode(name, 255))
@@ -115,18 +133,39 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	if present || !conclusive {
 		return gen, conclusive
 	}
-	// The namespace directory itself is not a marker: for a
-	// formula named `encoded`, both fallback paths below name
-	// that directory (once another formula's bump created it),
-	// and reading it fails EISDIR instead of reporting the
-	// missing marker as generation 0, blocking install/link/
-	// unlink for that formula. Skip a fallback that resolves
-	// to the directory; a genuinely unreadable marker file at
-	// any other path stays inconclusive.
-	namespace_dir := fmt.tprintf("%s/db/selection-generation/encoded", root)
+	// No marker in the current namespace yet: one written in
+	// the previous encoded/ subdirectory still carries the
+	// generation. A regular file at that subdirectory's path
+	// is the legacy marker for the formula `encoded`; nothing
+	// can live under it, so the fallback is conclusively
+	// absent rather than an ENOTDIR failure for every formula.
+	prev_namespace_dir := fmt.tprintf("%s/db/selection-generation/encoded", root)
+	namespace_is_dir := false
+	if fi, ferr := os.lstat(prev_namespace_dir, context.temp_allocator); ferr == nil {
+		namespace_is_dir = fi.type == .Directory
+		os.file_info_delete(fi, context.temp_allocator)
+		if namespace_is_dir {
+			gen, conclusive, present = read_marker(selection_generation_prev_namespace_path(root, name))
+			if present || !conclusive {
+				return gen, conclusive
+			}
+		}
+	} else if ferr != .Not_Exist {
+		return 0, false
+	}
+	// The previous namespace directory itself is not a marker:
+	// for a formula named `encoded`, both fallback paths below
+	// name that directory (once another formula's bump created
+	// it), and reading it fails EISDIR instead of reporting
+	// the missing marker as generation 0. Skip a fallback that
+	// resolves to the directory; when it is instead the legacy
+	// marker file for `encoded`, the fallback reads it and
+	// preserves that formula's generation. A genuinely
+	// unreadable marker file at any other path stays
+	// inconclusive.
 	// No namespaced marker yet: an encoded marker written before
-	// the encoded/ namespace still carries the generation.
-	if prev := selection_generation_prev_encoded_path(root, name); prev != namespace_dir {
+	// any namespace still carries the generation.
+	if prev := selection_generation_prev_encoded_path(root, name); prev != prev_namespace_dir || !namespace_is_dir {
 		gen, conclusive, present = read_marker(prev)
 		if present || !conclusive {
 			return gen, conclusive
@@ -138,7 +177,8 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	// NAME_MAX could never have been written, so there is
 	// nothing to fall back to for it.
 	legacy := selection_generation_legacy_path(root, name)
-	if legacy == selection_generation_path(root, name) || legacy == namespace_dir {
+	if legacy == selection_generation_path(root, name) ||
+	   (legacy == prev_namespace_dir && namespace_is_dir) {
 		return 0, true
 	}
 	if idx := strings.last_index_byte(legacy, '/'); idx >= 0 && len(legacy) - idx - 1 > 255 {

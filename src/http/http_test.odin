@@ -255,7 +255,10 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.http_auth == CURLAUTH_NTLM, "ntlm-wb/negotiate exclusions clear their bits")
 	// Proxy exclusions recompute the selection from the enabled
 	// set: no-proxy-basic does not demote proxy-anyauth, while
-	// removing the only selected method forwards nothing.
+	// removing the only selected method forwards a zero mask
+	// (PROXYAUTH=0), so configured proxy credentials cannot fall
+	// back to libcurl's default Basic mask. A valued disabling
+	// line (`proxy-digest = false`) clears the same way.
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-basic\n", &cfg)
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "no-proxy-basic keeps proxy-anyauth")
@@ -264,10 +267,13 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_BASIC, "proxy selection falls back after exclusion")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-digest\nno-proxy-digest\n", &cfg)
-	testing.expect(t, !cfg.has_proxy_auth, "excluding the only proxy method forwards nothing")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "excluding the only proxy method forwards a zero mask")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-user = alice:secret\nproxy-digest = false\n", &cfg)
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "proxy-digest=false forwards a zero mask, not the Basic default")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-anyauth\n", &cfg)
-	testing.expect(t, !cfg.has_proxy_auth, "no-proxy-anyauth clears proxy selection")
+	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "no-proxy-anyauth forwards a zero mask")
 	// pinnedpubkey must be preserved for CURLOPT_PINNEDPUBLICKEY
 	// (10230); dropping it silently unpins the transfer.
 	testing.expect_value(t, int(option.PINNEDPUBLICKEY), 10230)
@@ -352,6 +358,10 @@ fake_netrc_seen: bool
 fake_netrc_file_seen: bool
 @(private)
 fake_proxy_pin_seen: bool
+@(private)
+fake_ssh_known_hosts_seen: bool
+@(private)
+fake_ssh_host_pub_seen: bool
 @(private)
 fake_use_ssl_seen: bool
 @(private)
@@ -444,6 +454,10 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_netrc_file_seen = true
 	} else if opt == .PROXY_PINNEDPUBLICKEY {
 		fake_proxy_pin_seen = true
+	} else if opt == .SSH_KNOWNHOSTS {
+		fake_ssh_known_hosts_seen = true
+	} else if opt == .SSH_HOST_PUBLIC_KEY_MD5 || opt == .SSH_HOST_PUBLIC_KEY_SHA256 {
+		fake_ssh_host_pub_seen = true
 	} else if opt == .USE_SSL {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
@@ -801,6 +815,52 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("max-redirs = abc\nmax-redirs = 5\n", &cfg)
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "later valid max-redirs replaces the invalid one")
 	testing.expect_value(t, fake_maxredirs, c.long(5))
+	// SSH sources verify the host key before authentication:
+	// a configured knownhosts/hostpub pin forwards checked on
+	// an sftp/scp URL, an explicitly cleared knownhosts with
+	// no pin refuses instead of authenticating unchecked, and
+	// none of it is set for an HTTPS transfer (a libcurl
+	// without SSH must not break ordinary downloads).
+	testing.expect_value(t, int(option.SSH_KNOWNHOSTS), 10183)
+	testing.expect_value(t, int(option.SSH_HOST_PUBLIC_KEY_MD5), 10162)
+	testing.expect_value(t, int(option.SSH_HOST_PUBLIC_KEY_SHA256), 10311)
+	testing.expect(t, curlrc_url_is_ssh("sftp://example.com/app.tar.gz", ""), "sftp URL is an SSH source")
+	testing.expect(t, curlrc_url_is_ssh("SCP://example.com/app.tar.gz", ""), "scp scheme is case-insensitive")
+	testing.expect(t, !curlrc_url_is_ssh("https://example.com/app.tar.gz", "sftp"), "explicit scheme wins over proto-default")
+	testing.expect(t, curlrc_url_is_ssh("example.com/app.tar.gz", "sftp"), "scheme-less URL takes proto-default")
+	testing.expect(t, !curlrc_url_is_ssh("example.com/app.tar.gz", ""), "scheme-less URL without proto-default is not SSH")
+	testing.expect_value(t, ssh_default_known_hosts("/home/tester"), "/home/tester/.ssh/known_hosts")
+	testing.expect_value(t, ssh_default_known_hosts(""), "")
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:secret\nknownhosts = /tmp/known_hosts\nhostpubsha256 = AAAA\n", &cfg)
+	testing.expect(t, cfg.has_known_hosts && cfg.known_hosts == "/tmp/known_hosts", "knownhosts parsed")
+	testing.expect(t, cfg.has_host_pub_sha256 && cfg.host_pub_sha256 == "AAAA", "hostpubsha256 parsed")
+	fake_ssh_known_hosts_seen = false
+	fake_ssh_host_pub_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "verified sftp source applies")
+	testing.expect(t, fake_ssh_known_hosts_seen, "SSH_KNOWNHOSTS forwarded for sftp")
+	testing.expect(t, fake_ssh_host_pub_seen, "host-key pin forwarded for sftp")
+	fake_ssh_known_hosts_seen = false
+	fake_ssh_host_pub_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/app.tar.gz"), "https source applies")
+	testing.expect(t, !fake_ssh_known_hosts_seen && !fake_ssh_host_pub_seen, "no SSH options set for https")
+	fake_reject_enabled = true
+	fake_rejected_option = .SSH_KNOWNHOSTS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "scp://example.com/app.tar.gz"), "rejected SSH_KNOWNHOSTS must refuse the transfer")
+	fake_reject_enabled = false
+	// Cleared knownhosts and no pin: refuse the SSH source
+	// rather than send credentials to an unverified host.
+	cfg = {}
+	parse_curlrc_proxy_into("user = bob:secret\nknownhosts = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_known_hosts && len(cfg.known_hosts) == 0, "empty knownhosts clears the file")
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "unverified sftp source refused")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/app.tar.gz"), "https source unaffected by cleared knownhosts")
+	// A pin alone is a verification source.
+	cfg = {}
+	parse_curlrc_proxy_into("knownhosts = \"\"\nhostpubmd5 = 0123456789abcdef0123456789abcdef\n", &cfg)
+	fake_ssh_host_pub_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "pinned sftp source applies without known-hosts")
+	testing.expect(t, fake_ssh_host_pub_seen, "md5 host-key pin forwarded")
 }
 
 @(test)

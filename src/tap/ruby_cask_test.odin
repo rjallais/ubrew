@@ -3073,6 +3073,27 @@ test_ruby_cask_spaced_receiver_regexp_command_and_control_escape :: proc(t: ^tes
 		"    result = obj. do\n",
 		"    puts /{/\n",
 		"    marker = ?\\c{\n",
+		// A receiver-qualified `def` is a method call, not a
+		// definition opening a scope past the helper's end.
+		"    obj. def value\n",
+		"    obj.def value\n",
+		// `defined` is not reserved: an assigned local of
+		// that name makes the following % modulo.
+		"    defined = 10\n    unused = defined %q+1\n",
+		// Instance/class variables are completed operands:
+		// % is modulo and << is the shovel operator.
+		"    unused = @total %q+1\n",
+		"    unused = @@total %q+1\n",
+		"    @args << \"--flag\"\n",
+		"    @@args << \"--flag\"\n",
+		// Pattern matching binds captures with no assignment
+		// operator, in both case/in and one-line forms.
+		"    case 10\n    in total\n    unused = total %q+1\n    end\n",
+		"    10 => total\n    unused = total %q+1\n",
+		// Assignments inside interpolation bind in the
+		// enclosing scope, same line and later lines.
+		"    note = \"#{total = 10; total %q+1}\"\n",
+		"    note = \"#{total = 10}\"\n    unused = total %q+1\n",
 	}
 	for body in bodies {
 		fixture := strings.concatenate([]string{
@@ -3101,4 +3122,14 @@ test_ruby_cask_spaced_receiver_regexp_command_and_control_escape :: proc(t: ^tes
 	testing.expect_value(t, count, 0)
 	count, _ = ruby_do_token_counts("items.each do")
 	testing.expect_value(t, count, 1)
+	// `private def` still opens a scope; a receiver-qualified
+	// def does not.
+	testing.expect_value(t, ruby_block_depth_delta("private def inner"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("obj. def value"), 0)
+	// Pattern captures bind; hash-rocket values do not.
+	testing.expect(t, ruby_prefix_has_local("10 => total; unused = ", "total", nil), "one-line pattern binds total")
+	testing.expect(t, ruby_prefix_has_local("case 10; in total; unused = ", "total", nil), "case/in binds total")
+	testing.expect(t, !ruby_prefix_has_local("foo(k => v); unused = ", "v", nil), "hash-rocket value binds nothing")
+	testing.expect(t, !ruby_prefix_has_local("foo k => v; unused = ", "v", nil), "command hash-rocket value binds nothing")
+	testing.expect(t, !ruby_prefix_has_local("x = {k => v}; unused = ", "v", nil), "hash literal value binds nothing")
 }

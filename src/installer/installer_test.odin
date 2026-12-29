@@ -1854,6 +1854,83 @@ test_unlink_recovers_stranded_repair_claims :: proc(t: ^testing.T) {
 	testing.expect(t, rerr == nil || perr == nil, "unsettled stranded entry retained")
 }
 
+@(test)
+test_link_recovers_stranded_remove_claims :: proc(t: ^testing.T) {
+	// A displaced entry may be stranded under .ubrew-remove-
+	// (claimed for owned removal by a process that died before
+	// restoring a competitor's replacement), not only under
+	// .ubrew-repair-. Link recovery checks both prefixes judged
+	// by replacement ownership: a stranded foreign removal entry
+	// is restored instead of linked over, a replaceable one is
+	// deleted, an active removal claim blocks clearing, and
+	// claim_replaceable_link preserves a restored foreign entry.
+	base := test_cellar(t, "link-stranded-remove-claim")
+	defer os.remove_all(base)
+	formula_dir := fmt.tprintf("%s/Cellar/app/", base)
+	mkdir_p(t, fmt.tprintf("%s/Cellar/app/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/Cellar/bar/1.0/bin", base))
+	mkdir_p(t, fmt.tprintf("%s/prefix/bin", base))
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0/bin/tool", base)
+	write_test_file(t, foreign_target, "bar tool")
+	own_target := fmt.tprintf("%s/Cellar/app/1.0/bin/tool", base)
+	write_test_file(t, own_target, "app tool")
+	dst := fmt.tprintf("%s/prefix/bin/tool", base)
+	dead_pid := dead_claim_pid()
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+
+	// Stranded foreign removal claim, destination absent:
+	// restored, not linked over.
+	stranded := fmt.tprintf("%s/prefix/bin/.ubrew-remove-%d-1-tool", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	complete, removed := recover_absent_link_destination(&index, dst, formula_dir, "", "", "")
+	testing.expect(t, complete, "absent link destination removal recovery complete")
+	testing.expect_value(t, removed, 0)
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded foreign removal entry restored")
+	testing.expect(t, !os.exists(stranded), "stranded foreign removal claim consumed")
+	_ = os.remove(dst)
+
+	// Stranded replaceable removal claim: deleted, destination
+	// stays absent for linking.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	stranded = fmt.tprintf("%s/prefix/bin/.ubrew-remove-%d-2-tool", base, dead_pid)
+	_ = os.symlink(own_target, stranded)
+	complete, removed = recover_absent_link_destination(&index, dst, formula_dir, "", "", "")
+	testing.expect(t, complete, "replaceable removal recovery complete")
+	testing.expect_value(t, removed, 1)
+	testing.expect(t, !os.exists(stranded), "stranded replaceable removal claim removed")
+	testing.expect(t, !os.exists(dst), "destination absent for linking")
+
+	// Active removal claim holding a foreign entry: linking
+	// must not clear over it while the claimer may restore it.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	active := fmt.tprintf("%s/prefix/bin/.ubrew-remove-%d-3-tool", base, os.get_pid())
+	_ = os.symlink(foreign_target, active)
+	result, _ := claim_replaceable_link(dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Failed)
+	testing.expect(t, !os.exists(dst), "destination not cleared over active removal claim")
+	target, terr = os.read_link(active, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "active removal claim untouched")
+	_ = os.remove(active)
+
+	// claim_replaceable_link clears the replaceable destination
+	// but a stranded foreign removal entry is restored into it:
+	// preserved, not cleared for linking over.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	_ = os.symlink(own_target, dst)
+	stranded = fmt.tprintf("%s/prefix/bin/.ubrew-remove-%d-4-tool", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	result, _ = claim_replaceable_link(dst, formula_dir, "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Preserved)
+	target, terr = os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "stranded foreign removal entry restored over cleared destination")
+}
+
 // rename_no_replace_unsupported_fake simulates a filesystem
 // without atomic no-replace rename (ENOSYS/EINVAL/EOPNOTSUPP).
 rename_no_replace_unsupported_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {

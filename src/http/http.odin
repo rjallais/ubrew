@@ -154,6 +154,14 @@ option :: enum c.int {
 	// Default protocol for scheme-less URLs (`proto-default`),
 	// forwarded as CURLOPT_DEFAULT_PROTOCOL. Number from curl.h.
 	DEFAULT_PROTOCOL  = OPTTYPE_OBJECTPOINT  + 238,
+	// SSH host-key verification for sftp/scp sources: without a
+	// known-hosts file or a host-key pin, libcurl accepts any
+	// host key, so an impersonated source server receives the
+	// forwarded credentials before checksum verification.
+	// Numbers from curl.h.
+	SSH_KNOWNHOSTS             = OPTTYPE_OBJECTPOINT + 183,
+	SSH_HOST_PUBLIC_KEY_MD5    = OPTTYPE_OBJECTPOINT + 162,
+	SSH_HOST_PUBLIC_KEY_SHA256 = OPTTYPE_OBJECTPOINT + 311,
 }
 
 INFO_LONG :: 0x200000
@@ -609,6 +617,22 @@ Curlrc_Proxy :: struct {
 	// HTTPS before sending forwarded origin credentials.
 	hsts:     string,
 	has_hsts: bool,
+	// SSH host-key verification (`knownhosts`, `hostpubmd5`,
+	// `hostpubsha256`), forwarded for sftp/scp sources as
+	// CURLOPT_SSH_KNOWNHOSTS / CURLOPT_SSH_HOST_PUBLIC_KEY_*.
+	// Without forwarding (or the ~/.ssh/known_hosts default
+	// apply_curlrc_config supplies), libcurl verifies no host
+	// key and an impersonated source receives the forwarded
+	// credentials. An explicitly empty knownhosts clears the
+	// file, as in the curl tool; apply then refuses an SSH
+	// source with no pin rather than fall back to the default
+	// the operator cleared.
+	known_hosts:         string,
+	has_known_hosts:     bool,
+	host_pub_md5:        string,
+	has_host_pub_md5:    bool,
+	host_pub_sha256:     string,
+	has_host_pub_sha256: bool,
 }
 
 // CURLAUTH_* / CURLPROXY_* values from curl.h.
@@ -906,8 +930,10 @@ curlrc_protocol_mask :: proc(expanded: string) -> (mask: c.long, ok: bool) {
 // one. Disabling (no-proxy-*, or =false) removes the method from
 // the enabled set and the selection recomputes from what remains,
 // so proxy-anyauth + no-proxy-basic still selects ANY (as in the
-// tool) while proxy-digest + no-proxy-digest selects nothing and
-// forwards no PROXYAUTH at all.
+// tool) while proxy-digest + no-proxy-digest selects nothing:
+// has_proxy_auth stays set with a zero mask so PROXYAUTH=0 is
+// forwarded, disabling proxy authentication instead of leaving
+// configured proxy credentials on libcurl's default Basic mask.
 @(private)
 set_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 	// ANY is stored as a sentinel bit, not its all-bits mask:
@@ -923,7 +949,7 @@ set_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 	// Precedence order, strongest first.
 	ordered := []c.long{ANY_SENTINEL, CURLAUTH_NEGOTIATE, CURLAUTH_NTLM, CURLAUTH_DIGEST, CURLAUTH_BASIC}
 	cfg.proxy_auth = 0
-	cfg.has_proxy_auth = false
+	cfg.has_proxy_auth = true
 	for candidate in ordered {
 		if cfg.proxy_auth_methods & candidate != 0 {
 			cfg.proxy_auth = CURLAUTH_ANY if candidate == ANY_SENTINEL else candidate
@@ -1273,6 +1299,15 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "no-hsts":
 			cfg.hsts = ""
 			cfg.has_hsts = true
+		case "knownhosts":
+			cfg.known_hosts = value
+			cfg.has_known_hosts = true
+		case "hostpubmd5":
+			cfg.host_pub_md5 = value
+			cfg.has_host_pub_md5 = true
+		case "hostpubsha256":
+			cfg.host_pub_sha256 = value
+			cfg.has_host_pub_sha256 = true
 		case "proxy-header":
 			if cfg.proxy_headers.allocator.procedure == nil {
 				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
@@ -1507,6 +1542,47 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 	append(&merged, ..curlrc_headers)
 	append(&merged, ..caller_headers)
 	return merged
+}
+
+// curlrc_url_is_ssh reports whether a transfer URL names an SSH
+// source (sftp/scp), whose host key must be verified before
+// authentication. A scheme-less URL takes the configured
+// proto-default; without one libcurl guesses HTTP, not SSH.
+// Pure for tests.
+@(private)
+curlrc_url_is_ssh :: proc(url, proto_default: string) -> bool {
+	scheme := ""
+	if colon := strings.index_byte(url, ':'); colon > 0 {
+		candidate := url[:colon]
+		valid := true
+		for c, i in candidate {
+			is_alpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			is_scheme := is_alpha || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+			if !is_scheme || (i == 0 && !is_alpha) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			scheme = strings.to_lower(candidate, context.temp_allocator)
+		}
+	}
+	if len(scheme) == 0 {
+		scheme = strings.to_lower(strings.trim_space(proto_default), context.temp_allocator)
+	}
+	return scheme == "sftp" || scheme == "scp"
+}
+
+// ssh_default_known_hosts is the known-hosts file SSH sources
+// verify against when .curlrc names none: ~/.ssh/known_hosts,
+// the file OpenSSH maintains, or "" when home is unknown.
+// Pure for tests; the caller checks the file exists.
+@(private)
+ssh_default_known_hosts :: proc(home: string) -> string {
+	if len(home) == 0 {
+		return ""
+	}
+	return fmt.tprintf("%s/.ssh/known_hosts", home)
 }
 
 // apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
@@ -1773,6 +1849,63 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	if cfg.has_proxy_pinned_pubkey &&
 	   !apply_checked_string(api, h, .PROXY_PINNEDPUBLICKEY, cfg.proxy_pinned_pubkey) {
 		return false
+	}
+	// SSH host-key verification, fail closed: an sftp/scp
+	// source (or a redirect policy that can land on one, which
+	// only a configured proto-redir can do — libcurl's redirect
+	// defaults exclude SSH) must verify the host key before
+	// authentication, or an impersonated source receives the
+	// forwarded credentials ahead of checksum verification.
+	// The configured knownhosts/hostpub* settings forward
+	// checked; with none configured, ~/.ssh/known_hosts is the
+	// default. No verification source at all — no pin, and no
+	// known-hosts file (or one explicitly cleared in .curlrc)
+	// — refuses the transfer rather than authenticate
+	// unchecked. Non-SSH transfers set none of these options:
+	// a libcurl built without SSH rejects them, and that must
+	// not break ordinary HTTPS downloads.
+	ssh_source := curlrc_url_is_ssh(url, cfg.proto_default if cfg.has_proto_default else "")
+	if !ssh_source && cfg.has_proto_redir {
+		for proto in strings.split(cfg.proto_redir, ",", context.temp_allocator) {
+			if proto == "sftp" || proto == "scp" {
+				ssh_source = true
+				break
+			}
+		}
+	}
+	if ssh_source {
+		known_hosts := cfg.known_hosts
+		if !cfg.has_known_hosts {
+			known_hosts = ssh_default_known_hosts(os.get_env("HOME", context.temp_allocator))
+			if len(known_hosts) > 0 {
+				if fi, ferr := os.lstat(known_hosts, context.temp_allocator); ferr == nil {
+					is_file := fi.type == .Regular
+					os.file_info_delete(fi, context.temp_allocator)
+					if !is_file {
+						known_hosts = ""
+					}
+				} else {
+					known_hosts = ""
+				}
+			}
+		}
+		has_pin := (cfg.has_host_pub_md5 && len(cfg.host_pub_md5) > 0) ||
+			(cfg.has_host_pub_sha256 && len(cfg.host_pub_sha256) > 0)
+		if len(known_hosts) == 0 && !has_pin {
+			return false
+		}
+		if len(known_hosts) > 0 &&
+		   !apply_checked_string(api, h, .SSH_KNOWNHOSTS, known_hosts) {
+			return false
+		}
+		if cfg.has_host_pub_md5 &&
+		   !apply_checked_string(api, h, .SSH_HOST_PUBLIC_KEY_MD5, cfg.host_pub_md5) {
+			return false
+		}
+		if cfg.has_host_pub_sha256 &&
+		   !apply_checked_string(api, h, .SSH_HOST_PUBLIC_KEY_SHA256, cfg.host_pub_sha256) {
+			return false
+		}
 	}
 	// Cipher restrictions fail closed like the pins: a list
 	// libcurl rejects (unknown suite, TLS backend without

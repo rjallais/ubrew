@@ -1210,7 +1210,7 @@ test_consume_in_process_commitment_records_install :: proc(t: ^testing.T) {
 		installer.HOMEBREW_PREFIX = old_hb_prefix
 		history.HISTORY_FILE = old_hist
 	}
-	seed :: proc(base, name: string, pid: i64, event_id: string) {
+	seed :: proc(base, name: string, pid: i64, event_id: string, old_version := "") {
 		keg := fmt.tprintf("%s/Cellar/%s/1.0", base, name)
 		_ = os.make_directory_all(keg, os.perm(0o755))
 		_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
@@ -1222,6 +1222,7 @@ test_consume_in_process_commitment_records_install :: proc(t: ^testing.T) {
 			pid = pid,
 			name = name,
 			version = "1.0",
+			old_version = old_version,
 			attempt_mutated = true,
 			snapshot_name = name,
 			snapshot_failed_version = "1.0",
@@ -1236,11 +1237,19 @@ test_consume_in_process_commitment_records_install :: proc(t: ^testing.T) {
 
 	// Matching fact through the standalone ack: Install recorded
 	// once, obligation retired, a second consume adds nothing.
-	seed(base, "foo", own_pid, "deferred:foo:test-attempt-foo")
+	seed(base, "foo", own_pid, "deferred:foo:test-attempt-foo", "0.9")
+	// The ack also carries the attempt's removal facts: the
+	// surviving pre-parking payload names no removed version
+	// (both final payload writes failed after the old keg was
+	// deleted), so without them the Uninstall settles as not
+	// owed and is lost while the install reports success.
 	rep := Install_Kernel_Report{
 		committed_version = "1.0",
 		history_event_id = "deferred:foo:test-attempt-foo",
 		history_obligation_retained = true,
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "0.9",
 	}
 	handled, settled := ack_kernel_history_obligation_committed("foo", &rep)
 	testing.expect(t, handled && settled, "ack settles the obligation")
@@ -1287,13 +1296,19 @@ test_consume_in_process_commitment_records_install :: proc(t: ^testing.T) {
 
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
-	recorded_names := []string{"foo", "zed"}
-	for name in recorded_names {
-		es := entries[name]
-		testing.expect_value(t, len(es), 1)
-		if len(es) == 1 {
-			testing.expect(t, es[0].action == "install" && es[0].version == "1.0", "Install recorded exactly once")
-		}
+	// foo: the ack's removal facts record the Uninstall ahead
+	// of the Install. zed: no removal facts were carried, so
+	// only its Install records.
+	foo := entries["foo"]
+	testing.expect_value(t, len(foo), 2)
+	if len(foo) == 2 {
+		testing.expect(t, foo[0].action == "uninstall" && foo[0].version == "0.9", "removal Uninstall recorded before Install")
+		testing.expect(t, foo[1].action == "install" && foo[1].version == "1.0", "Install recorded exactly once")
+	}
+	zed := entries["zed"]
+	testing.expect_value(t, len(zed), 1)
+	if len(zed) == 1 {
+		testing.expect(t, zed[0].action == "install" && zed[0].version == "1.0", "Install recorded exactly once")
 	}
 	unrecorded_names := []string{"bar", "baz", "qux"}
 	for name in unrecorded_names {

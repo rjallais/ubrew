@@ -472,12 +472,29 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		switch basename(word) {
 		case "env", "env.exe":
 			i += 1
+			after_terminator := false
 			env_loop: for i < len(words) {
 				if next, skipped := skip_redirection(words, i); skipped {
 					i = next
 					continue
 				}
 				w := tap_shell_decode(words[i])
+				if after_terminator {
+					// `env -- FOO=bar ssh`: `--` ends env's
+					// options, but assignments after it are
+					// still env's, not the executable.
+					// Selecting FOO=bar as the program
+					// inserted SSH options before the next
+					// assignment, which env then tried to
+					// execute. Only assignments are consumed
+					// here; anything else (including -S) is
+					// the program.
+					if is_assignment(w) {
+						i += 1
+						continue
+					}
+					break env_loop
+				}
 				if is_split, attached := split_string_word(w); is_split {
 					// env -S "$MY_SSH_COMMAND": the operand
 					// (attached, or the next word) is split
@@ -516,7 +533,7 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 				switch {
 				case w == "--":
 					i += 1
-					break env_loop
+					after_terminator = true
 				case is_assignment(w):
 					i += 1
 				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-":
@@ -2574,7 +2591,20 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			split_batch_yes = true
 		}
 	}
-	insert_at, is_operand, operand_owner := tap_ssh_scan(words, false, scan_idx)
+	// A script that forwards $0 passes the word after it to SSH
+	// as its first argument, so that word is part of SSH's
+	// option list: `sh -c 'exec ssh "$0" "$@"' -i "$KEY"` must
+	// scan from the script word, or -i is skipped as the $0
+	// placeholder and the inserted options land between -i and
+	// its operand, which SSH reads as the identity filename.
+	// A script that does not forward $0 drops that word, so the
+	// scan keeps starting after it.
+	scan_from := scan_idx
+	if script_idx >= 0 && scan_idx > script_idx &&
+	   tap_shell_script_forwards_zero(words[script_idx]) {
+		scan_from = script_idx
+	}
+	insert_at, is_operand, operand_owner := tap_ssh_scan(words, false, scan_from)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
 	found_at := -1
@@ -2583,7 +2613,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	// splitting an option from its operand.
 	expandable_at := -1
 	expandable_insert_at := -1
-	for i := scan_idx + 1; i < insert_at; i += 1 {
+	for i := scan_from + 1; i < insert_at; i += 1 {
 		if tap_shell_word_expandable(words[i]) {
 			expandable_at = i
 			// An option operand keeps its option and a redirection
@@ -2607,7 +2637,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			break
 		}
 	}
-	for i := scan_idx + 1; i < insert_at; i += 1 {
+	for i := scan_from + 1; i < insert_at; i += 1 {
 		if is_operand[i] {
 			continue
 		}
@@ -2723,8 +2753,16 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	if script_idx < 0 {
 		tap_ssh_expose_split_pending_option(&words, scan_idx, true)
 	}
-	insert_at, is_operand, _ := tap_ssh_scan(words, true, scan_idx)
-	for i in scan_idx + 1 ..< insert_at {
+	// As in tap_ssh_ensure_batch_mode: a $0-forwarding script
+	// passes the placeholder word to plink, so scan from the
+	// script word to keep its options and operands together.
+	scan_from := scan_idx
+	if script_idx >= 0 && scan_idx > script_idx &&
+	   tap_shell_script_forwards_zero(words[script_idx]) {
+		scan_from = script_idx
+	}
+	insert_at, is_operand, _ := tap_ssh_scan(words, true, scan_from)
+	for i in scan_from + 1 ..< insert_at {
 		word := words[i]
 		if is_operand[i] {
 			continue

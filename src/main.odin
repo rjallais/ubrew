@@ -4441,7 +4441,8 @@ ack_kernel_history_obligation :: proc(name: string, rep: ^Install_Kernel_Report)
         return true, false
     }
     defer posix.close(lock_fd)
-    return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file)
+    removed_version := rep.removed_version if rep.removed_existing else ""
+    return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned)
 }
 
 // cleanup_kernel_failed_attempt removes a failed attempt's target keg.

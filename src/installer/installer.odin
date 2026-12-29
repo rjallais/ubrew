@@ -2666,6 +2666,34 @@ recover_unlink_stranded_claims :: proc(
 	return complete, restored, removed
 }
 
+// recover_link_stranded_claims settles stranded claims for a
+// link destination under both claim prefixes, judged by
+// replacement ownership: a displaced entry may be stranded
+// under .ubrew-remove- (claimed for owned removal by a process
+// that died before restoring a competitor's replacement) just
+// as under .ubrew-repair-, and checking only the repair prefix
+// would link over its destination with the entry still hidden
+// beside it, after which recovery can no longer restore it.
+// A stranded replaceable entry is deleted, any other entry is
+// restored, and complete is false when either prefix holds an
+// entry that could not be settled (including an active claim,
+// which blocks linking while it may still restore its entry).
+recover_link_stranded_claims :: proc(
+	index: ^Stranded_Claim_Index,
+	path, formula_dir, canon, repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool, removed: int) {
+	prefixes := [2]string{".ubrew-repair-", ".ubrew-remove-"}
+	complete = true
+	for prefix in prefixes {
+		recovered, prefix_restored, stranded_removed := recover_stranded_claims(
+			index, path, prefix, .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+		complete = complete && recovered
+		restored = restored || prefix_restored
+		removed += stranded_removed
+	}
+	return complete, restored, removed
+}
+
 // recover_absent_destination recovers stranded claims for path
 // only when the destination is confirmed absent. A dead process
 // may have moved a competitor's entry into a claim and died
@@ -2676,9 +2704,9 @@ recover_unlink_stranded_claims :: proc(
 // removing or preserving the entry actually there. Returns
 // complete=false when a stranded entry could not be settled; the
 // caller must then fail the entry rather than link, walk or skip
-// over the hidden entry. An unlink destination (Owned_Remove)
-// settles both claim prefixes under unlink ownership (see
-// recover_unlink_stranded_claims), not only the prefix passed.
+// over the hidden entry. Both modes settle both claim prefixes
+// under their ownership (see recover_unlink_stranded_claims and
+// recover_link_stranded_claims), not only the prefix passed.
 recover_absent_destination :: proc(
 	index: ^Stranded_Claim_Index,
 	path, prefix: string,
@@ -2698,17 +2726,18 @@ recover_absent_destination :: proc(
 			index, path, owner_dir, canon_dir, exact_keg)
 		return recovered, stranded_removed
 	}
-	recovered, _, stranded_removed := recover_stranded_claims(
-		index, path, prefix, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+	recovered, _, stranded_removed := recover_link_stranded_claims(
+		index, path, owner_dir, canon_dir, repair_failed_dir, repair_canon)
 	return recovered, stranded_removed
 }
 
-// recover_link_destination settles stranded repair claims for a
-// link destination being preserved, conflicted or overwritten, so
-// a hidden competitor entry beside it is restored or reported
+// recover_link_destination settles stranded claims for a link
+// destination being preserved, conflicted or overwritten, under
+// both claim prefixes (see recover_link_stranded_claims), so a
+// hidden competitor entry beside it is restored or reported
 // incomplete instead of silently left behind.
 recover_link_destination :: proc(index: ^Stranded_Claim_Index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string) -> (complete, restored: bool, removed: int) {
-	return recover_stranded_claims(index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+	return recover_link_stranded_claims(index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
 }
 
 // recover_absent_link_destination is recover_absent_destination
@@ -2730,8 +2759,8 @@ recover_absent_unlink_destination :: proc(index: ^Stranded_Claim_Index, dst_path
 	return recover_absent_destination(index, dst_path, ".ubrew-remove-", .Owned_Remove, formula_dir, canon, false, "", "")
 }
 
-// recover_preserved_link_destination settles stranded repair
-// claims beside a link destination the pass is preserving or
+// recover_preserved_link_destination settles stranded claims
+// (both prefixes) beside a link destination the pass is preserving or
 // reporting as a conflict: stranded replaceable entries count as
 // deleted, and an unsettled stranded entry counts as a fatal
 // failure beyond any conflict already counted — a hidden
@@ -2745,8 +2774,8 @@ recover_preserved_link_destination :: proc(index: ^Stranded_Claim_Index, dst_pat
 	}
 }
 
-// recover_overwritten_link_destination settles stranded repair
-// claims after an overwrite removal freed the destination: a
+// recover_overwritten_link_destination settles stranded claims
+// (both prefixes) after an overwrite removal freed the destination: a
 // restored entry is removed too, since overwrite explicitly
 // replaces whatever belongs at the destination, and an unsettled
 // stranded entry fails the entry instead of being left hidden
@@ -3108,8 +3137,8 @@ claim_replaceable_link :: proc(dst_path, formula_dir, canon, repair_failed_dir, 
 	// destination: a restored foreign entry means the
 	// destination is preserved, not cleared, and an unsettled
 	// stranded entry fails for retry.
-	recovered, restored, stranded := recover_stranded_claims(
-		index, dst_path, ".ubrew-repair-", .Replaceable, formula_dir, canon, false, repair_failed_dir, repair_canon)
+	recovered, restored, stranded := recover_link_stranded_claims(
+		index, dst_path, formula_dir, canon, repair_failed_dir, repair_canon)
 	stranded_removed = stranded
 	if !recovered {
 		return .Failed, stranded_removed

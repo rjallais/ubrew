@@ -670,6 +670,22 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec plink "$0" "$@"'`, "", "plink"),
 		`core.sshCommand=sh -c 'exec plink "$0" "$@"' -batch`,
 	)
+	// A $0-forwarding script passes the placeholder word to SSH
+	// as its first argument, so an option there keeps its
+	// operand: scanning after -i inserted the enforced options
+	// between -i and "$KEY", which SSH read as the identity
+	// filename. The enforced options go before -i instead.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$0" "$@"' -i "$KEY"`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$0" "$@"' -o BatchMode=yes -i "$KEY"`,
+	)
+	// A BatchMode=no in the $0 position is rewritten in place.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec ssh "$0" "$@"' -o BatchMode=no`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec ssh "$0" "$@"' -o BatchMode=yes`,
+	)
 	// An escaped \$0 is literal text, not forwarding: the $@-only
 	// placeholder is still required.
 	testing.expect_value(
@@ -948,6 +964,12 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	// (or an assignment, command, or exec) fronts the program.
 	testing.expect_value(t, tap_ssh_command_transform("env ssh -o BatchMode=no", ""), "env ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("env FOO=bar ssh", ""), "env FOO=bar ssh -o BatchMode=yes")
+	// `env --` ends env's options, not its assignments: both
+	// assignments stay env's and ssh is the program. Selecting
+	// FOO=bar inserted the options before BAR="$VALUE", which
+	// env then tried to execute.
+	testing.expect_value(t, tap_ssh_command_transform(`env -- FOO=bar BAR="$VALUE" ssh`, "ssh"), `env -- FOO=bar BAR="$VALUE" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform("env -- ssh", ""), "env -- ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("env -i -u HOME ssh -oBatchMode=no", ""), "env -i -u HOME ssh -oBatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("/usr/bin/env -- ssh --", ""), "/usr/bin/env -- ssh -o BatchMode=yes --")
 	testing.expect_value(t, tap_ssh_command_transform("FOO=bar ssh -o BatchMode=no", ""), "FOO=bar ssh -o BatchMode=yes")

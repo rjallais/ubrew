@@ -2694,6 +2694,43 @@ ruby_end_closer_count :: proc(s: string) -> int {
 	return count
 }
 
+// ruby_unqualified_def_start returns the start of the first
+// `def` token in masked segment s that is a definition keyword
+// in non-anchored position (`private def foo`, `result = def
+// foo`), or -1. A receiver-qualified `obj. def value` (or
+// `obj.def value`, `@def`, `:def`) is a method call or symbol,
+// never a definition, and must not open a scope. Whitespace is
+// required on both sides, as before: an anchored `def` is the
+// caller's primary opener, and `def(` names no method.
+@(private)
+ruby_unqualified_def_start :: proc(s: string) -> int {
+	i := 0
+	for i < len(s) {
+		if !is_ident_start(s[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		if s[start:i] != "def" {
+			continue
+		}
+		if start == 0 || (s[start - 1] != ' ' && s[start - 1] != '\t') {
+			continue
+		}
+		if i >= len(s) || (s[i] != ' ' && s[i] != '\t') {
+			continue
+		}
+		if ruby_word_qualified_before(s, start) {
+			continue
+		}
+		return start
+	}
+	return -1
+}
+
 // ruby_block_depth_delta returns the net block-scope change of one
 // masked (literals blanked, comment stripped) logical line: anchored
 // class/module/def/if/unless/case/begin/while/until/for and `do`
@@ -2774,12 +2811,15 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			}
 			continue
 		}
-		if strings.contains(s, " def ") || strings.contains(s, "\tdef ") {
+		if def_start := ruby_unqualified_def_start(s); def_start >= 0 {
 			// `private def foo` and friends. The def is the
 			// primary opener here, so the nested scan must
 			// not count it again when it sits in expression
-			// position (`result = def foo`).
-			def_start := ruby_word_token_start(s, "def")
+			// position (`result = def foo`). A receiver-
+			// qualified `obj. def value` is a method call,
+			// not a definition: counting it left exclusion
+			// active past the helper's `end` and discarded
+			// the following sha256.
 			if prefix, expr, endless := ruby_def_endless_parts(s); endless {
 				delta += ruby_nested_expr_opener_count_excluding(prefix, def_start) +
 					ruby_nested_do_delta(prefix, "def") +
@@ -3094,7 +3134,9 @@ ruby_comment_percent_local_operand :: proc(state: ^Ruby_Comment_Scan_State) -> b
 		return false
 	}
 	switch state.prev_word_before {
-	case '.', '@', '$', ':':
+	case '@', '$':
+		return true // @total %q+1 is modulo, as in percent_literal_end
+	case '.', ':':
 		return false
 	}
 	if ruby_is_keyword(name) {
@@ -4730,9 +4772,14 @@ ruby_locals_contains :: proc(locals: []string, name: string) -> bool {
 
 @(private)
 ruby_is_keyword :: proc(name: string) -> bool {
+	// `defined` is not reserved — only the `defined?` operator
+	// is — so a local named `defined` binds and reads as an
+	// operand (`defined = 10; unused = defined %q+1` is modulo).
+	// The `?` suffix keeps `defined?` itself out of the local
+	// table at every call site.
 	switch name {
 	case "alias", "and", "begin", "BEGIN", "break", "case", "class", "def",
-	     "defined", "do", "else", "elsif", "end", "END", "ensure", "false",
+	     "do", "else", "elsif", "end", "END", "ensure", "false",
 	     "for", "if", "in", "module", "next", "nil", "not", "or", "redo",
 	     "rescue", "retry", "return", "self", "super", "then", "true",
 	     "undef", "unless", "until", "when", "while", "yield":
@@ -4774,6 +4821,39 @@ ruby_local_operand_before :: proc(s: string, pos: int) -> (string, int, bool) {
 		return "", -1, false
 	}
 	return name, start, true
+}
+
+// ruby_sigil_operand_before reports whether the token ending
+// before pos is a complete instance/class/global variable
+// (`@total`, `@@total`, `$total`): a completed operand, so a
+// following '%' is modulo, '/' division, and '<<' the shovel
+// operator, never a literal or heredoc opener. The local
+// lookup rejects sigil names, so without this `@total %q+1`
+// opened false percent-literal state and `@args <<"--flag"`
+// queued a false heredoc terminator, either hiding the
+// helper's `end` and a following sha256.
+@(private)
+ruby_sigil_operand_before :: proc(s: string, pos: int) -> bool {
+	k := pos - 1
+	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+		k -= 1
+	}
+	if k < 0 || !(is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+		return false
+	}
+	start := k
+	for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+		start -= 1
+	}
+	start += 1
+	if start == 0 {
+		return false
+	}
+	switch s[start - 1] {
+	case '@', '$':
+		return true
+	}
+	return false
 }
 
 // ruby_record_param_list records the parameter names of a def,
@@ -4891,10 +4971,201 @@ Ruby_Local_Scan_Result :: struct {
 	openers: []Ruby_Local_Opener,
 }
 
+// ruby_record_pattern_captures records the local variables a
+// pattern starting at s[pos] binds (`in total`, `in [a, *rest]`,
+// `in {key: value}`, `in {total:}` shorthand, `10 => total`).
+// Pattern matching binds without an assignment operator, so the
+// ordinary assignment check never sees these names: without
+// recording them, `total %q+1` in the pattern body read as an
+// unterminated percent literal and swallowed the helper's `end`
+// and the following sha256. Constants, hash keys with a value
+// pattern, pinned variables (`^total`), symbols, and
+// receiver/sigil-qualified names bind nothing. Scanning stops
+// at the pattern's guard (`if`/`unless`), `then`, or segment
+// end at the pattern's own nesting level.
+@(private)
+ruby_record_pattern_captures :: proc(s: string, pos: int, set: ^Ruby_Local_Set) {
+	depth := 0
+	i := pos
+	for i < len(s) {
+		c := s[i]
+		if depth == 0 && c == ';' {
+			return
+		}
+		switch c {
+		case '(', '[', '{':
+			depth += 1
+			i += 1
+			continue
+		case ')', ']', '}':
+			if depth == 0 {
+				return
+			}
+			depth -= 1
+			i += 1
+			continue
+		}
+		if !is_ident_start(c) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		word := s[start:i]
+		if depth == 0 && (word == "if" || word == "unless" || word == "then") {
+			return // guard / body separator: pattern ended
+		}
+		if ruby_is_keyword(word) || (word[0] >= 'A' && word[0] <= 'Z') {
+			continue // keyword or constant pattern
+		}
+		// Qualified names bind nothing: receiver (`obj.total`),
+		// sigil (`@total`, `$total`), symbol (`:total`), pin
+		// (`^total`).
+		if start > 0 {
+			switch s[start - 1] {
+			case '.', '@', '$', ':', '^':
+				continue
+			}
+		}
+		// A label with a value pattern (`key: value`) is a hash
+		// key; the shorthand (`{total:}`, `{total:, ...}`) binds.
+		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
+			j := i + 1
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			if j >= len(s) || s[j] == ',' || s[j] == '}' || s[j] == ']' || s[j] == ';' {
+				ruby_local_set_add(set, word, start)
+			}
+			continue
+		}
+		// A name glued to `(` is a deconstruction pattern head
+		// (`Point(x, y)` is constant-headed; a lowercase head is
+		// not a capture either).
+		if i < len(s) && s[i] == '(' {
+			continue
+		}
+		ruby_local_set_add(set, word, start)
+	}
+}
+
+// ruby_pattern_arrow_context reports whether the `=>` at s[pos]
+// is one-line pattern matching (`10 => total`, `value => total`)
+// rather than a hash rocket. Hash rockets sit inside brackets
+// or braces (`foo(k => v)`, `{k => v}`), after a comma, or in a
+// command call's argument list (`foo k => v`, where a bare
+// identifier precedes the key); a pattern arrow's left operand
+// stands at a statement or expression start. bracket_depth is
+// the caller's ()/[] nesting at the arrow.
+@(private)
+ruby_pattern_arrow_context :: proc(s: string, pos, bracket_depth: int) -> bool {
+	if bracket_depth != 0 {
+		return false
+	}
+	j := pos - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return false
+	}
+	// Left operand start: identifier/number word, or a closing
+	// bracket's matching opener.
+	operand_start := j
+	switch {
+	case is_ident_start(s[j]) || (s[j] >= '0' && s[j] <= '9'):
+		for operand_start >= 0 &&
+		    (is_ident_start(s[operand_start]) || (s[operand_start] >= '0' && s[operand_start] <= '9')) {
+			operand_start -= 1
+		}
+		operand_start += 1
+		if ruby_is_keyword(s[operand_start:j + 1]) {
+			return false
+		}
+	case s[j] == ')' || s[j] == ']' || s[j] == '}':
+		close := s[j]
+		open := byte('(') if close == ')' else byte('[') if close == ']' else byte('{')
+		depth := 0
+		for operand_start >= 0 {
+			if s[operand_start] == close {
+				depth += 1
+			} else if s[operand_start] == open {
+				depth -= 1
+				if depth == 0 {
+					break
+				}
+			}
+			operand_start -= 1
+		}
+		if operand_start < 0 {
+			return false
+		}
+	case s[j] == '0':
+		// Masked literal placeholder: a literal left operand.
+		operand_start = j
+	case:
+		return false
+	}
+	// What precedes the left operand decides: nothing, an
+	// operator, or an expression keyword is pattern matching;
+	// a bare identifier (command call / return hash), a comma,
+	// or an opening bracket/brace is a hash rocket. A
+	// receiver-qualified operand (`foo.bar => total` pattern,
+	// `foo bar.baz => v` hash argument) is judged by what
+	// precedes the receiver, by looping with the receiver as
+	// the operand.
+	for {
+	k := operand_start - 1
+	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
+		k -= 1
+	}
+	if k < 0 {
+		return true
+	}
+	switch s[k] {
+	case '{', '[', '(', ',', ';', ':':
+		return false
+	case '.':
+		r := k - 1
+		for r >= 0 && (s[r] == ' ' || s[r] == '\t') {
+			r -= 1
+		}
+		if r < 0 || !(is_ident_start(s[r]) || (s[r] >= '0' && s[r] <= '9')) {
+			return true
+		}
+		operand_start = r
+		for operand_start >= 0 &&
+		    (is_ident_start(s[operand_start]) || (s[operand_start] >= '0' && s[operand_start] <= '9')) {
+			operand_start -= 1
+		}
+		operand_start += 1
+		continue
+	}
+	if is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9') {
+		word_start := k
+		for word_start >= 0 &&
+		    (is_ident_start(s[word_start]) || (s[word_start] >= '0' && s[word_start] <= '9')) {
+			word_start -= 1
+		}
+		switch s[word_start + 1:k + 1] {
+		case "if", "unless", "while", "until", "and", "or", "not",
+		     "then", "do", "else", "elsif", "when", "case", "begin",
+		     "rescue", "ensure":
+			return true // expression keyword: pattern in condition/body
+		}
+		return false // command-call argument / return hash
+	}
+	return true
+	}
+}
+
 // ruby_scan_local_assignments records the locals masked code s
 // brings into scope: assignments (plain, operator, and multiple),
-// def/block/lambda parameters, `for` variables, and `rescue ... =>`
-// bindings. Scope frames opened and closed inside s truncate
+// def/block/lambda parameters, `for` variables, `rescue ... =>`
+// bindings, pattern-matching captures (`case/in`, one-line `in`
+// and `=>`), and assignments inside string interpolation. Scope frames opened and closed inside s truncate
 // their locals at the close (a helper's locals do not leak past
 // its `end`), and a hard scope (def/class/module) hides outer
 // locals while it is open; frames still open at the end of s leave
@@ -4963,6 +5234,26 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 	i := 0
 	for i < len(s) {
 		c := s[i]
+		if c == '#' && i + 1 < len(s) && s[i + 1] == '{' &&
+		   (i == 0 || s[i - 1] == '"' || s[i - 1] == '`' || s[i - 1] == '/' ||
+		    s[i - 1] == '{') {
+			// String interpolation fragment (a literal
+			// continuation line, or an unmasked literal):
+			// assignments inside bind in the enclosing
+			// scope (`"#{total = 10; total %q+1}"` is
+			// modulo). The frame is soft — its locals
+			// survive the closing `}`, which pops it
+			// through the brace handling below. A `#`
+			// elsewhere is comment text and assigns
+			// nothing.
+			push_frame(&frames, set, depth, false, false, -1)
+			depth += 1
+			i += 2
+			statement_start = true
+			prev_word = ""
+			prev_char = '{'
+			continue
+		}
 		if c == '#' {
 			break // comment text assigns nothing
 		}
@@ -5062,6 +5353,19 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			continue
 		}
 		if !is_ident_start(c) {
+			if c == '=' && i + 1 < len(s) && s[i + 1] == '>' &&
+			   ruby_pattern_arrow_context(s, i, bracket_depth) {
+				// One-line pattern matching (`10 => total`)
+				// binds its captures with no assignment
+				// operator. Record them without consuming
+				// the pattern: the main scan walks it as
+				// ordinary tokens, which bind nothing
+				// further. Hash rockets are excluded by
+				// the context check; `rescue => e` never
+				// reaches here (the rescue case jumps
+				// past its binding).
+				ruby_record_pattern_captures(s, i + 2, set)
+			}
 			if c == '(' && statement_start {
 				if end, ok := ruby_try_multiple_assignment(s, i, set); ok {
 					i = end
@@ -5295,6 +5599,19 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			prev_word = word
 			prev_char = s[i - 1]
 			continue
+		case "in":
+			if suffix == 0 {
+				// Pattern clause (`case value; in total`,
+				// one-line `value in total`): captures bind
+				// in the enclosing scope with no assignment
+				// operator, so `total %q+1` in the clause
+				// body is modulo. `for a in list` never
+				// reaches here (the for case jumps past
+				// its `in`). Record without consuming the
+				// pattern; the main scan walks it as
+				// ordinary tokens.
+				ruby_record_pattern_captures(s, i, set)
+			}
 		case "then", "else", "elsif", "when", "rescue", "ensure":
 			if word == "then" &&
 			   pending_loop_innermost(pending_loops, depth, bracket_depth) {
@@ -5554,20 +5871,166 @@ ruby_try_multiple_assignment :: proc(s: string, start: int, set: ^Ruby_Local_Set
 // (`q = 2; total = 10; unused = total %q+1`). The prefix is masked
 // first so assignments inside literals do not count; masking a
 // percent literal there re-enters this check on a shorter prefix.
+// ruby_record_interpolation_locals records locals bound inside
+// string/regexp/percent-literal interpolation in original
+// (unmasked) code s: `"#{total = 10; ...}"` binds total in the
+// enclosing scope, but masking the literal blanks the whole
+// interpolation, so a masked scan never sees the assignment
+// and a later `total %q+1` read as a percent literal. Single-
+// quoted literals do not interpolate and bind nothing. Nested
+// interpolations recurse. Positions recorded are relative to
+// the interpolation body; callers only test membership.
+@(private)
+ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby_Local_Set) {
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == '#':
+			return // comment: nothing after it binds
+		case c == '$' && i + 1 < len(s):
+			i += 2 // $' $" $` and friends open no literal
+		case c == '\'':
+			// Single-quoted: no interpolation.
+			i += 1
+			for i < len(s) && s[i] != '\'' {
+				if s[i] == '\\' {
+					i += 1
+				}
+				i += 1
+			}
+			i += 1
+		case c == '"' || c == '`':
+			i = ruby_scan_interpolating_literal(s, i + 1, c, locals, set)
+		case c == '%':
+			end := percent_literal_end_depth(s, i, 0, locals)
+			if end < 0 {
+				i += 1 // modulo
+				continue
+			}
+			letter := byte(0)
+			if i + 1 < len(s) && is_ident_start(s[i + 1]) {
+				letter = s[i + 1]
+			}
+			if ruby_percent_interpolating(letter) {
+				ruby_record_interpolation_bodies(s[i:end], locals, set)
+			}
+			i = end
+		case c == '/':
+			end := regexp_literal_end_depth(s, i, 0, locals)
+			if end < 0 {
+				i += 1 // division
+				continue
+			}
+			ruby_record_interpolation_bodies(s[i:end], locals, set)
+			i = end
+		case:
+			i += 1
+		}
+	}
+}
+
+// ruby_scan_interpolating_literal scans a double-quoted or
+// backtick literal body starting at s[pos] (just past the
+// opening quote), records interpolation bindings, and returns
+// the index just past the closing quote (or len(s)).
+@(private)
+ruby_scan_interpolating_literal :: proc(
+	s: string,
+	pos: int,
+	quote: byte,
+	locals: []string,
+	set: ^Ruby_Local_Set,
+) -> int {
+	i := pos
+	for i < len(s) {
+		switch s[i] {
+		case '\\':
+			i += 2
+		case quote:
+			return i + 1
+		case '#':
+			if i + 1 < len(s) && s[i + 1] == '{' {
+				i = ruby_record_interpolation_body(s, i, locals, set)
+			} else {
+				i += 1
+			}
+		case:
+			i += 1
+		}
+	}
+	return len(s)
+}
+
+// ruby_record_interpolation_bodies records bindings from every
+// `#{...}` inside literal text s (a percent/regexp literal,
+// delimiters included).
+@(private)
+ruby_record_interpolation_bodies :: proc(s: string, locals: []string, set: ^Ruby_Local_Set) {
+	i := 0
+	for i + 1 < len(s) {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == '#' && s[i + 1] == '{' {
+			i = ruby_record_interpolation_body(s, i, locals, set)
+			continue
+		}
+		i += 1
+	}
+}
+
+// ruby_record_interpolation_body records the locals the
+// interpolation at s[pos] (`#{`) binds and returns the index
+// just past its closing `}` (or len(s) when unterminated, as
+// in a prefix cut at the judged `%`).
+@(private)
+ruby_record_interpolation_body :: proc(
+	s: string,
+	pos: int,
+	locals: []string,
+	set: ^Ruby_Local_Set,
+) -> int {
+	body_start := pos + 2
+	body_end, _ := ruby_interp_end(s, body_start, locals)
+	body := s[body_start:body_end]
+	masked := strip_quoted_literals(body, context.temp_allocator, locals)
+	_ = ruby_scan_local_assignments(masked, set)
+	ruby_record_interpolation_locals(body, locals, set)
+	return body_end + 1 if body_end < len(s) else len(s)
+}
+
 @(private)
 ruby_prefix_has_local :: proc(prefix, name: string, locals: []string) -> bool {
 	if ruby_locals_contains(locals, name) {
 		return true
 	}
-	// Quick reject: with no assignment, parameter list, or `for`
-	// in the prefix, nothing can have bound the name. This keeps
-	// the common `caveats %q{...}` check from masking the line.
+	// Quick reject: with no assignment, parameter list, `for`,
+	// pattern clause, or interpolation in the prefix, nothing
+	// can have bound the name. This keeps the common
+	// `caveats %q{...}` check from masking the line.
 	if !strings.contains(prefix, "=") && !strings.contains(prefix, "|") &&
-	   !strings.contains(prefix, "for ") && !strings.contains(prefix, "for\t") {
+	   !strings.contains(prefix, "for ") && !strings.contains(prefix, "for\t") &&
+	   !strings.contains(prefix, "in ") && !strings.contains(prefix, "in\t") &&
+	   !strings.contains(prefix, "#{") {
 		return false
 	}
 	masked := strip_quoted_literals(prefix, context.temp_allocator, locals)
-	return ruby_masked_prefix_has_local(masked, name, locals)
+	if ruby_masked_prefix_has_local(masked, name, locals) {
+		return true
+	}
+	// Masking blanks interpolation bodies, so an assignment
+	// inside one (`"#{total = 10; total %q+1}"`) is invisible
+	// to the masked scan; extract those bindings from the
+	// original prefix.
+	if strings.contains(prefix, "#{") {
+		set: Ruby_Local_Set
+		ruby_local_set_seed(&set, locals)
+		ruby_record_interpolation_locals(prefix, locals, &set)
+		return ruby_local_set_contains(&set, name)
+	}
+	return false
 }
 
 // ruby_masked_prefix_has_local is ruby_prefix_has_local for a
@@ -5586,7 +6049,9 @@ ruby_masked_prefix_has_local :: proc(masked, name: string, locals: []string) -> 
 		return true
 	}
 	if !strings.contains(masked, "=") && !strings.contains(masked, "|") &&
-	   !strings.contains(masked, "for ") && !strings.contains(masked, "for\t") {
+	   !strings.contains(masked, "for ") && !strings.contains(masked, "for\t") &&
+	   !strings.contains(masked, "in ") && !strings.contains(masked, "in\t") &&
+	   !strings.contains(masked, "#{") {
 		return false
 	}
 	set: Ruby_Local_Set
@@ -5690,6 +6155,9 @@ percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, op
 			   p == ')' || p == ']' || p == '}' {
 				return -1
 			}
+			if ruby_sigil_operand_before(s, i) {
+				return -1 // @total %q+1 is modulo
+			}
 			if operand_local_override >= 0 {
 				// Caller scanning left-to-right already
 				// judged the operand from its masked
@@ -5749,6 +6217,9 @@ regexp_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
 
 @(private)
 regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, operand_local_override := -1) -> int {
+	if ruby_sigil_operand_before(s, i) {
+		return -1 // @total /x/ is division
+	}
 	k := i - 1
 	for k >= 0 && (s[k] == ' ' || s[k] == '\t') {
 		k -= 1
@@ -7042,6 +7513,46 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
 			}
 		}
+		// Interpolation assignments bind in the enclosing
+		// scope but masking blanks them (`"#{total = 10}"`
+		// then `total %q+1` on a later line): extract them
+		// from the original segment text (masking preserves
+		// length, so offsets align) and route them like
+		// ordinary entries.
+		if !merged && strings.contains(code, "#{") {
+			orig_start := this_start - prefix_boundary
+			orig_end := seg_end - prefix_boundary
+			if orig_start >= 0 && orig_end <= len(code) && orig_start < orig_end {
+				iset: Ruby_Local_Set
+				ruby_local_set_seed(&iset, ruby_tracker_visible_locals(tracker))
+				ruby_record_interpolation_locals(
+					code[orig_start:orig_end],
+					ruby_tracker_visible_locals(tracker),
+					&iset,
+				)
+				for entry in iset.entries {
+					if entry.pos < 0 {
+						continue
+					}
+					if pushed && entry.pos < result.opener_pos {
+						ruby_tracker_frame_add(
+							&tracker.local_frames[len(tracker.local_frames) - 2],
+							entry.name,
+						)
+					} else if result.opener_pos >= 0 &&
+					          entry.pos >= result.opener_pos && !pushed &&
+					          !opener_in_prefix {
+						// Bound inside a scope that does not
+						// outlive the segment.
+					} else {
+						ruby_tracker_frame_add(
+							&tracker.local_frames[len(tracker.local_frames) - 1],
+							entry.name,
+						)
+					}
+				}
+			}
+		}
 		tracker.local_depth += delta
 		if tracker.local_depth < 0 {
 			tracker.local_depth = 0
@@ -7237,6 +7748,10 @@ ruby_bare_shift_context :: proc(code: string, pos: int, locals: []string = nil) 
 	c := code[j]
 	if (c >= '0' && c <= '9') || c == ')' || c == ']' || c == '}' ||
 	   c == '\'' || c == '"' || c == '`' {
+		return true
+	}
+	// Instance/class/global variable operand: `@args << "--flag"`.
+	if ruby_sigil_operand_before(code, pos) {
 		return true
 	}
 	// Spaced local-variable operand: `args << "--flag"`.

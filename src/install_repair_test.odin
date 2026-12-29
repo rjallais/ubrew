@@ -324,6 +324,7 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, ok && gen == 1, "foo_bar generation bumped")
 	gen, ok = read_selection_generation(base, "foo_5fbar")
 	testing.expect(t, ok && gen == 0, "foo_5fbar unaffected by foo_bar bump")
+	_ = os.make_directory_all(fmt.tprintf("%s/db/selection-generation", base), os.perm(0o755))
 	_ = os.write_entire_file_from_string(selection_generation_legacy_path(base, "foo_5fbar"), "5\n")
 	gen, ok = read_selection_generation(base, "foo_5fbar")
 	testing.expect(t, ok && gen == 5, "foo_5fbar legacy marker still read")
@@ -352,6 +353,48 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, bump_selection_generation(base, "alice/tools/foo"), "bump over legacy marker succeeds")
 	gen, ok = read_selection_generation(base, "alice/tools/foo")
 	testing.expect(t, ok && gen == 4, "bump continues from legacy generation")
+
+	// A legacy marker for the formula `encoded` occupies
+	// db/selection-generation/encoded as a regular file, where
+	// the encoded namespace used to live as a subdirectory:
+	// every namespaced read failed ENOTDIR and no bump could
+	// create the directory, blocking unrelated formulas. The
+	// sibling namespace reads and bumps normally, and the
+	// legacy file still carries `encoded`'s own generation.
+	legacy_base := fmt.tprintf("%s-legacy-encoded", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/db/selection-generation", legacy_base), os.perm(0o755))
+	defer os.remove_all(legacy_base)
+	_ = os.write_entire_file_from_string(
+		fmt.tprintf("%s/db/selection-generation/encoded", legacy_base), "5\n")
+	gen, ok = read_selection_generation(legacy_base, "encoded")
+	testing.expect(t, ok && gen == 5, "legacy encoded marker generation read")
+	gen, ok = read_selection_generation(legacy_base, "foo")
+	testing.expect(t, ok && gen == 0, "unrelated formula conclusively absent beside legacy encoded marker")
+	testing.expect(t, bump_selection_generation(legacy_base, "foo"), "unrelated bump succeeds beside legacy encoded marker")
+	gen, ok = read_selection_generation(legacy_base, "foo")
+	testing.expect(t, ok && gen == 1, "unrelated generation bumped")
+	testing.expect(t, bump_selection_generation(legacy_base, "encoded"), "encoded bump succeeds over its legacy marker")
+	gen, ok = read_selection_generation(legacy_base, "encoded")
+	testing.expect(t, ok && gen == 6, "encoded bump continues from legacy generation")
+	gen, ok = read_selection_generation(legacy_base, "foo")
+	testing.expect(t, ok && gen == 1, "foo unaffected by encoded bump")
+
+	// A marker in the previous encoded/ subdirectory still
+	// reads, and its next bump lands in the sibling namespace
+	// continuing from it; the formula `encoded` itself is
+	// generation 0, not the subdirectory.
+	prev_base := fmt.tprintf("%s-prev-namespace", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/db/selection-generation/encoded", prev_base), os.perm(0o755))
+	defer os.remove_all(prev_base)
+	_ = os.write_entire_file_from_string(
+		selection_generation_prev_namespace_path(prev_base, "foo"), "7\n")
+	gen, ok = read_selection_generation(prev_base, "foo")
+	testing.expect(t, ok && gen == 7, "previous-namespace marker still read")
+	testing.expect(t, bump_selection_generation(prev_base, "foo"), "bump over previous-namespace marker succeeds")
+	gen, ok = read_selection_generation(prev_base, "foo")
+	testing.expect(t, ok && gen == 8, "bump continues from previous-namespace generation")
+	gen, ok = read_selection_generation(prev_base, "encoded")
+	testing.expect(t, ok && gen == 0, "encoded missing marker is generation 0, not the previous namespace directory")
 }
 
 // A parent snapshot taken while another process holds the formula

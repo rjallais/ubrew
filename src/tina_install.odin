@@ -1405,6 +1405,48 @@ apply_in_process_commitment :: proc(payload: ^Deferred_Recovery_Payload, committ
 	payload.target_committed = true
 }
 
+// apply_in_process_removal folds this process's in-memory
+// completed-removal facts into payload before its pending
+// history is submitted, under the same identity checks as
+// apply_in_process_commitment. A standalone forced version
+// switch whose final payload writes both failed (after the old
+// keg was deleted) leaves the surviving pre-parking payload
+// with both history flags pending but no removal facts, and
+// retire_standalone_recovery leaves history_failed false
+// because an earlier obligation was retained — so the
+// acknowledgement settled the Uninstall as not owed and the
+// removal event was silently lost while the command reported
+// success. Merging the facts here records the Uninstall (ahead
+// of the Install, as submit_pending_deferred_history orders
+// them); a settlement branch that retains the payload
+// re-persists it with the facts durable, and one that cannot
+// settle returns false so the caller reports the obligation
+// unsettled instead of plain success. Facts already durable on
+// the payload win: they were written by the attempt itself and
+// may name the prior version a later in-memory summary does
+// not. An already-settled Uninstall is never re-pended.
+@(private)
+apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_version: string, removed_owned: bool, committed_event_id, committed_result_file: string) {
+	if len(removed_version) == 0 || !removed_owned {
+		return
+	}
+	if payload.pid != i64(os.get_pid()) {
+		return
+	}
+	identity_matches := (len(committed_event_id) > 0 && payload.history_event_id == committed_event_id) ||
+		(len(committed_event_id) == 0 && len(committed_result_file) > 0 && payload.result_file == committed_result_file)
+	if !identity_matches {
+		return
+	}
+	if len(payload.removed_version) == 0 {
+		payload.removed_version = strings.clone(removed_version, context.allocator)
+		payload.removed_ubrew_owned = removed_owned
+	}
+	if !payload.history_uninstall_settled {
+		payload.history_uninstall_pending = true
+	}
+}
+
 // consume_deferred_recovery applies persisted recovery payloads for
 // name. The caller must hold the formula install lock: that is what
 // makes the marker ownership checks sound against a competitor, and
@@ -1417,9 +1459,11 @@ apply_in_process_commitment :: proc(payload: ^Deferred_Recovery_Payload, committ
 // next attempt and the caller must not proceed to the
 // already-installed check. committed_version/committed_event_id/
 // committed_result_file carry the calling attempt's in-memory
-// commitment fact (see apply_in_process_commitment); other callers
-// leave them empty and settlement relies on persisted evidence.
-consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "") -> bool {
+// commitment fact (see apply_in_process_commitment), and
+// removed_version/removed_owned its completed-removal facts
+// (see apply_in_process_removal); other callers leave them
+// empty and settlement relies on persisted evidence.
+consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "", removed_version := "", removed_owned := false) -> bool {
 	if len(name) == 0 || strings.contains(name, "/") {
 		return true
 	}
@@ -1531,6 +1575,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		// payload writes may have failed, leaving the
 		// pre-mutation payload uncommitted with no report.
 		apply_in_process_commitment(&payload, committed_version, committed_event_id, committed_result_file)
+		apply_in_process_removal(&payload, removed_version, removed_owned, committed_event_id, committed_result_file)
 		// Read the retained report up front: pending history owed
 		// from it must be submitted before any discard below, and a
 		// still-unreadable report retains the payload while history
@@ -1859,6 +1904,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			payload.target_committed = true
 		}
 		apply_in_process_commitment(payload, committed_version, committed_event_id, committed_result_file)
+		apply_in_process_removal(payload, removed_version, removed_owned, committed_event_id, committed_result_file)
 		if report_failed {
 			complete = false
 			history_barrier = true
@@ -1929,7 +1975,8 @@ ack_kernel_history_obligation_committed :: proc(name: string, rep: ^Install_Kern
 		return true, false
 	}
 	defer posix.close(lock_fd)
-	return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file)
+	removed_version := rep.removed_version if rep.removed_existing else ""
+	return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned)
 }
 
 // prefer_existing_snapshot reports whether the child's persisted

@@ -315,8 +315,16 @@ test_child_reservation_preserves_unreaped_leader_under_sigchld_ign :: proc(t: ^t
 		if !fork_ok {
 			posix._exit(3)
 		}
-		if wait_peek(short, false) == .Lost {
-			posix._exit(4) // auto-reaped despite the reservation
+		if wait_peek(short, false) != .Exited_Ok {
+			// .Lost means auto-reaped despite the reservation;
+			// .Running means the exit was never observed, so
+			// the reservation was never actually exercised.
+			// Kill and reap the child before failing so it
+			// cannot outlive the test process.
+			_ = posix.killpg(short, .SIGKILL)
+			_, _ = try_reap_pid(short)
+			end_child_reservation(reservation)
+			posix._exit(4)
 		}
 		end_child_reservation(reservation)
 		// Inherited SIG_IGN restored exactly.
