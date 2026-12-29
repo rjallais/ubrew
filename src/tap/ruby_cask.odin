@@ -1847,7 +1847,10 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 		     prev == '{' || prev == '|' || prev == '&' || prev == '*' ||
 		     prev == '~' || prev == '^' || prev == '<' || prev == '>' ||
 		     prev == '+' || prev == '-' || prev == '/' || prev == '%' ||
-		     prev == '?':
+		     prev == '?' || prev == ';':
+			// ';' reaches here only in an endless body or
+			// parameter default, which the caller does not
+			// split into segments (`= if x; while y do`).
 			count += 1
 		case prev == ':':
 			// Ternary/hash value (`cond ? a : begin`,
@@ -1876,11 +1879,29 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 			modifier_guard := (prev_word == "return" || prev_word == "yield") &&
 				(word == "if" || word == "unless" ||
 				 word == "while" || word == "until")
+			// `foo.begin while false` / `@ensure if true`:
+			// begin/ensure as a method or variable name takes
+			// a modifier keyword, it opens no body.
+			if prev_word == "begin" || prev_word == "ensure" {
+				m := k
+				for m >= 0 && (s[m] == ' ' || s[m] == '\t') {
+					m -= 1
+				}
+				if (m >= 0 && s[m] == '.') ||
+				   (k >= 0 && (s[k] == '@' || s[k] == '$' || s[k] == ':')) {
+					modifier_guard = true
+				}
+			}
 			if !modifier_guard {
 				switch prev_word {
 				case "then", "do", "else", "return", "yield", "and", "or",
 				     "not", "if", "unless", "while", "until", "when",
-				     "elsif", "case", "rescue", "in":
+				     "elsif", "case", "rescue", "in", "begin", "ensure":
+					// `begin while true do` / `ensure begin`:
+					// the body statement opens its own scope.
+					// Omitting begin left the separator `do`
+					// to stand in for the loop, which broke
+					// once that `do` stopped counting.
 					count += 1
 				}
 			}
@@ -2164,18 +2185,217 @@ ruby_do_token_counts :: proc(s: string) -> (int, bool) {
 	return count, separator_candidate
 }
 
-// ruby_nested_do_delta returns the `do` block scopes in s beyond
-// a primary opener primary_kw already counted: every `do` is a
-// block except a while/until/for separator (`while true do`,
-// `x = while true do`), which the primary already accounts for.
+// ruby_nested_do_delta returns the genuine `do` block scopes in
+// masked segment s, beyond the keyword scopes the caller counts
+// (a primary opener primary_kw and ruby_nested_expr_opener_count).
+// A parameterless `do` is a while/until/for separator, opening
+// nothing, when it belongs to the innermost open scope and that
+// scope is a loop still awaiting its body separator: `while true
+// do`, but also a loop nested under another primary (`if true
+// then while false do`, `begin while true do`, `items.each do
+// while false do`), where subtracting only for a loop primary
+// counted if+while+do as three scopes for two `end`s and helper
+// exclusion stayed active past the helper, dropping its sha256.
+// Association is positional, so genuine method-call blocks keep
+// counting: a `do` before the loop (`if x then items.each do
+// while false`), after the loop's `then`/`;` body separator
+// (`while false then items.each do`), inside brackets or a nested
+// scope in the condition (`while (items.each do end) do`, `while
+// begin items.each do end end do`), or with block parameters
+// (`do |x|` always opens a block) is a block, and each loop
+// consumes at most its own separator (`while true do items.each
+// do` is the loop plus one block). primary_kw is retained for the
+// callers' accounting; the loop token itself is in s, so the scan
+// needs no special case for it.
 @(private)
 ruby_nested_do_delta :: proc(s, primary_kw: string) -> int {
-	count, separator_candidate := ruby_do_token_counts(s)
-	if separator_candidate &&
-	   (primary_kw == "while" || primary_kw == "until" || primary_kw == "for") {
-		count -= 1
+	_ = primary_kw
+	s := ruby_blank_method_names(s)
+	// One frame per keyword/`do` scope opened in s and not yet
+	// closed by an `end` in s. loop_pending marks a while/until/
+	// for whose body separator has not been seen; bracket_depth
+	// is the ()/[]/{} nesting at its keyword, so a `do` inside a
+	// parenthesized condition expression cannot consume it.
+	Frame :: struct {
+		loop_pending:  bool,
+		bracket_depth: int,
 	}
-	return max(0, count)
+	frames := make([dynamic]Frame, 0, 8, context.temp_allocator)
+	bracket_depth := 0
+	genuine := 0
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			i += 1
+			continue
+		case '(', '[', '{':
+			bracket_depth += 1
+			i += 1
+			continue
+		case ')', ']', '}':
+			bracket_depth -= 1
+			i += 1
+			continue
+		case ';':
+			// The loop body starts: a later `do` in the body
+			// is a method-call block, not the separator.
+			if len(frames) > 0 {
+				top := &frames[len(frames) - 1]
+				if top.loop_pending && top.bracket_depth == bracket_depth {
+					top.loop_pending = false
+				}
+			}
+			i += 1
+			continue
+		}
+		if !is_ident_start(c) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+			i += 1
+		}
+		word := s[start:i]
+		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+			i += 1 // predicate/bang method, not the keyword
+			continue
+		}
+		// A label (`do: 1`), symbol (`:do`), receiver method
+		// (`obj. do`), or sigil variable (`@do`) is no keyword.
+		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
+			continue
+		}
+		if start > 0 {
+			switch s[start - 1] {
+			case '@', '$', ':':
+				continue
+			}
+		}
+		if ruby_receiver_dot_before(s, start) {
+			continue
+		}
+		switch word {
+		case "do":
+			after := i
+			after_ok := after == len(s) || s[after] == ' ' || s[after] == '\t' ||
+				s[after] == '|' || s[after] == ';'
+			if !ruby_do_boundary_before(s, start) || !after_ok {
+				continue
+			}
+			j := after
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j += 1
+			}
+			has_params := j < len(s) && s[j] == '|' &&
+				!(j + 1 < len(s) && s[j + 1] == '|')
+			if !has_params && len(frames) > 0 {
+				top := &frames[len(frames) - 1]
+				if top.loop_pending && top.bracket_depth == bracket_depth {
+					top.loop_pending = false // the loop's separator
+					continue
+				}
+			}
+			genuine += 1
+			append(&frames, Frame{bracket_depth = bracket_depth})
+		case "end":
+			if len(frames) > 0 {
+				resize(&frames, len(frames) - 1)
+			}
+		case "then":
+			if len(frames) > 0 {
+				top := &frames[len(frames) - 1]
+				if top.loop_pending && top.bracket_depth == bracket_depth {
+					top.loop_pending = false
+				}
+			}
+		case "class", "module", "def", "if", "unless", "case", "begin",
+		     "while", "until", "for":
+			if ruby_expr_opener_position(s, start, word) {
+				append(&frames, Frame{
+					loop_pending  = word == "while" || word == "until" || word == "for",
+					bracket_depth = bracket_depth,
+				})
+			}
+		}
+	}
+	return genuine
+}
+
+// ruby_expr_opener_position reports whether the keyword token
+// word at s[start] sits in expression position, mirroring
+// ruby_nested_expr_opener_count_excluding's judgement plus the
+// segment-anchored opener that scan leaves to its caller: the
+// anchored token, one after an operator/`;`/statement keyword
+// (`then while`, `begin while`, `= while`), but not a modifier
+// keyword after a value (`compute while false`, `return if
+// true`) or a heredoc terminator name (`<<begin`).
+@(private)
+ruby_expr_opener_position :: proc(s: string, start: int, word: string) -> bool {
+	j := start - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return true // anchored opener
+	}
+	prev := s[j]
+	if start - j == 1 &&
+	   ((prev == '<' && j > 0 && s[j - 1] == '<') ||
+	    ((prev == '~' || prev == '-') && j > 1 &&
+	     s[j - 1] == '<' && s[j - 2] == '<')) {
+		return false // heredoc terminator name
+	}
+	switch {
+	case prev == '=' || prev == '(' || prev == ',' || prev == '[' ||
+	     prev == '{' || prev == '|' || prev == '&' || prev == '*' ||
+	     prev == '~' || prev == '^' || prev == '<' || prev == '>' ||
+	     prev == '+' || prev == '-' || prev == '/' || prev == '%' ||
+	     prev == '?' || prev == ';':
+		return true
+	case prev == ':':
+		return j + 1 < start // ternary/hash value, not a symbol
+	case prev == '!':
+		return j == 0 || !(is_ident_start(s[j - 1]) ||
+			(s[j - 1] >= '0' && s[j - 1] <= '9') ||
+			s[j - 1] == '?' || s[j - 1] == '!')
+	case is_ident_start(prev) || (prev >= '0' && prev <= '9'):
+		k := j
+		for k >= 0 && (is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+			k -= 1
+		}
+		prev_word := s[k + 1:j + 1]
+		modifier_guard := (prev_word == "return" || prev_word == "yield") &&
+			(word == "if" || word == "unless" ||
+			 word == "while" || word == "until")
+		// `foo.begin while false`: begin as a method name
+		// takes a modifier keyword, it opens no body (see
+		// ruby_nested_expr_opener_count_excluding).
+		if prev_word == "begin" || prev_word == "ensure" {
+			m := k
+			for m >= 0 && (s[m] == ' ' || s[m] == '\t') {
+				m -= 1
+			}
+			if (m >= 0 && s[m] == '.') ||
+			   (k >= 0 && (s[k] == '@' || s[k] == '$' || s[k] == ':')) {
+				modifier_guard = true
+			}
+		}
+		if modifier_guard {
+			return false
+		}
+		switch prev_word {
+		case "then", "do", "else", "return", "yield", "and", "or",
+		     "not", "if", "unless", "while", "until", "when",
+		     "elsif", "case", "rescue", "in", "begin", "ensure":
+			return true
+		case "private", "public", "protected":
+			return word == "def" // `private def foo`
+		}
+	}
+	return false
 }
 
 // ruby_endless_expr_delta returns the block scopes an endless
@@ -2221,8 +2441,13 @@ ruby_endless_expr_delta :: proc(expr: string) -> int {
 		}
 	}
 	if is_ruby_block_opener(s) {
-		do_count, _ := ruby_do_token_counts(s)
-		return 1 + ruby_nested_expr_opener_count(s) + max(0, do_count - 1)
+		// The `do` is not always a primary scope of its own:
+		// `when 1 then while false do` opens only the loop,
+		// its separator `do` adding nothing, while
+		// `items.each do while false do` opens the block and
+		// the loop. Count nested keyword scopes plus genuine
+		// `do` blocks, as ruby_nested_do_delta associates them.
+		return ruby_nested_expr_opener_count(s) + ruby_nested_do_delta(s, "")
 	}
 	return ruby_nested_expr_opener_count(s)
 }
@@ -2420,8 +2645,13 @@ ruby_block_depth_delta :: proc(masked: string) -> int {
 			continue
 		}
 		if is_ruby_block_opener(s) {
-			do_count, _ := ruby_do_token_counts(s)
-			delta += 1 + ruby_nested_expr_opener_count(s) + max(0, do_count - 1)
+			// As in ruby_endless_expr_delta: the `do` may be
+			// only a nested loop's separator (`when 1 then
+			// while false do` opens just the loop), so count
+			// nested keyword scopes plus genuine `do` blocks
+			// rather than assuming a primary `do` scope.
+			delta += ruby_nested_expr_opener_count(s) +
+				ruby_nested_do_delta(s, "")
 		} else {
 			// A block expression with no anchored, assigned,
 			// or `do` primary (`when 1 then begin`,
@@ -4459,6 +4689,20 @@ Ruby_Local_Scan_Frame :: struct {
 	opener_hard:      bool,
 }
 
+// Ruby_Pending_Loop is a while/until/for scope in
+// ruby_scan_local_assignments still awaiting its body separator,
+// so a parameterless `do` can be associated with the innermost
+// such loop (see ruby_nested_do_delta) rather than with the
+// segment's first opener: `if true then while false do` has the
+// loop, not the `if`, as the `do`'s owner. depth_before is the
+// scan depth before the loop frame, bracket_depth the ()/[]
+// nesting at its keyword.
+@(private)
+Ruby_Pending_Loop :: struct {
+	depth_before:  int,
+	bracket_depth: int,
+}
+
 @(private)
 Ruby_Local_Opener :: struct {
 	pos:  int,
@@ -4492,9 +4736,24 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 	frames := make([dynamic]Ruby_Local_Scan_Frame, 0, 8, context.temp_allocator)
 	depth := 0
 	statement_start := true
-	segment_primary := "" // first opener keyword of the ;-segment
+	pending_loops := make([dynamic]Ruby_Pending_Loop, 0, 4, context.temp_allocator)
+	bracket_depth := 0 // ()/[] nesting; {} scopes ride depth instead
 	prev_word := ""
 	prev_char := byte(0) // last non-space byte before the cursor
+
+	// pending_loop_innermost reports whether the innermost open
+	// scope is a loop awaiting its body separator at the current
+	// bracket nesting, so a `do`/`then`/`;` here belongs to it.
+	pending_loop_innermost :: proc(
+		pending: [dynamic]Ruby_Pending_Loop,
+		depth, bracket_depth: int,
+	) -> bool {
+		if len(pending) == 0 {
+			return false
+		}
+		top := pending[len(pending) - 1]
+		return top.depth_before == depth - 1 && top.bracket_depth == bracket_depth
+	}
 
 	push_frame :: proc(
 		frames: ^[dynamic]Ruby_Local_Scan_Frame,
@@ -4541,6 +4800,11 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			continue
 		}
 		if c == ';' {
+			// A loop body starts at its `;`: a later `do` in
+			// the body is a method-call block.
+			if pending_loop_innermost(pending_loops, depth, bracket_depth) {
+				resize(&pending_loops, len(pending_loops) - 1)
+			}
 			// An endless def's scope ends with its segment:
 			// locals bound in its body do not leak past it.
 			for len(frames) > 0 && frames[len(frames) - 1].endless {
@@ -4551,7 +4815,6 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 				depth = frame.depth_before
 			}
 			statement_start = true
-			segment_primary = ""
 			prev_word = ""
 			prev_char = c
 			i += 1
@@ -4592,6 +4855,10 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 		if c == '}' {
 			depth -= 1
 			pop_frames(&frames, set, depth)
+			for len(pending_loops) > 0 &&
+			    pending_loops[len(pending_loops) - 1].depth_before >= depth {
+				resize(&pending_loops, len(pending_loops) - 1)
+			}
 			statement_start = false
 			prev_word = ""
 			prev_char = c
@@ -4632,6 +4899,11 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 					prev_char = '='
 					continue
 				}
+			}
+			if c == '(' || c == '[' {
+				bracket_depth += 1
+			} else if c == ')' || c == ']' {
+				bracket_depth -= 1
 			}
 			if c == '(' || c == '[' || c == ',' || c == '=' {
 				statement_start = c != ','
@@ -4680,9 +4952,6 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			}
 			push_frame(&frames, set, depth, true, true, start)
 			depth += 1
-			if len(segment_primary) == 0 {
-				segment_primary = word
-			}
 			if word == "def" {
 				// Skip the method name (receiver-qualified and
 				// operator/setter forms included), then record
@@ -4750,8 +5019,12 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			prev_char = s[i - 1] if i > start else c
 			continue
 		case "do":
-			// A while/until/for separator `do` opens no block;
-			// `do |x|` always does.
+			// A while/until/for separator `do` opens no block,
+			// including a loop nested under another opener
+			// (`if true then while false do`); `do |x|` always
+			// does, as does a `do` before the loop, after its
+			// `then`/`;`, or inside its parenthesized
+			// condition (`while (items.each do end) do`).
 			j := i
 			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
 				j += 1
@@ -4759,9 +5032,10 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			has_params := j < len(s) && s[j] == '|' &&
 				!(j + 1 < len(s) && s[j + 1] == '|')
 			separator := !has_params &&
-				(segment_primary == "while" || segment_primary == "until" ||
-				 segment_primary == "for")
-			if !separator {
+				pending_loop_innermost(pending_loops, depth, bracket_depth)
+			if separator {
+				resize(&pending_loops, len(pending_loops) - 1)
+			} else {
 				if result.opener_pos < 0 {
 					result.opener_pos = start
 					result.opener_hard = false
@@ -4795,11 +5069,14 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 				prev_word == "not" || prev_word == "in" || prev_word == "rescue" ||
 				prev_word == "ensure")
 			if expr_position && suffix == 0 {
+				if word == "while" || word == "until" || word == "for" {
+					append(&pending_loops, Ruby_Pending_Loop{
+						depth_before  = depth,
+						bracket_depth = bracket_depth,
+					})
+				}
 				push_frame(&frames, set, depth, false, false)
 				depth += 1
-				if len(segment_primary) == 0 {
-					segment_primary = word
-				}
 				if word == "for" {
 					// `for a, b in ...`: the variables are
 					// locals of the enclosing scope.
@@ -4834,12 +5111,22 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			if suffix == 0 {
 				depth -= 1
 				pop_frames(&frames, set, depth)
+				for len(pending_loops) > 0 &&
+				    pending_loops[len(pending_loops) - 1].depth_before >= depth {
+					resize(&pending_loops, len(pending_loops) - 1)
+				}
 			}
 			statement_start = false
 			prev_word = word
 			prev_char = s[i - 1]
 			continue
 		case "then", "else", "elsif", "when", "rescue", "ensure":
+			if word == "then" &&
+			   pending_loop_innermost(pending_loops, depth, bracket_depth) {
+				// The loop body starts: a later `do` in the
+				// body is a method-call block.
+				resize(&pending_loops, len(pending_loops) - 1)
+			}
 			if word == "rescue" {
 				// `rescue => e`, `rescue StandardError => e`, and
 				// `rescue Foo, Bar::Baz => e` all bind e: scan the
@@ -5545,9 +5832,9 @@ ruby_literal_interp_comment_index :: proc(state: ^Ruby_Literal_State, s: string,
 find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 	last_literal_end := -1
 	// masked mirrors strip_quoted_literals' masking of the
-	// prefix scanned so far, so a percent literal's operand
-	// verdict comes from the bytes in hand instead of
-	// remasking the prefix (exponential with many percent
+	// prefix scanned so far, so a percent or regexp literal's
+	// operand verdict comes from the bytes in hand instead of
+	// remasking the prefix (exponential with many such
 	// literals; see ruby_masked_prefix_has_local).
 	masked := make([]byte, len(s), context.temp_allocator)
 	for i := 0; i < len(s); i += 1 {
@@ -5616,7 +5903,13 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 				masked[i] = c
 			}
 		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := regexp_literal_end(s, i, locals); end > i {
+			// Judge the operand from the masked prefix
+			// already built, as for percent literals above:
+			// regexp_literal_end remasking it recursed
+			// exponentially in the number of earlier
+			// command-argument regexps (`(note /x/)` repeated).
+			override := ruby_operand_local_override(s, i, string(masked[:i]), locals)
+			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
 				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
 				if comment_at := ruby_literal_interp_comment_index(&candidate, s, i + 1); comment_at >= 0 {
 					return comment_at
@@ -5727,7 +6020,14 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 				bytes[i] = c
 			}
 		} else if c == '/' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			if end := regexp_literal_end(s, i, locals); end > i {
+			// Judge the operand from the masked prefix
+			// already built, as for percent literals above:
+			// regexp_literal_end remasking it recursed
+			// exponentially in the number of earlier
+			// command-argument regexps (`values = [(note
+			// /x/), ...]` with note not a local).
+			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals)
+			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}

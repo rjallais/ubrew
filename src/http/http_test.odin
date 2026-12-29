@@ -402,6 +402,13 @@ fake_hsts_ctrl: c.long
 fake_hsts_value: [256]u8
 @(private)
 fake_hsts_value_len: int
+@(private)
+fake_default_protocol_seen: bool
+// Captured DEFAULT_PROTOCOL value, copied like fake_hsts_value.
+@(private)
+fake_default_protocol_value: [256]u8
+@(private)
+fake_default_protocol_value_len: int
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -451,6 +458,20 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			for fake_hsts_value_len < len(fake_hsts_value) && bytes[fake_hsts_value_len] != 0 {
 				fake_hsts_value[fake_hsts_value_len] = bytes[fake_hsts_value_len]
 				fake_hsts_value_len += 1
+			}
+		}
+	} else if opt == .DEFAULT_PROTOCOL {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, cstring)
+		intrinsics.c_va_end(&ap)
+		fake_default_protocol_seen = true
+		fake_default_protocol_value_len = 0
+		if value != nil {
+			bytes := cast([^]u8)value
+			for fake_default_protocol_value_len < len(fake_default_protocol_value) && bytes[fake_default_protocol_value_len] != 0 {
+				fake_default_protocol_value[fake_default_protocol_value_len] = bytes[fake_default_protocol_value_len]
+				fake_default_protocol_value_len += 1
 			}
 		}
 	} else if opt == .SSL_CIPHER_LIST {
@@ -956,6 +977,60 @@ test_apply_curlrc_config_proxy_cert_and_hsts :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_hsts, "no hsts option means no HSTS forwarding")
+}
+
+@(test)
+test_apply_curlrc_config_proto_default :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	// `proto-default = https` must reach the handle as
+	// CURLOPT_DEFAULT_PROTOCOL (10238) on the shared apply path
+	// both download paths use: without it libcurl guesses HTTP
+	// for a scheme-less source and sends the forwarded USERPWD
+	// in cleartext, where the curl tool used HTTPS. The fake
+	// captures the forwarded value; libcurl resolving a
+	// scheme-less URL under it to https (not http) is its
+	// documented DEFAULT_PROTOCOL behaviour.
+	testing.expect_value(t, int(option.DEFAULT_PROTOCOL), 10238)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("user = bob:secret\nproto-default = https\n", &cfg)
+	testing.expect(t, cfg.has_user && cfg.user == "bob:secret", "user parsed")
+	testing.expect(t, cfg.has_proto_default && cfg.proto_default == "https", "proto-default parsed")
+	fake_reject_enabled = false
+	fake_default_protocol_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "proto-default config applies to scheme-less URL")
+	testing.expect(t, fake_default_protocol_seen, "DEFAULT_PROTOCOL forwarded to libcurl handle")
+	testing.expect_value(t, string(fake_default_protocol_value[:fake_default_protocol_value_len]), "https")
+	// Rejection refuses rather than guessing HTTP with the
+	// forwarded credentials.
+	fake_reject_enabled = true
+	fake_rejected_option = .DEFAULT_PROTOCOL
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "rejected DEFAULT_PROTOCOL must refuse the transfer")
+	fake_reject_enabled = false
+	// Later option wins, as in the curl tool.
+	cfg = {}
+	parse_curlrc_proxy_into("proto-default = https\nproto-default = ftp\n", &cfg)
+	fake_default_protocol_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "later proto-default applies")
+	testing.expect_value(t, string(fake_default_protocol_value[:fake_default_protocol_value_len]), "ftp")
+	// An explicitly empty value forwards verbatim (the curl
+	// tool does the same): libcurl then refuses a scheme-less
+	// URL instead of guessing HTTP, where forwarding nothing
+	// would restore that guess.
+	cfg = {}
+	parse_curlrc_proxy_into("proto-default = https\nproto-default = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_proto_default && cfg.proto_default == "", "empty proto-default parsed")
+	fake_default_protocol_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "empty proto-default applies")
+	testing.expect(t, fake_default_protocol_seen, "empty DEFAULT_PROTOCOL forwarded, not dropped")
+	testing.expect_value(t, fake_default_protocol_value_len, 0)
+	cfg = {}
+	parse_curlrc_proxy_into("verbose\n", &cfg)
+	testing.expect(t, !cfg.has_proto_default, "no proto-default option means no DEFAULT_PROTOCOL forwarding")
+	fake_default_protocol_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "unconfigured proto-default applies cleanly")
+	testing.expect(t, !fake_default_protocol_seen, "no DEFAULT_PROTOCOL forwarded when unconfigured")
 }
 
 @(test)

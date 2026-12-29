@@ -145,6 +145,78 @@ standalone_install_ok :: proc(outcome: Install_Kernel_Result, history_failed: bo
 	return outcome != .Failed && !history_failed
 }
 
+// history_failed_after_ack reconciles a kernel-set history_failed
+// with the acknowledgement outcome. The kernel sets the flag when
+// a pending-history payload write fails (e.g. the post-removal
+// update carrying the Uninstall facts); when a later payload
+// write succeeds, the acknowledgement records both owed events,
+// so the flag must clear instead of failing an install whose
+// history is in fact saved. It clears only when the ack handled
+// and settled the obligation and, where a removal Uninstall is
+// owed, the removal facts were confirmed durable before the ack
+// consumed the payload (removal_facts_durable): a settled ack
+// whose surviving payload never carried those facts settles the
+// Uninstall as not owed without recording it, so the flag stays
+// set. An unsettled ack leaves the event pending and fails; an
+// unhandled ack leaves the flag for the direct-submission
+// fallback to fold its own result into.
+history_failed_after_ack :: proc(prior_failed, handled, settled, removal_owed, removal_facts_durable: bool) -> bool {
+	if handled && settled && (!removal_owed || removal_facts_durable) {
+		return false
+	}
+	if handled && !settled {
+		return true
+	}
+	return prior_failed
+}
+
+// removal_facts_durable_for_ack reports whether this attempt's
+// completed-removal facts are durably recorded where the
+// acknowledgement's consume will read them: the retained result
+// report, or this attempt's pending-history payload (matched by
+// PID and attempt identity, as in apply_in_process_commitment)
+// carrying the removed version/ownership with its Uninstall
+// still pending or already settled. Checked before the ack,
+// which deletes the payload it settles. Anything unconfirmable
+// (payload absent, unreadable, or naming no removal) is false:
+// the caller keeps history_failed set rather than clearing it
+// over an Uninstall that may have settled unrecorded.
+removal_facts_durable_for_ack :: proc(name: string, rep: ^Install_Kernel_Report) -> bool {
+	if len(rep.result_file) > 0 {
+		report, present, _ := parse_install_result_file(rep.result_file)
+		durable := present && report.removed_existing && report.removed_ubrew_owned &&
+			report.removed_version == rep.removed_version
+		delete(report.removed_version, context.allocator)
+		delete(report.prior_version, context.allocator)
+		delete(report.committed_version, context.allocator)
+		if durable {
+			return true
+		}
+	}
+	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
+	if !scan_ok {
+		return false
+	}
+	for path in candidate_paths {
+		payload, ok, _ := load_deferred_recovery(path, name)
+		if !ok {
+			continue
+		}
+		identity_matches := payload.pid == i64(os.get_pid()) &&
+			((len(rep.history_event_id) > 0 && payload.history_event_id == rep.history_event_id) ||
+				(len(rep.history_event_id) == 0 && len(rep.result_file) > 0 &&
+					payload.result_file == rep.result_file))
+		durable := identity_matches && payload.removed_ubrew_owned &&
+			payload.removed_version == rep.removed_version &&
+			(payload.history_uninstall_pending || payload.history_uninstall_settled)
+		destroy_deferred_recovery_payload(&payload)
+		if durable {
+			return true
+		}
+	}
+	return false
+}
+
 // dependencies_match compares two dependency lists as order-insensitive
 // multisets (duplicates matter).
 dependencies_match :: proc(expected, actual: []string) -> bool {
@@ -478,10 +550,23 @@ install_formula_one :: proc(
 		// is target_committed=false with no result report,
 		// and settling without the fact would record no
 		// Install while still reporting success.
+		// A kernel-set history_failed (a pending-history
+		// payload write failed, e.g. the post-removal update)
+		// is reconciled against the ack: when a later payload
+		// write succeeded, the ack records both owed events
+		// and the flag clears. Confirm the removal facts are
+		// durable before the ack consumes the payload that
+		// carries them; without that, a settled ack may have
+		// settled the Uninstall as not owed, unrecorded.
+		removal_owed := rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0
+		removal_facts_durable := false
+		if rep.history_failed && removal_owed {
+			removal_facts_durable = removal_facts_durable_for_ack(f.name, rep)
+		}
 		handled, settled := ack_kernel_history_obligation_committed(f.name, rep)
 		history_handled = handled
+		rep.history_failed = history_failed_after_ack(rep.history_failed, handled, settled, removal_owed, removal_facts_durable)
 		if handled && !settled {
-			rep.history_failed = true
 			fmt.eprintf("Warning: history event not recorded for %s %s; the pending-history obligation is retained for the next install or uninstall to drain\n", f.name, f.version)
 		}
 	}

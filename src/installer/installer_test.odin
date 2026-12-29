@@ -1171,6 +1171,246 @@ dead_claim_pid :: proc() -> posix.pid_t {
 }
 
 @(test)
+test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
+	// A live claimer's claim must never be recovered or mutated,
+	// but excluding it from the completion decision would let
+	// cleanup delete a keg whose link the claimer will restore:
+	// an active claim holding an owned link (encoded or
+	// metadata-backed) keeps cleanup incomplete and is left
+	// untouched, a proven foreign entry does not block owned
+	// cleanup, an unattributable active claim blocks it as
+	// unknown, and an active repair claim blocks replacement
+	// even holding a foreign entry, which must not be linked
+	// over and stranded beside the new link. Our own pid's
+	// unregistered claims stand in for another process's active
+	// claims (possibly active on another thread).
+	base := test_cellar(t, "active-claim-cleanup")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, keg)
+	foreign_target := fmt.tprintf("%s/Cellar/app/2.0", base)
+	mkdir_p(t, foreign_target)
+
+	// Encoded active claim holding an owned link.
+	active_owned := fmt.tprintf("%s/.ubrew-remove-%d-101-opt-active-owned", base, os.get_pid())
+	_ = os.symlink(keg, active_owned)
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/opt-active-owned", base), keg),
+		"active claim holding owned link keeps cleanup incomplete")
+	target, terr := os.read_link(active_owned, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "active owned claim untouched")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/opt-active-owned", base)), "owned link not restored by cleanup")
+
+	// Metadata-backed active claim holding an owned link.
+	long_name := strings.repeat("a", 240, context.temp_allocator)
+	long_link := fmt.tprintf("%s/%s", base, long_name)
+	active_meta_owned := fmt.tprintf("%s/.ubrew-remove-%d-102", base, os.get_pid())
+	_ = os.symlink(keg, active_meta_owned)
+	write_test_file(t, fmt.tprintf("%s.meta", active_meta_owned),
+		fmt.tprintf("ubrew-claim-meta-v1\n%s", long_name))
+	testing.expect(t, !remove_owned_link(long_link, keg),
+		"metadata-backed active claim holding owned link keeps cleanup incomplete")
+	target, terr = os.read_link(active_meta_owned, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "metadata-backed active owned claim untouched")
+	testing.expect(t, os.exists(fmt.tprintf("%s.meta", active_meta_owned)),
+		"active claim metadata untouched")
+
+	// Metadata-backed active claim holding a foreign link:
+	// restoring it cannot dangle into the keg, so owned cleanup
+	// completes and the claim is still untouched.
+	foreign_long_name := strings.repeat("b", 240, context.temp_allocator)
+	foreign_long_link := fmt.tprintf("%s/%s", base, foreign_long_name)
+	active_meta_foreign := fmt.tprintf("%s/.ubrew-remove-%d-103", base, os.get_pid())
+	_ = os.symlink(foreign_target, active_meta_foreign)
+	write_test_file(t, fmt.tprintf("%s.meta", active_meta_foreign),
+		fmt.tprintf("ubrew-claim-meta-v1\n%s", foreign_long_name))
+	testing.expect(t, remove_owned_link(foreign_long_link, keg),
+		"metadata-backed active foreign claim does not block owned cleanup")
+	target, terr = os.read_link(active_meta_foreign, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "metadata-backed active foreign claim untouched")
+	testing.expect(t, os.exists(fmt.tprintf("%s.meta", active_meta_foreign)),
+		"active foreign claim metadata untouched")
+
+	// Active repair claim holding a foreign entry: replacement
+	// must not clear the absent destination and link over it.
+	bin_dir := fmt.tprintf("%s/prefix/bin", base)
+	mkdir_p(t, bin_dir)
+	dst := fmt.tprintf("%s/tool", bin_dir)
+	active_repair := fmt.tprintf("%s/.ubrew-repair-%d-104-tool", bin_dir, os.get_pid())
+	_ = os.symlink(foreign_target, active_repair)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	result, _ := claim_replaceable_link(dst, fmt.tprintf("%s/Cellar/app/", base), "", "", "", &index)
+	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Failed)
+	testing.expect(t, !os.exists(dst), "destination not cleared over active repair claim")
+	target, terr = os.read_link(active_repair, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "active repair claim untouched")
+
+	// Bounded active claim with no metadata: its destination is
+	// unknown, so cleanup in its directory is incomplete and the
+	// claim is retained for its claimer.
+	unknown_dir := fmt.tprintf("%s/unknown", base)
+	mkdir_p(t, unknown_dir)
+	active_unknown := fmt.tprintf("%s/.ubrew-remove-%d-105", unknown_dir, os.get_pid())
+	_ = os.symlink(keg, active_unknown)
+	testing.expect(t, !remove_owned_link(fmt.tprintf("%s/opt-unknown", unknown_dir), keg),
+		"unattributable active claim keeps cleanup incomplete")
+	target, terr = os.read_link(active_unknown, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "unattributable active claim untouched")
+}
+
+// remove_claim_entry_restoring_fake simulates a concurrent
+// recoverer settling a deletable claim first by restoring its
+// entry to the destination the claim name encodes, so this
+// pass's removal reports .Not_Exist with the entry back in place.
+remove_claim_entry_restoring_fake :: proc(path: string) -> os.Error {
+	dir, name := claim_destination_dir(path)
+	_, base, ok := parse_claim_entry_name(".ubrew-remove-", name)
+	if ok {
+		_ = os.rename(path, fmt.tprintf("%s/%s", dir, base))
+	}
+	return .Not_Exist
+}
+
+// remove_claim_entry_deleting_fake simulates a concurrent
+// recoverer settling a deletable claim first by deleting it, so
+// this pass's removal reports .Not_Exist with nothing restored.
+remove_claim_entry_deleting_fake :: proc(path: string) -> os.Error {
+	_ = os.remove(path)
+	return .Not_Exist
+}
+
+// rename_no_replace_vanishing_fake simulates a claim vanishing
+// during restoration: a concurrent recoverer settled it, so the
+// restore rename fails and the claim entry is gone.
+rename_no_replace_vanishing_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {
+	_ = os.remove(src)
+	return .Failed
+}
+
+// rename_no_replace_restoring_failed_fake simulates a concurrent
+// recoverer restoring the claim to its destination first, so
+// this pass's restore rename fails with the entry back in place.
+rename_no_replace_restoring_failed_fake :: proc(src, dst: string) -> platform.Rename_No_Replace_Result {
+	_ = os.rename(src, dst)
+	return .Failed
+}
+
+@(test)
+test_vanished_stranded_claim_reclassifies_destination :: proc(t: ^testing.T) {
+	// A stranded claim vanishing mid-recovery does not prove its
+	// entry was deleted: a concurrent recoverer judging it
+	// foreign to itself may have restored it to the destination.
+	// Every vanished-claim branch — removal reporting .Not_Exist,
+	// the claim already gone (orphan metadata), and restoration
+	// failing on a vanished claim — must reclassify the
+	// destination: a restored owned link keeps cleanup
+	// incomplete, while a foreign entry or confirmed absence
+	// still settles.
+	base := test_cellar(t, "vanished-stranded-claim")
+	defer os.remove_all(base)
+	keg := fmt.tprintf("%s/Cellar/app/1.0", base)
+	mkdir_p(t, fmt.tprintf("%s/bin", keg))
+	keg_tool := fmt.tprintf("%s/bin/tool", keg)
+	write_test_file(t, keg_tool, "tool")
+	foreign_target := fmt.tprintf("%s/Cellar/bar/1.0", base)
+	mkdir_p(t, foreign_target)
+	dead_pid := dead_claim_pid()
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+
+	// Removal reports .Not_Exist because a concurrent recoverer
+	// restored the owned link: incomplete, entry left at the
+	// destination, and repeat consultation stays incomplete.
+	dst := fmt.tprintf("%s/tool", base)
+	stranded := fmt.tprintf("%s/.ubrew-remove-%d-201-tool", base, dead_pid)
+	_ = os.symlink(keg_tool, stranded)
+	index.remove_claim_entry = remove_claim_entry_restoring_fake
+	complete, restored, removed := recover_stranded_claims(
+		&index, dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, !complete, "vanished claim with restored owned link is incomplete")
+	testing.expect(t, restored, "restored owned link reported restored")
+	testing.expect_value(t, removed, 0)
+	target, terr := os.read_link(dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg_tool, "restored owned link left at destination")
+	testing.expect(t, !os.exists(stranded), "vanished claim gone")
+	complete, _, _ = recover_stranded_claims(
+		&index, dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, !complete, "repeat consultation over restored owned link stays incomplete")
+	_ = os.remove(dst)
+
+	// Removal reports .Not_Exist because a concurrent recoverer
+	// deleted the claim and the destination is absent: settled.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	stranded = fmt.tprintf("%s/.ubrew-remove-%d-202-tool", base, dead_pid)
+	_ = os.symlink(keg_tool, stranded)
+	index.remove_claim_entry = remove_claim_entry_deleting_fake
+	complete, restored, removed = recover_stranded_claims(
+		&index, dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, complete, "vanished claim with absent destination settles")
+	testing.expect(t, !restored, "nothing restored over absent destination")
+	testing.expect_value(t, removed, 0)
+
+	// Orphan metadata whose destination holds an owned link:
+	// incomplete with the record retained; once the destination
+	// holds a foreign entry instead, it settles and the record
+	// is removed.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	orphan_dst := fmt.tprintf("%s/orphan", base)
+	_ = os.symlink(keg, orphan_dst)
+	orphan_meta := fmt.tprintf("%s/.ubrew-remove-%d-203.meta", base, dead_pid)
+	write_test_file(t, orphan_meta, "ubrew-claim-meta-v1\norphan")
+	complete, restored, _ = recover_stranded_claims(
+		&index, orphan_dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, !complete, "orphan metadata over owned destination is incomplete")
+	testing.expect(t, restored, "owned destination reported restored")
+	testing.expect(t, os.exists(orphan_meta), "orphan metadata retained while incomplete")
+	_ = os.remove(orphan_dst)
+	_ = os.symlink(foreign_target, orphan_dst)
+	complete, restored, _ = recover_stranded_claims(
+		&index, orphan_dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, complete, "orphan metadata over foreign destination settles")
+	testing.expect(t, restored, "foreign destination reported restored")
+	testing.expect(t, !os.exists(orphan_meta), "orphan metadata removed once settled")
+	_ = os.remove(orphan_dst)
+
+	// Restoration fails because the claim vanished while an
+	// owned link stands at the destination: incomplete.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	vanish_dst := fmt.tprintf("%s/vanish", base)
+	_ = os.symlink(keg, vanish_dst)
+	stranded = fmt.tprintf("%s/.ubrew-remove-%d-204-vanish", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	index.rename_no_replace = rename_no_replace_vanishing_fake
+	complete, restored, _ = recover_stranded_claims(
+		&index, vanish_dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, !complete, "claim vanishing during restore over owned destination is incomplete")
+	testing.expect(t, restored, "owned destination reported restored after vanished restore")
+	target, terr = os.read_link(vanish_dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "owned destination untouched after vanished restore")
+	_ = os.remove(vanish_dst)
+
+	// Restoration fails because a concurrent recoverer restored
+	// the foreign entry first: settled, entry preserved.
+	stranded_claim_index_destroy(&index)
+	stranded_claim_index_init(&index)
+	restored_dst := fmt.tprintf("%s/restored", base)
+	stranded = fmt.tprintf("%s/.ubrew-remove-%d-205-restored", base, dead_pid)
+	_ = os.symlink(foreign_target, stranded)
+	index.rename_no_replace = rename_no_replace_restoring_failed_fake
+	complete, restored, _ = recover_stranded_claims(
+		&index, restored_dst, ".ubrew-remove-", .Owned_Remove, keg, "", true, "", "")
+	testing.expect(t, complete, "claim restored by concurrent recoverer settles")
+	testing.expect(t, restored, "concurrently restored foreign entry reported restored")
+	target, terr = os.read_link(restored_dst, context.temp_allocator)
+	testing.expect(t, terr == nil && target == foreign_target, "concurrently restored foreign entry preserved")
+}
+
+@(test)
 test_unlink_keg_files_recovers_absent_destination_claims :: proc(t: ^testing.T) {
 	// A dead process moved a competitor's entry into a removal
 	// claim and died before restoring it, leaving the destination

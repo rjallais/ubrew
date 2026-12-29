@@ -269,3 +269,29 @@ test_standalone_install_ok_history_failure :: proc(t: ^testing.T) {
 	testing.expect(t, !standalone_install_ok(.Failed, false), "failed install fails")
 	testing.expect(t, !standalone_install_ok(.Failed, true), "failed install with lost history fails")
 }
+
+@(test)
+test_history_failed_after_ack :: proc(t: ^testing.T) {
+	// Post-removal payload write failed (kernel set the flag),
+	// later writes succeeded, and the ack recorded both owed
+	// events: the flag clears, so the standalone install
+	// succeeds instead of reporting a lost event that was saved.
+	testing.expect(t, !history_failed_after_ack(true, true, true, true, true), "settled ack with durable removal facts clears")
+	testing.expect(t, standalone_install_ok(.Success, history_failed_after_ack(true, true, true, true, true)), "reconciled install ok")
+	// No removal owed: a settled ack alone confirms the Install.
+	testing.expect(t, !history_failed_after_ack(true, true, true, false, false), "settled ack without removal clears")
+	// Removal facts never became durable: the settled ack may
+	// have settled the Uninstall as not owed, unrecorded, so
+	// the flag stays set.
+	testing.expect(t, history_failed_after_ack(true, true, true, true, false), "lost removal facts keep failure")
+	// Event still pending: unsettled ack fails whether or not
+	// the kernel had already set the flag.
+	testing.expect(t, history_failed_after_ack(true, true, false, true, true), "unsettled ack keeps failure")
+	testing.expect(t, history_failed_after_ack(false, true, false, false, false), "unsettled ack sets failure")
+	// Unhandled ack: direct-submission fallback decides, so the
+	// prior flag carries through unchanged.
+	testing.expect(t, history_failed_after_ack(true, false, false, true, true), "unhandled ack keeps prior failure")
+	testing.expect(t, !history_failed_after_ack(false, false, false, false, false), "unhandled ack keeps prior success")
+	// Clean attempt, settled ack: stays clean.
+	testing.expect(t, !history_failed_after_ack(false, true, true, true, true), "clean settled ack stays clean")
+}

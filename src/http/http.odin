@@ -151,6 +151,9 @@ option :: enum c.int {
 	// sends forwarded origin credentials in plaintext.
 	HSTS_CTRL         = OPTTYPE_LONG         + 299,
 	HSTS              = OPTTYPE_OBJECTPOINT  + 300,
+	// Default protocol for scheme-less URLs (`proto-default`),
+	// forwarded as CURLOPT_DEFAULT_PROTOCOL. Number from curl.h.
+	DEFAULT_PROTOCOL  = OPTTYPE_OBJECTPOINT  + 238,
 }
 
 INFO_LONG :: 0x200000
@@ -423,6 +426,13 @@ Curlrc_Proxy :: struct {
 	has_proto:       bool,
 	proto_redir:     string,
 	has_proto_redir: bool,
+	// Default protocol for scheme-less URLs (`proto-default`),
+	// forwarded as CURLOPT_DEFAULT_PROTOCOL. Without it libcurl
+	// guesses HTTP for a scheme-less source, sending any
+	// forwarded USERPWD in cleartext where the curl tool with
+	// `proto-default = https` used HTTPS.
+	proto_default:     string,
+	has_proto_default: bool,
 	// Required TLS for cleartext-capable schemes (`ssl-reqd`),
 	// forwarded as CURLOPT_USE_SSL=CURLUSESSL_ALL. Without it an
 	// FTP source can refuse TLS and still receive the forwarded
@@ -996,6 +1006,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "proto-redir":
 			cfg.proto_redir = curlrc_expand_protocols(value, true)
 			cfg.has_proto_redir = true
+		case "proto-default":
+			cfg.proto_default = value
+			cfg.has_proto_default = true
 		case "ssl-reqd", "no-ssl-reqd", "ftp-ssl-reqd", "no-ftp-ssl-reqd":
 			// `ftp-ssl-reqd` is the former name of
 			// `ssl-reqd`; existing .curlrc files can
@@ -1430,6 +1443,7 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // invalid empty config value must not break every download.
 // Returns false when a configured protocol restriction cannot be
 // applied (empty allowed set, or libcurl rejects the list), a
+// configured proto-default is rejected,
 // configured ssl-reqd/cert-status requirement, TLS version
 // floor/ceiling, CRL list, or max-redirs limit is rejected (or
 // max-redirs/tls-max was unparseable), or a configured HTTP/proxy
@@ -1581,6 +1595,26 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	}
 	if cfg.has_proto_redir && !set_protocols(api, h, .REDIR_PROTOCOLS_STR, .REDIR_PROTOCOLS, proto_redir) {
 		return false
+	}
+	if cfg.has_proto_default {
+		// Fail closed like the protocol restrictions: a libcurl
+		// that rejects DEFAULT_PROTOCOL would guess HTTP for a
+		// scheme-less source and send forwarded USERPWD in
+		// cleartext. The value forwards verbatim, empty
+		// included, as in the curl tool: libcurl then refuses a
+		// scheme-less URL at perform instead of guessing HTTP,
+		// where forwarding nothing on a fresh handle would
+		// restore that guess. Order against CURLOPT_URL does
+		// not matter: libcurl resolves the scheme at perform.
+		proto_default_c, proto_default_err := strings.clone_to_cstring(cfg.proto_default, context.allocator)
+		if proto_default_err != nil {
+			return false
+		}
+		proto_default_rc := api.easy_setopt(h, .DEFAULT_PROTOCOL, proto_default_c)
+		delete(proto_default_c, context.allocator)
+		if proto_default_rc != .E_OK {
+			return false
+		}
 	}
 	if cfg.has_ssl_reqd {
 		// Fail closed like the protocol restrictions: a libcurl

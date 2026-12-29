@@ -195,8 +195,21 @@ dag_formula_task :: proc(t: thread.Task) {
 	// Install/Upgrade records stay conditional on success.
 	history_handled := false
 	if result != .NoOp {
+		// Reconcile a kernel-set history_failed against the
+		// ack, as the standalone path does: a later payload
+		// write may have carried the removal facts, letting
+		// the ack record both owed events and clear the flag.
+		// Confirm durability before the ack consumes the
+		// payload; a settled ack without durable facts may
+		// have settled the Uninstall as not owed, unrecorded.
+		removal_owed := kernel_report.removed_existing && kernel_report.removed_ubrew_owned && len(kernel_report.removed_version) > 0
+		removal_facts_durable := false
+		if kernel_report.history_failed && removal_owed {
+			removal_facts_durable = removal_facts_durable_for_ack(f.name, &kernel_report)
+		}
 		handled, settled := ack_kernel_history_obligation(f.name, &kernel_report)
 		history_handled = handled
+		kernel_report.history_failed = history_failed_after_ack(kernel_report.history_failed, handled, settled, removal_owed, removal_facts_durable)
 		if handled && !settled {
 			sync.guard(&ctx.error_mutex)
 			ctx.error_flag = true

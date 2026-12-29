@@ -1666,18 +1666,26 @@ Claim_Recovery_Mode :: enum {
 	Replaceable,
 }
 
-// Stranded_Claim is one dead claimer's claim found by a directory
-// scan, indexed by destination directory, claim prefix and the
-// original basename — encoded in the claim name, or recorded in
-// its metadata sibling for a bounded long-basename claim (whose
-// claim entry may already be gone, leaving orphan metadata that
-// recovery settles by removing the record).
+// Stranded_Claim is one claim found by a directory scan, indexed
+// by destination directory, claim prefix and the original
+// basename — encoded in the claim name, or recorded in its
+// metadata sibling for a bounded long-basename claim (whose claim
+// entry may already be gone, leaving orphan metadata that
+// recovery settles by removing the record). A recoverable claim
+// (dead claimer, or this process's abandoned claim) is settled by
+// recovery; an active claim (live claimer) is tracked separately
+// via the active flag purely for the cleanup-completion decision:
+// recovery never deletes, restores or otherwise mutates it, but
+// its contents can still keep cleanup incomplete (see
+// active_claim_complete), since the claimer may yet restore an
+// owned link the caller would otherwise delete the keg beneath.
 Stranded_Claim :: struct {
 	dir:        string, // owned clone
 	claim_path: string, // owned clone
 	meta_path:  string, // owned clone, "" for encoded claims
 	prefix:     string, // claim-name prefix literal
 	base:       string, // owned clone of the original basename
+	active:     bool,   // live claimer: judge read-only, never settle
 	settled:    bool,   // deleted, restored, or confirmed vanished
 }
 
@@ -1704,12 +1712,13 @@ Stranded_Claim_Index :: struct {
 	// consults only the claims for its own path.
 	claims_by_destination: map[string][dynamic]int,
 	// unattributable_claims holds "dir\x00prefix" keys where the
-	// scan found a dead claimer's bounded claim whose original
-	// basename cannot be recovered (metadata missing — a claim
-	// stranded by a version without metadata — or unreadable).
-	// Such an entry is hidden beside some destination in that
-	// directory, so recovery there reports incomplete rather
-	// than complete until it is removed by hand.
+	// scan found a bounded claim whose original basename cannot
+	// be recovered (metadata missing — a claim stranded by a
+	// version without metadata — or unreadable), whether its
+	// claimer is dead or still active. Such an entry is hidden
+	// beside some destination in that directory, so recovery
+	// there reports incomplete rather than complete until it is
+	// settled or removed by hand.
 	unattributable_claims: map[string]bool,
 	dir_scans:    int,
 	// rename_no_replace is the atomic-claim primitive; nil means
@@ -1717,6 +1726,12 @@ Stranded_Claim_Index :: struct {
 	// a pass (or a test simulating a filesystem without the
 	// primitive) carries its own without racing other passes.
 	rename_no_replace: proc(src, dst: string) -> platform.Rename_No_Replace_Result,
+	// remove_claim_entry deletes a deletable stranded claim; nil
+	// means os.remove. A field for the same reason as
+	// rename_no_replace: a test can simulate a concurrent
+	// recoverer settling the claim first (restoring its entry
+	// and reporting .Not_Exist) without racing other passes.
+	remove_claim_entry: proc(path: string) -> os.Error,
 	unsupported_warned: bool,
 }
 
@@ -1761,6 +1776,16 @@ claim_rename :: proc(index: ^Stranded_Claim_Index, src, dst: string) -> platform
 		return index.rename_no_replace(src, dst)
 	}
 	return platform.rename_no_replace(src, dst)
+}
+
+// remove_stranded_claim_entry deletes a deletable stranded claim
+// through the index's remove primitive (os.remove unless a test
+// substituted its own; see remove_claim_entry).
+remove_stranded_claim_entry :: proc(index: ^Stranded_Claim_Index, path: string) -> os.Error {
+	if index.remove_claim_entry != nil {
+		return index.remove_claim_entry(path)
+	}
+	return os.remove(path)
 }
 
 // claim_fallback_allowed reports whether a failed atomic claim may
@@ -1910,15 +1935,18 @@ settle_stranded_claim :: proc(claim: ^Stranded_Claim) -> bool {
 	return true
 }
 
-// index_stranded_claim records one dead claimer's claim in the
-// index under its destination directory, prefix and basename.
-index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta_name, prefix, base: string) {
+// index_stranded_claim records one claim in the index under its
+// destination directory, prefix and basename. active marks a
+// live claimer's claim, tracked for the completion decision only
+// and never recovered or mutated.
+index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta_name, prefix, base: string, active: bool) {
 	append(&index.claims, Stranded_Claim{
 		dir = strings.clone(dir),
 		claim_path = strings.clone(fmt.tprintf("%s/%s", dir, claim_name)),
 		meta_path = strings.clone(fmt.tprintf("%s/%s", dir, meta_name)) if len(meta_name) > 0 else "",
 		prefix = prefix,
 		base = strings.clone(base),
+		active = active,
 	})
 	key := fmt.tprintf("%s\x00%s%s", dir, prefix, base)
 	indices, indexed := index.claims_by_destination[key]
@@ -1930,29 +1958,34 @@ index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta
 	}
 }
 
-// note_unattributable_claim records that dir holds a dead
-// claimer's bounded claim under prefix whose original basename
-// cannot be recovered, warning once per directory and prefix:
-// recovery there must report incomplete (see
-// unattributable_claims) instead of complete with the displaced
-// entry hidden beside its destination.
+// note_unattributable_claim records that dir holds a bounded
+// claim under prefix whose original basename cannot be
+// recovered, warning once per directory and prefix: recovery
+// there must report incomplete (see unattributable_claims)
+// instead of complete with the displaced entry hidden beside
+// its destination, whether the claimer is dead or still active
+// and may yet restore it.
 note_unattributable_claim :: proc(index: ^Stranded_Claim_Index, dir, prefix, claim_name: string) {
 	key := fmt.tprintf("%s\x00%s", dir, prefix)
 	if key in index.unattributable_claims {
 		return
 	}
 	index.unattributable_claims[strings.clone(key)] = true
-	fmt.eprintf("Warning: stranded claim %s/%s has no readable claim metadata; its original destination cannot be recovered automatically\n", dir, claim_name)
+	fmt.eprintf("Warning: claim %s/%s has no readable claim metadata; its original destination cannot be recovered automatically\n", dir, claim_name)
 }
 
 // ensure_stranded_claims_scanned enumerates dir once per pass and
-// indexes every dead claimer's claim in it (both prefixes): an
-// encoded claim by the basename in its name, a bounded
-// long-basename claim by the basename in its metadata sibling
-// (indexed even when the claim entry itself is already gone, so
-// recovery removes the orphan record). A bounded claim whose
-// metadata is missing or unreadable cannot be attributed to a
-// destination and is noted as unattributable. It returns false
+// indexes every claim in it (both prefixes): an encoded claim by
+// the basename in its name, a bounded long-basename claim by the
+// basename in its metadata sibling (indexed even when the claim
+// entry itself is already gone, so recovery removes the orphan
+// record — or, for a live claimer, so the destination the
+// metadata names is not judged complete while the claim is still
+// being made). A live claimer's claim is indexed as active:
+// tracked for the completion decision, never recovered or
+// mutated. A bounded claim whose metadata is missing or
+// unreadable cannot be attributed to a destination and is noted
+// as unattributable, active or not. It returns false
 // when enumeration was inconclusive: recovery for paths in dir
 // is then unknown and reported incomplete, and the directory is
 // not rescanned within the pass — a retry pass gets a fresh
@@ -1982,23 +2015,26 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 	for info in infos {
 		for prefix in prefixes {
 			// A live claimer's claim (including this process's
-			// own, possibly active on another thread) is never
-			// indexed, so recovery can never touch it.
+			// own, possibly active on another thread) is indexed
+			// as active, so recovery can judge its contents
+			// read-only for the completion decision without ever
+			// touching it: excluding it entirely would let
+			// cleanup delete a keg whose link the claimer will
+			// restore.
 			if strings.has_suffix(info.name, CLAIM_METADATA_SUFFIX) {
 				stem := info.name[:len(info.name) - len(CLAIM_METADATA_SUFFIX)]
 				if pid, stem_ok := parse_claim_stem_name(prefix, stem); stem_ok {
-					if !claim_recoverable_pid(pid, stem) {
-						continue
-					}
+					active := !claim_recoverable_pid(pid, stem)
 					base, meta_ok := read_claim_metadata(fmt.tprintf("%s/%s", dir, info.name))
 					if meta_ok {
-						index_stranded_claim(index, dir, stem, info.name, prefix, base)
+						index_stranded_claim(index, dir, stem, info.name, prefix, base, active)
 					} else if stem in present {
 						// A displaced entry whose record cannot be
 						// read: unattributable. Without the claim
 						// entry it is only a partial record from a
-						// crash before the move, and nothing is
-						// hidden, so it is left alone.
+						// crash (or a live claimer) before the move,
+						// and nothing is hidden yet, so it is left
+						// alone.
 						note_unattributable_claim(index, dir, prefix, stem)
 					}
 					continue
@@ -2008,18 +2044,17 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 				// by the encoded parse below.
 			}
 			if pid, claim_base, ok := parse_claim_entry_name(prefix, info.name); ok {
-				if claim_recoverable_pid(pid, info.name) {
-					index_stranded_claim(index, dir, info.name, "", prefix, claim_base)
-				}
+				active := !claim_recoverable_pid(pid, info.name)
+				index_stranded_claim(index, dir, info.name, "", prefix, claim_base, active)
 				continue
 			}
-			if pid, stem_ok := parse_claim_stem_name(prefix, info.name); stem_ok {
-				if !claim_recoverable_pid(pid, info.name) {
-					continue
-				}
+			if _, stem_ok := parse_claim_stem_name(prefix, info.name); stem_ok {
 				if fmt.tprintf("%s%s", info.name, CLAIM_METADATA_SUFFIX) in present {
 					continue // indexed (or noted) via its metadata
 				}
+				// A displaced entry with no metadata record:
+				// unattributable whether its claimer is dead or
+				// still active and may yet restore it.
 				note_unattributable_claim(index, dir, prefix, info.name)
 			}
 		}
@@ -2103,6 +2138,58 @@ settle_vanished_stranded_claim :: proc(
 	return true, restored
 }
 
+// active_claim_complete judges a live claimer's claim for path
+// read-only: the claim and its metadata record are never deleted,
+// restored or settled here, but the claimer may still restore the
+// entry it holds, so cleanup is complete only when that entry is
+// proven not this pass's concern. For owned removal that is a
+// proven foreign link or non-symlink: restoring it cannot leave
+// a dangling link into the keg being deleted. An owned link, an
+// uninspectable symlink, or contents that cannot be inspected at
+// all keep cleanup incomplete, retaining the keg for retry. For
+// replacement any entry still held beside the destination keeps
+// cleanup incomplete, foreign or not: linking, walking or
+// preserving over it would commit the selection with the held
+// entry hidden beside it, and the claimer's restoration would
+// then fail against the recreated destination. A claim entry
+// already gone — settled by its claimer since the scan, or a
+// metadata record written before the entry was moved — proves
+// nothing by itself, so the destination is reclassified exactly
+// as for a vanished stranded claim (vanished_claim_destination),
+// without settling the active claim or its record.
+@(private)
+active_claim_complete :: proc(
+	claim: ^Stranded_Claim,
+	path: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool) {
+	if target, lerr := os.read_link(claim.claim_path, context.temp_allocator); lerr == nil {
+		if mode == .Replaceable {
+			return false, false
+		}
+		abs := resolve_link_absolute(path, target)
+		return !owned_link_target(abs, owner_dir, canon_dir, exact_keg), false
+	}
+	if fi, ferr := os.lstat(claim.claim_path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if mode == .Replaceable {
+			return false, false
+		}
+		// A non-symlink entry is external state the claimer will
+		// restore; a symlink whose target cannot be read may
+		// still be this pass's owned link.
+		return !is_symlink, false
+	} else if ferr == .Not_Exist {
+		return vanished_claim_destination(
+			path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+	}
+	return false, false
+}
+
 // recover_stranded_claims finishes claims for path that a dead
 // process left behind (interrupted before restoration, or
 // restoration refused because the destination was recreated):
@@ -2111,21 +2198,26 @@ settle_vanished_stranded_claim :: proc(
 // pid, so a claim whose pid is provably dead can be judged
 // exactly as its claimer would have — a deletable entry is
 // removed, any other entry is renamed back no-replace, and the
-// metadata record is removed once the claim settles. An
-// unattributable bounded claim in the same directory and prefix
-// also reports incomplete: it hides some destination there, and
-// this path cannot be proven not to be it. Claims come from the
-// per-pass index (one scan per destination directory), and
-// settled claims are marked so repeat consultation for the same
-// path in the same pass is a no-op. A claim that vanishes
-// mid-recovery is not accepted as settled on that evidence alone:
-// a concurrent recoverer may have restored its entry to path
-// instead of deleting it, so the destination is reclassified
-// first (settle_vanished_stranded_claim). Returns complete=false
-// when a stranded entry could not be settled and remains beside
-// path, or a vanished claim's entry remains at path still owned
-// by this pass, restored=true when an entry was put back at path,
-// and the count of stranded entries deleted as deletable.
+// metadata record is removed once the claim settles. A live
+// claimer's active claim for path is never recovered or mutated,
+// but is judged read-only (active_claim_complete): cleanup is
+// incomplete while it holds an entry this pass must still settle,
+// since the claimer may yet restore it. An unattributable
+// bounded claim in the same directory and prefix also reports
+// incomplete: it hides some destination there, and this path
+// cannot be proven not to be it. Claims come from the per-pass
+// index (one scan per destination directory), and settled claims
+// are marked so repeat consultation for the same path in the same
+// pass is a no-op. A claim that vanishes mid-recovery is not
+// accepted as settled on that evidence alone: a concurrent
+// recoverer may have restored its entry to path instead of
+// deleting it, so the destination is reclassified first
+// (settle_vanished_stranded_claim). Returns complete=false when
+// a stranded entry could not be settled and remains beside path,
+// an active claim still holds such an entry, or a vanished
+// claim's entry remains at path still owned by this pass,
+// restored=true when an entry was put back at path, and the count
+// of stranded entries deleted as deletable.
 recover_stranded_claims :: proc(
 	index: ^Stranded_Claim_Index,
 	path, prefix: string,
@@ -2142,6 +2234,21 @@ recover_stranded_claims :: proc(
 	indices := index.claims_by_destination[fmt.tprintf("%s\x00%s%s", dir, prefix, base)]
 	for claim_index in indices {
 		claim := &index.claims[claim_index]
+		if claim.active {
+			// A live claimer's claim: never delete, restore or
+			// settle it, but do not report cleanup complete
+			// while it may still restore an entry this pass
+			// must settle. Rejudged on repeat consultation, as
+			// the claimer may settle it meanwhile.
+			active_complete, active_restored := active_claim_complete(
+				claim, path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+			if !active_complete {
+				fmt.eprintf("Warning: active claim %s for %s may still restore its entry; retaining for retry\n", claim.claim_path, path)
+				complete = false
+			}
+			restored = restored || active_restored
+			continue
+		}
 		if claim.settled {
 			continue
 		}
@@ -2157,17 +2264,23 @@ recover_stranded_claims :: proc(
 				_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
 			}
 			if deletable {
-				if rerr := os.remove(claim_path); rerr == nil {
+				if rerr := remove_stranded_claim_entry(index, claim_path); rerr == nil {
 					if !settle_stranded_claim(claim) {
 						complete = false
 					}
 					removed += 1
 				} else if rerr == .Not_Exist {
-					// A concurrent recoverer settled it; only
-					// the metadata record may remain.
-					if !settle_stranded_claim(claim) {
+					// A concurrent recoverer settled it first —
+					// but it may have restored the entry to path
+					// (judging it foreign to itself) instead of
+					// deleting it, so reclassify the destination
+					// before accepting the claim as settled.
+					vanished_complete, vanished_restored := settle_vanished_stranded_claim(
+						claim, path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+					if !vanished_complete {
 						complete = false
 					}
+					restored = restored || vanished_restored
 				} else {
 					fmt.eprintf("Warning: could not remove stranded claim %s for %s: %v\n", claim_path, path, rerr)
 					complete = false
@@ -2177,7 +2290,8 @@ recover_stranded_claims :: proc(
 		}
 		// Not proven deletable: restore it, unless it already
 		// vanished (a concurrent recoverer settled it) — then
-		// recovery is complete either way.
+		// the destination is reclassified before the claim is
+		// accepted as settled, as for every vanished claim.
 		uninspectable := false
 		if lerr != nil {
 			if fi, ferr := os.lstat(claim_path, context.temp_allocator); ferr == nil {
@@ -2186,11 +2300,17 @@ recover_stranded_claims :: proc(
 			} else if ferr == .Not_Exist {
 				// Already vanished (a concurrent recoverer, or
 				// orphan metadata whose claim never landed or
-				// was settled before a crash): removing the
-				// metadata record settles it.
-				if !settle_stranded_claim(claim) {
+				// was settled before a crash): vanishing alone
+				// does not prove the entry was deleted rather
+				// than restored to path, so reclassify the
+				// destination; only then does removing the
+				// metadata record settle it.
+				vanished_complete, vanished_restored := settle_vanished_stranded_claim(
+					claim, path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+				if !vanished_complete {
 					complete = false
 				}
+				restored = restored || vanished_restored
 				continue
 			} else {
 				uninspectable = true
@@ -2205,9 +2325,16 @@ recover_stranded_claims :: proc(
 				complete = false
 			}
 		} else if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr == .Not_Exist {
-			if !settle_stranded_claim(claim) {
+			// Restoration failed because the claim vanished: a
+			// concurrent recoverer may have restored its entry
+			// to path, so reclassify the destination before
+			// accepting the claim as settled.
+			vanished_complete, vanished_restored := settle_vanished_stranded_claim(
+				claim, path, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+			if !vanished_complete {
 				complete = false
 			}
+			restored = restored || vanished_restored
 		} else {
 			fmt.eprintf("Warning: stranded claim for %s retained at %s\n", path, claim_path)
 			complete = false

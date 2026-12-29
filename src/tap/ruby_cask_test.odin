@@ -1981,6 +1981,46 @@ test_ruby_cask_scope_tracking_regressions :: proc(t: ^testing.T) {
 	testing.expect_value(t, ruby_block_depth_delta("return begin"), 1)
 	testing.expect_value(t, ruby_block_depth_delta("while true do"), 1)
 	testing.expect_value(t, ruby_block_depth_delta("if true then items.each do"), 2)
+	// A separator `do` belongs to its loop even when the loop is
+	// nested under another primary: counting if+while+do as
+	// three scopes for two `end`s left helper exclusion active
+	// past the helper and dropped the sha256 after it. Genuine
+	// method-call blocks around the loop still count: before it,
+	// after its `then`, after its own separator, and inside a
+	// parenthesized or begin/end condition expression.
+	testing.expect_value(t, ruby_block_depth_delta("if true then while false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("if true then until false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("if true then for x in y do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("begin while true do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("begin begin"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("foo.begin while false"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("result = if true then while false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("def helper = if true then while false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("def helper(value = while true do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("while true do while false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("while true do items.each do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("while false then items.each do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("if true then items.each do while false"), 3)
+	testing.expect_value(t, ruby_block_depth_delta("if true then items.each do while false do"), 3)
+	testing.expect_value(t, ruby_block_depth_delta("items.each do while false do"), 2)
+	testing.expect_value(t, ruby_block_depth_delta("when 1 then while false do"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("while (items.each do end) do"), 1)
+	testing.expect_value(t, ruby_block_depth_delta("while begin items.each do end end do"), 1)
+	nested_loop := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper\n" +
+		"    if true then while false do\n" +
+		"      1\n" +
+		"    end\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c_nested, ok_nested := parse_ruby_cask(nested_loop, "app")
+	testing.expect(t, ok_nested, "nested-loop helper cask parses")
+	testing.expect_value(t, c_nested.sha256, sha)
+	destroy_ruby_cask(c_nested)
 	testing.expect_value(t, ruby_block_depth_delta("result = def foo"), 1)
 	testing.expect_value(t, ruby_block_depth_delta("private def helper(value = begin"), 2)
 	testing.expect_value(t, ruby_block_depth_delta("caveats <<begin"), 0)
@@ -2553,6 +2593,50 @@ test_ruby_percent_literal_prefix_scan_not_exponential :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.sha256, sha)
 	testing.expect(t, strings.contains(strip_quoted_literals("total = 10; unused = total %q+1"), "%q+1"), "local modulo stays visible")
 	testing.expect(t, !strings.contains(strip_quoted_literals("values = [(note %q{x}), (note %q{y})]"), "%q"), "method-command percent literals masked")
+}
+
+@(test)
+test_ruby_regexp_literal_prefix_scan_not_exponential :: proc(t: ^testing.T) {
+	// Regexp counterpart of the percent-literal case above:
+	// repeated method-command regexps after an assignment, each
+	// operand check remasking the whole prefix, whose earlier
+	// regexps each remasked theirs (2^32 prefix masks at 32
+	// expressions). Both strip_quoted_literals and the comment
+	// scanner now judge the operand from the masked prefix in
+	// hand, so this parses promptly and the sha256 after the
+	// helper survives. The local division reading is preserved:
+	// total is a local, so `total /x/` is division by x, not a
+	// regexp literal.
+	sha := "4444444444444444444444444444444444444444444444444444444444444444"
+	builder := strings.builder_make(context.temp_allocator)
+	strings.write_string(&builder, "cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\n  def helper\n    values = [")
+	for i in 0 ..< 32 {
+		if i > 0 {
+			strings.write_string(&builder, ", ")
+		}
+		strings.write_string(&builder, "(note /x/)")
+	}
+	strings.write_string(&builder, "]\n    total = 10\n    unused = total /x/\n  end\n  sha256 \"")
+	strings.write_string(&builder, sha)
+	strings.write_string(&builder, "\"\nend\n")
+	c, ok := parse_ruby_cask(strings.to_string(builder), "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "repeated regexp-literal helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect(t, strings.contains(strip_quoted_literals("total = 10; unused = total /x/"), "/x/"), "local division stays visible")
+	testing.expect(t, !strings.contains(strip_quoted_literals("values = [(note /x/), (note /y/)]"), "/x/"), "method-command regexp literals masked")
+	// The comment scanner takes the same masked-prefix route.
+	line_builder := strings.builder_make(context.temp_allocator)
+	strings.write_string(&line_builder, "values = [")
+	for i in 0 ..< 32 {
+		if i > 0 {
+			strings.write_string(&line_builder, ", ")
+		}
+		strings.write_string(&line_builder, "(note /x/)")
+	}
+	strings.write_string(&line_builder, "] # comment")
+	line := strings.to_string(line_builder)
+	testing.expect_value(t, find_unquoted_comment_index(line), len(line) - len("# comment"))
 }
 
 @(test)
