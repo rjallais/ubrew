@@ -3551,7 +3551,8 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 		case .Normal:
 			if c == '#' {
 				return true
-			} else if c == '"' || c == '\'' || c == '`' {
+			} else if c == '"' || c == '\'' ||
+			          (c == '`' && !ruby_backtick_is_method_name(fmt.tprintf("%s`", string(state.history[:])), len(state.history))) {
 				state.kind = .Quote
 				state.quote = c
 				state.escaped = false
@@ -5329,6 +5330,19 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 		}
 		if c == '-' && i + 1 < len(s) && s[i + 1] == '>' {
 			// Lambda parameters: `->(args) { }`, `-> args { }`.
+			// Open the lambda scope before recording its
+			// parameters: recording them first put them in the
+			// enclosing scope, so the body frame's base count
+			// included them and closing the lambda kept them
+			// alive (`fn = ->(caveats) { caveats }` then made a
+			// following `caveats %q{` read as modulo, hiding the
+			// checksum). An outer binding of the same name is
+			// already in the set and survives the truncation.
+			if result.opener_pos < 0 {
+				result.opener_pos = i
+				result.opener_hard = false
+			}
+			push_frame(&frames, set, depth, true, false, i)
 			j := i + 2
 			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
 				j += 1
@@ -5993,12 +6007,18 @@ ruby_record_interpolation_body :: proc(
 	set: ^Ruby_Local_Set,
 ) -> int {
 	body_start := pos + 2
-	body_end, _ := ruby_interp_end(s, body_start, locals)
+	// ruby_interp_end expects the position of the '#' and
+	// returns just past the closing '}': passing body_start
+	// skipped the body's first two bytes, so a leading hash
+	// (`"#{ {}.size + (total = 10) }"`) closed the scan at the
+	// hash's brace, before the binding.
+	end, closed := ruby_interp_end(s, pos, locals)
+	body_end := end - 1 if closed else end
 	body := s[body_start:body_end]
 	masked := strip_quoted_literals(body, context.temp_allocator, locals)
 	_ = ruby_scan_local_assignments(masked, set)
 	ruby_record_interpolation_locals(body, locals, set)
-	return body_end + 1 if body_end < len(s) else len(s)
+	return end
 }
 
 @(private)
@@ -6457,6 +6477,49 @@ ruby_after_completed_literal :: proc(s: string, i, last_literal_end: int) -> boo
 	return j >= 0 && j < last_literal_end
 }
 
+// ruby_backtick_is_method_name reports whether the backtick at
+// s[i] names the backtick operator method rather than opening a
+// command literal: after `def`/`alias`/`undef` (`def `(cmd)`),
+// after a receiver dot (`def self.`(cmd)`), or as a symbol
+// (:`). Treating a method-name backtick as a literal opener left
+// it unterminated, swallowing the method's `end` and every
+// following directive (the checksum included) as literal content.
+@(private)
+ruby_backtick_is_method_name :: proc(s: string, i: int) -> bool {
+	j := i - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return false
+	}
+	if s[j] == '.' {
+		return true
+	}
+	if s[j] == ':' && j == i - 1 && !(j > 0 && s[j - 1] == ':') {
+		return true // symbol :`
+	}
+	if !is_ident_start(s[j]) && !(s[j] >= '0' && s[j] <= '9') {
+		return false
+	}
+	start := j
+	for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+		start -= 1
+	}
+	start += 1
+	if start > 0 {
+		switch s[start - 1] {
+		case '.', '@', '$', ':':
+			return false // qualified name, not the keyword
+		}
+	}
+	switch s[start:j + 1] {
+	case "def", "alias", "undef":
+		return true
+	}
+	return false
+}
+
 // ruby_literal_interp_comment_index returns the index of a '#'
 // comment inside interpolation code within the literal whose
 // body starts at body_start in s, or -1. The literal state is
@@ -6512,7 +6575,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 			} else {
 				masked[i] = c
 			}
-		} else if c == '"' || c == '\'' || c == '`' {
+		} else if c == '"' || c == '\'' || (c == '`' && !ruby_backtick_is_method_name(s, i)) {
 			// Skip the whole literal, interpolation and nested
 			// strings included: a '#' inside a nested string
 			// ("#{helper("#")}") is content, not a comment.
@@ -6633,7 +6696,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			} else {
 				bytes[i] = c
 			}
-		} else if c == '"' || c == '\'' || c == '`' {
+		} else if c == '"' || c == '\'' || (c == '`' && !ruby_backtick_is_method_name(s, i)) {
 			// Mask the whole literal, interpolation and nested
 			// strings included: in "#{helper("{")}" the inner
 			// "{" is string content, and leaving it visible
@@ -7204,7 +7267,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 				continue
 			}
 		}
-		if c == '"' || c == '\'' || c == '`' {
+		if c == '"' || c == '\'' || (c == '`' && !ruby_backtick_is_method_name(code, i)) {
 			// Skip a closed quoted string so a % inside it is not
 			// taken as a percent opener. An unterminated quote
 			// opens a multiline string: record it so following

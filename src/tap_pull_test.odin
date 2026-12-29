@@ -686,6 +686,33 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh "$0" "$@"' -o BatchMode=no`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh "$0" "$@"' -o BatchMode=yes`,
 	)
+	// A $0 the script only prints is not forwarded: the existing
+	// placeholder keeps its position and the options go after it.
+	// Treating any $0 reference as forwarding inserted -o as $0
+	// and forwarded BatchMode=yes as SSH's destination.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'printf "%s\n" "$0" >&2; exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'printf "%s\n" "$0" >&2; exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'printf "%s\n" "$0" >&2; exec ssh "$@"'`, "", "ssh"),
+		`core.sshCommand=sh -c 'printf "%s\n" "$0" >&2; exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'printf "%s\n" "$0" >&2; exec plink "$@"' --`, "", "plink"),
+		`core.sshCommand=sh -c 'printf "%s\n" "$0" >&2; exec plink "$@"' -- -batch`,
+	)
+	// A positional operand inside the script (`-i "$1"`) does not
+	// start destination forwarding: BatchMode is enforced inside
+	// the script, before -i, without touching wrapper arguments.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`bash -c 'exec ssh -i "$1" "${@:2}"' wrapper "$KEY"`, "", "ssh"),
+		`core.sshCommand=bash -c 'exec ssh -o BatchMode=yes -i "$1" "${@:2}"' wrapper "$KEY"`,
+	)
 	// An escaped \$0 is literal text, not forwarding: the $@-only
 	// placeholder is still required.
 	testing.expect_value(

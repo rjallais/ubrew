@@ -5192,10 +5192,158 @@ install_cask :: proc(c: cask.Cask) -> bool {
 	return install_cask_locked(c)
 }
 
+// Cask_Artifact_Record is one external path a cask install
+// actually created (a BIN_DIR symlink, a copied generic/desktop
+// file, the fonts tree, a wallpaper file), persisted in the
+// install receipt as ubrew_artifacts. Removal must not rely on
+// the currently fetched cask's artifact list alone: that list
+// describes the current version, so an upgrade/uninstall after
+// the artifact set changed (v1 installed tool-old, v2 declares
+// tool-new) removed only the new names and left the installed
+// version's artifacts behind, pointing into the deleted Caskroom
+// directory. The manifest records what this installation made;
+// the owned-link sweep in remove_cask_locked additionally covers
+// installs that predate the manifest.
+Cask_Artifact_Record :: struct {
+	path: string `json:"path"`,
+	tree: bool   `json:"tree,omitempty"`,
+}
+
+@(private)
+record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: string, tree := false) {
+	if records == nil || len(path) == 0 {
+		return
+	}
+	for existing in records {
+		if existing.path == path && existing.tree == tree {
+			return
+		}
+	}
+	append(records, Cask_Artifact_Record{
+		path = strings.clone(path, context.temp_allocator),
+		tree = tree,
+	})
+}
+
+Cask_Artifact_Manifest_State :: enum {
+	Absent,    // no receipt / no ubrew_artifacts: legacy install
+	Present,
+	Malformed, // present but unusable: removal must not guess
+}
+
+// read_cask_artifact_manifest reads the persisted artifact
+// manifest from cask_dir's install receipt. Records are
+// validated before any deletion is based on them: absolute,
+// lexically clean, never the cask directory or an ancestor of
+// it, never a protected root, and tree records must pass the
+// same safe-directory test generic artifacts use.
+read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record, Cask_Artifact_Manifest_State) {
+	receipt_path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
+	data, err := os.read_entire_file(receipt_path, context.temp_allocator)
+	if err != nil {
+		return nil, .Absent if err == .Not_Exist else .Malformed
+	}
+	val, perr := json.parse(data, allocator = context.temp_allocator)
+	if perr != nil {
+		return nil, .Malformed
+	}
+	root, is_obj := val.(json.Object)
+	if !is_obj {
+		return nil, .Malformed
+	}
+	raw, present := root["ubrew_artifacts"]
+	if !present {
+		return nil, .Absent
+	}
+	items, is_array := raw.(json.Array)
+	if !is_array {
+		return nil, .Malformed
+	}
+	records := make([dynamic]Cask_Artifact_Record, 0, len(items), context.temp_allocator)
+	for item in items {
+		obj, obj_ok := item.(json.Object)
+		if !obj_ok {
+			return nil, .Malformed
+		}
+		path_val, has_path := obj["path"]
+		path, path_ok := path_val.(json.String)
+		if !has_path || !path_ok || len(path) <= 1 || path[0] != '/' {
+			return nil, .Malformed
+		}
+		cleaned, _ := filepath.clean(string(path), context.temp_allocator)
+		if cleaned != string(path) {
+			return nil, .Malformed
+		}
+		tree := false
+		if tree_val, has_tree := obj["tree"]; has_tree {
+			tree_bool, tree_ok := tree_val.(json.Boolean)
+			if !tree_ok {
+				return nil, .Malformed
+			}
+			tree = bool(tree_bool)
+		}
+		if cleaned == cask_dir || strings.has_prefix(cask_dir, fmt.tprintf("%s/", cleaned)) {
+			return nil, .Malformed
+		}
+		if tree && !is_safe_to_remove_dir(cleaned) {
+			return nil, .Malformed
+		}
+		append(&records, Cask_Artifact_Record{path = cleaned, tree = tree})
+	}
+	return records[:], .Present
+}
+
+// remove_cask_artifact_records removes every manifest record,
+// reporting whether all removals succeeded and whether a
+// .desktop record was among them (mime defaults cleared here,
+// desktop database refresh left to the caller).
+remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record) -> (ok: bool, removed_desktop: bool) {
+	ok = true
+	for record in records {
+		if strings.has_suffix(record.path, ".desktop") {
+			removed_desktop = true
+			clear_desktop_mime_defaults(os.base(record.path))
+		}
+		if record.tree && os.is_dir(record.path) && !is_safe_to_remove_dir(record.path) {
+			fmt.printf("ubrew: refusing to remove protected artifact directory %s\n", record.path)
+			ok = false
+			continue
+		}
+		ok = remove_cask_artifact(record.path, record.tree) && ok
+	}
+	return ok, removed_desktop
+}
+
+// remove_owned_cask_links sweeps bin_dir for symlinks proven to
+// point into cask_dir (any installed version) and removes only
+// those: the stale-artifact cover for installs predating the
+// manifest, and for links whose names the current artifact list
+// no longer declares. Foreign links and regular files are
+// preserved by remove_owned_link's claim-and-rejudge.
+remove_owned_cask_links :: proc(bin_dir, cask_dir: string) -> bool {
+	infos, err := os.read_directory_by_path(bin_dir, -1, context.allocator)
+	if err != nil {
+		return err == .Not_Exist || artifact_path_confirmed_absent(bin_dir)
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	ok := true
+	for info in infos {
+		if info.type != .Symlink {
+			continue
+		}
+		ok = remove_owned_link(strings.clone(info.fullpath, context.temp_allocator), cask_dir) && ok
+	}
+	return ok
+}
+
 install_cask_locked :: proc(c: cask.Cask) -> bool {
 	if !cask_host_supported(c) {
 		return false
 	}
+	// External artifacts this installation actually creates,
+	// persisted in the receipt for removal (see
+	// Cask_Artifact_Record).
+	records := make([dynamic]Cask_Artifact_Record, 0, 8, context.temp_allocator)
 
 	for art in c.artifacts {
 		if _, ok := art.(cask.Font_Artifact); ok {
@@ -5213,10 +5361,10 @@ install_cask_locked :: proc(c: cask.Cask) -> bool {
 				fonts_dir = fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
 				fonts_state = dir_entries_state(fonts_dir)
 			}
-			if !install_font_cask(c) {
+			if !install_font_cask(c, &records) {
 				return false
 			}
-			if write_cask_metadata(c, "unknown") {
+			if write_cask_metadata(c, "unknown", records[:]) {
 				return true
 			}
 			// Metadata write failed. When no metadata caskfile
@@ -5254,32 +5402,32 @@ install_cask_locked :: proc(c: cask.Cask) -> bool {
 	}
 	for art in c.artifacts {
 		if _, ok := art.(cask.Wallpaper_Artifact); ok {
-			if !install_wallpaper_cask(c) {
+			if !install_wallpaper_cask(c, &records) {
 				return false
 			}
-			return write_cask_metadata(c, "latest")
+			return write_cask_metadata(c, "latest", records[:])
 		}
 	}
 	for art in c.artifacts {
 		if _, ok := art.(cask.AppImage_Artifact); ok {
-			if !install_appimage_cask(c) {
+			if !install_appimage_cask(c, &records) {
 				return false
 			}
-			return write_cask_metadata(c, "latest")
+			return write_cask_metadata(c, "latest", records[:])
 		}
 	}
 	for art in c.artifacts {
 		if _, ok := art.(cask.Binary_Artifact); ok {
-			if !install_binary_cask(c) {
+			if !install_binary_cask(c, &records) {
 				return false
 			}
-			return write_cask_metadata(c, "latest")
+			return write_cask_metadata(c, "latest", records[:])
 		}
 		if _, ok := art.(cask.Generic_Artifact); ok {
-			if !install_binary_cask(c) {
+			if !install_binary_cask(c, &records) {
 				return false
 			}
-			return write_cask_metadata(c, "latest")
+			return write_cask_metadata(c, "latest", records[:])
 		}
 	}
 
@@ -5294,7 +5442,7 @@ install_cask_locked :: proc(c: cask.Cask) -> bool {
 // treats a cask as installed when the metadata caskfile exists, so this
 // must run on every successful install or the cask stays invisible to
 // brew-driven tooling.
-write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
+write_cask_metadata :: proc(c: cask.Cask, version_fallback: string, records: []Cask_Artifact_Record = nil) -> bool {
 	flat := flatten_token(c.token)
 	ver := c.version
 	if ver == "" {
@@ -5358,6 +5506,7 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
 		source:                   Cask_Receipt_Source `json:"source"`,
 		arch:                     string              `json:"arch"`,
 		uninstall_artifacts:      []string            `json:"uninstall_artifacts"`,
+		ubrew_artifacts:          []Cask_Artifact_Record `json:"ubrew_artifacts,omitempty"`,
 	}
 	receipt := Cask_Receipt{
 		homebrew_version         = UBREW_HOMEBREW_VERSION,
@@ -5377,6 +5526,7 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string) -> bool {
 		source                   = Cask_Receipt_Source{tap = c.tap, token = c.token, version = ver},
 		arch                     = arch,
 		uninstall_artifacts      = []string{},
+		ubrew_artifacts          = records,
 	}
 	payload, merr := json.marshal(receipt)
 	if merr != nil {
@@ -5461,7 +5611,7 @@ materialize_preflight_files :: proc(extract_dir: string, preflight_files: []cask
 	return true
 }
 
-install_binary_cask :: proc(c: cask.Cask) -> bool {
+install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
 	if len(c.url) == 0 {
 		fmt.println("Error: Cask has no download URL.")
 		return false
@@ -5561,6 +5711,7 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 				fmt.printf("Error: failed symlinking binary to %s: %v\n", dst, err)
 				return false
 			}
+			record_cask_artifact(records, dst)
 			installed += 1
 		}
 	}
@@ -5611,6 +5762,7 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 			}
 
 			// Ensure parent directory of resolved_target exists
+			generic_is_dir := os.is_dir(src)
 			parent_dir := dir_name(resolved_target)
 			_ = os.make_directory_all(parent_dir, os.perm(0o755))
 
@@ -5637,6 +5789,7 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 					_ = os.write_entire_file_from_string(resolved_target, new_text)
 				}
 			}
+			record_cask_artifact(records, resolved_target, generic_is_dir)
 			if strings.has_suffix(resolved_target, "custom_allowed_browsers") {
 				if contents, err := os.read_entire_file_from_path(resolved_target, context.temp_allocator); err == nil {
 					text := string(contents)
@@ -5688,7 +5841,9 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 			code_bin, icon_path, code_bin, icon_path,
 		)
 		desktop_path := fmt.tprintf("%s/code.desktop", apps_dir)
-		_ = os.write_entire_file_from_string(desktop_path, desktop_content)
+		if os.write_entire_file_from_string(desktop_path, desktop_content) == nil {
+			record_cask_artifact(records, desktop_path)
+		}
 		append(&installed_desktop_files, desktop_path)
 
 		// code-url-handler.desktop
@@ -5697,7 +5852,9 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 			code_bin, icon_path,
 		)
 		url_handler_path := fmt.tprintf("%s/code-url-handler.desktop", apps_dir)
-		_ = os.write_entire_file_from_string(url_handler_path, url_handler_content)
+		if os.write_entire_file_from_string(url_handler_path, url_handler_content) == nil {
+			record_cask_artifact(records, url_handler_path)
+		}
 		append(&installed_desktop_files, url_handler_path)
 
 		fmt.println("==> Generated VS Code desktop shortcuts")
@@ -5743,7 +5900,7 @@ install_binary_cask :: proc(c: cask.Cask) -> bool {
 	return true
 }
 
-install_font_cask :: proc(c: cask.Cask) -> bool {
+install_font_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
     if len(c.url) == 0 {
         fmt.println("Error: Cask has no download URL.")
         return false
@@ -5891,6 +6048,7 @@ if installed == 0 {
 	return false
 }
 
+    record_cask_artifact(records, fonts_dir, true)
     // Refresh font cache if available
     platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 
@@ -5924,7 +6082,7 @@ is_image_file :: proc(name: string) -> bool {
     return false
 }
 
-install_wallpaper_cask :: proc(c: cask.Cask) -> bool {
+install_wallpaper_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
 	if len(c.url) == 0 {
 		fmt.println("Error: Cask has no download URL.")
 		return false
@@ -6054,6 +6212,7 @@ install_wallpaper_cask :: proc(c: cask.Cask) -> bool {
                 _ = os.make_directory_all(gnome_properties_dir, os.perm(0o755))
                 dst_xml := fmt.tprintf("%s/%s", gnome_properties_dir, info.name)
                 if os.write_entire_file(dst_xml, transmute([]byte)new_contents) == nil {
+                    record_cask_artifact(records, dst_xml)
                     installed += 1
                 } else {
                     fmt.printf("Error: failed writing GNOME background property XML to %s\n", dst_xml)
@@ -6105,6 +6264,7 @@ install_wallpaper_cask :: proc(c: cask.Cask) -> bool {
             fmt.printf("Error: failed copying wallpaper %s to %s: %v\n", info.name, dst, err)
             continue
         }
+        record_cask_artifact(records, dst)
         installed += 1
     }
 
@@ -6117,7 +6277,7 @@ install_wallpaper_cask :: proc(c: cask.Cask) -> bool {
 	return true
 }
 
-install_appimage_cask :: proc(c: cask.Cask) -> bool {
+install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
 	if len(c.url) == 0 {
 		fmt.println("Error: Cask has no download URL.")
 		return false
@@ -6181,6 +6341,7 @@ install_appimage_cask :: proc(c: cask.Cask) -> bool {
 					fmt.printf("Error: failed copying AppImage to %s\n", dst)
 					return false
 				}
+				record_cask_artifact(records, dst)
 				chmod2 := fmt.tprintf("chmod +x \"%s\"", dst)
 				chmod2_cstr := strings.clone_to_cstring(chmod2, context.temp_allocator)
 				_ = libc.system(chmod2_cstr)
@@ -6224,6 +6385,7 @@ install_appimage_cask :: proc(c: cask.Cask) -> bool {
 				fmt.printf("Error: failed symlinking AppImage artifact %s: %v\n", dst, err)
 				return false
 			}
+			record_cask_artifact(records, dst)
 			installed += 1
 		case cask.App_Artifact:
 			name_resolved := resolve_arch_placeholders(a.name)
@@ -6238,6 +6400,8 @@ install_appimage_cask :: proc(c: cask.Cask) -> bool {
 			_ = os.make_directory_all(fmt.tprintf("%s/.local/share/applications", home_dir), os.perm(0o755))
 			if err := os.copy_file(dst, src); err != nil {
 				fmt.printf("==> Warning: failed copying desktop file %s\n", name_resolved)
+			} else {
+				record_cask_artifact(records, dst)
 			}
 		case cask.Binary_Artifact:
 			if a.source == "" {
@@ -6262,6 +6426,7 @@ install_appimage_cask :: proc(c: cask.Cask) -> bool {
 			if err := os.symlink(src, dst); err != nil {
 				fmt.printf("==> Warning: failed symlinking binary %s: %v\n", a.source, err)
 			} else {
+				record_cask_artifact(records, dst)
 				installed += 1
 			}
 		case cask.Font_Artifact:
@@ -6679,6 +6844,37 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		clear_desktop_mime_defaults("code-url-handler.desktop")
 	}
 
+	// Installed-version artifacts: the fetched list above
+	// describes the current version, which may declare different
+	// names than the version actually installed. Remove what
+	// the installation recorded creating, sweep BIN_DIR for
+	// links proven to point into this Caskroom directory (the
+	// pre-manifest cover), and clear the ubrew-namespaced fonts
+	// tree even when the current version is no longer a font
+	// cask. A malformed manifest fails the removal rather than
+	// guessing: the Caskroom entry stays for a retry.
+	caskroom_cask_dir := fmt.tprintf("%s/%s", CASKROOM_DIR, flat)
+	manifest, manifest_state := read_cask_artifact_manifest(caskroom_cask_dir)
+	switch manifest_state {
+	case .Present:
+		manifest_ok, manifest_desktop := remove_cask_artifact_records(manifest)
+		artifacts_ok = manifest_ok && artifacts_ok
+		removed_desktop = removed_desktop || manifest_desktop
+	case .Malformed:
+		fmt.printf("ubrew: installed artifact manifest for %s is malformed; leaving it in place\n", c.token)
+		artifacts_ok = false
+	case .Absent:
+	}
+	artifacts_ok = remove_owned_cask_links(BIN_DIR, caskroom_cask_dir) && artifacts_ok
+	if !is_font {
+		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
+		had_fonts := os.is_dir(fonts_dir)
+		artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+		if had_fonts {
+			platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
+		}
+	}
+
 	if removed_desktop {
 		apps_dir := fmt.tprintf("%s/.local/share/applications", home_dir)
 		_ = platform.exec_cmd("update-desktop-database", []string{"update-desktop-database", apps_dir})
@@ -6695,7 +6891,6 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 
 	// Remove the whole Caskroom entry (version dirs, .metadata, and any
 	// leftover empty dirs) so uninstall leaves no trace behind.
-	caskroom_cask_dir := fmt.tprintf("%s/%s", CASKROOM_DIR, flat)
 	if !remove_cask_artifact(caskroom_cask_dir, true) {
 		return false
 	}

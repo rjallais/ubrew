@@ -829,6 +829,8 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, !curlrc_url_is_ssh("https://example.com/app.tar.gz", "sftp"), "explicit scheme wins over proto-default")
 	testing.expect(t, curlrc_url_is_ssh("example.com/app.tar.gz", "sftp"), "scheme-less URL takes proto-default")
 	testing.expect(t, !curlrc_url_is_ssh("example.com/app.tar.gz", ""), "scheme-less URL without proto-default is not SSH")
+	testing.expect(t, curlrc_url_is_ssh("source.example:22/pkg.tar.gz", "sftp"), "scheme-less host:port URL takes proto-default sftp")
+	testing.expect(t, !curlrc_url_is_ssh("source.example:443/pkg.tar.gz", "https"), "scheme-less host:port URL takes proto-default https")
 	testing.expect_value(t, ssh_default_known_hosts("/home/tester"), "/home/tester/.ssh/known_hosts")
 	testing.expect_value(t, ssh_default_known_hosts(""), "")
 	cfg = {}
@@ -861,6 +863,18 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_ssh_host_pub_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "pinned sftp source applies without known-hosts")
 	testing.expect(t, fake_ssh_host_pub_seen, "md5 host-key pin forwarded")
+	// proto-redir reaching SSH only demands host-key config when
+	// the transfer can actually redirect there: a file-only
+	// initial protocol cannot, even with proto-redir = all and
+	// no known-hosts/pin; an https initial protocol still can.
+	cfg = {}
+	parse_curlrc_proxy_into("proto = \"=file\"\nproto-redir = all\nknownhosts = \"\"\n", &cfg)
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "file:///tmp/pkg.tar.gz"), "file-only transfer needs no SSH config despite proto-redir all")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/pkg.tar.gz"), "proto=file cannot start https, so no SSH redirect is reachable")
+	cfg = {}
+	parse_curlrc_proxy_into("proto-redir = all\nknownhosts = \"\"\n", &cfg)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/pkg.tar.gz"), "https redirectable to SSH still requires verification")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "file:///tmp/pkg.tar.gz"), "file URL cannot redirect to SSH")
 }
 
 @(test)

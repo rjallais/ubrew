@@ -3133,3 +3133,77 @@ test_ruby_cask_spaced_receiver_regexp_command_and_control_escape :: proc(t: ^tes
 	testing.expect(t, !ruby_prefix_has_local("foo k => v; unused = ", "v", nil), "command hash-rocket value binds nothing")
 	testing.expect(t, !ruby_prefix_has_local("x = {k => v}; unused = ", "v", nil), "hash literal value binds nothing")
 }
+
+@(test)
+test_parse_ruby_cask_lambda_param_scope :: proc(t: ^testing.T) {
+	// A lambda parameter expires when the lambda closes: kept in
+	// the enclosing scope, `caveats %q{` read as modulo and its
+	// literal body's =begin swallowed the checksum.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    fn = ->(caveats) { caveats }\n" +
+		"    caveats %q{\n=begin\n    }\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "lambda-param helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+
+	// An outer binding of the same name survives the lambda.
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, []string{"caveats"})
+	_ = ruby_scan_local_assignments("fn = ->(caveats) { caveats }", &set)
+	testing.expect(t, ruby_local_set_contains(&set, "caveats"), "outer caveats binding preserved")
+}
+
+@(test)
+test_parse_ruby_cask_interpolation_bindings :: proc(t: ^testing.T) {
+	// Interpolation bodies are scanned whole: a leading hash or
+	// a semicolon before the assignment must not lose the
+	// binding, or `total %q+1` reads as a percent literal that
+	// hides the checksum.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	notes := []string{
+		`note = "#{ {}.size + (total = 10) }"`,
+		`note = "#{ {}; total = 10 }"`,
+	}
+	for note in notes {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  def helper(q = 2)\n    ",
+			note,
+			"\n    unused = total %q+1\n  end\n  sha256 \"",
+			sha,
+			"\"\nend\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "interpolation-binding helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+}
+
+@(test)
+test_parse_ruby_cask_backtick_method_name :: proc(t: ^testing.T) {
+	// `def `(cmd)` defines the backtick operator method: the
+	// method-name backtick opens no command literal, so the
+	// helper's end and the checksum stay visible. An actual
+	// command literal still masks its content.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def `(cmd)\n" +
+		"    cmd\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "backtick-method cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect(t, ruby_backtick_is_method_name("def `(cmd)", 4), "def backtick is a method name")
+	testing.expect(t, !ruby_backtick_is_method_name("x = `ls`", 4), "command literal stays a literal")
+}

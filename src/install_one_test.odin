@@ -324,3 +324,28 @@ test_reconcile_history_failed_after_ack_persisted :: proc(t: ^testing.T) {
 	testing.expect(t, !reconcile_history_failed_after_ack("foo", &rep, true, true, true, false), "persisted Uninstall clears failure after settled ack")
 	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, false, true, false), "unsettled ack still fails despite persisted Uninstall")
 }
+
+@(test)
+test_reconcile_commitment_unpersisted_verifies_install :: proc(t: ^testing.T) {
+	// Both final payload writes failed, so the acknowledgement
+	// must verify the completed Install actually persisted: a
+	// settled ack with no persisted Install means a competing
+	// consumer settled it as not owed, and the loss surfaces as
+	// history_failed instead of plain success.
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("commitment-unpersisted")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+	rep := Install_Kernel_Report{
+		history_commitment_unpersisted = true,
+		committed_version = "2.0",
+		history_event_id = "deferred:foo:4242:attempt-1",
+	}
+	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, true, false, false), "settled ack without persisted Install fails")
+	writer: History_Writer
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Upgrade, name = "foo", version = "2.0", event_id = "deferred:foo:4242:attempt-1:install"}), "consumer records Install")
+	testing.expect(t, !reconcile_history_failed_after_ack("foo", &rep, true, true, false, false), "persisted Install clears after settled ack")
+	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, false, false, false), "unsettled ack still fails")
+}

@@ -7,6 +7,7 @@ package installer
 // unpack created.
 // Run with: odin test src/installer
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -15,6 +16,45 @@ import "core:sys/posix"
 import "core:testing"
 import "../cask"
 import "../platform"
+
+// Claim sequences take a lock under UBREW_ROOT/db/locks, which
+// defaults to /opt/ubrew: on a clean unprivileged machine that
+// directory cannot be created and every claim test fails before
+// exercising replacement (CI provisions /opt/ubrew, masking it).
+// Point UBREW_ROOT at one disposable state root for the whole
+// test process, set once here before the parallel test workers
+// spawn — rebinding the global inside individual concurrent
+// tests would race the other claim tests reading it.
+@(private)
+installer_test_state_root: string
+
+@(init)
+installer_test_state_root_init :: proc "contextless" () {
+	context = runtime.default_context()
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	tmp_dir = strings.trim_right(tmp_dir, "/")
+	root := fmt.aprintf("%s/ubrew-installer-test-root-%d", tmp_dir, os.get_pid())
+	os.remove_all(root)
+	if err := os.make_directory_all(fmt.tprintf("%s/db/locks", root)); err != nil {
+		delete(root)
+		return
+	}
+	installer_test_state_root = root
+	UBREW_ROOT = root
+}
+
+@(fini)
+installer_test_state_root_fini :: proc "contextless" () {
+	context = runtime.default_context()
+	if len(installer_test_state_root) > 0 {
+		os.remove_all(installer_test_state_root)
+		delete(installer_test_state_root)
+		installer_test_state_root = ""
+	}
+}
 
 @(test)
 test_normalize_keg_dir_keeps_correctly_named_unpack :: proc(t: ^testing.T) {
@@ -2235,4 +2275,79 @@ test_remove_cask_artifact_propagates_failures :: proc(t: ^testing.T) {
 	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/tool", blocker)), "artifact under non-directory parent counts as absent")
 	testing.expect(t, remove_cask_artifact(fmt.tprintf("%s/sub/tool", blocker), true), "tree artifact under non-directory parent counts as absent")
 	testing.expect(t, os.is_file(blocker), "replacement parent file preserved")
+}
+
+@(test)
+test_remove_owned_cask_links_sweeps_only_owned :: proc(t: ^testing.T) {
+	// Stale links from an older installed version (tool-old)
+	// are swept by proven ownership; another cask's link and a
+	// regular file in the same bin dir are preserved.
+	base := test_cellar(t, "cask-link-sweep")
+	defer os.remove_all(base)
+	bin_dir := fmt.tprintf("%s/bin", base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, bin_dir)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/Caskroom/other/1.0", base))
+	write_test_file(t, fmt.tprintf("%s/1.0/tool-old", cask_dir), "old")
+	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/tool", base), "other")
+	_ = os.symlink(fmt.tprintf("%s/1.0/tool-old", cask_dir), fmt.tprintf("%s/tool-old", bin_dir))
+	_ = os.symlink(fmt.tprintf("%s/1.0/gone", cask_dir), fmt.tprintf("%s/dangling", bin_dir))
+	_ = os.symlink(fmt.tprintf("%s/Caskroom/other/1.0/tool", base), fmt.tprintf("%s/other-tool", bin_dir))
+	write_test_file(t, fmt.tprintf("%s/mine", bin_dir), "mine")
+
+	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "sweep succeeds")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/tool-old", bin_dir)), "stale owned link swept")
+	_, dangling_err := os.read_link(fmt.tprintf("%s/dangling", bin_dir), context.temp_allocator)
+	testing.expect(t, dangling_err != nil, "dangling owned link swept")
+	testing.expect(t, os.exists(fmt.tprintf("%s/other-tool", bin_dir)), "foreign link preserved")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/mine", bin_dir)), "regular file preserved")
+	testing.expect(t, remove_owned_cask_links(fmt.tprintf("%s/absent", base), cask_dir), "missing bin dir is success")
+}
+
+@(test)
+test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-manifest")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/.metadata", cask_dir))
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
+
+	// Legacy receipt: no manifest.
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+	_, state := read_cask_artifact_manifest(cask_dir)
+	testing.expect_value(t, state, Cask_Artifact_Manifest_State.Absent)
+
+	// Present manifest round-trips and removes its records.
+	stale_copy := fmt.tprintf("%s/share/tool-old.desktop", base)
+	mkdir_p(t, fmt.tprintf("%s/share", base))
+	write_test_file(t, stale_copy, "[Desktop Entry]\n")
+	stale_tree := fmt.tprintf("%s/share/app-data", base)
+	mkdir_p(t, stale_tree)
+	write_test_file(t, fmt.tprintf("%s/data", stale_tree), "x")
+	manifest := fmt.tprintf(
+		`{{"ubrew_artifacts":[{{"path":%q}},{{"path":%q,"tree":true}}]}}`,
+		stale_copy, stale_tree,
+	)
+	_ = os.write_entire_file_from_string(receipt, manifest)
+	records, state2 := read_cask_artifact_manifest(cask_dir)
+	testing.expect_value(t, state2, Cask_Artifact_Manifest_State.Present)
+	testing.expect_value(t, len(records), 2)
+	ok, removed_desktop := remove_cask_artifact_records(records)
+	testing.expect(t, ok && removed_desktop, "manifest records removed")
+	testing.expect(t, !os.exists(stale_copy), "stale copy removed")
+	testing.expect(t, !os.exists(stale_tree), "stale tree removed")
+
+	// Malformed manifests are refused, not guessed at.
+	bad_manifests := []string{
+		`{"ubrew_artifacts":"tool-old"}`,
+		`{"ubrew_artifacts":[{"path":"relative/tool"}]}`,
+		`{"ubrew_artifacts":[{"path":"/"}]}`,
+		`{"ubrew_artifacts":[{"path":"/tmp/../etc/tool"}]}`,
+	}
+	for bad in bad_manifests {
+		_ = os.write_entire_file_from_string(receipt, bad)
+		_, bad_state := read_cask_artifact_manifest(cask_dir)
+		testing.expect_value(t, bad_state, Cask_Artifact_Manifest_State.Malformed)
+	}
 }

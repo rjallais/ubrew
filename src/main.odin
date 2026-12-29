@@ -4380,7 +4380,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
 // supervised children leave it false because the parent ack /
 // replay still settles from the surviving payload and report.
 @(private)
-retire_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, rep: ^Install_Kernel_Report, retain_obligation, target_committed, install_pending: bool, surface_history_failure := false, parked_cleanup_pending := false) {
+retire_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, rep: ^Install_Kernel_Report, retain_obligation, target_committed, install_pending: bool, surface_history_failure := false, parked_cleanup_pending := false) -> bool {
     // parked_cleanup_pending retains the payload even when no
     // history obligation is owed: a parked old keg whose removal
     // (or restoration) failed after the new keg committed must
@@ -4390,14 +4390,14 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
     // history flags of its own.
     if !retain_obligation && !parked_cleanup_pending {
         remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
-        return
+        return true
     }
     if surface_history_failure && strings.contains(name, "/") {
         // consume_deferred_recovery cannot drain slash names, so
         // an in-process obligation would strand on disk; delete
         // the payload and let the caller submit directly.
         remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
-        return
+        return true
     }
     removed_version := rep.removed_version if rep.removed_existing else ""
     if persist_standalone_recovery(name, version, old_version, force, snap,
@@ -4406,12 +4406,13 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
         attempt_mutated = false, removed_version = removed_version,
         removed_ubrew_owned = rep.removed_ubrew_owned) {
         rep.history_obligation_retained = true
-    } else {
-        fmt.eprintf("Warning: could not persist pending-history obligation for %s; retaining recovery payload for replay\n", name)
-        if surface_history_failure && !rep.history_obligation_retained {
-            rep.history_failed = true
-        }
+        return true
     }
+    fmt.eprintf("Warning: could not persist pending-history obligation for %s; retaining recovery payload for replay\n", name)
+    if surface_history_failure && !rep.history_obligation_retained {
+        rep.history_failed = true
+    }
+    return false
 }
 
 // ack_kernel_history_obligation settles the pending-history
@@ -5356,6 +5357,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // install still leaves commit evidence. Outcome is preserved on
     // write failure (final report/exit code carries it), matching
     // mark_removed_existing after completion.
+    commitment_persisted := !recovery_persisted_before_mutation
     if recovery_persisted_before_mutation {
         // Durable commitment evidence in the payload itself,
         // standalone installs included, before the payload is
@@ -5370,7 +5372,9 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // removal, recovery's signal-based committed branch
         // (receipt + linked record + opt links at the target, no
         // old_version required) still preserves the completed keg.
-        if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+        if persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+            commitment_persisted = true
+        } else {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
         }
     }
@@ -5386,7 +5390,57 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // acknowledges under the formula lock (see
     // retire_standalone_recovery). Unconditional: an attempt that
     // persisted nothing before mutation still owes the obligation.
-    retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending || !stage_cleanup_complete)
+    retire_ok := retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending || !stage_cleanup_complete)
+    if record_history && history_obligation && !commitment_persisted && !retire_ok {
+        // Both final payload writes failed: the surviving
+        // pre-mutation payload still reads target_committed=false
+        // with no result report, so a competing consumer taking
+        // the lock before this attempt's acknowledgement would
+        // settle the pending Install as not owed (healthy keg, no
+        // commitment evidence) and delete it. Retain attempt-owned
+        // marker evidence instead: marker-owned recovery proves
+        // commitment from receipt/record/opt, persists it before
+        // dropping the marker, and records the Install whoever
+        // consumes first. A parked backup excludes retention --
+        // marker-owned recovery would treat the target as
+        // uncommitted and restore the old keg over the completed
+        // install -- so those (and any marker that cannot be
+        // retained) fall back to acknowledgement-time verification
+        // via history_commitment_unpersisted.
+        rep.history_commitment_unpersisted = true
+        if !parked_cleanup_pending && f.version != "" && !strings.contains(f.name, "/") {
+            if len(target_marker) == 0 {
+                candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
+                switch kernel_marker_ownership(candidate, owner_pid) {
+                case .Owned:
+                    target_marker = candidate
+                    retain_target_marker = true
+                case .Absent:
+                    marker_text := fmt.tprintf("%s\n", owner_pid)
+                    if os.write_entire_file(candidate, transmute([]u8)marker_text) == nil {
+                        target_marker = candidate
+                        retain_target_marker = true
+                    } else {
+                        delete(candidate, context.allocator)
+                    }
+                case .Foreign, .Unknown:
+                    // Never overwrite another attempt's evidence.
+                    delete(candidate, context.allocator)
+                }
+            } else {
+                switch kernel_marker_ownership(target_marker, owner_pid) {
+                case .Owned:
+                    retain_target_marker = true
+                case .Absent:
+                    marker_text := fmt.tprintf("%s\n", owner_pid)
+                    if os.write_entire_file(target_marker, transmute([]u8)marker_text) == nil {
+                        retain_target_marker = true
+                    }
+                case .Foreign, .Unknown:
+                }
+            }
+        }
+    }
     return .Success
 }
 

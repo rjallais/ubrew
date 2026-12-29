@@ -118,6 +118,16 @@ Install_Kernel_Report :: struct {
 	// its own event. False when no payload could be retained;
 	// the caller then falls back to direct submission.
 	history_obligation_retained: bool,
+	// history_commitment_unpersisted: the install committed but
+	// both final payload writes (commitment evidence and the
+	// pending-history obligation) failed, leaving the
+	// pre-mutation payload target_committed=false with no result
+	// report. A competing consumer before the acknowledgement
+	// could settle the pending Install as not owed unless
+	// attempt-owned marker evidence was retained; the ack must
+	// verify the Install actually persisted before reporting
+	// success (see reconcile_history_failed_after_ack).
+	history_commitment_unpersisted: bool,
 	// history_event_id: unique identity base for this attempt's
 	// history events when it has no result report to derive one
 	// from (standalone / legacy-pool in-process attempts). The
@@ -205,6 +215,37 @@ removal_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> 
 	return false
 }
 
+// install_history_persisted is removal_history_persisted for the
+// Install/Upgrade event (`<history_event_id>:install`, matching
+// committed version). It is the acknowledgement-time check for
+// history_commitment_unpersisted attempts: whoever consumed the
+// surviving payload first, the completed Install must be in
+// persisted history or the event was settled as not owed and
+// lost with the payload.
+install_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> bool {
+	event_id_base := rep.history_event_id
+	if len(event_id_base) == 0 && len(rep.result_file) > 0 {
+		event_id_base = deferred_history_event_id(name, posix.pid_t(os.get_pid()), rep.result_file)
+	}
+	if len(event_id_base) == 0 || len(rep.committed_version) == 0 {
+		return false
+	}
+	want := fmt.tprintf("%s:install", event_id_base)
+	names, entries, load_ok := history.load_checked(context.allocator)
+	defer history.destroy(&names, &entries)
+	if !load_ok {
+		return false
+	}
+	for entry in entries[name] {
+		if entry.event_id == want &&
+		   (entry.action == "install" || entry.action == "upgrade") &&
+		   entry.version == rep.committed_version {
+			return true
+		}
+	}
+	return false
+}
+
 // reconcile_history_failed_after_ack is history_failed_after_ack
 // plus the persisted-history evidence above: when a settled ack
 // would retain the failure only because the removal facts were
@@ -212,6 +253,16 @@ removal_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> 
 // carrying this attempt's Uninstall settles it instead.
 reconcile_history_failed_after_ack :: proc(name: string, rep: ^Install_Kernel_Report, handled, settled, removal_owed, removal_facts_durable: bool) -> bool {
 	failed := history_failed_after_ack(rep.history_failed, handled, settled, removal_owed, removal_facts_durable)
+	if rep.history_commitment_unpersisted && handled && settled &&
+	   !install_history_persisted(name, rep) {
+		// The Install never reached persisted history: a
+		// competing consumer settled it as not owed from the
+		// uncommitted-looking surviving payload. Surface the
+		// loss instead of reporting plain success; do not
+		// resubmit here, which would land after the
+		// competitor's later event.
+		return true
+	}
 	if failed && handled && settled && removal_owed && !removal_facts_durable &&
 	   removal_history_persisted(name, rep) {
 		return false

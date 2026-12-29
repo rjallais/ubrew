@@ -1240,3 +1240,94 @@ test_finalize_formula_upgrade_revalidates_under_lock :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg deleted by qualified finalize")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/alice", base)), "no qualified keg tree created")
 }
+
+@(test)
+test_remove_cask_uses_installed_artifact_manifest :: proc(t: ^testing.T) {
+	// Installed v1 created tool-old (link) and a stale copy;
+	// the fetched v2 declares only tool-new. Removal must use
+	// the installed version's manifest (plus the owned-link
+	// sweep), not just the fetched list, or tool-old is left
+	// dangling into the deleted Caskroom directory.
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	base := fmt.tprintf("%s/ubrew-cask-manifest-remove-%d", strings.trim_right(tmp_dir, "/"), os.get_pid())
+	_ = os.remove_all(base)
+	defer os.remove_all(base)
+
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	old_bin := installer.BIN_DIR
+	old_home := os.get_env("HOME", context.temp_allocator)
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	installer.BIN_DIR = fmt.tprintf("%s/bin", base)
+	_ = os.set_env("HOME", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+		installer.BIN_DIR = old_bin
+		_ = os.set_env("HOME", old_home)
+	}
+
+	app_dir := fmt.tprintf("%s/Caskroom/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(installer.BIN_DIR, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/tool-old", app_dir), "old")
+	_ = os.symlink(fmt.tprintf("%s/1.0/tool-old", app_dir), fmt.tprintf("%s/tool-old", installer.BIN_DIR))
+	stale_copy := fmt.tprintf("%s/share/tool-old.txt", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/share", base), os.perm(0o755))
+	_ = os.write_entire_file_from_string(stale_copy, "stale")
+	receipt := fmt.tprintf(
+		`{{"source":{{"tap":"alice/tools","token":"app","version":"1.0"}},"ubrew_artifacts":[{{"path":%q}},{{"path":%q}}]}}`,
+		fmt.tprintf("%s/tool-old", installer.BIN_DIR), stale_copy,
+	)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir), receipt)
+
+	artifacts := []cask.Artifact{cask.Binary_Artifact{source = "tool-new", target = "tool-new"}}
+	fetched := cask.Cask{token = "app", version = "2.0", url = "https://example.invalid/app.tar.gz", artifacts = artifacts}
+	testing.expect(t, installer.remove_cask_locked(fetched, "app"), "removal succeeds")
+	_, link_err := os.read_link(fmt.tprintf("%s/tool-old", installer.BIN_DIR), context.temp_allocator)
+	testing.expect(t, link_err != nil, "installed version's tool-old link removed")
+	testing.expect(t, !os.exists(stale_copy), "installed version's stale copy removed")
+	testing.expect(t, !os.exists(app_dir), "Caskroom directory removed")
+}
+
+@(test)
+test_retire_standalone_recovery_reports_persist_failure :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// The kernel's marker-retention decision keys off this
+	// result: a failed obligation persist with an earlier
+	// obligation already retained leaves history_failed false
+	// (the pre-mutation payload survives), so the return value
+	// is the only signal both final writes failed.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-retire-")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	installer.UBREW_ROOT = base
+	defer installer.UBREW_ROOT = old_root
+
+	rep := Install_Kernel_Report{
+		history_obligation_retained = true,
+		history_event_id = "deferred:foo:4242:attempt-1",
+	}
+	snap: Keg_Repair_Snapshots
+	defer deferred_recovery_persist_fail_next = 0
+	deferred_recovery_persist_fail_next = 1
+	testing.expect(t, !retire_standalone_recovery("foo", "2.0", "1.0", false, snap, &rep, true, true, true, true), "failed persist reports false")
+	testing.expect(t, !rep.history_failed, "earlier retained obligation keeps history_failed false")
+	testing.expect(t, retire_standalone_recovery("foo", "2.0", "1.0", false, snap, &rep, true, true, true, true), "successful persist reports true")
+}

@@ -1550,9 +1550,14 @@ merge_curlrc_headers :: proc(curlrc_headers, caller_headers: []string) -> [dynam
 // proto-default; without one libcurl guesses HTTP, not SSH.
 // Pure for tests.
 @(private)
-curlrc_url_is_ssh :: proc(url, proto_default: string) -> bool {
+curlrc_url_scheme :: proc(url, proto_default: string) -> string {
 	scheme := ""
-	if colon := strings.index_byte(url, ':'); colon > 0 {
+	// libcurl treats a prefix as a scheme only when ':' is
+	// followed by '/': "source.example:22/pkg" is scheme-less
+	// host:port and takes proto-default, not a scheme named
+	// "source.example".
+	if colon := strings.index_byte(url, ':');
+	   colon > 0 && colon + 1 < len(url) && url[colon + 1] == '/' {
 		candidate := url[:colon]
 		valid := true
 		for c, i in candidate {
@@ -1570,7 +1575,43 @@ curlrc_url_is_ssh :: proc(url, proto_default: string) -> bool {
 	if len(scheme) == 0 {
 		scheme = strings.to_lower(strings.trim_space(proto_default), context.temp_allocator)
 	}
+	return scheme
+}
+
+@(private)
+curlrc_url_is_ssh :: proc(url, proto_default: string) -> bool {
+	scheme := curlrc_url_scheme(url, proto_default)
 	return scheme == "sftp" || scheme == "scp"
+}
+
+// curlrc_redirect_can_reach_ssh reports whether this transfer can
+// actually be redirected onto SSH: the initial scheme must be one
+// libcurl follows redirects from (http/https/ftp/ftps), must be
+// allowed by any configured proto restriction (a file-only proto
+// list cannot start an https transfer, let alone redirect it),
+// and redirects must not be capped at zero. Without this gate a
+// proto="=file" + proto-redir=all config demanded SSH host-key
+// configuration for a transfer that cannot reach SSH. Pure.
+@(private)
+curlrc_redirect_can_reach_ssh :: proc(cfg: ^Curlrc_Proxy, url, effective_proto: string) -> bool {
+	if cfg.has_max_redirs && cfg.max_redirs == 0 {
+		return false
+	}
+	scheme := curlrc_url_scheme(url, cfg.proto_default if cfg.has_proto_default else "http")
+	switch scheme {
+	case "http", "https", "ftp", "ftps":
+	case:
+		return false
+	}
+	if cfg.has_proto {
+		for proto in strings.split(effective_proto, ",", context.temp_allocator) {
+			if proto == scheme {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // ssh_default_known_hosts is the known-hosts file SSH sources
@@ -1865,7 +1906,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// a libcurl built without SSH rejects them, and that must
 	// not break ordinary HTTPS downloads.
 	ssh_source := curlrc_url_is_ssh(url, cfg.proto_default if cfg.has_proto_default else "")
-	if !ssh_source && cfg.has_proto_redir {
+	if !ssh_source && cfg.has_proto_redir && curlrc_redirect_can_reach_ssh(cfg, url, proto) {
 		for proto in strings.split(cfg.proto_redir, ",", context.temp_allocator) {
 			if proto == "sftp" || proto == "scp" {
 				ssh_source = true

@@ -1226,26 +1226,20 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 	return false
 }
 
-// tap_shell_script_forwards_zero reports whether the wrapper script
-// forwards its $0 (or ${0...}) to the transport. Such a wrapper
-// needs no injected placeholder: the first inserted option becomes
-// $0 and is forwarded as SSH's first argument, while injecting `--`
-// would forward that `--` ahead of the options and SSH would treat
-// the following -o as the destination. A $0 inside single quotes or
-// escaped is literal text, not forwarding.
+// tap_shell_word_references_zero reports whether word contains an
+// unescaped, non-single-quoted $0 (or ${0...}) expansion.
 @(private)
-tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
-	script := tap_shell_decode(script_word)
+tap_shell_word_references_zero :: proc(word: string) -> bool {
 	quote: u8 = 0
-	for i := 0; i < len(script); i += 1 {
-		c := script[i]
+	for i := 0; i < len(word); i += 1 {
+		c := word[i]
 		if quote == '\'' {
 			if c == '\'' {
 				quote = 0
 			}
 			continue
 		}
-		if c == '\\' && i + 1 < len(script) {
+		if c == '\\' && i + 1 < len(word) {
 			i += 1
 			continue
 		}
@@ -1257,17 +1251,94 @@ tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
 			quote = 0
 			continue
 		}
-		if c == '$' && i + 1 < len(script) {
-			if script[i + 1] == '0' {
+		if c == '$' && i + 1 < len(word) {
+			if word[i + 1] == '0' {
 				return true
 			}
-			if script[i + 1] == '{' && i + 2 < len(script) && script[i + 2] == '0' &&
-			   (i + 3 >= len(script) || script[i + 3] == '}' || script[i + 3] == ':' ||
-			    script[i + 3] == '-' || script[i + 3] == '+' || script[i + 3] == '=' ||
-			    script[i + 3] == '?' || script[i + 3] == '#' || script[i + 3] == '%' ||
-			    script[i + 3] == '/' || script[i + 3] == '[') {
+			if word[i + 1] == '{' && i + 2 < len(word) && word[i + 2] == '0' &&
+			   (i + 3 >= len(word) || word[i + 3] == '}' || word[i + 3] == ':' ||
+			    word[i + 3] == '-' || word[i + 3] == '+' || word[i + 3] == '=' ||
+			    word[i + 3] == '?' || word[i + 3] == '#' || word[i + 3] == '%' ||
+			    word[i + 3] == '/' || word[i + 3] == '[') {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// tap_shell_script_forwards_zero reports whether the wrapper script
+// forwards its $0 (or ${0...}) to the transport as one of its
+// arguments. Such a wrapper needs no injected placeholder: the
+// first inserted option becomes $0 and is forwarded as SSH's first
+// argument, while injecting `--` would forward that `--` ahead of
+// the options and SSH would treat the following -o as the
+// destination. A $0 the script merely references elsewhere —
+// printed for diagnostics (`printf "%s\n" "$0" >&2; exec ssh
+// "$@"`), or consumed as an option operand inside the script
+// (`exec ssh -i "$0" "$@"`, where the placeholder is the identity
+// filename) — is not forwarding: treating it as such inserted the
+// options where the shell assigns them to $0, shifting every
+// forwarded argument. A $0 inside single quotes or escaped is
+// literal text, not forwarding.
+@(private)
+tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
+	script := tap_shell_decode(script_word)
+	inner := tap_shell_words(script)
+	if len(inner) == 0 {
+		return false
+	}
+	// Locate the transport invocation: a named ssh/plink program
+	// in command position, else the last simple command that
+	// forwards "$@" (the Git arguments reach the transport
+	// there, whatever program name it uses), else the first
+	// program.
+	invocation := tap_ssh_invocation_index(
+		inner[:],
+		[]string{"ssh", "ssh.exe", "plink", "plink.exe", "putty", "putty.exe"},
+	)
+	if invocation < 0 {
+		segment_start := 0
+		forwarding_start := -1
+		for word, i in inner {
+			if tap_shell_is_separator(word) || word == "then" || word == "do" || word == "else" {
+				segment_start = i + 1
+				continue
+			}
+			decoded := tap_shell_decode(word)
+			if strings.contains(decoded, "$@") || strings.contains(decoded, "$*") ||
+			   strings.contains(decoded, "${@") || strings.contains(decoded, "${*") {
+				forwarding_start = segment_start
+			}
+		}
+		if forwarding_start >= 0 {
+			if offset := tap_ssh_program_index(inner[forwarding_start:], true); offset >= 0 {
+				invocation = forwarding_start + offset
+			} else {
+				invocation = forwarding_start
+			}
+		}
+	}
+	if invocation < 0 {
+		invocation = tap_ssh_program_index(inner[:], true)
+	}
+	if invocation < 0 {
+		invocation = 0
+	}
+	_, is_operand, _ := tap_ssh_scan(inner, false, invocation)
+	for i := invocation; i < len(inner); i += 1 {
+		if tap_shell_is_separator(inner[i]) {
+			break
+		}
+		if i > invocation && is_operand[i] {
+			continue // consumed inside the script, not forwarded
+		}
+		decoded := tap_shell_decode(inner[i])
+		if i > invocation && len(decoded) > 1 && decoded[0] == '-' {
+			continue // option word; an attached $0 stays its operand
+		}
+		if tap_shell_word_references_zero(inner[i]) {
+			return true
 		}
 	}
 	return false
@@ -2426,6 +2497,16 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	// destination, and the forwarding word itself is not an
 	// expandable option source — outer insertion handles it.
 	for i := program_idx + 1; i < insert_at; i += 1 {
+		if is_operand[i] {
+			// A positional operand (`ssh -i "$1" "${@:2}"`)
+			// supplies the option's value; it does not start
+			// destination forwarding. Stopping the scan here
+			// pushed insertion outside the script, where the
+			// inserted -o became the identity filename. The
+			// operand-owner logic below inserts before the
+			// consuming option instead.
+			continue
+		}
 		decoded := tap_shell_decode(inner[i])
 		if len(decoded) >= 2 && decoded[0] == '$' &&
 		   (decoded[1] == '@' || decoded[1] == '*' || decoded[1] == '#' ||

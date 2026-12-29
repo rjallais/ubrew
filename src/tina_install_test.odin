@@ -3850,3 +3850,94 @@ test_drain_recycled_pid_newer_payload_untouched :: proc(t: ^testing.T) {
 	defer history.destroy(&names2, &entries2)
 	testing.expect_value(t, len(entries2["foo"]), 1)
 }
+
+@(test)
+test_consume_competitor_first_retained_marker_records_install :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// Standalone attempt completed but both final payload writes
+	// failed: the surviving payload is the pre-mutation one
+	// (target_committed=false, both history flags pending, no
+	// result report), and the kernel retained its owned target
+	// marker as completion evidence. A competing consumer taking
+	// the lock before the attempt's acknowledgement must record
+	// the Install (and the owed Uninstall) exactly once from
+	// that evidence instead of settling it as not owed.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-competitor-first-")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	_ = os.make_directory_all(fmt.tprintf("%s/db", base), os.perm(0o755))
+
+	cellar := fmt.tprintf("%s/Cellar/foo", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/2.0", cellar), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/INSTALL_RECEIPT.json", cellar), "{}")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_2.0.active", cellar), "4242\n")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(fmt.tprintf("%s/2.0", cellar), fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.0",
+		attempt_mutated = true,
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+		snapshot_old_linked_version = "1.0",
+		snapshot_old_prefix_opt = "../Cellar/foo/1.0",
+		snapshot_old_hb_opt = "../Cellar/foo/1.0",
+		snapshot_old_version = "1.0",
+		target_committed = false,
+		history_event_id = "deferred:foo:4242:attempt-1",
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		removed_version = "1.0",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist standalone payload")
+
+	// Competitor-first: plain consume, no in-memory commitment.
+	testing.expect(t, consume_deferred_recovery("foo"), "competitor consume completes")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload retired")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/.ubrew_target_2.0.active", cellar)), "marker dropped")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/2.0", cellar)), "committed keg preserved")
+
+	// The original acknowledgement afterwards is a no-op: the
+	// events land exactly once, Uninstall before Install.
+	testing.expect(t, consume_deferred_recovery("foo", "2.0", "deferred:foo:4242:attempt-1"), "ack consume no-ops")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 2)
+	if len(foo_entries) == 2 {
+		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "1.0", "Uninstall recorded first")
+		testing.expect(t, foo_entries[1].action == "install" && foo_entries[1].version == "2.0", "Install recorded second")
+	}
+}
