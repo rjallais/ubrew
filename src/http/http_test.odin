@@ -154,6 +154,26 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("-E /etc/first.pem:one\npass = two\n--cert /etc/second.pem\n", &cfg)
 	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/second.pem", "later cert wins over -E")
 	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "two", "later pass wins, bare cert keeps password")
+	// A PKCS#11 cert URI stays whole (no file:password split)
+	// and selects type ENG, as in the curl tool; an explicit
+	// cert-type wins in either order, and a later file cert
+	// drops the implicit ENG.
+	cfg = {}
+	parse_curlrc_proxy_into("cert = \"pkcs11:object=Client;type=cert\"\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "pkcs11:object=Client;type=cert", "pkcs11 cert URI preserved whole")
+	testing.expect(t, !cfg.has_key_passwd, "pkcs11 URI remainder is not a password")
+	testing.expect(t, cfg.has_cert_type && cfg.cert_type == "ENG", "pkcs11 cert selects ENG type")
+	cfg = {}
+	parse_curlrc_proxy_into("cert-type = PEM\ncert = \"PKCS11:object=Client\"\n", &cfg)
+	testing.expect(t, cfg.cert == "PKCS11:object=Client" && cfg.cert_type == "PEM", "explicit cert-type before pkcs11 URI wins")
+	cfg = {}
+	parse_curlrc_proxy_into("cert = \"pkcs11:object=Client\"\ncert = /etc/client.pem\n", &cfg)
+	testing.expect(t, cfg.cert == "/etc/client.pem" && !cfg.has_cert_type, "later file cert drops implicit ENG")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-cert = \"pkcs11:object=Proxy;type=cert\"\n", &cfg)
+	testing.expect(t, cfg.has_proxy_cert && cfg.proxy_cert == "pkcs11:object=Proxy;type=cert", "pkcs11 proxy-cert URI preserved whole")
+	testing.expect(t, !cfg.has_proxy_key_passwd, "pkcs11 proxy URI remainder is not a password")
+	testing.expect(t, cfg.has_proxy_cert_type && cfg.proxy_cert_type == "ENG", "pkcs11 proxy-cert selects ENG type")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cert && !cfg.has_key && !cfg.has_key_passwd, "no client-cert options means nothing forwarded")
@@ -586,9 +606,22 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "cleared ssl-reqd applies cleanly")
 	testing.expect(t, fake_use_ssl_seen, "USE_SSL disable forwarded")
 	testing.expect_value(t, fake_use_ssl, CURLUSESSL_NONE)
+	// Presence-only: a valued form is invalid and apply refuses
+	// (before forwarding user/USE_SSL), never a disable that
+	// would send the FTP password in plaintext. A later bare
+	// toggle clears the invalid state.
 	cfg = {}
-	parse_curlrc_proxy_into("ssl-reqd = false\n", &cfg)
-	testing.expect(t, cfg.has_ssl_reqd && !cfg.ssl_reqd, "ssl-reqd=false clears the requirement")
+	parse_curlrc_proxy_into("user = bob:secret\nssl-reqd = false\n", &cfg)
+	testing.expect(t, cfg.invalid_ssl_reqd, "ssl-reqd=false is invalid, not a disable")
+	fake_use_ssl_seen = false
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "invalid ssl-reqd must refuse the transfer")
+	testing.expect(t, !fake_use_ssl_seen, "invalid ssl-reqd forwards no USE_SSL disable")
+	cfg = {}
+	parse_curlrc_proxy_into("ssl-reqd = false\nssl-reqd\n", &cfg)
+	testing.expect(t, !cfg.invalid_ssl_reqd && cfg.has_ssl_reqd && cfg.ssl_reqd, "later bare ssl-reqd clears invalid valued form")
+	cfg = {}
+	parse_curlrc_proxy_into("no-ftp-ssl-reqd = true\n", &cfg)
+	testing.expect(t, cfg.invalid_ssl_reqd, "valued no-ftp-ssl-reqd is invalid too")
 	// The former spelling ftp-ssl-reqd (and its negation)
 	// behaves exactly like ssl-reqd/no-ssl-reqd, including
 	// forwarding USE_SSL=CURLUSESSL_ALL so libcurl refuses
@@ -609,8 +642,8 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	// cert-status forwards as SSL_VERIFYSTATUS (232) on the
 	// shared apply path: without it a revoked certificate the
 	// status check would refuse is accepted. A rejected
-	// SSL_VERIFYSTATUS refuses, and no-cert-status/=false
-	// forward the explicit disable, like ssl-reqd.
+	// SSL_VERIFYSTATUS refuses, and no-cert-status forwards
+	// the explicit disable, like ssl-reqd.
 	testing.expect_value(t, int(option.SSL_VERIFYSTATUS), 232)
 	cfg = {}
 	parse_curlrc_proxy_into("cert-status\n", &cfg)
@@ -632,7 +665,11 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake_cert_status, c.long(0))
 	cfg = {}
 	parse_curlrc_proxy_into("cert-status = false\n", &cfg)
-	testing.expect(t, cfg.has_cert_status && !cfg.cert_status, "cert-status=false clears the check")
+	testing.expect(t, cfg.invalid_cert_status, "cert-status=false is invalid, not a disable")
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "invalid cert-status must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into("cert-status = false\nno-cert-status\n", &cfg)
+	testing.expect(t, !cfg.invalid_cert_status && cfg.has_cert_status && !cfg.cert_status, "later bare no-cert-status clears invalid valued form")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cert_status, "no cert-status option means no SSL_VERIFYSTATUS forwarding")

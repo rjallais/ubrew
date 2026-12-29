@@ -1062,6 +1062,46 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 		testing.expect(t, bar[1].action == "install" && bar[1].version == "1.0", "Install recorded after Uninstall")
 	}
 
+	// Completed install interrupted before recovery retirement:
+	// the payload still carries attempt_mutated/removal flags.
+	// Consume finishes recovery but cannot record history
+	// (obstructed again), retaining a history-only payload;
+	// remove_formula must judge that post-consume state and
+	// remove the keg instead of refusing over pending history.
+	mut_keg := fmt.tprintf("%s/Cellar/mutated/1.0", base)
+	_ = os.make_directory_all(mut_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", mut_keg), "{\"source\":\"ubrew\"}")
+	mut_payload := Deferred_Recovery_Payload{
+		pid = 4243,
+		name = "mutated",
+		version = "1.0",
+		old_version = "0.9",
+		force = true,
+		attempt_mutated = true,
+		removal_in_progress = true,
+		snapshot_name = "mutated",
+		target_committed = true,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		removed_version = "0.9",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, mut_payload), "seed mutated payload")
+	testing.expect(t, !deferred_history_only("mutated"), "mutated payload is not history-only before consume")
+	had_history2 := os.exists(history.HISTORY_FILE)
+	if had_history2 {
+		testing.expect(t, os.rename(history.HISTORY_FILE, history_backup) == nil, "preserve history file again")
+	}
+	testing.expect(t, os.make_directory_all(history.HISTORY_FILE, os.perm(0o755)) == nil, "obstruct history path again")
+	testing.expect(t, remove_formula("mutated", false), "post-consume history-only state does not block removal")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/mutated", base)), "recovered keg removed despite pending history")
+	testing.expect(t, deferred_history_only("mutated"), "retained payload is history-only after consume")
+	_ = os.remove_all(history.HISTORY_FILE)
+	if had_history2 {
+		testing.expect(t, os.rename(history_backup, history.HISTORY_FILE) == nil, "restore history file again")
+	}
+	testing.expect(t, consume_deferred_recovery("mutated"), "mutated obligations drain once history is writable")
+
 	// Removal obligation published before deletion
 	// (removal_pending): while the keg still exists consume must
 	// not settle its Uninstall, and a retry finds the same

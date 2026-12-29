@@ -1619,6 +1619,18 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 	submit_pending_deferred_history("baz", "2.0", "1.0", true, true, report, true, Marker_Recovery{removed_target = true}, "deferred:baz:1:report", false)
 	// Nothing pending (parent already recorded): nothing submitted.
 	submit_pending_deferred_history("qux", "2.0", "1.0", false, false, report, true, Marker_Recovery{}, "deferred:qux:1:report", false)
+	// Early report names a foreign older keg removed first; the
+	// payload carries the prior version removed afterwards.
+	// The prior-version pair wins: Uninstall for the prior
+	// version, then Install (not Upgrade from the deleted keg).
+	early_report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = false,
+		removed_version = "0.5",
+		prior_version = "1.0",
+		committed_version = "2.0",
+	}
+	submit_pending_deferred_history("merged", "2.0", "1.0", true, true, early_report, true, Marker_Recovery{}, "deferred:merged:1:report", false, "1.0", true)
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
 	bar := entries["bar"]
@@ -1633,6 +1645,12 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		testing.expect(t, baz[0].action == "uninstall", "removed target records only Uninstall")
 	}
 	testing.expect_value(t, len(entries["qux"]), 0)
+	merged := entries["merged"]
+	testing.expect_value(t, len(merged), 2)
+	if len(merged) == 2 {
+		testing.expect(t, merged[0].action == "uninstall" && merged[0].version == "1.0", "payload prior-version Uninstall wins over early report")
+		testing.expect(t, merged[1].action == "install" && merged[1].version == "2.0", "replacement records Install, not Upgrade from deleted prior")
+	}
 }
 
 @(test)

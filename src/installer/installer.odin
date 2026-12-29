@@ -1619,6 +1619,9 @@ note_claim_operation_complete :: proc(claim_path, meta_path: string) {
 			retained = true
 		}
 	}
+	if !retained {
+		unregister_claim_publication(claim_path)
+	}
 	sync.guard(&abandoned_claims_mu)
 	if abandoned_claims == nil {
 		// Process-lifetime registry: heap allocator, not the
@@ -1696,15 +1699,21 @@ Stranded_Claim :: struct {
 // whole directory for every owned-link removal or replacement,
 // which was quadratic in the number of links sharing a directory.
 // The index is a snapshot of claims stranded before the pass
-// reached each directory: claims created during the pass are
-// settled by their creator (whose failure already reports the pass
-// incomplete), and a claim stranded by another process dying
-// mid-pass is picked up by the next pass's fresh index. It is
+// reached each directory, refreshed when a recovery decision
+// for an absent destination finds the directory changed since
+// the scan (a claim published after the scan must not be
+// missed: see ensure_stranded_claims_scanned). It is
 // deliberately per-pass state, never a global: parallel installs
 // run link passes concurrently in-process on shared prefix
 // directories, so each pass owns its index outright.
+Claim_Dir_Scan :: struct {
+	conclusive: bool,      // enumeration conclusive
+	mtime:      time.Time, // directory mtime at scan time
+	mtime_ok:   bool,
+}
+
 Stranded_Claim_Index :: struct {
-	scanned_dirs: map[string]bool, // destination dir -> enumeration conclusive
+	scanned_dirs: map[string]Claim_Dir_Scan,
 	probed_dirs:  map[string]bool, // dirs already probed for no-replace support
 	claims:       [dynamic]Stranded_Claim,
 	// claims_by_destination indexes claims by destination
@@ -1736,7 +1745,7 @@ Stranded_Claim_Index :: struct {
 }
 
 stranded_claim_index_init :: proc(index: ^Stranded_Claim_Index) {
-	index.scanned_dirs = make(map[string]bool)
+	index.scanned_dirs = make(map[string]Claim_Dir_Scan)
 	index.probed_dirs = make(map[string]bool)
 	index.claims = make([dynamic]Stranded_Claim)
 	index.claims_by_destination = make(map[string][dynamic]int)
@@ -1768,6 +1777,154 @@ stranded_claim_index_destroy :: proc(index: ^Stranded_Claim_Index) {
 		delete(dir)
 	}
 	delete(index.probed_dirs)
+}
+
+// Claim-sequence coordination: a claim's publication, judgement
+// and restoration/deletion are one sequence, and a recovery
+// completion decision for the same destination directory is
+// another. Without coordination, a cleanup pass could scan
+// PREFIX/bin, a competing cleanup then claim bin/tool (whose
+// target points into the first pass's keg), and the first pass
+// reach the now-absent destination with its cached scan missing
+// the new claim, report complete and delete its keg; the
+// competitor then restores the claimed link, leaving it dangling
+// with no recovery marker. Holding a per-directory lock across
+// each claim sequence and each recovery decision serializes
+// them: recovery either runs first (destination still present,
+// judged on its contents) or waits for the claim sequence to
+// settle and then re-judges the destination the claimer left
+// behind. A claim published after a recovery decision cannot
+// hide an owned link either: the destination was absent or
+// proven foreign at the decision, and recreating a link into
+// the keg being deleted requires that formula's install lock,
+// which the deleter holds. The lock is an fcntl advisory lock
+// (per-process, released on death) on a file under
+// UBREW_ROOT/db/locks keyed by destination directory, plus a
+// process-global mutex, since fcntl locks do not serialize
+// threads of one process and closing any descriptor would drop
+// another thread's lock. Claim sequences never nest (callers run
+// claim and recovery as sequential leaf operations), so the
+// mutex cannot self-deadlock.
+@(private)
+claim_sequence_mu: sync.Mutex
+
+@(private)
+acquire_claim_dir_lock :: proc(dir: string) -> (posix.FD, bool) {
+	locks_dir := fmt.tprintf("%s/db/locks", UBREW_ROOT)
+	_ = os.make_directory_all(locks_dir, os.perm(0o755))
+	lock_path := fmt.tprintf("%s/claim-%s.lock", locks_dir, lock_key_encode(dir, 240))
+	fd := posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd == -1 {
+		return -1, false
+	}
+	fl := posix.flock {
+		l_start  = 0,
+		l_len    = 0,
+		l_pid    = 0,
+		l_type   = posix.Lock_Type.WRLCK,
+		l_whence = c.short(0), // SEEK_SET
+	}
+	for posix.fcntl(fd, posix.FCNTL_Cmd.SETLKW, &fl) != 0 {
+		if posix.errno() != .EINTR {
+			posix.close(fd)
+			return -1, false
+		}
+	}
+	return fd, true
+}
+
+// claim_dir_lock_guard acquires the claim-sequence coordination
+// for path's destination directory. The caller must call
+// release_claim_dir_lock with the returned fd (or -1) exactly
+// once. ok=false means the cross-process lock could not be
+// taken; the caller must not proceed uncoordinated.
+@(private)
+claim_dir_lock_guard :: proc(path: string) -> (fd: posix.FD, ok: bool) {
+	sync.mutex_lock(&claim_sequence_mu)
+	dir, _ := claim_destination_dir(path)
+	fd, ok = acquire_claim_dir_lock(dir)
+	if !ok {
+		sync.mutex_unlock(&claim_sequence_mu)
+		return -1, false
+	}
+	return fd, true
+}
+
+@(private)
+release_claim_dir_lock :: proc(fd: posix.FD) {
+	if fd != -1 {
+		posix.close(fd)
+	}
+	sync.mutex_unlock(&claim_sequence_mu)
+}
+
+// Claim registry: before a claim is published, its claimer
+// records it under UBREW_ROOT/db/claims/<dir key>/<claim name>
+// with the destination basename as content, and removes the
+// record when the claim settles. A recovery decision for an
+// absent destination consults the registry for its directory:
+// a record naming that destination whose claim this pass's
+// index does not know means a claim was published after the
+// cached directory scan (its claimer may have died
+// mid-sequence), so the directory is rescanned and merged.
+// Without a record, the cached scan stands — the pass's own
+// claim sequences create and remove their records as they
+// settle, so ordinary link/unlink walks keep the
+// scan-once-per-directory index instead of rescanning on every
+// absent destination. Records are advisory discovery hints:
+// the claim entry beside the destination remains the authority,
+// and a stale record only costs one rescan.
+@(private)
+claim_registry_dir :: proc(dir: string) -> string {
+	return fmt.tprintf("%s/db/claims/%s", UBREW_ROOT, lock_key_encode(dir, 240))
+}
+
+@(private)
+claim_registry_path :: proc(dir, claim_name: string) -> string {
+	return fmt.tprintf("%s/%s", claim_registry_dir(dir), claim_name)
+}
+
+@(private)
+register_claim_publication :: proc(dir, claim_name, base: string) -> bool {
+	_ = os.make_directory_all(claim_registry_dir(dir), os.perm(0o755))
+	return os.write_entire_file(claim_registry_path(dir, claim_name), transmute([]byte)base) == nil
+}
+
+@(private)
+unregister_claim_publication :: proc(claim_path: string) {
+	dir, base := claim_destination_dir(claim_path)
+	_ = os.remove(claim_registry_path(dir, base))
+}
+
+// registry_unknown_claim_for reports whether the registry holds
+// a claim for dir/base that index does not already track
+// unsettled. conclusive is false when the registry cannot be
+// read, in which case the caller falls back to the directory
+// mtime to decide whether the cached scan is stale.
+@(private)
+registry_unknown_claim_for :: proc(index: ^Stranded_Claim_Index, dir, base: string) -> (found, conclusive: bool) {
+	infos, err := os.read_directory_by_path(claim_registry_dir(dir), -1, context.temp_allocator)
+	if err != nil {
+		return false, err == .Not_Exist
+	}
+	defer os.file_info_slice_delete(infos, context.temp_allocator)
+	for info in infos {
+		content, rerr := os.read_entire_file(fmt.tprintf("%s/%s", claim_registry_dir(dir), info.name), context.temp_allocator)
+		if rerr != nil || string(content) != base {
+			continue
+		}
+		known := false
+		for claim in index.claims {
+			if !claim.settled && claim.dir == dir && claim_basename(claim.claim_path) == info.name {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // claim_rename runs the index's atomic no-replace rename primitive.
@@ -1897,6 +2054,11 @@ claim_destination :: proc(index: ^Stranded_Claim_Index, prefix, path: string) ->
 				return "", "", .Failed
 			}
 		}
+		if !register_claim_publication(dir, claim_name, base) {
+			_ = remove_claim_metadata(meta_path)
+			fmt.eprintf("Warning: could not register claim %s for %s; retaining for retry\n", claim_path, path)
+			return "", "", .Failed
+		}
 		switch claim_rename(index, path, claim_path) {
 		case .Ok:
 			if len(meta_path) > 0 {
@@ -1908,12 +2070,15 @@ claim_destination :: proc(index: ^Stranded_Claim_Index, prefix, path: string) ->
 			}
 			return claim_path, meta_path, .Claimed
 		case .Exists:
+			unregister_claim_publication(claim_path)
 			_ = remove_claim_metadata(meta_path)
 			continue // claim name taken; try the next sequence
 		case .Unsupported:
+			unregister_claim_publication(claim_path)
 			_ = remove_claim_metadata(meta_path)
 			return "", "", .Unsupported
 		case .Failed:
+			unregister_claim_publication(claim_path)
 			_ = remove_claim_metadata(meta_path)
 			return "", "", .Failed
 		}
@@ -1940,6 +2105,16 @@ settle_stranded_claim :: proc(claim: ^Stranded_Claim) -> bool {
 // live claimer's claim, tracked for the completion decision only
 // and never recovered or mutated.
 index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta_name, prefix, base: string, active: bool) {
+	// A rescan may rediscover a claim already indexed: refresh
+	// its active state (the claimer may have died since the
+	// first scan) instead of indexing it twice.
+	claim_path := fmt.tprintf("%s/%s", dir, claim_name)
+	for &existing in index.claims {
+		if existing.claim_path == claim_path && !existing.settled {
+			existing.active = active
+			return
+		}
+	}
 	append(&index.claims, Stranded_Claim{
 		dir = strings.clone(dir),
 		claim_path = strings.clone(fmt.tprintf("%s/%s", dir, claim_name)),
@@ -1991,19 +2166,63 @@ note_unattributable_claim :: proc(index: ^Stranded_Claim_Index, dir, prefix, cla
 // not rescanned within the pass — a retry pass gets a fresh
 // index. Confirmed absence is conclusive: no claim can be
 // stranded in a directory that does not exist.
-ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string) -> bool {
-	if conclusive, scanned := index.scanned_dirs[dir]; scanned {
-		return conclusive
+ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string, fresh_if_changed := false, force_rescan := false) -> bool {
+	if scan, scanned := index.scanned_dirs[dir]; scanned {
+		if !scan.conclusive || (!fresh_if_changed && !force_rescan) {
+			return scan.conclusive
+		}
+		if force_rescan {
+			// The claim registry names a claim for this
+			// directory that the cached scan predates:
+			// rescan and merge regardless of mtime.
+		} else {
+		// A recovery decision for an absent destination must
+		// not rely on a scan taken before a competing claim
+		// was published into this directory (the claimer may
+		// also have died mid-sequence, stranding it). The
+		// directory mtime changes on every claim publication,
+		// restoration and deletion, so an unchanged mtime
+		// proves the cached scan still describes the claims
+		// present; a changed (or unstatable) directory is
+		// rescanned and merged. Callers hold the claim-dir
+		// lock, so no claim sequence can interleave between
+		// this check and the decision it feeds.
+		if fi, ferr := os.lstat(dir, context.temp_allocator); ferr == nil {
+			mtime := fi.modification_time
+			os.file_info_delete(fi, context.temp_allocator)
+			if scan.mtime_ok && mtime == scan.mtime {
+				return true
+			}
+		} else if ferr == .Not_Exist {
+			return true // confirmed absence: nothing stranded
+		}
+		}
 	}
 	index.dir_scans += 1
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
 	if err != nil {
 		conclusive := err == .Not_Exist
-		index.scanned_dirs[strings.clone(dir)] = conclusive
+		if _, scanned := index.scanned_dirs[dir]; !scanned {
+			index.scanned_dirs[strings.clone(dir)] = Claim_Dir_Scan{conclusive = conclusive}
+		} else {
+			scan := index.scanned_dirs[dir]
+			scan.conclusive = conclusive
+			index.scanned_dirs[dir] = scan
+		}
 		return conclusive
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
-	index.scanned_dirs[strings.clone(dir)] = true
+	scan := Claim_Dir_Scan{conclusive = true}
+	if fi, ferr := os.lstat(dir, context.temp_allocator); ferr == nil {
+		scan.mtime = fi.modification_time
+		scan.mtime_ok = true
+		os.file_info_delete(fi, context.temp_allocator)
+	}
+	if _, scanned := index.scanned_dirs[dir]; !scanned {
+		index.scanned_dirs[strings.clone(dir)] = scan
+	} else {
+		index.scanned_dirs[dir] = scan
+	}
 	// Presence set for rejoining bounded claims with their
 	// metadata siblings, whichever the scan reaches first.
 	present := make(map[string]bool, context.temp_allocator)
@@ -2226,8 +2445,85 @@ recover_stranded_claims :: proc(
 	exact_keg: bool,
 	repair_failed_dir, repair_canon: string,
 ) -> (complete, restored: bool, removed: int) {
+	// Serialize with competing claim sequences for this
+	// directory (see claim_dir_lock_guard): the completion
+	// decision below, and the destination recheck after it,
+	// must not interleave with a claim publication/restoration
+	// that could restore an owned link after this pass reports
+	// complete and its caller deletes the keg.
+	lock_fd, lock_ok := claim_dir_lock_guard(path)
+	if !lock_ok {
+		fmt.eprintf("Warning: could not acquire claim lock for %s; retaining for retry\n", path)
+		return false, false, 0
+	}
+	defer release_claim_dir_lock(lock_fd)
+	complete, restored, removed = recover_stranded_claims_locked(
+		index, path, prefix, mode, owner_dir, canon_dir, exact_keg, repair_failed_dir, repair_canon)
+	// Re-judge the destination itself under the lock: a claim
+	// sequence that settled before this decision may have
+	// restored an entry the cached scan never saw (published
+	// and restored between the scan and this consultation).
+	// For owned removal, a present owned or uninspectable
+	// symlink keeps cleanup incomplete so the keg is retained
+	// for a retry that removes it at its destination; a proven
+	// foreign link or non-symlink is preserved. For
+	// replacement, any present entry counts as restored, so a
+	// cleared destination that was refilled is preserved, not
+	// linked over.
+	if target, lerr := os.read_link(path, context.temp_allocator); lerr == nil {
+		abs := resolve_link_absolute(path, target)
+		switch mode {
+		case .Owned_Remove:
+			if owned_link_target(abs, owner_dir, canon_dir, exact_keg) {
+				complete = false
+				restored = true
+			}
+		case .Replaceable:
+			restored = true
+		}
+	} else if fi, ferr := os.lstat(path, context.temp_allocator); ferr == nil {
+		is_symlink := fi.type == .Symlink
+		os.file_info_delete(fi, context.temp_allocator)
+		if is_symlink {
+			// Uninspectable symlink: may be this pass's link.
+			if mode == .Owned_Remove {
+				complete = false
+			}
+			restored = true
+		} else if mode == .Replaceable {
+			restored = true
+		}
+	}
+	return complete, restored, removed
+}
+
+@(private)
+recover_stranded_claims_locked :: proc(
+	index: ^Stranded_Claim_Index,
+	path, prefix: string,
+	mode: Claim_Recovery_Mode,
+	owner_dir, canon_dir: string,
+	exact_keg: bool,
+	repair_failed_dir, repair_canon: string,
+) -> (complete, restored: bool, removed: int) {
 	dir, base := claim_destination_dir(path)
-	if !ensure_stranded_claims_scanned(index, dir) {
+	// An absent destination is where a claim published after
+	// the cached scan would hide: refresh the scan when the
+	// directory changed since it was taken.
+	absent := false
+	if _, ferr := os.lstat(path, context.temp_allocator); ferr == .Not_Exist {
+		absent = true
+	}
+	fresh_if_changed := false
+	force_rescan := false
+	if absent {
+		if unknown, conclusive := registry_unknown_claim_for(index, dir, base); unknown {
+			force_rescan = true
+		} else if !conclusive {
+			fresh_if_changed = true
+		}
+	}
+	if !ensure_stranded_claims_scanned(index, dir, fresh_if_changed, force_rescan) {
 		return false, false, 0
 	}
 	complete = fmt.tprintf("%s\x00%s", dir, prefix) not_in index.unattributable_claims
@@ -2543,6 +2839,19 @@ remove_owned_link_unsupported_fallback :: proc(link_path, owner_dir, canon_dir: 
 }
 
 remove_owned_link_claimed :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool, index: ^Stranded_Claim_Index) -> bool {
+	// Claim publication, judgement and restoration/deletion
+	// are one coordinated sequence (see claim_dir_lock_guard).
+	lock_fd, lock_ok := claim_dir_lock_guard(link_path)
+	if !lock_ok {
+		fmt.eprintf("Warning: could not acquire claim lock for %s; retaining keg for retry\n", link_path)
+		return false
+	}
+	defer release_claim_dir_lock(lock_fd)
+	return remove_owned_link_claimed_locked(link_path, owner_dir, canon_dir, exact_keg, index)
+}
+
+@(private)
+remove_owned_link_claimed_locked :: proc(link_path, owner_dir, canon_dir: string, exact_keg: bool, index: ^Stranded_Claim_Index) -> bool {
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr != nil {
 		if fi, ferr := os.lstat(link_path, context.temp_allocator); ferr == nil {
@@ -2670,6 +2979,17 @@ Claim_Replaceable_Link_Result :: enum {
 // rechecking replaceability immediately before a plain unlink
 // (see claim_replaceable_link_unsupported_fallback).
 claim_replaceable_link_claimed :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> Claim_Replaceable_Link_Result {
+	lock_fd, lock_ok := claim_dir_lock_guard(dst_path)
+	if !lock_ok {
+		fmt.eprintf("Warning: could not acquire claim lock for %s; retaining for retry\n", dst_path)
+		return .Failed
+	}
+	defer release_claim_dir_lock(lock_fd)
+	return claim_replaceable_link_claimed_locked(dst_path, formula_dir, canon, repair_failed_dir, repair_canon, index)
+}
+
+@(private)
+claim_replaceable_link_claimed_locked :: proc(dst_path, formula_dir, canon, repair_failed_dir, repair_canon: string, index: ^Stranded_Claim_Index) -> Claim_Replaceable_Link_Result {
 	claim_path, meta_path, claim_result := claim_destination(index, ".ubrew-repair-", dst_path)
 	switch claim_result {
 	case .Claimed:

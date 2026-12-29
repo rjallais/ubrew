@@ -1008,6 +1008,15 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
+	// A redirection between a consuming option and its operand:
+	// the shell removes it before SSH runs, so the operand is
+	// still the option's and enforced options insert before
+	// the consuming option, never between redirection and
+	// operand (SSH would consume -o as the identity filename).
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -i 2>/dev/null "$REVIEW_KEY"`, "ssh"), `ssh -o BatchMode=yes -i 2>/dev/null "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -i 2> "$SSH_LOG" "$REVIEW_KEY" host`, "ssh"), `ssh -o BatchMode=yes -i 2> "$SSH_LOG" "$REVIEW_KEY" host`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -o 2>/dev/null BatchMode=no host`, "ssh"), `ssh -o 2>/dev/null BatchMode=yes host`)
+	testing.expect_value(t, tap_ssh_command_transform(`sh -c 'exec ssh -i 2>/dev/null "$REVIEW_KEY" "$@"' sh`, "ssh"), `sh -c 'exec ssh -o BatchMode=yes -i 2>/dev/null "$REVIEW_KEY" "$@"' sh`)
 	// A redirection glued to the BatchMode word itself stays a
 	// redirection when the setting is rewritten: deleting the
 	// operator would leave its target as SSH's destination

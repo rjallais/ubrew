@@ -19,6 +19,7 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "api"
+import "history"
 import "installer"
 
 // Exit contract for `__install-one` (and, later, for parent supervision):
@@ -168,6 +169,54 @@ history_failed_after_ack :: proc(prior_failed, handled, settled, removal_owed, r
 		return true
 	}
 	return prior_failed
+}
+
+// removal_history_persisted reports whether persisted history
+// already carries this attempt's Uninstall event
+// (`<history_event_id>:uninstall`, matching version). A competing
+// lock holder can consume the retained payload, record both owed
+// events, and delete the payload before this attempt's
+// pre-acknowledgement durability check runs; that check then
+// finds no payload or report and reports the facts lost, even
+// though the acknowledgement settles and history is correct.
+// Checked only after a settled acknowledgement, as the last
+// evidence before retaining history_failed. An unreadable
+// history file proves nothing and reports false.
+removal_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> bool {
+	event_id_base := rep.history_event_id
+	if len(event_id_base) == 0 && len(rep.result_file) > 0 {
+		event_id_base = deferred_history_event_id(name, posix.pid_t(os.get_pid()), rep.result_file)
+	}
+	if len(event_id_base) == 0 {
+		return false
+	}
+	want := fmt.tprintf("%s:uninstall", event_id_base)
+	names, entries, load_ok := history.load_checked(context.allocator)
+	defer history.destroy(&names, &entries)
+	if !load_ok {
+		return false
+	}
+	for entry in entries[name] {
+		if entry.event_id == want && entry.action == "uninstall" &&
+		   entry.version == rep.removed_version {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcile_history_failed_after_ack is history_failed_after_ack
+// plus the persisted-history evidence above: when a settled ack
+// would retain the failure only because the removal facts were
+// not confirmed durable before the ack, persisted history
+// carrying this attempt's Uninstall settles it instead.
+reconcile_history_failed_after_ack :: proc(name: string, rep: ^Install_Kernel_Report, handled, settled, removal_owed, removal_facts_durable: bool) -> bool {
+	failed := history_failed_after_ack(rep.history_failed, handled, settled, removal_owed, removal_facts_durable)
+	if failed && handled && settled && removal_owed && !removal_facts_durable &&
+	   removal_history_persisted(name, rep) {
+		return false
+	}
+	return failed
 }
 
 // removal_facts_durable_for_ack reports whether this attempt's
@@ -565,7 +614,7 @@ install_formula_one :: proc(
 		}
 		handled, settled := ack_kernel_history_obligation_committed(f.name, rep)
 		history_handled = handled
-		rep.history_failed = history_failed_after_ack(rep.history_failed, handled, settled, removal_owed, removal_facts_durable)
+		rep.history_failed = reconcile_history_failed_after_ack(f.name, rep, handled, settled, removal_owed, removal_facts_durable)
 		if handled && !settled {
 			fmt.eprintf("Warning: history event not recorded for %s %s; the pending-history obligation is retained for the next install or uninstall to drain\n", f.name, f.version)
 		}

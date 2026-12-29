@@ -1419,6 +1419,66 @@ test_nine_heredocs_on_one_line_all_tracked :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_ruby_cask_semicolon_scope_transitions_and_receiver_keyword :: proc(t: ^testing.T) {
+	real_sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// `end; on_linux do` closes the helper and opens the live
+	// Linux block on one line (net delta zero): the checksum
+	// inside must be retained, not discarded with the helper.
+	transition := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    1\n" +
+		"  end; on_linux do\n" +
+		"    sha256 \"" + real_sha + "\"\n" +
+		"  end\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(transition, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "semicolon transition cask parses")
+	testing.expect_value(t, c.sha256, real_sha)
+	// Helper opening and closing on one line, live block after.
+	one_line := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper; 1; end; on_linux do\n" +
+		"    sha256 \"" + real_sha + "\"\n" +
+		"  end\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(one_line, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "one-line helper transition cask parses")
+	testing.expect_value(t, c2.sha256, real_sha)
+	// `obj.then if true` inside a helper: `then` is a method
+	// name, `if` a postfix modifier opening nothing; the
+	// helper's end must clear exclusion before sha256.
+	receiver := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    value = obj.then if true\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c3, ok3 := parse_ruby_cask(receiver, "app")
+	defer destroy_ruby_cask(c3)
+	testing.expect(t, ok3, "receiver-then helper cask parses")
+	testing.expect_value(t, c3.sha256, real_sha)
+	testing.expect_value(t, ruby_block_depth_delta("value = obj.then if true"), 0)
+	testing.expect_value(t, ruby_block_depth_delta("value = obj&.then if true"), 0)
+	// Variable scope: assignment after the helper closes on a
+	// semicolon line stays in scope for interpolation.
+	var_scope := "cask \"app\" do\n" +
+		"  def helper\n" +
+		"    1\n" +
+		"  end; base = \"kept\"\n" +
+		"  url \"https://example.com/#{base}.tar.gz\"\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c4, ok4 := parse_ruby_cask(var_scope, "app")
+	defer destroy_ruby_cask(c4)
+	testing.expect(t, ok4, "variable-scope transition cask parses")
+	testing.expect_value(t, c4.url, "https://example.com/kept.tar.gz")
+}
+
+@(test)
 test_ruby_cask_directive_before_trailing_end :: proc(t: ^testing.T) {
 	// `url "..."; end` inside on_linux: the directive belongs to the
 	// Linux scope and must not be discarded with the closure (which

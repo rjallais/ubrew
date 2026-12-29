@@ -209,7 +209,7 @@ dag_formula_task :: proc(t: thread.Task) {
 		}
 		handled, settled := ack_kernel_history_obligation(f.name, &kernel_report)
 		history_handled = handled
-		kernel_report.history_failed = history_failed_after_ack(kernel_report.history_failed, handled, settled, removal_owed, removal_facts_durable)
+		kernel_report.history_failed = reconcile_history_failed_after_ack(f.name, &kernel_report, handled, settled, removal_owed, removal_facts_durable)
 		if handled && !settled {
 			sync.guard(&ctx.error_mutex)
 			ctx.error_flag = true

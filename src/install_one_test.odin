@@ -12,7 +12,9 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:sync"
 import "core:time"
+import "history"
 
 @(test)
 test_parse_install_one_defaults :: proc(t: ^testing.T) {
@@ -294,4 +296,31 @@ test_history_failed_after_ack :: proc(t: ^testing.T) {
 	testing.expect(t, !history_failed_after_ack(false, false, false, false, false), "unhandled ack keeps prior success")
 	// Clean attempt, settled ack: stays clean.
 	testing.expect(t, !history_failed_after_ack(false, true, true, true, true), "clean settled ack stays clean")
+}
+
+@(test)
+test_reconcile_history_failed_after_ack_persisted :: proc(t: ^testing.T) {
+	// Competing-consumer ordering: the retained payload was
+	// consumed and deleted by another lock holder, which
+	// recorded both events, before this attempt's durability
+	// check ran. The settled ack plus persisted Uninstall
+	// clears the failure; without the persisted event it stays.
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("reconcile")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+	rep := Install_Kernel_Report{
+		history_failed = true,
+		removed_existing = true,
+		removed_ubrew_owned = true,
+		removed_version = "1.0",
+		history_event_id = "deferred:foo:4242:attempt-1",
+	}
+	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, true, true, false), "no persisted Uninstall keeps failure")
+	writer: History_Writer
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "foo", version = "1.0", event_id = "deferred:foo:4242:attempt-1:uninstall"}), "competing consumer records Uninstall")
+	testing.expect(t, !reconcile_history_failed_after_ack("foo", &rep, true, true, true, false), "persisted Uninstall clears failure after settled ack")
+	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, false, true, false), "unsettled ack still fails despite persisted Uninstall")
 }

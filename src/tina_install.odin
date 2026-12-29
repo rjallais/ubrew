@@ -1297,7 +1297,18 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	removed_existing := present && report.removed_existing
 	removed_version := report.removed_version if removed_existing else ""
 	removed_owned := report.removed_ubrew_owned if removed_existing else false
-	if len(removed_version) == 0 && len(payload_removed_version) > 0 {
+	// Merge the payload's durable removal facts with the same
+	// prior-version preference as mark_removed_version: an early
+	// report can name an older keg removed first (foreign
+	// version 1) while the payload records the prior version 2
+	// removed afterwards, its later report writes having
+	// failed. Accepting the early report alone would record no
+	// Uninstall for the prior version and turn the replacement
+	// into an Upgrade from the deleted keg. Version and
+	// ownership stay paired from whichever source wins.
+	if len(payload_removed_version) > 0 &&
+	   (len(removed_version) == 0 ||
+	    (payload_removed_version == old_version && removed_version != old_version)) {
 		removed_existing = true
 		removed_version = payload_removed_version
 		removed_owned = payload_removed_owned
@@ -1755,6 +1766,14 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 					payload.target_committed = false
 					payload.target_retained = false
 				}
+				// Keg recovery is complete; only history
+				// remains. Persist that history-only state:
+				// retaining attempt_mutated/removal_in_progress
+				// would make a later uninstall refuse to
+				// remove the recovered keg solely because
+				// history is still pending.
+				payload.attempt_mutated = false
+				payload.removal_in_progress = false
 				_ = persist_deferred_recovery(installer.UBREW_ROOT, payload)
 				complete = false
 				history_barrier = true
@@ -4030,6 +4049,12 @@ drain_deferred_install_reaps :: proc() {
 					entry.target_committed = true
 					entry.target_retained = false
 				}
+				// History-only retention, as in consume:
+				// recovery is complete, so the retained
+				// payload must not carry mutation/removal
+				// flags that block a later uninstall.
+				entry.attempt_mutated = false
+				entry.removal_in_progress = false
 				entry.has_recovery = true
 				entry.recovery_persisted = persist_deferred_entry_recovery(entry)
 				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)

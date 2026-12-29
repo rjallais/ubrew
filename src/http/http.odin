@@ -438,18 +438,29 @@ Curlrc_Proxy :: struct {
 	// FTP source can refuse TLS and still receive the forwarded
 	// USERPWD password in plaintext, where the curl tool with
 	// ssl-reqd aborted before sending it. has_ssl_reqd stays set
-	// when a later no-ssl-reqd/=false clears the requirement, so
-	// the explicit disable is forwarded too.
-	ssl_reqd:        bool,
-	has_ssl_reqd:    bool,
+	// when a later no-ssl-reqd clears the requirement, so the
+	// explicit disable is forwarded too. The toggle is
+	// presence-only in the curl tool: a valued form
+	// (`ssl-reqd = false`) is trailing garbage it warns about
+	// (newer curl aborts), never a disable, so it sets
+	// invalid_ssl_reqd and apply refuses the transfer rather
+	// than forwarding CURLUSESSL_NONE and sending forwarded
+	// FTP credentials in plaintext. A later bare toggle clears
+	// the invalid flag, like invalid_max_redirs.
+	ssl_reqd:         bool,
+	has_ssl_reqd:     bool,
+	invalid_ssl_reqd: bool,
 	// Certificate-status (OCSP-stapling) verification
 	// (`cert-status`), forwarded as CURLOPT_SSL_VERIFYSTATUS.
 	// Without it a revoked certificate whose status response
 	// the curl tool would have rejected is accepted.
-	// has_cert_status stays set when a later
-	// no-cert-status/=false clears it, like ssl_reqd above.
-	cert_status:     bool,
-	has_cert_status: bool,
+	// has_cert_status stays set when a later no-cert-status
+	// clears it, like ssl_reqd above. Presence-only like
+	// ssl-reqd: a valued form sets invalid_cert_status and
+	// apply refuses instead of disabling the status check.
+	cert_status:         bool,
+	has_cert_status:     bool,
+	invalid_cert_status: bool,
 	// TLS version floor/ceiling (`tlsv1`/`-1`, `tlsv1.0` ..
 	// `tlsv1.3`, `tls-max`), forwarded as CURLOPT_SSLVERSION
 	// with the CURL_SSLVERSION_* encoding (floor in the low
@@ -551,6 +562,10 @@ Curlrc_Proxy :: struct {
 	has_cert:        bool,
 	cert_type:       string,
 	has_cert_type:   bool,
+	// cert_type_implicit: cert_type is the ENG a PKCS#11 cert
+	// URI selected, not an explicit cert-type; a later file
+	// cert drops it, an explicit cert-type replaces it.
+	cert_type_implicit: bool,
 	key:             string,
 	has_key:         bool,
 	key_type:        string,
@@ -581,6 +596,7 @@ Curlrc_Proxy :: struct {
 	has_proxy_cert:        bool,
 	proxy_cert_type:       string,
 	has_proxy_cert_type:   bool,
+	proxy_cert_type_implicit: bool, // as cert_type_implicit
 	proxy_key:             string,
 	has_proxy_key:         bool,
 	proxy_key_type:        string,
@@ -929,6 +945,14 @@ set_http_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 	cfg.has_http_auth = true
 }
 
+// curlrc_is_pkcs11_uri reports whether a cert value is a PKCS#11
+// URI (scheme case-insensitive, as in the curl tool), which must
+// be preserved whole instead of split as file:password.
+@(private)
+curlrc_is_pkcs11_uri :: proc(value: string) -> bool {
+	return len(value) > 7 && strings.equal_fold(value[:7], "pkcs11:")
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -1014,13 +1038,23 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			// `ssl-reqd`; existing .curlrc files can
 			// still use it, and dropping it would send
 			// forwarded FTP credentials in cleartext.
-			cfg.ssl_reqd =
-				(name == "ssl-reqd" || name == "ftp-ssl-reqd") &&
-				curlrc_bool_value(raw_value, true)
-			cfg.has_ssl_reqd = true
+			// Presence-only: any value is invalid (see
+			// invalid_ssl_reqd), never a boolean.
+			if len(raw_value) > 0 {
+				cfg.invalid_ssl_reqd = true
+			} else {
+				cfg.ssl_reqd = name == "ssl-reqd" || name == "ftp-ssl-reqd"
+				cfg.has_ssl_reqd = true
+				cfg.invalid_ssl_reqd = false
+			}
 		case "cert-status", "no-cert-status":
-			cfg.cert_status = name == "cert-status" && curlrc_bool_value(raw_value, true)
-			cfg.has_cert_status = true
+			if len(raw_value) > 0 {
+				cfg.invalid_cert_status = true
+			} else {
+				cfg.cert_status = name == "cert-status"
+				cfg.has_cert_status = true
+				cfg.invalid_cert_status = false
+			}
 		// TLS floor spellings are presence-only in the curl
 		// tool (no no-tlsv1.2 form; a trailing `= false` is
 		// warned about as garbage and the floor still
@@ -1145,20 +1179,44 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.proxy_crlfile = value
 			cfg.has_proxy_crlfile = true
 		case "cert":
-			// `cert file:password`: the curl tool splits at the
-			// first colon and uses the password as KEYPASSWD; a
-			// later cert without a password keeps an earlier one.
-			if idx := strings.index_byte(value, ':'); idx >= 0 {
-				cfg.cert = value[:idx]
-				cfg.key_passwd = value[idx + 1:]
-				cfg.has_key_passwd = true
-			} else {
+			// A PKCS#11 URI (`cert pkcs11:object=...;type=cert`)
+			// is the certificate value whole: splitting it at
+			// the first colon would store `pkcs11` as the
+			// certificate and the rest of the URI as its
+			// password. The curl tool also selects certificate
+			// type ENG for such a URI unless an explicit
+			// cert-type is configured (before or after); a
+			// later file certificate drops that implicit ENG.
+			if curlrc_is_pkcs11_uri(value) {
 				cfg.cert = value
+				if !cfg.has_cert_type || cfg.cert_type_implicit {
+					cfg.cert_type = "ENG"
+					cfg.has_cert_type = true
+					cfg.cert_type_implicit = true
+				}
+			} else {
+				// `cert file:password`: the curl tool splits
+				// at the first colon and uses the password
+				// as KEYPASSWD; a later cert without a
+				// password keeps an earlier one.
+				if idx := strings.index_byte(value, ':'); idx >= 0 {
+					cfg.cert = value[:idx]
+					cfg.key_passwd = value[idx + 1:]
+					cfg.has_key_passwd = true
+				} else {
+					cfg.cert = value
+				}
+				if cfg.cert_type_implicit {
+					cfg.cert_type = ""
+					cfg.has_cert_type = false
+					cfg.cert_type_implicit = false
+				}
 			}
 			cfg.has_cert = true
 		case "cert-type":
 			cfg.cert_type = value
 			cfg.has_cert_type = true
+			cfg.cert_type_implicit = false
 		case "key":
 			cfg.key = value
 			cfg.has_key = true
@@ -1169,20 +1227,37 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.key_passwd = value
 			cfg.has_key_passwd = true
 		case "proxy-cert":
-			// As `cert`: `proxy-cert file:password` splits at
-			// the first colon into the proxy key password; a
-			// later bare proxy-cert keeps an earlier password.
-			if idx := strings.index_byte(value, ':'); idx >= 0 {
-				cfg.proxy_cert = value[:idx]
-				cfg.proxy_key_passwd = value[idx + 1:]
-				cfg.has_proxy_key_passwd = true
-			} else {
+			// As `cert`: a PKCS#11 URI stays whole with an
+			// implicit ENG proxy certificate type; otherwise
+			// `proxy-cert file:password` splits at the first
+			// colon into the proxy key password, and a later
+			// bare proxy-cert keeps an earlier password.
+			if curlrc_is_pkcs11_uri(value) {
 				cfg.proxy_cert = value
+				if !cfg.has_proxy_cert_type || cfg.proxy_cert_type_implicit {
+					cfg.proxy_cert_type = "ENG"
+					cfg.has_proxy_cert_type = true
+					cfg.proxy_cert_type_implicit = true
+				}
+			} else {
+				if idx := strings.index_byte(value, ':'); idx >= 0 {
+					cfg.proxy_cert = value[:idx]
+					cfg.proxy_key_passwd = value[idx + 1:]
+					cfg.has_proxy_key_passwd = true
+				} else {
+					cfg.proxy_cert = value
+				}
+				if cfg.proxy_cert_type_implicit {
+					cfg.proxy_cert_type = ""
+					cfg.has_proxy_cert_type = false
+					cfg.proxy_cert_type_implicit = false
+				}
 			}
 			cfg.has_proxy_cert = true
 		case "proxy-cert-type":
 			cfg.proxy_cert_type = value
 			cfg.has_proxy_cert_type = true
+			cfg.proxy_cert_type_implicit = false
 		case "proxy-key":
 			cfg.proxy_key = value
 			cfg.has_proxy_key = true
@@ -1474,7 +1549,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// URL, never written back into cfg, so a shared parallel
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
-	if cfg.invalid_max_redirs || cfg.invalid_ssl_version {
+	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to

@@ -807,6 +807,91 @@ write_ruby_excluded_literal_suffix :: proc(
 	}
 }
 
+// Ruby_Masked_Segment is one semicolon-separated statement of a
+// masked line, with its own scope-depth delta and the cumulative
+// delta through it. Scope transitions must be processed in
+// segment order, not by the line's net delta alone: in
+// `end; on_linux do` the net delta is zero, but the first
+// segment closes an excluded helper and the second opens a live
+// block whose checksum the net judgement discarded.
+@(private)
+Ruby_Masked_Segment :: struct {
+	start:      int, // byte range in the masked line
+	end:        int,
+	delta:      int,
+	cumulative: int,
+}
+
+@(private)
+ruby_masked_segments :: proc(masked: string) -> []Ruby_Masked_Segment {
+	segments := make([dynamic]Ruby_Masked_Segment, 0, 4, context.temp_allocator)
+	cumulative := 0
+	seg_start := 0
+	for i := 0; i <= len(masked); i += 1 {
+		if i < len(masked) && masked[i] != ';' {
+			continue
+		}
+		delta := ruby_block_depth_delta(strings.trim_space(masked[seg_start:i]))
+		cumulative += delta
+		append(&segments, Ruby_Masked_Segment{
+			start = seg_start, end = i, delta = delta, cumulative = cumulative,
+		})
+		seg_start = i + 1
+	}
+	return segments[:]
+}
+
+// ruby_write_live_segments processes a masked line's segments in
+// order from an initial exclusion state (excluded_from, -1 when
+// live), writing each live segment to builder as its own line
+// and dropping excluded/helper segments. A segment that closes
+// the excluded scope clears exclusion for the segments after
+// it; a live segment opening a helper scope (or, when
+// exclude_other_cask, another cask's header) re-engages
+// exclusion until its matching close. Returns the exclusion
+// state at line end, whether anything was written, and whether
+// the last segment opened an endless helper (whose multiline
+// literal body the caller must then skip). Depth is judged by
+// segment cumulatives against depth_before.
+@(private)
+ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string, locals: []string, segments: []Ruby_Masked_Segment, depth_before, excluded_from: int, selected: string, exclude_other_cask: bool) -> (excluded_out: int, wrote: bool, endless_helper: bool) {
+	stripped := strip_quoted_literals(code, context.temp_allocator, locals)
+	offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
+	excluded_out = excluded_from
+	for seg, idx in segments {
+		depth_after := depth_before + seg.cumulative
+		if excluded_out >= 0 {
+			if depth_after <= excluded_out {
+				excluded_out = -1
+			}
+			continue
+		}
+		seg_masked := strings.trim_space(masked[seg.start:seg.end])
+		seg_text := strings.trim_space(code[offset + seg.start:offset + seg.end])
+		if len(seg_text) == 0 {
+			continue
+		}
+		opens_helper := ruby_line_opens_helper_scope(seg_masked)
+		if !opens_helper && exclude_other_cask && depth_after - seg.delta <= 1 {
+			if token, ok := parse_cask_header_line(seg_text); ok && token != selected {
+				opens_helper = true
+			}
+		}
+		if opens_helper {
+			if seg.delta > 0 {
+				excluded_out = depth_after - seg.delta
+			} else if idx == len(segments) - 1 {
+				endless_helper = true
+			}
+			continue
+		}
+		strings.write_string(builder, seg_text)
+		strings.write_byte(builder, '\n')
+		wrote = true
+	}
+	return excluded_out, wrote, endless_helper
+}
+
 // selected_cask_source returns the source of the cask selected by
 // top_level_cask_token — its header through the matching end —
 // with helper def/class/module bodies removed, so download-field
@@ -1033,6 +1118,27 @@ selected_cask_source :: proc(src: string) -> string {
 		}
 		// Inside the selected cask.
 		if excluded_from >= 0 {
+			if !was_pending && !strings.has_suffix(masked, "\\") &&
+			   strings.contains(masked, ";") {
+				// Process scope transitions in segment
+				// order: `end; on_linux do` closes the
+				// helper and opens a live block on one
+				// line (net delta zero), and the live
+				// remainder must be kept, not discarded
+				// with the helper exclusion.
+				segments := ruby_masked_segments(masked)
+				new_excluded, _, endless := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, false)
+				excluded_from = new_excluded
+				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+					excluded_literal = true
+				}
+				depth += delta
+				if depth < cask_depth {
+					break
+				}
+				continue
+			}
 			depth += delta
 			if depth <= excluded_from {
 				excluded_from = -1
@@ -1064,6 +1170,25 @@ selected_cask_source :: proc(src: string) -> string {
 			continue
 		}
 		if ruby_line_opens_helper_scope(masked) {
+			if !was_pending && !strings.has_suffix(masked, "\\") &&
+			   strings.contains(masked, ";") {
+				// A helper that opens and closes on this
+				// line (`def helper; 1; end; on_linux do`)
+				// excludes only its own segments; live
+				// segments after its close are kept.
+				segments := ruby_masked_segments(masked)
+				new_excluded, _, endless := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, false)
+				excluded_from = new_excluded
+				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+					excluded_literal = true
+				}
+				depth += delta
+				if depth < cask_depth {
+					break
+				}
+				continue
+			}
 			// Helper body: drop it (a one-line or endless def
 			// drops only its own line). Platform blocks are
 			// not helper scopes and stay for the caller. An
@@ -1182,6 +1307,24 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 				}
 			}
 		}
+		if excluded_from >= 0 && !exclude_pending && !was_pending &&
+		   !strings.has_suffix(masked, "\\") && strings.contains(masked, ";") {
+			// Segment-order transitions, as in
+			// selected_cask_source: `end; base = "..."` keeps
+			// the assignment after the excluded scope closes.
+			segments := ruby_masked_segments(masked)
+			new_excluded, _, endless := ruby_write_live_segments(
+				&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, header_allowed)
+			excluded_from = new_excluded
+			if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+				excluded_literal = true
+			}
+			depth += delta
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
 		if excluded_from >= 0 {
 			depth += delta
 			if depth < 0 {
@@ -1269,6 +1412,21 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			}
 		}
 		if ruby_line_opens_helper_scope(masked) {
+			if !was_pending && !strings.has_suffix(masked, "\\") &&
+			   strings.contains(masked, ";") {
+				segments := ruby_masked_segments(masked)
+				new_excluded, _, endless := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, header_allowed)
+				excluded_from = new_excluded
+				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+					excluded_literal = true
+				}
+				depth += delta
+				if depth < 0 {
+					depth = 0
+				}
+				continue
+			}
 			if delta > 0 {
 				excluded_from = depth
 			} else if noncode.literal.active || noncode.heredoc_count > 0 {
@@ -1757,6 +1915,30 @@ ruby_assigned_opener :: proc(s, kw: string) -> bool {
 	return false
 }
 
+// ruby_word_qualified_before reports whether the word at
+// s[start] is qualified as a method/variable name rather than a
+// keyword: receiver-qualified (`obj.then`, `obj. then`,
+// `obj&.then`, `Foo::then`) or glued to `@`/`$`/`:` (`@then`,
+// `$then`, `:then`). Such a word cannot make a following
+// modifier keyword (`obj.then if true`) an expression opener.
+@(private)
+ruby_word_qualified_before :: proc(s: string, start: int) -> bool {
+	if start > 0 && (s[start - 1] == '@' || s[start - 1] == '$' || s[start - 1] == ':') {
+		return true
+	}
+	j := start - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return false
+	}
+	if s[j] == '.' {
+		return true
+	}
+	return s[j] == ':' && j > 0 && s[j - 1] == ':'
+}
+
 // ruby_nested_expr_opener_count counts block-expression openers
 // in masked segment s that sit in expression position after
 // another token: `= begin` (a parameter default or assignment),
@@ -1879,18 +2061,13 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 			modifier_guard := (prev_word == "return" || prev_word == "yield") &&
 				(word == "if" || word == "unless" ||
 				 word == "while" || word == "until")
-			// `foo.begin while false` / `@ensure if true`:
-			// begin/ensure as a method or variable name takes
-			// a modifier keyword, it opens no body.
-			if prev_word == "begin" || prev_word == "ensure" {
-				m := k
-				for m >= 0 && (s[m] == ' ' || s[m] == '\t') {
-					m -= 1
-				}
-				if (m >= 0 && s[m] == '.') ||
-				   (k >= 0 && (s[k] == '@' || s[k] == '$' || s[k] == ':')) {
-					modifier_guard = true
-				}
+			// `obj.then if true` / `foo.begin while false` /
+			// `@ensure if true`: a receiver-qualified (or
+			// @/$/: glued) preceding word is a method or
+			// variable name, not a statement keyword, so the
+			// following keyword is a modifier, opening no body.
+			if ruby_word_qualified_before(s, k + 1) {
+				modifier_guard = true
 			}
 			if !modifier_guard {
 				switch prev_word {
@@ -2370,18 +2547,12 @@ ruby_expr_opener_position :: proc(s: string, start: int, word: string) -> bool {
 		modifier_guard := (prev_word == "return" || prev_word == "yield") &&
 			(word == "if" || word == "unless" ||
 			 word == "while" || word == "until")
-		// `foo.begin while false`: begin as a method name
-		// takes a modifier keyword, it opens no body (see
+		// `obj.then if true` / `foo.begin while false`: a
+		// receiver-qualified preceding word is a method name,
+		// so the following keyword is a modifier (see
 		// ruby_nested_expr_opener_count_excluding).
-		if prev_word == "begin" || prev_word == "ensure" {
-			m := k
-			for m >= 0 && (s[m] == ' ' || s[m] == '\t') {
-				m -= 1
-			}
-			if (m >= 0 && s[m] == '.') ||
-			   (k >= 0 && (s[k] == '@' || s[k] == '$' || s[k] == ':')) {
-				modifier_guard = true
-			}
+		if ruby_word_qualified_before(s, k + 1) {
+			modifier_guard = true
 		}
 		if modifier_guard {
 			return false
@@ -4937,7 +5108,11 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			!(i + 1 < len(s) && s[i + 1] == ':')
 		if glued_prev || is_label {
 			statement_start = false
-			prev_word = word
+			// A qualified method name or label is not the
+			// keyword it spells: `obj.then if true` must not
+			// leave prev_word="then" to make the modifier
+			// `if` an expression opener.
+			prev_word = ""
 			prev_char = s[i - 1]
 			continue
 		}

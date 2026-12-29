@@ -1246,6 +1246,30 @@ test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
 	target, terr = os.read_link(active_repair, context.temp_allocator)
 	testing.expect(t, terr == nil && target == foreign_target, "active repair claim untouched")
 
+	// Claim published after this pass scanned the directory:
+	// the cached scan must not let cleanup report complete
+	// over the now-absent destination (the competitor would
+	// restore the owned link after the keg was deleted). The
+	// changed directory is rescanned at the absent-destination
+	// decision, and the active claim keeps cleanup incomplete.
+	late_dir := fmt.tprintf("%s/late", base)
+	mkdir_p(t, late_dir)
+	late_index: Stranded_Claim_Index
+	stranded_claim_index_init(&late_index)
+	defer stranded_claim_index_destroy(&late_index)
+	testing.expect(t, ensure_stranded_claims_scanned(&late_index, late_dir), "initial late-dir scan conclusive")
+	late_claim := fmt.tprintf("%s/.ubrew-remove-%d-106-tool", late_dir, os.get_pid())
+	// A competing claim sequence registers its publication
+	// before moving the entry; simulate that record here.
+	testing.expect(t, register_claim_publication(late_dir, fmt.tprintf(".ubrew-remove-%d-106-tool", os.get_pid()), "tool"),
+		"late claim registered")
+	defer unregister_claim_publication(late_claim)
+	_ = os.symlink(keg, late_claim)
+	late_complete, _ := remove_owned_link_matching(fmt.tprintf("%s/tool", late_dir), keg, "", true, &late_index)
+	testing.expect(t, !late_complete, "claim published after scan keeps cleanup incomplete")
+	target, terr = os.read_link(late_claim, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "late active claim untouched")
+
 	// Bounded active claim with no metadata: its destination is
 	// unknown, so cleanup in its directory is incomplete and the
 	// claim is retained for its claimer.

@@ -998,20 +998,72 @@ tap_ssh_expose_split_pending_option :: proc(words: ^[dynamic]string, idx: int, p
 	inject_at(words, idx + 1, token)
 }
 
+// tap_ssh_scan walks the option words after the program,
+// marking operand words (is_operand) and, for each, the index
+// of the consuming option or redirection operator
+// (operand_owner, -1 when none). A consuming option keeps its
+// operand across intervening shell redirections and their
+// targets: in `ssh -i 2>/dev/null "$KEY"` the shell removes
+// the redirection before SSH runs, so "$KEY" is still -i's
+// operand and enforced options must insert before -i, never
+// between the redirection and the key (SSH would consume the
+// inserted -o as the identity filename). Redirection targets
+// are operands of their operator likewise.
 @(private)
-tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (insert_at: int, is_operand: []bool) {
+tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (insert_at: int, is_operand: []bool, operand_owner: []int) {
 	is_operand = make([]bool, len(words), context.temp_allocator)
+	operand_owner = make([]int, len(words), context.temp_allocator)
+	for idx in 0 ..< len(words) {
+		operand_owner[idx] = -1
+	}
 	insert_at = len(words)
 	// OpenSSH single-letter options taking an operand (attached or
 	// next word). plink's are mostly long; the short ones listed take
 	// the next word.
 	ssh_operand_opts :: "BbcDEeFIiJLlmOoPpQRSWw"
+	// mark_operand marks the operand of the option/operator at
+	// owner, searching from start across any redirections (whose
+	// targets are marked as their operators' operands). Returns
+	// the index just past the operand, or start when no operand
+	// word follows (end, separator, or `--`).
+	mark_operand :: proc(words: [dynamic]string, is_operand: []bool, operand_owner: []int, owner, start: int) -> int {
+		i := start
+		for i < len(words) {
+			if tap_shell_is_separator(words[i]) {
+				return start
+			}
+			if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
+				is_operand[i] = true
+				operand_owner[i] = owner
+				if !attached && i + 1 < len(words) && !tap_shell_is_separator(words[i + 1]) {
+					is_operand[i + 1] = true
+					operand_owner[i + 1] = i
+					i += 2
+				} else {
+					i += 1
+				}
+				continue
+			}
+			break
+		}
+		if i >= len(words) {
+			return start
+		}
+		// `--` here is the option's operand word, not the
+		// option terminator: getopt consumes it as the
+		// argument (`ssh -i --` names -- as the identity).
+		is_operand[i] = true
+		operand_owner[i] = owner
+		return i + 1
+	}
 	i := program_idx + 1
 	// env -S 'ssh -i' "$KEY": the word after the split operand is
-	// the trailing option's operand, not a free argument.
+	// the trailing option's operand, not a free argument (across
+	// any intervening redirection, as above).
 	if _, _, _, pending := tap_ssh_split_pending_option(words[:], program_idx, plink); pending && i < len(words) && !tap_shell_is_separator(words[i]) {
-		is_operand[i] = true
-		i += 1
+		if next := mark_operand(words, is_operand, operand_owner, program_idx, i); next > i {
+			i = next
+		}
 	}
 	for i < len(words) {
 		if tap_shell_is_separator(words[i]) {
@@ -1021,13 +1073,19 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		if is_redirection, attached := tap_shell_redirection(words[i]); is_redirection {
 			if !attached && i + 1 < len(words) {
 				is_operand[i + 1] = true
+				operand_owner[i + 1] = i
 				i += 2
 			} else {
 				i += 1
 			}
 			continue
 		}
-		word := tap_shell_decode(words[i])
+		// A redirection glued to the option word (`-o>log
+		// BatchMode=no`) is not part of the option: judge the
+		// prefix, whose last letter may still consume the
+		// following operand word.
+		option_raw, _ := tap_shell_split_glued_redirection(words[i])
+		word := tap_shell_decode(option_raw)
 		if word == "--" {
 			insert_at = i
 			break
@@ -1039,9 +1097,8 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		if plink {
 			switch strings.to_lower(word, context.temp_allocator) {
 			case "-p", "-l", "-pw", "-i", "-m", "-load", "-proxycmd", "-nc", "-d", "-l2", "-r", "-log", "-sshlog", "-sessionlog":
-				if i + 1 < len(words) {
-					is_operand[i + 1] = true
-					i += 2
+				if next := mark_operand(words, is_operand, operand_owner, i, i + 1); next > i + 1 {
+					i = next
 					continue
 				}
 			}
@@ -1051,20 +1108,57 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		// Combined short options: walk letters; an operand-taking
 		// letter consumes the rest of the word, or the next word
 		// when it is last.
-		consumed_next := false
+		next_i := i + 1
 		for j := 1; j < len(word); j += 1 {
 			if strings.index_byte(ssh_operand_opts, word[j]) < 0 {
 				continue
 			}
-			if j == len(word) - 1 && i + 1 < len(words) {
-				is_operand[i + 1] = true
-				consumed_next = true
+			if j == len(word) - 1 {
+				if next := mark_operand(words, is_operand, operand_owner, i, i + 1); next > i + 1 {
+					next_i = next
+				}
 			}
 			break
 		}
-		i += 2 if consumed_next else 1
+		i = next_i
 	}
-	return insert_at, is_operand
+	return insert_at, is_operand, operand_owner
+}
+
+// tap_operand_index returns the operand word owned by the
+// option at owner (see tap_ssh_scan), or -1 when it has none:
+// the operand may sit past intervening redirections, so it is
+// not necessarily owner+1.
+@(private)
+tap_operand_index :: proc(words: [dynamic]string, operand_owner: []int, owner: int) -> int {
+	for candidate, idx in operand_owner {
+		if candidate != owner {
+			continue
+		}
+		// Intervening redirection operators are marked with
+		// the consuming option as owner; the operand is the
+		// first owned word that is not such an operator.
+		if is_redirection, _ := tap_shell_redirection(words[idx]); is_redirection {
+			continue
+		}
+		return idx
+	}
+	return -1
+}
+
+// tap_operand_root_owner follows an operand's owner chain to
+// the consuming option: a redirection target between an option
+// and its operand is owned by the operator, which is itself
+// marked owned by the option, and insertion must precede the
+// option, not land between it and the redirection.
+@(private)
+tap_operand_root_owner :: proc(is_operand: []bool, operand_owner: []int, idx: int) -> int {
+	owner := operand_owner[idx]
+	for owner >= 0 && owner < len(is_operand) && is_operand[owner] &&
+	    operand_owner[owner] >= 0 && operand_owner[owner] != owner {
+		owner = operand_owner[owner]
+	}
+	return owner
 }
 
 // tap_shell_word_expandable reports whether the shell would expand
@@ -2309,7 +2403,7 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 		words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)
 		return true
 	}
-	insert_at, is_operand := tap_ssh_scan(inner, false, program_idx)
+	insert_at, is_operand, operand_owner := tap_ssh_scan(inner, false, program_idx)
 	// Positional forwarding ("$@", "$0", "${0}", ...) ends the
 	// embedded option list: words after it land after the forwarded
 	// destination, and the forwarding word itself is not an
@@ -2332,8 +2426,12 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	for i := program_idx + 1; i < insert_at; i += 1 {
 		if tap_shell_word_expandable(inner[i]) {
 			expandable_at = i
-			expandable_insert_at = i - 1 if is_operand[i] else i
-			if is_operand[i] && i == program_idx + 1 {
+			// Insert before the consuming option/operator,
+			// which may sit before intervening redirections
+			// (`ssh -i 2>/dev/null "$KEY"`), never between
+			// the redirection and the operand.
+			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
+			if is_operand[i] && expandable_insert_at == program_idx && tap_operand_index(inner, operand_owner, program_idx) == i {
 				if _, _, _, pending := tap_ssh_split_pending_option(inner[:], program_idx, false); pending {
 					expandable_insert_at = i + 1
 				}
@@ -2359,10 +2457,10 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 			if word[j] == 'o' {
 				rest := word[j + 1:]
 				if len(rest) == 0 {
-					if i + 1 < len(inner) {
-						operand_raw, operand_redirection := tap_shell_split_glued_redirection(inner[i + 1])
+					if operand_idx := tap_operand_index(inner, operand_owner, i); operand_idx >= 0 {
+						operand_raw, operand_redirection := tap_shell_split_glued_redirection(inner[operand_idx])
 						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
-							append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i + 1,
+							append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, operand_idx,
 								strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator))
 							found = true
 							found_at = i
@@ -2476,7 +2574,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			split_batch_yes = true
 		}
 	}
-	insert_at, is_operand := tap_ssh_scan(words, false, scan_idx)
+	insert_at, is_operand, operand_owner := tap_ssh_scan(words, false, scan_idx)
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found := false
 	found_at := -1
@@ -2490,10 +2588,12 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			expandable_at = i
 			// An option operand keeps its option and a redirection
 			// operand keeps its operator (`ssh 2> "$LOG"`): in both
-			// cases insertion goes before the preceding word, never
-			// between operator/option and operand.
-			expandable_insert_at = i - 1 if is_operand[i] else i
-			if is_operand[i] && i == scan_idx + 1 {
+			// cases insertion goes before the consuming
+			// option/operator, which may sit before intervening
+			// redirections (`ssh -i 2>/dev/null "$KEY"`), never
+			// between a redirection and the operand.
+			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
+			if is_operand[i] && expandable_insert_at == scan_idx && tap_operand_index(words, operand_owner, scan_idx) == i {
 				if _, _, _, pending := tap_ssh_split_pending_option(words[:], scan_idx, false); pending {
 					// The option lives inside the split string;
 					// inserting before the split operand would
@@ -2529,10 +2629,10 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			if word[j] == 'o' {
 				rest := word[j + 1:]
 				if len(rest) == 0 {
-					if i + 1 < len(words) {
-						operand_raw, operand_redirection := tap_shell_split_glued_redirection(words[i + 1])
+					if operand_idx := tap_operand_index(words, operand_owner, i); operand_idx >= 0 {
+						operand_raw, operand_redirection := tap_shell_split_glued_redirection(words[operand_idx])
 						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
-							words[i + 1] = strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator)
+							words[operand_idx] = strings.concatenate({"BatchMode=yes", operand_redirection}, context.temp_allocator)
 							found = true
 							found_at = i
 						}
@@ -2623,7 +2723,7 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	if script_idx < 0 {
 		tap_ssh_expose_split_pending_option(&words, scan_idx, true)
 	}
-	insert_at, is_operand := tap_ssh_scan(words, true, scan_idx)
+	insert_at, is_operand, _ := tap_ssh_scan(words, true, scan_idx)
 	for i in scan_idx + 1 ..< insert_at {
 		word := words[i]
 		if is_operand[i] {

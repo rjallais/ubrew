@@ -3911,6 +3911,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 @(private)
 deferred_payload_history_only :: proc(payload: Deferred_Recovery_Payload) -> bool {
     return !payload.attempt_mutated && !payload.target_retained &&
+        !payload.removal_in_progress &&
         (payload.history_install_pending || payload.history_uninstall_pending)
 }
 
@@ -4069,9 +4070,13 @@ remove_formula :: proc(name: string, missing_ok: bool, record_history := true) -
         return false
     }
     defer posix.close(lock_fd)
-    history_only := deferred_history_only(name)
     if !consume_deferred_recovery(name) {
-        if !history_only {
+        // Judge history-only on the state consume left behind,
+        // not a pre-consumption snapshot: consume may have
+        // finished keg recovery and retained the payload as
+        // history-only, in which case removal proceeds and the
+        // durable queue settles history behind it.
+        if !deferred_history_only(name) {
             fmt.eprintf("Error: deferred recovery for %s could not complete; leaving it in place\n", name)
             return false
         }
@@ -10086,7 +10091,25 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 				append(&targets, Upgrade_Target{name = name, lookup_name = name, is_cask = false, current_version = formula_ver})
 			}
 			if found_cask {
-				append(&targets, Upgrade_Target{name = name, lookup_name = cask_lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = cask_installed_name, cask_fingerprint = cask_fingerprint})
+				// Deduplicate by selected installation
+				// directory: `upgrade --cask app app` (or a
+				// repeated Brewfile entry) captures the same
+				// version/fingerprint twice, and the second
+				// upgrade would fail its fingerprint check
+				// after the first changed the version
+				// directory, failing a command that did
+				// upgrade the cask. The fingerprint check
+				// itself stays for concurrent replacements.
+				duplicate := false
+				for t in targets {
+					if t.is_cask && t.cask_installed_name == cask_installed_name {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					append(&targets, Upgrade_Target{name = name, lookup_name = cask_lookup_name, is_cask = true, current_version = cask_ver, cask_installed_name = cask_installed_name, cask_fingerprint = cask_fingerprint})
+				}
 			}
 		}
 	} else {
@@ -10123,7 +10146,16 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 					fmt.printf("==> Skipping cask %s: changed while being selected\n", c.name)
 					continue
 				}
-				append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
+				duplicate := false
+				for t in targets {
+					if t.is_cask && t.cask_installed_name == installed_name {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					append(&targets, Upgrade_Target{name = c.name, lookup_name = lookup_name, is_cask = true, current_version = version, cask_installed_name = installed_name, cask_fingerprint = fingerprint})
+				}
 			}
 		}
 	}
