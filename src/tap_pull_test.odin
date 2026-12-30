@@ -1623,6 +1623,158 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`for ((i=1<<2;i<3;i++)); do ssh; done`, "ssh"),
 		`for ((i=1<<2 ; i<3 ; i++)) ; do ssh -o BatchMode=yes ; done`,
 	)
+	// An ANSI-C quoted heredoc delimiter is matched against the
+	// body by its decoded spelling: <<$'E\x4fF' terminates at the
+	// EOF line, not at a line spelling the raw escapes, so the
+	// SSH command after it is not swallowed as heredoc text.
+	// Hex, octal, and unicode escapes, concatenation with plain
+	// text, tab-stripping, an unrecognized escape staying
+	// literal, and an escaped quote all decode the same way,
+	// for plink's -batch as well as ssh's BatchMode.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'E\\x4fF' >/dev/null\nsetup\nEOF\nexec ssh", "ssh"),
+		"cat <<$'E\\x4fF' >/dev/null\nsetup\nEOF\nexec ssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'\\105\\117\\106'\nsetup\nEOF\nssh", "ssh"),
+		"cat <<$'\\105\\117\\106'\nsetup\nEOF\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'E\\u004fF'\nsetup\nEOF\nssh -o BatchMode=no", "ssh"),
+		"cat <<$'E\\u004fF'\nsetup\nEOF\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<E$'\\x4f'F\nsetup\nEOF\nssh", "ssh"),
+		"cat <<E$'\\x4f'F\nsetup\nEOF\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<-$'E\\x4fF'\n\tsetup\n\tEOF\nssh", "ssh"),
+		"cat <<-$'E\\x4fF'\n\tsetup\n\tEOF\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'E\\qF'\nsetup\nE\\qF\nssh", "ssh"),
+		"cat <<$'E\\qF'\nsetup\nE\\qF\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'E\\'F'\nsetup\nE'F\nssh", "ssh"),
+		"cat <<$'E\\'F'\nsetup\nE'F\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<$'E\\x4fF'\nsetup\nEOF\nexec plink -i key.ppk", "plink"),
+		"cat <<$'E\\x4fF'\nsetup\nEOF\nexec plink -i key.ppk -batch",
+	)
+	// flock/runuser -c takes a shell command string: the SSH
+	// inside it is a nested command, so BatchMode is enforced
+	// inside the string (ahead of the destination it names, and
+	// rewriting an embedded BatchMode=no), never appended after
+	// the string where flock/runuser reject it as an extra
+	// argument. Separate, attached, cluster, and long forms,
+	// behind setup segments and other wrappers, and inside a
+	// shell -c script all resolve to the same nested rewrite;
+	// the command-name form (`flock file ssh`) still puts the
+	// option on ssh as a wrapped command word.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock /tmp/lock -c 'ssh host'`, "ssh"),
+		`flock /tmp/lock -c 'ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock -n -w 5 /tmp/lock --command 'ssh -oBatchMode=no host'`, "ssh"),
+		`flock -n -w 5 /tmp/lock --command 'ssh -oBatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock /tmp/lock -c "ssh -i $KEY host"`, "ssh"),
+		`flock /tmp/lock -c "ssh -o BatchMode=yes -i $KEY host"`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock /tmp/lock ssh`, "ssh"),
+		`flock /tmp/lock ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser -l alice -c 'ssh host'`, "ssh"),
+		`runuser -l alice -c 'ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser alice --command='ssh host'`, "ssh"),
+		`runuser alice --command='ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser --session-command 'ssh host' alice`, "ssh"),
+		`runuser --session-command 'ssh -o BatchMode=yes host' alice`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser -lc 'ssh host' alice`, "ssh"),
+		`runuser -lc 'ssh -o BatchMode=yes host' alice`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser -c'ssh host' alice`, "ssh"),
+		`runuser -c'ssh -o BatchMode=yes host' alice`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo flock /tmp/lock -c 'ssh host'`, "ssh"),
+		`sudo flock /tmp/lock -c 'ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd /tmp && flock /tmp/lock -c 'ssh host'`, "ssh"),
+		`cd /tmp && flock /tmp/lock -c 'ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'flock /tmp/lock -c "ssh host"' --`, "ssh"),
+		`sh -c 'flock /tmp/lock -c "ssh -o BatchMode=yes host"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 flock /tmp/lock -c 'ssh host'`, "ssh"),
+		`timeout 10 flock /tmp/lock -c 'ssh -o BatchMode=yes host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<EOF\nsetup\nEOF\nflock /tmp/lock -c 'ssh host'", "ssh"),
+		"cat <<EOF\nsetup\nEOF\nflock /tmp/lock -c 'ssh -o BatchMode=yes host'",
+	)
+	// The plink analogue: -batch lands inside the command
+	// string, an existing -batch there suppresses it, and a
+	// flock string inside a shell -c script is rewritten rather
+	// than forwarding -batch to flock after the placeholder.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock /tmp/lock -c 'plink -i key.ppk host'`, "plink"),
+		`flock /tmp/lock -c 'plink -batch -i key.ppk host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`runuser alice -c 'plink host'`, "plink"),
+		`runuser alice -c 'plink -batch host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`flock /tmp/lock -c 'plink -batch host'`, "plink"),
+		`flock /tmp/lock -c 'plink -batch host'`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'flock /tmp/lock -c "plink host"' --`, "plink"),
+		`sh -c 'flock /tmp/lock -c "plink -batch host"' --`,
+	)
 	// A wrapper option's operand that spells ssh is not the
 	// transport: `sudo -u ssh` runs the expandable command as
 	// user ssh, so the enforced option belongs after that

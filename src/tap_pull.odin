@@ -1573,6 +1573,60 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 	return split_candidate
 }
 
+// Tap_Wrapper_Spec is the option grammar of a known wrapper
+// command that runs another command as its argument (timeout,
+// sudo, flock, ...): which options consume an operand, how many
+// leading operands precede the command word, and so on. Shared by
+// the wrapped-invocation walk and the command-string operand
+// finder (flock/runuser -c).
+@(private)
+Tap_Wrapper_Spec :: struct {
+	operand_short: string, // short-option letters taking an operand
+	operand_long:  []string, // long options taking a separate operand
+	leading:       int, // non-option operands before the command
+	assignments:   bool, // NAME=value words precede the command
+	list_clears:   bool, // taskset: -c list replaces the mask operand
+}
+
+@(private)
+tap_wrapper_spec :: proc(program: string) -> (Tap_Wrapper_Spec, bool) {
+	switch program {
+	case "sudo", "sudo.exe":
+		return {"ughpCTDRUrtcae",
+			[]string{"user", "group", "host", "prompt", "close-from",
+				"command-timeout", "chdir", "chroot", "other-user",
+				"role", "type", "login-class", "auth-type"}, 0, true, false}, true
+	case "doas":
+		return {"uC", nil, 0, true, false}, true
+	case "timeout", "timeout.exe":
+		return {"ks", []string{"kill-after", "signal"}, 1, false, false}, true
+	case "nice":
+		return {"n", []string{"adjustment"}, 0, false, false}, true
+	case "ionice":
+		return {"cnPup", []string{"class", "level", "pgid", "uid", "pid"}, 0, false, false}, true
+	case "stdbuf":
+		return {"ioe", []string{"input", "output", "error"}, 0, false, false}, true
+	case "flock":
+		return {"wEc", []string{"timeout", "conflict-exit-code", "command"}, 1, false, false}, true
+	case "setsid", "nohup":
+		return {"", nil, 0, false, false}, true
+	case "chrt":
+		return {"PTDp", []string{"period", "runtime", "deadline", "pid"}, 1, false, false}, true
+	case "taskset":
+		return {"cp", []string{"cpu-list", "pid"}, 1, false, true}, true
+	case "runuser":
+		return {"ugGcsw",
+			[]string{"user", "group", "supp-group", "command",
+				"session-command", "shell",
+				"whitelist-environment"}, 0, false, false}, true
+	case "chroot":
+		return {"ug", []string{"userspec", "groups"}, 1, false, false}, true
+	case "watch":
+		return {"n", []string{"interval"}, 0, false, false}, true
+	}
+	return {}, false
+}
+
 // tap_ssh_wrapped_invocation_index locates a named SSH (or plink)
 // program passed as an argument to an unsupported wrapper command,
 // e.g. `timeout "$SSH_TIMEOUT" ssh` under an explicit ssh variant.
@@ -1608,49 +1662,6 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 // skipped rather than guessed at.
 @(private)
 tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> int {
-	Wrapper_Spec :: struct {
-		operand_short: string, // short-option letters taking an operand
-		operand_long:  []string, // long options taking a separate operand
-		leading:       int, // non-option operands before the command
-		assignments:   bool, // NAME=value words precede the command
-		list_clears:   bool, // taskset: -c list replaces the mask operand
-	}
-	spec_for :: proc(program: string) -> (Wrapper_Spec, bool) {
-		switch program {
-		case "sudo", "sudo.exe":
-			return {"ughpCTDRUrtcae",
-				[]string{"user", "group", "host", "prompt", "close-from",
-					"command-timeout", "chdir", "chroot", "other-user",
-					"role", "type", "login-class", "auth-type"}, 0, true, false}, true
-		case "doas":
-			return {"uC", nil, 0, true, false}, true
-		case "timeout", "timeout.exe":
-			return {"ks", []string{"kill-after", "signal"}, 1, false, false}, true
-		case "nice":
-			return {"n", []string{"adjustment"}, 0, false, false}, true
-		case "ionice":
-			return {"cnPup", []string{"class", "level", "pgid", "uid", "pid"}, 0, false, false}, true
-		case "stdbuf":
-			return {"ioe", []string{"input", "output", "error"}, 0, false, false}, true
-		case "flock":
-			return {"wEc", []string{"timeout", "conflict-exit-code", "command"}, 1, false, false}, true
-		case "setsid", "nohup":
-			return {"", nil, 0, false, false}, true
-		case "chrt":
-			return {"PTDp", []string{"period", "runtime", "deadline", "pid"}, 1, false, false}, true
-		case "taskset":
-			return {"cp", []string{"cpu-list", "pid"}, 1, false, true}, true
-		case "runuser":
-			return {"ugGcsw",
-				[]string{"user", "group", "supp-group", "command", "shell",
-					"whitelist-environment"}, 0, false, false}, true
-		case "chroot":
-			return {"ug", []string{"userspec", "groups"}, 1, false, false}, true
-		case "watch":
-			return {"n", []string{"interval"}, 0, false, false}, true
-		}
-		return {}, false
-	}
 	is_named :: proc(word: string, names: []string) -> bool {
 		if tap_shell_assignment_shaped(tap_shell_decode(word)) {
 			return false
@@ -1710,7 +1721,7 @@ tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> in
 			segment_program = i + idx
 		}
 		if segment_program >= 0 {
-			if spec, known := spec_for(tap_program_basename(words[segment_program])); known {
+			if spec, known := tap_wrapper_spec(tap_program_basename(words[segment_program])); known {
 				leading := spec.leading
 				options_done := false
 				k := segment_program + 1
@@ -1776,7 +1787,7 @@ tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> in
 					if is_named(words[k], names) {
 						return k
 					}
-					if nested, nested_known := spec_for(tap_program_basename(words[k])); nested_known {
+					if nested, nested_known := tap_wrapper_spec(tap_program_basename(words[k])); nested_known {
 						spec = nested
 						leading = spec.leading
 						options_done = false
@@ -1801,6 +1812,348 @@ tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> in
 		i = segment_end + 1
 	}
 	return expandable_candidate
+}
+
+// tap_ssh_wrapper_command_operand locates a shell command-string
+// operand of a known wrapper in words: flock's `-c`/`--command`
+// (only as a separate word after the lock file — flock rejects
+// `-c` before the file and reads `-c<attached>`/`--command=<x>`
+// after it as a command name) and runuser's `-c`/`--command`/
+// `--session-command` (separate, attached, or `=` form, in a
+// short-option cluster, before or after the user operand, or as
+// the shell's own -c behind `--`). The operand is a nested shell
+// command, not an opaque argument: consuming it as one left the
+// SSH inside it without BatchMode (`flock /tmp/lock -c 'ssh
+// host'` appended the enforced option after the string, where
+// flock rejects it as an extra argument). No other supported
+// wrapper takes a command string (watch joins its arguments and
+// the transport stays a command word there). The wrapper may sit
+// behind another known wrapper (`sudo flock ...`,
+// `timeout 10 flock ...`) or setup segments (`cd /x && flock
+// ...`); each segment's program is walked through nested known
+// wrappers with their option grammars to the command word, as in
+// tap_ssh_wrapped_invocation_index. Returns the operand word
+// index and the length of the option prefix inside that word's
+// decoded form (0 for a separate operand), or -1.
+@(private)
+tap_ssh_wrapper_command_operand :: proc(words: []string) -> (int, int) {
+	flock_operand :: proc(words: []string, prog, end: int) -> (int, int) {
+		file_seen := false
+		options_done := false
+		k := prog + 1
+		for k < end {
+			if is_redirection, attached := tap_shell_redirection(words[k]); is_redirection {
+				k += 1 if attached else 2
+				continue
+			}
+			w := tap_shell_decode(words[k])
+			if !file_seen {
+				if !options_done && w == "--" {
+					options_done = true
+					k += 1
+					continue
+				}
+				if !options_done && len(w) >= 2 && w[0] == '-' && w != "-" {
+					if w[1] == '-' {
+						// Long flock option before the file.
+						// --command here is not the command
+						// string (see above); the word after
+						// it is judged as the file and the
+						// parse then fails to find -c.
+						name := w[2:]
+						consumed_next := false
+						if !strings.contains(name, "=") &&
+						   (name == "timeout" || name == "conflict-exit-code") {
+							consumed_next = true
+						}
+						k += 2 if consumed_next else 1
+						continue
+					}
+					consumed_next := false
+					for j := 1; j < len(w); j += 1 {
+						if w[j] == 'c' {
+							return -1, 0 // -c before the file: flock rejects it
+						}
+						if w[j] == 'w' || w[j] == 'E' {
+							consumed_next = j == len(w) - 1
+							break
+						}
+					}
+					k += 2 if consumed_next else 1
+					continue
+				}
+				file_seen = true
+				k += 1
+				continue
+			}
+			// After the file, only a separate -c/--command
+			// introduces the command string; anything else is
+			// the command name form, whose ssh the wrapped
+			// walk already finds as a command word.
+			if w == "-c" || w == "--command" {
+				if k + 1 < end {
+					return k + 1, 0
+				}
+				return -1, 0
+			}
+			return -1, 0
+		}
+		return -1, 0
+	}
+	runuser_operand :: proc(words: []string, prog, end: int) -> (int, int) {
+		spec, _ := tap_wrapper_spec("runuser")
+		user_seen := false
+		options_done := false
+		k := prog + 1
+		for k < end {
+			if is_redirection, attached := tap_shell_redirection(words[k]); is_redirection {
+				k += 1 if attached else 2
+				continue
+			}
+			w := tap_shell_decode(words[k])
+			if !options_done && w == "--" {
+				options_done = true
+				k += 1
+				continue
+			}
+			if options_done {
+				// su semantics: the user, then arguments for
+				// the shell, whose own -c takes the command
+				// string (`runuser -- root -c 'ssh host'`).
+				if !user_seen {
+					user_seen = true
+					k += 1
+					continue
+				}
+				if w == "-c" && k + 1 < end {
+					return k + 1, 0
+				}
+				return -1, 0
+			}
+			if len(w) > 2 && w[0] == '-' && w[1] == '-' {
+				name := w[2:]
+				prefixes := []string{"command=", "session-command="}
+				for prefix in prefixes {
+					if strings.has_prefix(name, prefix) {
+						return k, 2 + len(prefix)
+					}
+				}
+				if name == "command" || name == "session-command" {
+					if k + 1 < end {
+						return k + 1, 0
+					}
+					return -1, 0
+				}
+				consumed_next := false
+				if !strings.contains(name, "=") {
+					for operand_name in spec.operand_long {
+						if name == operand_name {
+							consumed_next = true
+							break
+						}
+					}
+				}
+				k += 2 if consumed_next else 1
+				continue
+			}
+			if len(w) >= 2 && w[0] == '-' && w != "-" {
+				consumed_next := false
+				cluster: for j := 1; j < len(w); j += 1 {
+					switch w[j] {
+					case 'c':
+						if j == len(w) - 1 {
+							if k + 1 < end {
+								return k + 1, 0
+							}
+							return -1, 0
+						}
+						return k, j + 1 // attached command string
+					case 'u', 'g', 'G', 's', 'w':
+						// Operand-taking: the rest of the
+						// word, or the next word.
+						consumed_next = j == len(w) - 1
+						break cluster
+					case 'l', 'm', 'p', 'f', 'P':
+						// Flag letters; -c may follow in
+						// the same cluster (`-lc 'ssh'`).
+					case:
+						break cluster // unknown letter: runuser rejects it
+					}
+				}
+				k += 2 if consumed_next else 1
+				continue
+			}
+			if w == "-" {
+				k += 1 // login-shell flag, not the user
+				continue
+			}
+			if !user_seen {
+				user_seen = true
+				k += 1
+				continue
+			}
+			return -1, 0 // extra positional: shell arguments, no -c
+		}
+		return -1, 0
+	}
+	// walk_wrapper returns the command word index behind the
+	// known wrapper at prog, walking its option grammar, or -1.
+	walk_wrapper :: proc(words: []string, prog, end: int, spec: Tap_Wrapper_Spec) -> int {
+		leading := spec.leading
+		options_done := false
+		k := prog + 1
+		for k < end {
+			if is_redirection, attached := tap_shell_redirection(words[k]); is_redirection {
+				k += 1 if attached else 2
+				continue
+			}
+			w := tap_shell_decode(words[k])
+			if !options_done && w == "--" {
+				options_done = true
+				k += 1
+				continue
+			}
+			if !options_done && len(w) > 2 && w[0] == '-' && w[1] == '-' {
+				name := w[2:]
+				if !strings.contains(name, "=") {
+					for operand_name in spec.operand_long {
+						if name == operand_name {
+							if spec.list_clears && name == "cpu-list" {
+								leading = 0
+							}
+							k += 1
+							break
+						}
+					}
+				}
+				k += 1
+				continue
+			}
+			if !options_done && len(w) >= 2 && w[0] == '-' && w != "-" {
+				consumed_next := false
+				for j := 1; j < len(w); j += 1 {
+					if strings.index_byte(spec.operand_short, w[j]) >= 0 {
+						if spec.list_clears && w[j] == 'c' {
+							leading = 0
+						}
+						consumed_next = j == len(w) - 1
+						break
+					}
+				}
+				k += 2 if consumed_next else 1
+				continue
+			}
+			if spec.assignments && tap_shell_assignment_shaped(w) {
+				k += 1
+				continue
+			}
+			if leading > 0 {
+				leading -= 1
+				k += 1
+				continue
+			}
+			return k
+		}
+		return -1
+	}
+
+	i := 0
+	for i < len(words) {
+		segment_end := len(words)
+		for j in i ..< len(words) {
+			if tap_shell_is_separator(words[j]) {
+				segment_end = j
+				break
+			}
+			switch words[j] {
+			case "then", "do", "else":
+				segment_end = j
+			}
+			if segment_end == j {
+				break
+			}
+		}
+		segment_program := -1
+		if idx, via_split := tap_ssh_program_index_detailed(words[i:segment_end], true); idx >= 0 && !via_split {
+			segment_program = i + idx
+		}
+		if segment_program >= 0 {
+			k := segment_program
+			for {
+				program := tap_program_basename(words[k])
+				switch program {
+				case "flock":
+					if idx, prefix := flock_operand(words, k, segment_end); idx >= 0 {
+						return idx, prefix
+					}
+				case "runuser":
+					if idx, prefix := runuser_operand(words, k, segment_end); idx >= 0 {
+						return idx, prefix
+					}
+				}
+				spec, known := tap_wrapper_spec(program)
+				if !known {
+					break
+				}
+				// A flock/runuser without a command string
+				// still runs its command word, which may
+				// itself be a nested wrapper with one
+				// (`flock /tmp/a flock /tmp/b -c 'ssh'`).
+				cmd := walk_wrapper(words, k, segment_end, spec)
+				if cmd < 0 || cmd == k {
+					break
+				}
+				k = cmd
+			}
+		}
+		if segment_end >= len(words) {
+			break
+		}
+		i = segment_end + 1
+	}
+	return -1, 0
+}
+
+// tap_ssh_rewrite_wrapper_command_string enforces BatchMode (or
+// plink's -batch) inside a flock/runuser command-string operand
+// in words, editing the operand word in place so its quoting and
+// expansion context survive (the string is a complete command:
+// no forwarded arguments follow it, so the enforced option is
+// inserted inside it, ahead of any destination it names).
+// Returns whether a command string was rewritten and the index
+// of the edited word. Callers use it only when no named
+// invocation or wrapped boundary outside the string was proven,
+// so a flock setup command before a named ssh is never mistaken
+// for the transport.
+@(private)
+tap_ssh_rewrite_wrapper_command_string :: proc(words: ^[dynamic]string, plink: bool) -> (bool, int) {
+	idx, prefix := tap_ssh_wrapper_command_operand(words[:])
+	if idx < 0 {
+		return false, -1
+	}
+	raw := words[idx]
+	decoded, starts, ends, ctx := tap_shell_decode_mapped(raw)
+	if prefix < 0 || prefix > len(decoded) {
+		return false, -1
+	}
+	script := decoded[prefix:]
+	if len(strings.trim_space(script)) == 0 {
+		return false, -1
+	}
+	new_raw: string
+	handled: bool
+	if plink {
+		new_raw, handled = tap_plink_rewrite_embedded_batch_flag_mapped(
+			raw, script, starts[prefix:], ends[prefix:], ctx[prefix:], true)
+	} else {
+		new_raw, handled = tap_ssh_rewrite_embedded_batch_mode_mapped(
+			raw, script, starts[prefix:], ends[prefix:], ctx[prefix:], true)
+	}
+	if !handled {
+		return false, -1
+	}
+	words[idx] = new_raw
+	return true, idx
 }
 
 // Tap_Shell_Raw_Edit is one replacement in a raw (still-quoted)
@@ -2610,6 +2963,114 @@ tap_ssh_apply_split_body_edits :: proc(
 	words[idx] = tap_shell_apply_raw_edits(words[idx], raw_edits)
 }
 
+// tap_shell_inner_offsets returns the byte offset of each inner
+// word within the decoded script it was split from:
+// tap_shell_words splits on space/tab and unquoted separators
+// outside quotes, so the words appear in order separated by that
+// whitespace, with separator tokens tiling the script
+// contiguously against their neighbouring words. ok=false when a
+// word cannot be located, so no edit can be mapped back to the
+// raw word.
+@(private)
+tap_shell_inner_offsets :: proc(script: string, inner: [dynamic]string) -> ([]int, bool) {
+	inner_offsets := make([]int, len(inner), context.temp_allocator)
+	pos := 0
+	for word, idx in inner {
+		// Skip the whitespace and #-comments tap_shell_words
+		// dropped between words; the newline ending a comment
+		// is itself a separator word and must not be skipped.
+		for pos < len(script) {
+			if script[pos] == ' ' || script[pos] == '\t' {
+				pos += 1
+				continue
+			}
+			if script[pos] == '#' {
+				for pos < len(script) && script[pos] != '\n' {
+					pos += 1
+				}
+				continue
+			}
+			break
+		}
+		if pos + len(word) > len(script) || script[pos:pos + len(word)] != word {
+			return nil, false
+		}
+		inner_offsets[idx] = pos
+		pos += len(word)
+	}
+	return inner_offsets, true
+}
+
+// tap_shell_append_word_edit records the raw replacement of the
+// first span_len bytes of inner word idx by plain text, mapped
+// through the decoded script's raw spans. Only the option prefix
+// is replaced when a redirection is glued to the word
+// (`-oBatchMode=no>$LOG`): re-encoding the whole word escaped an
+// outer-shell expansion in the redirection target and moved it
+// into the inner shell, so the raw redirection span is left
+// byte-for-byte untouched.
+@(private)
+tap_shell_append_word_edit :: proc(
+	edits: ^[dynamic]Tap_Shell_Raw_Edit,
+	inner: [dynamic]string,
+	inner_offsets: []int,
+	raw_starts, raw_ends: []int,
+	raw_ctx: []u8,
+	idx: int,
+	span_len: int,
+	text: string,
+) {
+	start := inner_offsets[idx]
+	last := start + span_len - 1
+	append(edits, Tap_Shell_Raw_Edit{
+		start = raw_starts[start],
+		end   = raw_ends[last],
+		text  = tap_shell_encode_raw_edit(text, raw_ctx[start], raw_ctx[last]),
+	})
+}
+
+// tap_shell_append_insertion_edit records inserting plain text
+// (a leading-space option, e.g. " -o BatchMode=yes") just after
+// inner word idx in the decoded script, mapped to the raw word.
+// A trailing space is added when the next script byte is not
+// whitespace or a separator/redirection character, so the option
+// cannot glue onto what follows.
+@(private)
+tap_shell_append_insertion_edit :: proc(
+	edits: ^[dynamic]Tap_Shell_Raw_Edit,
+	script: string,
+	inner: [dynamic]string,
+	inner_offsets: []int,
+	raw_starts, raw_ends: []int,
+	raw_ctx: []u8,
+	idx: int,
+	text: string,
+) {
+	at := inner_offsets[idx] + len(inner[idx])
+	insert := text
+	if at < len(script) {
+		switch script[at] {
+		case ' ', '\t', '\n', ';', '|', '&', '<', '>', '(', ')':
+		case:
+			insert = strings.concatenate({text, " "}, context.temp_allocator)
+		}
+	}
+	raw_pos: int
+	ctx_pos: u8
+	if at < len(script) {
+		raw_pos = raw_starts[at]
+		ctx_pos = raw_ctx[at]
+	} else {
+		raw_pos = raw_ends[at - 1]
+		ctx_pos = raw_ctx[at - 1]
+	}
+	append(edits, Tap_Shell_Raw_Edit{
+		start = raw_pos,
+		end   = raw_pos,
+		text  = tap_shell_encode_raw_edit(insert, ctx_pos, ctx_pos),
+	})
+}
+
 // tap_ssh_rewrite_embedded_batch_mode enforces BatchMode at the SSH
 // invocation inside a shell -c wrapper script (`sh -c 'exec ssh -o
 // BatchMode=no "$@"' --`): options inserted after the $0 placeholder
@@ -2640,66 +3101,43 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	}
 	raw_script := words[script_idx]
 	script, raw_starts, raw_ends, raw_ctx := tap_shell_decode_mapped(raw_script)
+	new_raw, handled := tap_ssh_rewrite_embedded_batch_mode_mapped(
+		raw_script, script, raw_starts, raw_ends, raw_ctx, false)
+	if handled {
+		words[script_idx] = new_raw
+	}
+	return handled
+}
+
+// tap_ssh_rewrite_embedded_batch_mode_mapped is the mapped core
+// of tap_ssh_rewrite_embedded_batch_mode: script is the decoded
+// form of (a span of) raw_script, with raw_starts/raw_ends/
+// raw_ctx mapping each script byte back to raw_script. With
+// complete=true the script is a whole command with no forwarded
+// arguments behind it (a flock/runuser command string), so when
+// no BatchMode setting or expandable word is present the
+// enforced option is inserted inside the script right after the
+// transport program — ahead of any destination it names —
+// instead of reporting unhandled for an outer insertion that
+// would land after the command string. Returns the edited raw
+// word and whether BatchMode is now enforced inside it.
+@(private)
+tap_ssh_rewrite_embedded_batch_mode_mapped :: proc(
+	raw_script: string,
+	script: string,
+	raw_starts, raw_ends: []int,
+	raw_ctx: []u8,
+	complete: bool,
+) -> (string, bool) {
 	inner := tap_shell_words(script)
 	if len(inner) == 0 {
-		return false
+		return raw_script, false
 	}
-	// Byte offset of each inner word within the decoded script:
-	// tap_shell_words splits on space/tab and unquoted separators
-	// outside quotes, so the words appear in order separated by
-	// that whitespace, with separator tokens tiling the script
-	// contiguously against their neighbouring words.
-	inner_offsets := make([]int, len(inner), context.temp_allocator)
-	pos := 0
-	for word, idx in inner {
-		// Skip the whitespace and #-comments tap_shell_words
-		// dropped between words; the newline ending a comment
-		// is itself a separator word and must not be skipped.
-		for pos < len(script) {
-			if script[pos] == ' ' || script[pos] == '\t' {
-				pos += 1
-				continue
-			}
-			if script[pos] == '#' {
-				for pos < len(script) && script[pos] != '\n' {
-					pos += 1
-				}
-				continue
-			}
-			break
-		}
-		if pos + len(word) > len(script) || script[pos:pos + len(word)] != word {
-			return false // cannot map the edit back to the raw word
-		}
-		inner_offsets[idx] = pos
-		pos += len(word)
+	inner_offsets, offsets_ok := tap_shell_inner_offsets(script, inner)
+	if !offsets_ok {
+		return raw_script, false // cannot map the edit back to the raw word
 	}
-	// append_word_edit records the raw replacement of the first
-	// span_len bytes of inner word idx by plain text. Only the
-	// option prefix is replaced when a redirection is glued to
-	// the word (`-oBatchMode=no>$LOG`): re-encoding the whole
-	// word escaped an outer-shell expansion in the redirection
-	// target and moved it into the inner shell, so the raw
-	// redirection span is left byte-for-byte untouched.
 	edits := make([dynamic]Tap_Shell_Raw_Edit, context.temp_allocator)
-	append_word_edit :: proc(
-		edits: ^[dynamic]Tap_Shell_Raw_Edit,
-		inner: [dynamic]string,
-		inner_offsets: []int,
-		raw_starts, raw_ends: []int,
-		raw_ctx: []u8,
-		idx: int,
-		span_len: int,
-		text: string,
-	) {
-		start := inner_offsets[idx]
-		last := start + span_len - 1
-		append(edits, Tap_Shell_Raw_Edit{
-			start = raw_starts[start],
-			end   = raw_ends[last],
-			text  = tap_shell_encode_raw_edit(text, raw_ctx[start], raw_ctx[last]),
-		})
-	}
 	program_idx := tap_ssh_program_index(inner[:], true)
 	if program_idx < 0 {
 		program_idx = 0
@@ -2710,10 +3148,29 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	// An unsupported wrapper around SSH (`timeout "$T" ssh "$@"`)
 	// is the same boundary one level down: ssh is the wrapper's
 	// argument, not a program in command position.
-	if invocation := tap_ssh_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
+	invocation := tap_ssh_invocation_index(inner[:], []string{"ssh", "ssh.exe"})
+	wrapped := -1
+	if invocation >= 0 {
 		program_idx = invocation
-	} else if wrapped := tap_ssh_wrapped_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
+	} else if wrapped = tap_ssh_wrapped_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
 		program_idx = wrapped
+	}
+	if invocation < 0 && wrapped < 0 {
+		// No SSH outside a nested command string: a
+		// flock/runuser -c operand inside the script is where
+		// the transport lives (`flock /tmp/lock -c 'ssh host'`
+		// as the whole script, or nested in a command string),
+		// and options forwarded after the script would land on
+		// flock/runuser, which reject them. Rewrite inside the
+		// operand and map the edited word back to the raw
+		// script word.
+		inner_copy := make([dynamic]string, 0, len(inner), context.temp_allocator)
+		append(&inner_copy, ..inner[:])
+		if handled, changed := tap_ssh_rewrite_wrapper_command_string(&inner_copy, false); handled {
+			tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx,
+				changed, len(inner[changed]), inner_copy[changed])
+			return tap_shell_apply_raw_edits(raw_script, edits), true
+		}
 	}
 	// A split-string body at the invocation (`exec env -S
 	// 'ssh -oBatchMode=no' "$@"`) carries its setting ahead of
@@ -2769,8 +3226,7 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 				text  = tap_shell_encode_raw_edit(operand_text, ctx_start, ctx_end),
 			})
 		}
-		words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)
-		return true
+		return tap_shell_apply_raw_edits(raw_script, edits), true
 	}
 	insert_at, is_operand, operand_owner := tap_ssh_scan(inner, false, program_idx)
 	// Positional forwarding ("$@", "$0", "${0}", ...) ends the
@@ -2855,14 +3311,14 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 					if operand_idx := tap_operand_index(inner, operand_owner, i); operand_idx >= 0 {
 						operand_raw, _ := tap_shell_split_glued_redirection(inner[operand_idx])
 						if tap_is_batch_mode_assignment(tap_shell_decode(operand_raw)) {
-							append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, operand_idx,
+							tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, operand_idx,
 								len(operand_raw), "BatchMode=yes")
 							found = true
 							found_at = i
 						}
 					}
 				} else if tap_is_batch_mode_assignment(tap_shell_decode(rest)) {
-					append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i,
+					tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx, i,
 						len(option_raw), strings.concatenate({word[:j + 1], "BatchMode=yes"}, context.temp_allocator))
 					found = true
 					found_at = i
@@ -2916,10 +3372,198 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 			})
 		}
 	} else if !found {
-		return false
+		if !complete {
+			return raw_script, false
+		}
+		// A complete command string: insert the enforced
+		// option right after the transport program, ahead of
+		// its options, any expandable word, and any
+		// destination the string names (`ssh host` must not
+		// become `ssh host -o BatchMode=yes`, a remote
+		// command).
+		tap_shell_append_insertion_edit(&edits, script, inner, inner_offsets,
+			raw_starts, raw_ends, raw_ctx, program_idx, " -o BatchMode=yes")
 	}
-	words[script_idx] = tap_shell_apply_raw_edits(raw_script, edits)
-	return true
+	return tap_shell_apply_raw_edits(raw_script, edits), true
+}
+
+// tap_plink_rewrite_embedded_batch_flag_mapped is plink's
+// analogue of tap_ssh_rewrite_embedded_batch_mode_mapped:
+// script is the decoded form of (a span of) raw_script, mapped
+// back through raw_starts/raw_ends/raw_ctx. A flock/runuser
+// command string inside the script is rewritten in its operand
+// first; with complete=true (the script itself is such a
+// command string, with no forwarded arguments behind it) -batch
+// is inserted inside it right after the plink program, ahead of
+// any destination it names, unless -batch already sits in
+// plink's option list before the destination. With
+// complete=false and no nested command string it reports
+// unhandled, leaving the caller's outer append (the forwarded
+// -batch behind a shell -c placeholder) as before.
+@(private)
+tap_plink_rewrite_embedded_batch_flag_mapped :: proc(
+	raw_script: string,
+	script: string,
+	raw_starts, raw_ends: []int,
+	raw_ctx: []u8,
+	complete: bool,
+) -> (string, bool) {
+	inner := tap_shell_words(script)
+	if len(inner) == 0 {
+		return raw_script, false
+	}
+	inner_offsets, offsets_ok := tap_shell_inner_offsets(script, inner)
+	if !offsets_ok {
+		return raw_script, false
+	}
+	edits := make([dynamic]Tap_Shell_Raw_Edit, context.temp_allocator)
+	program_idx := tap_ssh_program_index(inner[:], true)
+	if program_idx < 0 {
+		program_idx = 0
+	}
+	names := []string{"plink", "plink.exe", "putty", "putty.exe"}
+	invocation := tap_ssh_invocation_index(inner[:], names)
+	wrapped := -1
+	if invocation >= 0 {
+		program_idx = invocation
+	} else if wrapped = tap_ssh_wrapped_invocation_index(inner[:], names); wrapped >= 0 {
+		program_idx = wrapped
+	}
+	if invocation < 0 && wrapped < 0 {
+		inner_copy := make([dynamic]string, 0, len(inner), context.temp_allocator)
+		append(&inner_copy, ..inner[:])
+		if handled, changed := tap_ssh_rewrite_wrapper_command_string(&inner_copy, true); handled {
+			tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx,
+				changed, len(inner[changed]), inner_copy[changed])
+			return tap_shell_apply_raw_edits(raw_script, edits), true
+		}
+	}
+	if !complete {
+		return raw_script, false
+	}
+	insert_at, is_operand, _ := tap_ssh_scan(inner, true, program_idx)
+	for i := program_idx + 1; i < insert_at; i += 1 {
+		if is_operand[i] {
+			continue
+		}
+		if is_redirection, _ := tap_shell_redirection(inner[i]); is_redirection {
+			continue
+		}
+		word := tap_shell_decode(inner[i])
+		if strings.to_lower(word, context.temp_allocator) == "-batch" {
+			return raw_script, true // already enforced inside the string
+		}
+		if len(word) == 0 || word[0] != '-' {
+			break // destination: a -batch after it is a remote command
+		}
+	}
+	tap_shell_append_insertion_edit(&edits, script, inner, inner_offsets,
+		raw_starts, raw_ends, raw_ctx, program_idx, " -batch")
+	return tap_shell_apply_raw_edits(raw_script, edits), true
+}
+
+// tap_shell_write_ansi_c_escape decodes one ANSI-C quoting
+// escape ($'...') starting at s[i] == '\\', writes the decoded
+// bytes to builder, and returns the index just past the escape.
+// Bash semantics: the letter escapes, \xHH (1-2 hex digits),
+// \nnn (1-3 octal digits), \uHHHH/\UHHHHHHHH (up to 4/8 hex
+// digits, written as UTF-8), and \cX control characters; an
+// escape bash does not recognize (including \x or \u with no
+// hex digit after it) stays literal, backslash included.
+@(private)
+tap_shell_write_ansi_c_escape :: proc(builder: ^strings.Builder, s: string, i: int) -> int {
+	if i + 1 >= len(s) {
+		strings.write_byte(builder, '\\')
+		return i + 1
+	}
+	hex_value :: proc(c: u8) -> (int, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return int(c - '0'), true
+		case c >= 'a' && c <= 'f':
+			return int(c - 'a') + 10, true
+		case c >= 'A' && c <= 'F':
+			return int(c - 'A') + 10, true
+		}
+		return 0, false
+	}
+	c := s[i + 1]
+	switch c {
+	case 'a':
+		strings.write_byte(builder, '\a')
+	case 'b':
+		strings.write_byte(builder, '\b')
+	case 'e', 'E':
+		strings.write_byte(builder, 0x1b)
+	case 'f':
+		strings.write_byte(builder, '\f')
+	case 'n':
+		strings.write_byte(builder, '\n')
+	case 'r':
+		strings.write_byte(builder, '\r')
+	case 't':
+		strings.write_byte(builder, '\t')
+	case 'v':
+		strings.write_byte(builder, '\v')
+	case '\\', '\'', '"', '?':
+		strings.write_byte(builder, c)
+	case 'x', 'u', 'U':
+		max_digits := 2
+		if c == 'u' {
+			max_digits = 4
+		} else if c == 'U' {
+			max_digits = 8
+		}
+		value := 0
+		digits := 0
+		for digits < max_digits && i + 2 + digits < len(s) {
+			digit, is_hex := hex_value(s[i + 2 + digits])
+			if !is_hex {
+				break
+			}
+			value = value * 16 + digit
+			digits += 1
+		}
+		if digits == 0 {
+			strings.write_byte(builder, '\\')
+			strings.write_byte(builder, c)
+			return i + 2
+		}
+		if c == 'x' {
+			strings.write_byte(builder, u8(value))
+		} else {
+			strings.write_rune(builder, rune(value))
+		}
+		return i + 2 + digits
+	case 'c':
+		if i + 2 >= len(s) {
+			strings.write_byte(builder, '\\')
+			strings.write_byte(builder, c)
+			return i + 2
+		}
+		x := s[i + 2]
+		if x == '?' {
+			strings.write_byte(builder, 0x7f)
+		} else {
+			strings.write_byte(builder, x & 0x1f)
+		}
+		return i + 3
+	case:
+		if c >= '0' && c <= '7' {
+			value := 0
+			digits := 0
+			for digits < 3 && i + 1 + digits < len(s) &&
+			    s[i + 1 + digits] >= '0' && s[i + 1 + digits] <= '7' {
+				value = value * 8 + int(s[i + 1 + digits] - '0')
+				digits += 1
+			}
+			strings.write_byte(builder, u8(value))
+			return i + 1 + digits
+		}
+		strings.write_byte(builder, '\\')
+		strings.write_byte(builder, c)
+	}
+	return i + 2
 }
 
 // tap_shell_heredoc_split scans command for its first heredoc
@@ -2958,6 +3602,7 @@ tap_shell_heredoc_split :: proc(command: string) -> (prefix_end: int, found, ok:
 	batch: [dynamic]Heredoc
 	defer delete(batch)
 	quote: u8 = 0
+	ansi_c_quote := false // inside $'...', where \' is an escaped quote
 	command_start := true
 	prev_word := ""
 	word_start := -1
@@ -2965,8 +3610,13 @@ tap_shell_heredoc_split :: proc(command: string) -> (prefix_end: int, found, ok:
 	for i < len(command) {
 		c := command[i]
 		if quote == '\'' {
+			if ansi_c_quote && c == '\\' && i + 1 < len(command) {
+				i += 2 // ANSI-C escape: \' does not end the quote
+				continue
+			}
 			if c == '\'' {
 				quote = 0
+				ansi_c_quote = false
 			}
 			i += 1
 			continue
@@ -2984,6 +3634,12 @@ tap_shell_heredoc_split :: proc(command: string) -> (prefix_end: int, found, ok:
 				quote = 0
 			}
 			i += 1
+			continue
+		}
+		if c == '$' && i + 1 < len(command) && command[i + 1] == '\'' {
+			quote = '\''
+			ansi_c_quote = true
+			i += 2
 			continue
 		}
 		if c == '\'' || c == '"' {
@@ -3086,13 +3742,26 @@ tap_shell_heredoc_split :: proc(command: string) -> (prefix_end: int, found, ok:
 					j += 2
 					continue
 				}
+				ansi_c := false
 				if dc == '$' && j + 2 < len(command) && command[j + 1] == '\'' {
-					j += 1 // $'EOF': ANSI-C quoting, delimiter EOF
+					j += 1 // $'E\x4fF': ANSI-C quoting, delimiter EOF
 					dc = '\''
+					ansi_c = true
 				}
 				if dc == '\'' || dc == '"' {
 					j += 1
 					for j < len(command) && command[j] != dc && command[j] != '\n' {
+						if ansi_c && command[j] == '\\' {
+							// The body terminator is the
+							// decoded delimiter: matching the
+							// raw escape spelling (E\x4fF)
+							// never terminates at the EOF
+							// line, so the SSH command after
+							// it was swallowed as heredoc
+							// text and left unrewritten.
+							j = tap_shell_write_ansi_c_escape(&delimiter, command, j)
+							continue
+						}
 						if dc == '"' && command[j] == '\\' && j + 1 < len(command) &&
 						   (command[j + 1] == '$' || command[j + 1] == '`' ||
 						    command[j + 1] == '"' || command[j + 1] == '\\') {
@@ -3212,8 +3881,10 @@ tap_ssh_transform_after_heredoc :: proc(command: string, names: []string, transf
 	if ok && prefix_end < len(command) {
 		suffix := command[prefix_end:]
 		words := tap_shell_words(suffix)
+		wrapper_operand, _ := tap_ssh_wrapper_command_operand(words[:])
 		if tap_ssh_invocation_index(words[:], names) >= 0 ||
-		   tap_ssh_wrapped_invocation_index(words[:], names) >= 0 {
+		   tap_ssh_wrapped_invocation_index(words[:], names) >= 0 ||
+		   wrapper_operand >= 0 {
 			return strings.concatenate(
 				{command[:prefix_end], transform(suffix)}, context.temp_allocator), true
 		}
@@ -3253,12 +3924,24 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		// be treated as the transport, receiving the inserted
 		// -o before its expandable operand; the wrapped
 		// boundary is where scanning and insertion belong.
+		boundary_found := false
 		if invocation := tap_ssh_invocation_index(words[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
 			program_idx = invocation
 			scan_idx = invocation
+			boundary_found = true
 		} else if wrapped := tap_ssh_wrapped_invocation_index(words[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
 			program_idx = wrapped
 			scan_idx = wrapped
+			boundary_found = true
+		}
+		if !boundary_found {
+			// No SSH outside a command string: flock/runuser
+			// -c takes a nested shell command, and the
+			// enforced option belongs inside it, not after
+			// the string where the wrapper rejects it.
+			if handled, _ := tap_ssh_rewrite_wrapper_command_string(&words, false); handled {
+				return strings.join(words[:], " ", context.temp_allocator)
+			}
 		}
 	}
 	if script_idx < 0 {
@@ -3450,15 +4133,38 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	}
 	scan_idx, needs_placeholder, _, script_idx := tap_shell_c_boundary(words, program_idx)
 	if script_idx < 0 {
+		boundary_found := false
 		if invocation := tap_ssh_invocation_index(words[:], []string{"plink", "plink.exe", "putty", "putty.exe"}); invocation >= 0 {
 			program_idx = invocation
 			scan_idx = invocation
+			boundary_found = true
 		} else if wrapped := tap_ssh_wrapped_invocation_index(words[:], []string{"plink", "plink.exe", "putty", "putty.exe"}); wrapped >= 0 {
 			// Unsupported wrapper (`timeout -- "$T" plink`):
 			// scan from plink, or -batch lands on the wrapper
 			// (at its `--`) instead of on plink.
 			program_idx = wrapped
 			scan_idx = wrapped
+			boundary_found = true
+		}
+		if !boundary_found {
+			// As in tap_ssh_ensure_batch_mode: -batch belongs
+			// inside a flock/runuser command string.
+			if handled, _ := tap_ssh_rewrite_wrapper_command_string(&words, true); handled {
+				return strings.join(words[:], " ", context.temp_allocator)
+			}
+		}
+	} else {
+		// A flock/runuser command string inside the shell -c
+		// script: -batch forwarded after the $0 placeholder
+		// would land on flock/runuser, so rewrite inside the
+		// string instead. A plain plink script stays
+		// unhandled and keeps the outer append below.
+		raw_script := words[script_idx]
+		script, raw_starts, raw_ends, raw_ctx := tap_shell_decode_mapped(raw_script)
+		if new_raw, handled := tap_plink_rewrite_embedded_batch_flag_mapped(
+			raw_script, script, raw_starts, raw_ends, raw_ctx, false); handled {
+			words[script_idx] = new_raw
+			return strings.join(words[:], " ", context.temp_allocator)
 		}
 	}
 	if script_idx < 0 {
