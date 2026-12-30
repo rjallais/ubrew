@@ -469,8 +469,14 @@ deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
 	// path has since freed up: splitting one attempt across
 	// both paths would strand whichever copy a consumer
 	// settles first.
-	if payload, ok, _ := load_deferred_recovery(alt, name); ok {
+	if payload, ok, read_failed := load_deferred_recovery(alt, name); ok {
 		destroy_deferred_recovery_payload(&payload)
+		return alt
+	} else if read_failed {
+		// The alternate record exists but could not be read
+		// (only a confirmed Not_Exist is absence): keep this
+		// attempt on the alternate path rather than splitting
+		// it across alt and current when the read recovers.
 		return alt
 	}
 	legacy_key := deferred_recovery_legacy_key(name, 239)

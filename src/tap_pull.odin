@@ -1806,6 +1806,19 @@ tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> in
 						if is_named(words[resolved], names) || via_split {
 							return resolved
 						}
+						// A known wrapper behind the prefix
+						// (`timeout 10 env sudo -u root ssh`)
+						// is not the boundary either: keep
+						// walking with its grammar, or the
+						// enforced option lands on the outer
+						// wrapper.
+						if nested, nested_known := tap_wrapper_spec(tap_program_basename(words[resolved])); nested_known {
+							spec = nested
+							leading = spec.leading
+							options_done = false
+							k = resolved + 1
+							continue
+						}
 						if tap_shell_word_expandable(words[resolved]) && expandable_candidate < 0 {
 							expandable_candidate = resolved
 						}

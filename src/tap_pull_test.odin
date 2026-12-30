@@ -1547,6 +1547,19 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`timeout 10 env FOO=bar plink -i key.ppk`, "plink"),
 		`timeout 10 env FOO=bar plink -i key.ppk -batch`,
 	)
+	// A known wrapper behind the transparent prefix keeps the
+	// walk going with its grammar; stopping at sudo landed the
+	// enforced option on timeout.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env sudo -u root ssh host`, "ssh"),
+		`timeout 10 env sudo -u root ssh host -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env sudo -u root "$MY_SSH" host`, "ssh"),
+		`timeout 10 env sudo -u root "$MY_SSH" host -o BatchMode=yes`,
+	)
 	// The same wrapper around plink: -batch belongs on plink,
 	// never on the wrapper at its `--`, and an existing -batch
 	// behind the wrapper still suppresses the append.

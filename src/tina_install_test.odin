@@ -4562,3 +4562,20 @@ test_merge_removed_facts_prior_preference :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst.removed_version, "2")
 	testing.expect(t, dst.removed_ubrew_owned, "supplement prior pair wins in merge")
 }
+
+// A temporarily unreadable alternate record is not absent:
+// the path probe must keep the attempt on the alternate path
+// instead of splitting it across alt and current.
+@(test)
+test_deferred_recovery_unreadable_alt_kept :: proc(t: ^testing.T) {
+	base := fmt.tprintf("/tmp/ubrew-deferred-alt-unreadable-%d", os.get_pid())
+	_ = os.remove_all(base)
+	defer os.remove_all(base)
+	testing.expect(t, os.make_directory_all(deferred_recovery_dir(base), os.perm(0o755)) == nil, "create recovery dir")
+	alt := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(base),
+		deferred_recovery_alt_key("org/repo/foo", 239), 4242)
+	// A directory at the record path stands in for an
+	// unreadable record (root-proof read failure).
+	testing.expect(t, os.make_directory(alt, os.perm(0o755)) == nil, "plant unreadable alt record")
+	testing.expect_value(t, deferred_recovery_path(base, "org/repo/foo", 4242), alt)
+}

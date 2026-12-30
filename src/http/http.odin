@@ -425,7 +425,7 @@ Curlrc_Proxy :: struct {
 	// configured in .curlrc rejects the transfer.
 	http_auth:       c.long,
 	has_http_auth:   bool,
-	// AWS SigV4 signing (`aws-sigv4 = provider[:region[:service]]`),
+	// AWS SigV4 signing (`aws-sigv4 = provider1[:provider2[:region[:service]]]`),
 	// forwarded as CURLOPT_AWS_SIGV4 with the CURLAUTH_AWS_SIGV4
 	// bit added to the HTTPAUTH mask, as in the curl tool.
 	// Without forwarding, `user = ACCESS:SECRET` beside it went

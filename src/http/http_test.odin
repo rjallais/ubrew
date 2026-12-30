@@ -2090,15 +2090,15 @@ test_apply_curlrc_aws_sigv4_and_ssh_key :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(option.AWS_SIGV4), 10305)
 	testing.expect_value(t, int(option.SSH_PRIVATE_KEYFILE), 10153)
 	cfg: Curlrc_Proxy
-	parse_curlrc_proxy_into("user = AKID:SECRET\naws-sigv4 = \"aws:us-east-1:s3\"\n", &cfg)
-	testing.expect(t, cfg.has_aws_sigv4 && cfg.aws_sigv4 == "aws:us-east-1:s3", "aws-sigv4 parsed")
+	parse_curlrc_proxy_into("user = AKID:SECRET\naws-sigv4 = \"aws:amz:us-east-1:s3\"\n", &cfg)
+	testing.expect(t, cfg.has_aws_sigv4 && cfg.aws_sigv4 == "aws:amz:us-east-1:s3", "aws-sigv4 parsed")
 	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_AWS_SIGV4, "SigV4 bit only, no Basic")
 	fake_reject_enabled = false
 	fake_aws_sigv4_seen = false
 	fake_http_auth_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "aws-sigv4 applies cleanly")
 	testing.expect(t, fake_aws_sigv4_seen, "AWS_SIGV4 forwarded")
-	testing.expect_value(t, string(fake_aws_sigv4_value[:fake_aws_sigv4_value_len]), "aws:us-east-1:s3")
+	testing.expect_value(t, string(fake_aws_sigv4_value[:fake_aws_sigv4_value_len]), "aws:amz:us-east-1:s3")
 	testing.expect(t, fake_http_auth_seen && fake_http_auth & CURLAUTH_BASIC == 0, "no Basic mask carries the secret")
 	testing.expect(t, fake_http_auth & CURLAUTH_AWS_SIGV4 != 0, "SigV4 mask forwarded")
 	fake_reject_enabled = true
@@ -2106,14 +2106,14 @@ test_apply_curlrc_aws_sigv4_and_ssh_key :: proc(t: ^testing.T) {
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected AWS_SIGV4 must refuse, not fall back to Basic")
 	fake_reject_enabled = false
 	cfg = {}
-	parse_curlrc_proxy_into("basic\naws-sigv4 = \"aws:eu-west-1:s3\"\n", &cfg)
+	parse_curlrc_proxy_into("basic\naws-sigv4 = \"aws:amz:eu-west-1:s3\"\n", &cfg)
 	testing.expect(t, cfg.http_auth == (CURLAUTH_BASIC | CURLAUTH_AWS_SIGV4), "basic beside aws-sigv4 accumulates, as in the tool")
 	cfg = {}
 	parse_curlrc_proxy_into("user = AKID:SECRET\naws-sigv4 = \"\"\n", &cfg)
 	testing.expect(t, cfg.invalid_aws_sigv4, "empty aws-sigv4 provider is invalid")
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "empty provider refuses instead of Basic")
 	cfg = {}
-	parse_curlrc_proxy_into("aws-sigv4 = \"\"\naws-sigv4 = \"aws:us-east-1:s3\"\n", &cfg)
+	parse_curlrc_proxy_into("aws-sigv4 = \"\"\naws-sigv4 = \"aws:amz:us-east-1:s3\"\n", &cfg)
 	testing.expect(t, !cfg.invalid_aws_sigv4, "later valid aws-sigv4 clears invalid")
 	// SSH key: sftp source with a host pin (so host-key
 	// verification passes) forwards key as SSH_PRIVATE_KEYFILE
