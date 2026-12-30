@@ -1462,4 +1462,11 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`sh -c 'exec plink -pw "$0" "$@"' --`, "plink"),
 		`sh -c 'exec plink -pw "$0" "$@"' -- -batch`,
 	)
+	// Same when the split string names plink: its trailing -pw
+	// still consumes the $0 word as the password.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'exec env -S "plink -pw" "$0" "$@"'`, "plink"),
+		`sh -c 'exec env -S "plink -pw" "$0" "$@"' -- -batch`,
+	)
 }
