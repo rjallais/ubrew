@@ -608,8 +608,11 @@ capture_test_pid_running :: proc(pid: int) -> bool {
 			// kill(pid, 0) just succeeded, so the process
 			// exists; a stat read error (race, permissions)
 			// proves nothing about termination. Report
-			// running/unknown and let the next poll's
-			// kill(pid, 0) confirm disappearance.
+			// running/unknown for polling and let the next
+			// poll's kill(pid, 0) confirm disappearance. This
+			// unknown must never become a SIGKILL decision:
+			// capture_test_cleanup_pids signals only on
+			// capture_test_pid_confirmed_running.
 			return true
 		}
 		defer delete(data, context.allocator)
@@ -619,6 +622,39 @@ capture_test_pid_running :: proc(pid: int) -> bool {
 				return false // zombie: terminated, awaiting reap
 			}
 		}
+	}
+	return true
+}
+
+// capture_test_pid_confirmed_running is the kill-decision form of
+// capture_test_pid_running: it returns true only when the recorded
+// PID is confirmed to be a live (non-zombie) process, never on an
+// unknown state. On Linux a /proc stat read or parse failure is
+// unknown — the PID may already have been reaped and reused — so
+// it reports false and cleanup does not signal it. Off Linux there
+// is no /proc state to consult, so a successful kill(pid, 0) is
+// the confirmation (a zombie still answers it, and a zombie's PID
+// cannot have been reused).
+@(private)
+capture_test_pid_confirmed_running :: proc(pid: int) -> bool {
+	if pid <= 0 {
+		return false
+	}
+	if posix.kill(posix.pid_t(pid), .NONE) != .OK {
+		return false
+	}
+	when ODIN_OS == .Linux {
+		data, err := os.read_entire_file(fmt.tprintf("/proc/%d/stat", pid), context.allocator)
+		if err != nil {
+			return false // unknown: never signal on a read failure
+		}
+		defer delete(data, context.allocator)
+		text := string(data)
+		idx := strings.last_index(text, ")")
+		if idx < 0 || idx + 2 >= len(text) {
+			return false // unparseable state: unknown
+		}
+		return text[idx + 2] != 'Z'
 	}
 	return true
 }
@@ -673,10 +709,13 @@ capture_test_wait_terminated :: proc(leader_pid, descendant_pid: int) -> (bool, 
 // a grandchild and only direct kills are safe.
 @(private)
 capture_test_cleanup_pids :: proc(leader_pid, descendant_pid: int, reap_leader := false) {
-	if capture_test_pid_running(descendant_pid) {
+	// Signal only a confirmed live process: an unknown PID state
+	// (stat read failure after the process was reaped) must not
+	// turn into SIGKILL against a possibly reused PID.
+	if capture_test_pid_confirmed_running(descendant_pid) {
 		_ = posix.kill(posix.pid_t(descendant_pid), .SIGKILL)
 	}
-	if capture_test_pid_running(leader_pid) {
+	if capture_test_pid_confirmed_running(leader_pid) {
 		_ = posix.kill(posix.pid_t(leader_pid), .SIGKILL)
 	}
 	for _ in 0 ..< 2000 {

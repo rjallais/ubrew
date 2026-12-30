@@ -67,8 +67,14 @@ pipe_cloexec :: proc(fds: ^[2]posix.FD) -> bool {
 			return false
 		}
 		for fd in fds {
-			if fd_flags := posix.fcntl(fd, .GETFD); fd_flags >= 0 {
-				_ = posix.fcntl(fd, .SETFD, fd_flags | posix.FD_CLOEXEC)
+			fd_flags := posix.fcntl(fd, .GETFD)
+			if fd_flags < 0 || posix.fcntl(fd, .SETFD, fd_flags | posix.FD_CLOEXEC) < 0 {
+				// A non-CLOEXEC capture end could escape into a
+				// sibling fork/exec and hold EOF open; fail the
+				// pipe setup instead of reporting success.
+				posix.close(fds[0])
+				posix.close(fds[1])
+				return false
 			}
 		}
 		return true

@@ -2218,7 +2218,16 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 		return false
 	}
 	name := payload.name
-	if len(name) == 0 || strings.contains(name, "/") {
+	// Qualified names (alice/tools/foo) are accepted on the same
+	// terms as bare ones: every path joined below (Cellar rack,
+	// opt link, linked record) already carries the qualified name
+	// as nested components, and deferred_recovery_name_safe keeps
+	// a crafted payload from traversing out of those trees.
+	// Rejecting slash names here stranded stale qualified
+	// payloads that a lock-blocked parent republished after a
+	// competitor committed, replaying consumed recovery over the
+	// healthy keg at the next consume.
+	if !deferred_recovery_name_safe(name) {
 		return false
 	}
 	linked := installer.linked_keg_record_version(name)
@@ -2238,7 +2247,7 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 	// a third one committed after this attempt: a keg-only selection
 	// the snapshot already saw (opt target version, no record) must
 	// not discard recovery for the failed target.
-	if len(linked) == 0 || strings.contains(linked, "/") || linked == payload.version ||
+	if len(linked) == 0 || !deferred_recovery_component_safe(linked) || linked == payload.version ||
 	   linked == payload.old_version || linked == payload.snapshot_old_linked_version ||
 	   (len(payload.snapshot_old_prefix_opt) > 0 && linked == raw_target_version(payload.snapshot_old_prefix_opt)) ||
 	   (len(payload.snapshot_old_hb_opt) > 0 && linked == raw_target_version(payload.snapshot_old_hb_opt)) {
@@ -2263,7 +2272,12 @@ deferred_recovery_third_selection :: proc(payload: Deferred_Recovery_Payload) ->
 // returns false so recovery is retained.
 @(private)
 deferred_recovery_superseded :: proc(name, version: string, pid: posix.pid_t) -> bool {
-	if len(version) == 0 || strings.contains(name, "/") {
+	// Qualified names validated as in deferred_recovery_third_selection:
+	// name_safe admits alice/tools/foo, rejects traversal; the
+	// version must be a single safe component. Any doubt returns
+	// false so legitimate recovery is retained, never discarded.
+	if len(version) == 0 || !deferred_recovery_component_safe(version) ||
+	   !deferred_recovery_name_safe(name) {
 		return false
 	}
 	if owned, unknown := deferred_recovery_markers_owned(name, pid); owned || unknown {

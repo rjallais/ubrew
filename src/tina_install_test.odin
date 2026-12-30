@@ -2257,6 +2257,78 @@ test_submit_pending_deferred_history_recovery_committed_target :: proc(t: ^testi
 }
 
 @(test)
+test_deferred_recovery_supersession_qualified_name :: proc(t: ^testing.T) {
+	// Qualified recovery (alice/tools/foo) gets the same
+	// stale-payload supersession protection as bare names: a
+	// lock-blocked parent republishing after a competitor
+	// committed must not replay consumed recovery over the
+	// healthy keg. An owned marker still blocks both gates, and
+	// traversal names/versions fail closed (recovery retained).
+	sync.guard(&installer_globals_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-qualified-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	name := "alice/tools/foo"
+	rack := fmt.tprintf("%s/Cellar/%s", base, name)
+	keg := fmt.tprintf("%s/4.0", rack)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt/alice/tools", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked/alice/tools", base), os.perm(0o755))
+	testing.expect(t, os.symlink(keg, fmt.tprintf("%s/prefix/opt/%s", base, name)) == nil, "seed qualified opt link")
+	testing.expect(t, os.symlink(keg, fmt.tprintf("%s/prefix/var/homebrew/linked/%s", base, name)) == nil, "seed qualified linked record")
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = name,
+		version = "3.0",
+		old_version = "2.0",
+		snapshot_name = name,
+		snapshot_old_linked_version = "2.0",
+	}
+	testing.expect(t, deferred_recovery_third_selection(payload), "healthy third selection supersedes qualified payload")
+	testing.expect(t, deferred_recovery_superseded(name, "4.0", 4242), "committed target supersedes qualified payload")
+	// An owned parked marker blocks both gates: recovery is
+	// retained until the parked keg is restored.
+	marker := fmt.tprintf("%s/.ubrew_bak_1.0.active", rack)
+	_ = os.write_entire_file_from_string(marker, "4242\n")
+	testing.expect(t, !deferred_recovery_third_selection(payload), "owned marker blocks qualified third-selection discard")
+	testing.expect(t, !deferred_recovery_superseded(name, "4.0", 4242), "owned marker blocks qualified superseded discard")
+	_ = os.remove(marker)
+	// Traversal or malformed names/versions fail closed.
+	bad_names := []string{"../foo", "alice//foo", "alice/../foo", "/alice/foo", "alice/tools/", ""}
+	for bad in bad_names {
+		testing.expectf(t, !deferred_recovery_superseded(bad, "4.0", 4242), "unsafe name %q not superseded", bad)
+		bad_payload := payload
+		bad_payload.name = bad
+		testing.expectf(t, !deferred_recovery_third_selection(bad_payload), "unsafe name %q no third selection", bad)
+	}
+	testing.expect(t, !deferred_recovery_superseded(name, "..", 4242), "dotdot version not superseded")
+	testing.expect(t, !deferred_recovery_superseded(name, "4.0/x", 4242), "slash version not superseded")
+}
+
+@(test)
 test_deferred_recovery_parked_backup_and_committed_target :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)

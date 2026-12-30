@@ -260,7 +260,7 @@ test_write_version_report_preserves_existing_report :: proc(t: ^testing.T) {
 	victim := fmt.tprintf("%s.victim", version_path)
 	testing.expect(t, os.write_entire_file_from_string(victim, "victim") == nil, "seed symlink victim")
 	defer os.remove(victim)
-	_ = os.symlink(victim, fmt.tprintf("%s.tmp", version_path))
+	testing.expect(t, os.symlink(victim, fmt.tprintf("%s.tmp", version_path)) == nil, "seed stale temp symlink")
 	testing.expect(t, write_version_report(version_path, "3.0"), "changed version writes")
 	testing.expect(t, version_report_matches(version_path, "3.0"), "report updated")
 	testing.expect(t, !os.exists(fmt.tprintf("%s.tmp", version_path)), "no temp sibling left")

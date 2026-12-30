@@ -463,9 +463,25 @@ write_version_report :: proc(version_file, version: string) -> bool {
 		fmt.eprintf("Warning: failed to write installed version report to %s: %s\n", version_file, posix.strerror(posix.errno()))
 		return false
 	}
-	written := posix.write(fd, raw_data(version), len(version))
+	// Loop over short writes (and EINTR): a single write can
+	// return a partial count, which must not delete a valid
+	// report and report failure.
+	total := int(len(version))
+	written := 0
+	write_ok := true
+	for written < total {
+		n := posix.write(fd, raw_data(version)[written:], uint(total - written))
+		if n < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		if n <= 0 {
+			write_ok = false
+			break
+		}
+		written += int(n)
+	}
 	close_err := posix.close(fd)
-	if written != len(version) || close_err != .OK {
+	if !write_ok || written != total || close_err != .OK {
 		_ = os.remove(tmp)
 		fmt.eprintf("Warning: failed to write installed version report to %s\n", version_file)
 		return false

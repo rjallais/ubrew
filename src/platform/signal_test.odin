@@ -315,14 +315,31 @@ test_child_reservation_preserves_unreaped_leader_under_sigchld_ign :: proc(t: ^t
 		if !fork_ok {
 			posix._exit(3)
 		}
-		if wait_peek(short, false) != .Exited_Ok {
-			// .Lost means auto-reaped despite the reservation;
+		if peek := wait_peek(short, false); peek != .Exited_Ok {
+			// .Lost means auto-reaped despite the reservation:
+			// ownership of the PID is gone and it may already
+			// have been reused, so it must never be signalled.
 			// .Running means the exit was never observed, so
 			// the reservation was never actually exercised.
-			// Kill and reap the child before failing so it
-			// cannot outlive the test process.
-			_ = posix.killpg(short, .SIGKILL)
-			_, _ = try_reap_pid(short)
+			// Kill (only while ownership is confirmed) and
+			// reap with a bounded wait before failing so the
+			// child cannot outlive the test process; a single
+			// nonblocking reap right after SIGKILL races the
+			// child's death and can leave it running.
+			if peek == .Running {
+				if posix.killpg(short, .SIGKILL) != .OK {
+					_ = posix.kill(short, .SIGKILL)
+				}
+			}
+			if peek != .Lost {
+				for _ in 0 ..< 500 {
+					if reaped, _ := try_reap_pid(short); reaped {
+						break
+					}
+					ts := posix.timespec{tv_sec = 0, tv_nsec = 10_000_000}
+					_ = posix.nanosleep(&ts, nil)
+				}
+			}
 			end_child_reservation(reservation)
 			posix._exit(4)
 		}

@@ -1752,7 +1752,8 @@ ssh_home_dir :: proc() -> string {
 		return env_home
 	}
 	passwd_home := ""
-	for size in ([]int{1024, 4096, 16384}) {
+	sizes := []int{1024, 4096, 16384}
+	for size in sizes {
 		buffer := make([]byte, size, context.temp_allocator)
 		pwd: posix.passwd
 		result: ^posix.passwd

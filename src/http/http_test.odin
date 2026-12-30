@@ -918,6 +918,7 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	// counts as the regular file it points at; a directory or
 	// a missing path does not.
 	kh_dir, kh_derr := os.make_directory_temp("", "ubrew-known-hosts-*", context.allocator)
+	testing.expect(t, kh_derr == nil, "make known-hosts temp dir")
 	if kh_derr == nil {
 		defer {
 			_ = os.remove_all(kh_dir)
@@ -925,11 +926,12 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 		}
 		target := fmt.tprintf("%s/known_hosts.real", kh_dir)
 		link := fmt.tprintf("%s/known_hosts", kh_dir)
-		if os.write_entire_file_from_string(target, "example.com ssh-ed25519 AAAA\n") == nil &&
-		   os.symlink(target, link) == nil {
-			testing.expect(t, ssh_known_hosts_is_file(link), "symlinked known_hosts accepted")
-			testing.expect(t, ssh_known_hosts_is_file(target), "regular known_hosts accepted")
-		}
+		// Setup failures must fail the test, not silently skip
+		// the symlink-acceptance assertions.
+		testing.expect(t, os.write_entire_file_from_string(target, "example.com ssh-ed25519 AAAA\n") == nil, "seed known_hosts target")
+		testing.expect(t, os.symlink(target, link) == nil, "seed known_hosts symlink")
+		testing.expect(t, ssh_known_hosts_is_file(link), "symlinked known_hosts accepted")
+		testing.expect(t, ssh_known_hosts_is_file(target), "regular known_hosts accepted")
 		testing.expect(t, !ssh_known_hosts_is_file(kh_dir), "directory is not a known-hosts file")
 		testing.expect(t, !ssh_known_hosts_is_file(fmt.tprintf("%s/missing", kh_dir)), "missing known_hosts rejected")
 	}
@@ -1470,6 +1472,21 @@ test_proxy_header_list_retires_replaced_entries :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake_slist_free_count, 2)
 	proxy_header_release(&api, third)
 	proxy_header_release(&api, nil)
+	// Leave no fake entry in the process-global cache: a later
+	// test or transfer through a different Curl_API would reuse
+	// the fake slist or free test-owned data with the real
+	// slist_free_all. Free the cached entry through the fake API
+	// and clear the cache (retired entries are all settled).
+	sync.mutex_lock(&g_proxy_header_mu)
+	testing.expect_value(t, len(g_proxy_header_retired), 0)
+	if g_proxy_header_current != nil {
+		proxy_header_free_entry(&api, g_proxy_header_current)
+		g_proxy_header_current = nil
+	}
+	delete(g_proxy_header_retired)
+	g_proxy_header_retired = nil
+	sync.mutex_unlock(&g_proxy_header_mu)
+	testing.expect_value(t, fake_slist_free_count, 3)
 }
 
 @(test)

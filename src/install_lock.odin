@@ -76,9 +76,16 @@ try_file_lock :: proc(path: string) -> (fd: posix.FD, acquired: bool, ok: bool) 
 		return -1, false, false
 	}
 	fl := lock_flock()
-	if posix.fcntl(fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
+	for posix.fcntl(fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 {
 		// Read errno before close, which can change it.
 		err := posix.errno()
+		if err == .EINTR {
+			// A caught signal interrupted the attempt; that is
+			// neither contention nor a lock failure, so retry
+			// instead of aborting the install (the blocking
+			// SETLKW path below already retries EINTR).
+			continue
+		}
 		posix.close(fd)
 		if lock_contention_errno(err) {
 			return -1, false, true
