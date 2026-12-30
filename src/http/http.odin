@@ -627,6 +627,12 @@ Curlrc_Proxy :: struct {
 	// file, as in the curl tool; apply then refuses an SSH
 	// source with no pin rather than fall back to the default
 	// the operator cleared.
+	// borrowed_proxy_list is the refcounted proxy-header slist
+	// apply_curlrc_config set on the handle (see
+	// proxy_header_list); the transfer path that owns the
+	// handle releases it with proxy_header_release after the
+	// transfer. Not configuration: parse never sets it.
+	borrowed_proxy_list: ^slist,
 	known_hosts:         string,
 	has_known_hosts:     bool,
 	host_pub_md5:        string,
@@ -642,11 +648,19 @@ CURLAUTH_NEGOTIATE :: c.long(1 << 2)
 CURLAUTH_NTLM      :: c.long(1 << 3)
 CURLAUTH_DIGEST_IE :: c.long(1 << 4)
 CURLAUTH_NTLM_WB   :: c.long(1 << 5)
-// CURLAUTH_ANY is every bit except DIGEST_IE in curl.h
-// ((~CURLAUTH_DIGEST_IE) & 0xffffffff): forwarding bit 4 would
-// enable the IE-flavoured Digest variant the curl tool's
-// anyauth/proxy-anyauth never selects.
-CURLAUTH_ANY       :: c.long(~u32(CURLAUTH_DIGEST_IE))
+CURLAUTH_BEARER    :: c.long(1 << 6)
+CURLAUTH_AWS_SIGV4 :: c.long(1 << 7)
+// Added in libcurl 8.22.0; the bit is excluded from
+// CURLAUTH_ANY below whether or not the loaded libcurl
+// knows it.
+CURLAUTH_HTTPSIG   :: c.long(1 << 8)
+// CURLAUTH_ANY is every bit except DIGEST_IE and HTTPSIG in
+// curl.h ((~(CURLAUTH_DIGEST_IE | CURLAUTH_HTTPSIG)) &
+// 0xffffffff): forwarding bit 4 would enable the
+// IE-flavoured Digest variant, and bit 8 the HTTP Message
+// Signatures method, neither of which the curl tool's
+// anyauth/proxy-anyauth ever selects.
+CURLAUTH_ANY       :: c.long(~u32(CURLAUTH_DIGEST_IE | CURLAUTH_HTTPSIG))
 CURLPROXY_HTTP_1_0 :: c.long(1)
 // CURL_NETRC_* values from curl.h.
 CURL_NETRC_IGNORED  :: c.long(0)
@@ -930,10 +944,12 @@ curlrc_protocol_mask :: proc(expanded: string) -> (mask: c.long, ok: bool) {
 // one. Disabling (no-proxy-*, or =false) removes the method from
 // the enabled set and the selection recomputes from what remains,
 // so proxy-anyauth + no-proxy-basic still selects ANY (as in the
-// tool) while proxy-digest + no-proxy-digest selects nothing:
-// has_proxy_auth stays set with a zero mask so PROXYAUTH=0 is
-// forwarded, disabling proxy authentication instead of leaving
-// configured proxy credentials on libcurl's default Basic mask.
+// tool). When nothing remains selected -- a lone no-proxy-digest,
+// or proxy-digest + no-proxy-digest -- has_proxy_auth clears and
+// no PROXYAUTH is forwarded, exactly as the tool emits none
+// (verified with `curl --libcurl` probes): forwarding
+// PROXYAUTH=0 there would disable the default Basic proxy
+// authentication the operator never excluded.
 @(private)
 set_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 	// ANY is stored as a sentinel bit, not its all-bits mask:
@@ -949,7 +965,7 @@ set_proxy_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 	// Precedence order, strongest first.
 	ordered := []c.long{ANY_SENTINEL, CURLAUTH_NEGOTIATE, CURLAUTH_NTLM, CURLAUTH_DIGEST, CURLAUTH_BASIC}
 	cfg.proxy_auth = 0
-	cfg.has_proxy_auth = true
+	cfg.has_proxy_auth = false
 	for candidate in ordered {
 		if cfg.proxy_auth_methods & candidate != 0 {
 			cfg.proxy_auth = CURLAUTH_ANY if candidate == ANY_SENTINEL else candidate
@@ -973,10 +989,13 @@ set_http_auth :: proc(cfg: ^Curlrc_Proxy, method: c.long, enabled: bool) {
 
 // curlrc_is_pkcs11_uri reports whether a cert value is a PKCS#11
 // URI (scheme case-insensitive, as in the curl tool), which must
-// be preserved whole instead of split as file:password.
+// be preserved whole instead of split as file:password. The bare
+// scheme `pkcs11:` (empty path) is such a URI too: the tool
+// forwards it whole with type ENG, where splitting it would
+// store `pkcs11` as the certificate file.
 @(private)
 curlrc_is_pkcs11_uri :: proc(value: string) -> bool {
-	return len(value) > 7 && strings.equal_fold(value[:7], "pkcs11:")
+	return len(value) >= 7 && strings.equal_fold(value[:7], "pkcs11:")
 }
 
 // parse_curlrc_proxy_into folds one config file's proxy and CA
@@ -1057,8 +1076,16 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.proto_redir = curlrc_expand_protocols(value, true)
 			cfg.has_proto_redir = true
 		case "proto-default":
-			cfg.proto_default = value
-			cfg.has_proto_default = true
+			// A bare or `=`-blank line sets nothing in the
+			// curl tool (verified with `curl --libcurl`
+			// probes), and a later one does not clear an
+			// earlier value; only a present value -- even a
+			// quoted empty one, which the tool forwards
+			// verbatim -- replaces the configured default.
+			if len(raw_value) > 0 {
+				cfg.proto_default = value
+				cfg.has_proto_default = true
+			}
 		case "ssl-reqd", "no-ssl-reqd", "ftp-ssl-reqd", "no-ftp-ssl-reqd":
 			// `ftp-ssl-reqd` is the former name of
 			// `ssl-reqd`; existing .curlrc files can
@@ -1213,6 +1240,14 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			// type ENG for such a URI unless an explicit
 			// cert-type is configured (before or after); a
 			// later file certificate drops that implicit ENG.
+			// ENG is what the tool itself emits for a PKCS#11
+			// URI (verified with `curl --libcurl` on an
+			// OpenSSL 3 build); a provider-based setup that
+			// needs PROV (libcurl 8.12+) configures it
+			// explicitly, and that explicit type wins here.
+			// Guessing PROV instead would break engine-based
+			// builds, and leaving the type implicit would
+			// default to PEM and misread the URI as a file.
 			if curlrc_is_pkcs11_uri(value) {
 				cfg.cert = value
 				if !cfg.has_cert_type || cfg.cert_type_implicit {
@@ -1410,33 +1445,99 @@ curlrc_path :: proc() -> string {
 	return ""
 }
 
-// Proxy headers from .curlrc, as a libcurl slist built once and kept
-// for the process lifetime (bounded by the config file): handles
-// borrow it, so it must outlive every transfer.
+// Proxy headers from .curlrc, as a libcurl slist cached by the
+// joined header text: handles borrow it for the transfer, so
+// each entry is refcounted. Replacing the cache (a changed
+// .curlrc) retires the previous entry and frees its slist and
+// key as soon as the last borrowing handle releases it, instead
+// of leaking one list and key per config change for the process
+// lifetime.
+@(private)
+Proxy_Header_Entry :: struct {
+	list:    ^slist,
+	key:     string, // joined headers the list was built from; freed on retire
+	refs:    int, // handles currently borrowing list
+	retired: bool, // replaced in the cache; free at refs == 0
+}
+
 @(private)
 g_proxy_header_mu: sync.Mutex
 @(private)
-g_proxy_header_list: ^slist
+g_proxy_header_current: ^Proxy_Header_Entry
 @(private)
-g_proxy_header_key: string // joined headers the cached list was built from
+g_proxy_header_retired: [dynamic]^Proxy_Header_Entry
 
+// proxy_header_free_entry frees a retired, unborrowed entry.
+// Caller holds g_proxy_header_mu.
+@(private)
+proxy_header_free_entry :: proc(api: ^Curl_API, entry: ^Proxy_Header_Entry) {
+	if entry.list != nil && api.slist_free_all != nil {
+		api.slist_free_all(entry.list)
+	}
+	delete(entry.key, context.allocator)
+	free(entry, context.allocator)
+}
+
+// proxy_header_list returns the cached slist for headers,
+// building and caching it on a miss, with one reference held
+// for the caller: release it with proxy_header_release once
+// the borrowing handle is done with the transfer.
 @(private)
 proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 	key := strings.join(headers, "\n", context.temp_allocator)
 	sync.guard(&g_proxy_header_mu)
-	if g_proxy_header_list != nil && g_proxy_header_key == key {
-		return g_proxy_header_list
+	if g_proxy_header_current != nil && g_proxy_header_current.key == key {
+		g_proxy_header_current.refs += 1
+		return g_proxy_header_current.list
 	}
 	list, ok := build_headers_slist(api, headers)
 	if !ok {
 		return nil
 	}
-	// A changed config replaces the cache; the old list is left for
-	// the process lifetime rather than freed, since an in-flight
-	// transfer may still borrow it.
-	g_proxy_header_list = list
-	g_proxy_header_key = strings.clone(key, context.allocator)
-	return g_proxy_header_list
+	entry := new(Proxy_Header_Entry, context.allocator)
+	entry.list = list
+	entry.key = strings.clone(key, context.allocator)
+	entry.refs = 1
+	if old := g_proxy_header_current; old != nil {
+		old.retired = true
+		delete(old.key, context.allocator)
+		old.key = ""
+		if old.refs == 0 {
+			proxy_header_free_entry(api, old)
+		} else {
+			if g_proxy_header_retired.allocator.procedure == nil {
+				g_proxy_header_retired = make([dynamic]^Proxy_Header_Entry, context.allocator)
+			}
+			append(&g_proxy_header_retired, old)
+		}
+	}
+	g_proxy_header_current = entry
+	return list
+}
+
+// proxy_header_release drops one borrow of list (nil is a
+// no-op), freeing a retired entry when its last borrower
+// releases it.
+@(private)
+proxy_header_release :: proc(api: ^Curl_API, list: ^slist) {
+	if list == nil {
+		return
+	}
+	sync.guard(&g_proxy_header_mu)
+	if g_proxy_header_current != nil && g_proxy_header_current.list == list {
+		g_proxy_header_current.refs -= 1
+		return
+	}
+	for entry, i in g_proxy_header_retired {
+		if entry.list == list {
+			entry.refs -= 1
+			if entry.refs == 0 {
+				ordered_remove(&g_proxy_header_retired, i)
+				proxy_header_free_entry(api, entry)
+			}
+			return
+		}
+	}
 }
 
 // curlrc_ensure_loopback_bypass makes apply_curlrc_config isolate
@@ -1626,6 +1727,63 @@ ssh_default_known_hosts :: proc(home: string) -> string {
 	return fmt.tprintf("%s/.ssh/known_hosts", home)
 }
 
+// ssh_home_dir_from picks the home directory the default
+// known-hosts file is resolved under: $HOME when set, else the
+// account's passwd entry. Pure for tests.
+@(private)
+ssh_home_dir_from :: proc(env_home, passwd_home: string) -> string {
+	if len(env_home) > 0 {
+		return env_home
+	}
+	return passwd_home
+}
+
+// ssh_home_dir resolves the user's home directory for the
+// default known-hosts file. $HOME wins; when it is unset (cron,
+// systemd units, `env -i`) the passwd entry for the real uid
+// supplies it, as OpenSSH does, so an existing
+// ~/.ssh/known_hosts still verifies SSH sources instead of the
+// transfer failing closed for a missing environment variable.
+// Temp-allocated.
+@(private)
+ssh_home_dir :: proc() -> string {
+	env_home := os.get_env("HOME", context.temp_allocator)
+	if len(env_home) > 0 {
+		return env_home
+	}
+	passwd_home := ""
+	for size in ([]int{1024, 4096, 16384}) {
+		buffer := make([]byte, size, context.temp_allocator)
+		pwd: posix.passwd
+		result: ^posix.passwd
+		rc := posix.getpwuid_r(posix.getuid(), &pwd, raw_data(buffer), c.size_t(size), &result)
+		if rc == .ERANGE {
+			continue
+		}
+		if rc == .NONE && result != nil && pwd.pw_dir != nil {
+			passwd_home = strings.clone(string(pwd.pw_dir), context.temp_allocator)
+		}
+		break
+	}
+	return ssh_home_dir_from(env_home, passwd_home)
+}
+
+// ssh_known_hosts_is_file reports whether path is an existing
+// regular file, following symlinks: a dotfiles-managed
+// ~/.ssh/known_hosts is commonly a symlink, and libcurl opens
+// the path (following the link) anyway, so rejecting the link
+// itself only breaks valid SSH transfers.
+@(private)
+ssh_known_hosts_is_file :: proc(path: string) -> bool {
+	fi, ferr := os.stat(path, context.temp_allocator)
+	if ferr != nil {
+		return false
+	}
+	is_file := fi.type == .Regular
+	os.file_info_delete(fi, context.temp_allocator)
+	return is_file
+}
+
 // apply_curlrc_proxy forwards `.curlrc` proxy and CA settings to a
 // handle. Called for every download path (configure_common and the
 // parallel spawn_slot) after apply_ca_bundle, so an explicit curlrc
@@ -1650,9 +1808,10 @@ ssh_default_known_hosts :: proc(home: string) -> string {
 // merged there rather than set here, where the caller's own
 // HTTPHEADER would overwrite them.
 @(private)
-apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL, url: string) -> (bool, [dynamic]string) {
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL, url: string) -> (bool, [dynamic]string, ^slist) {
 	cfg := load_curlrc()
-	return apply_curlrc_config(api, h, &cfg, url), cfg.headers
+	applied := apply_curlrc_config(api, h, &cfg, url)
+	return applied, cfg.headers, cfg.borrowed_proxy_list
 }
 
 // apply_curlrc_config forwards one parsed .curlrc configuration to a
@@ -1917,17 +2076,9 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	if ssh_source {
 		known_hosts := cfg.known_hosts
 		if !cfg.has_known_hosts {
-			known_hosts = ssh_default_known_hosts(os.get_env("HOME", context.temp_allocator))
-			if len(known_hosts) > 0 {
-				if fi, ferr := os.lstat(known_hosts, context.temp_allocator); ferr == nil {
-					is_file := fi.type == .Regular
-					os.file_info_delete(fi, context.temp_allocator)
-					if !is_file {
-						known_hosts = ""
-					}
-				} else {
-					known_hosts = ""
-				}
+			known_hosts = ssh_default_known_hosts(ssh_home_dir())
+			if len(known_hosts) > 0 && !ssh_known_hosts_is_file(known_hosts) {
+				known_hosts = ""
 			}
 		}
 		has_pin := (cfg.has_host_pub_md5 && len(cfg.host_pub_md5) > 0) ||
@@ -2059,6 +2210,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	if len(cfg.proxy_headers) > 0 {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {
 			api.easy_setopt(h, .PROXYHEADER, list)
+			cfg.borrowed_proxy_list = list
 		}
 	}
 	return true
@@ -2072,18 +2224,21 @@ configure_common :: proc(
 	connect_timeout: c.long = 30,
 	timeout: c.long = 0,
 	accept_encoding: bool = true,
-) -> (list: ^slist, ok: bool) {
+) -> (list: ^slist, proxy_list: ^slist, ok: bool) {
 	url_c, err := strings.clone_to_cstring(url, context.allocator)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	api.easy_setopt(h, .URL, url_c)
 	delete(url_c, context.allocator)
 
 	apply_ca_bundle(api, h)
-	curlrc_applied, curlrc_headers := apply_curlrc_proxy(api, h, url)
+	curlrc_applied: bool
+	curlrc_headers: [dynamic]string
+	curlrc_applied, curlrc_headers, proxy_list = apply_curlrc_proxy(api, h, url)
 	if !curlrc_applied {
-		return nil, false
+		proxy_header_release(api, proxy_list)
+		return nil, nil, false
 	}
 	// MAXREDIRS is set by apply_curlrc_config above (configured
 	// max-redirs, else the default cap of 50); do not reset it here.
@@ -2108,12 +2263,13 @@ configure_common :: proc(
 	// the configured headers outlive the perform.
 	list, hdr_ok = build_headers_slist(api, merge_curlrc_headers(curlrc_headers[:], headers)[:])
 	if !hdr_ok {
-		return nil, false
+		proxy_header_release(api, proxy_list)
+		return nil, nil, false
 	}
 	if list != nil {
 		api.easy_setopt(h, .HTTPHEADER, list)
 	}
-	return list, true
+	return list, proxy_list, true
 }
 
 is_http_error :: proc(api: ^Curl_API, h: ^CURL) -> bool {
@@ -2230,13 +2386,14 @@ fetch_to_file :: proc(
 	}
 	defer api.easy_cleanup(h)
 
-	list, ok := configure_common(api, h, url, headers, connect_timeout, timeout, accept_encoding)
+	list, proxy_list, ok := configure_common(api, h, url, headers, connect_timeout, timeout, accept_encoding)
 	if !ok {
 		return false
 	}
 	defer if list != nil {
 		api.slist_free_all(list)
 	}
+	defer proxy_header_release(api, proxy_list)
 
 	api.easy_setopt(h, .WRITEDATA, &ss)
 	api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
@@ -2315,13 +2472,14 @@ fetch_buffer :: proc(
 	}
 	defer api.easy_cleanup(h)
 
-	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	list, proxy_list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
 	if !cok {
 		return 0, false
 	}
 	defer if list != nil {
 		api.slist_free_all(list)
 	}
+	defer proxy_header_release(api, proxy_list)
 
 	api.easy_setopt(h, .WRITEDATA, &ss)
 	api.easy_setopt(h, .WRITEFUNCTION, write_to_buffer_cb)
@@ -2352,13 +2510,14 @@ head_status :: proc(
 	}
 	defer api.easy_cleanup(h)
 
-	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	list, proxy_list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
 	if !cok {
 		return 0
 	}
 	defer if list != nil {
 		api.slist_free_all(list)
 	}
+	defer proxy_header_release(api, proxy_list)
 
 	api.easy_setopt(h, .WRITEFUNCTION, write_discard_cb)
 	api.easy_setopt(h, .NOBODY, c.long(1))
@@ -2403,6 +2562,23 @@ fetch_parallel_outcome :: proc(transfer_ok, is_not_found, staging_failed: bool) 
 		return .Not_Found
 	}
 	return .Failed
+}
+
+// discard_part_path removes a parallel staging file, freeing
+// its path string on success. When removal fails (transient or
+// permission error) the path moves to retained instead of being
+// cleared, so the batch's outer defer retries the removal at
+// the end rather than orphaning a `.ubrew_dl_*.part` file whose
+// name nothing remembers -- including when the slot is reused
+// for the next transfer. Returns whether removal succeeded.
+@(private)
+discard_part_path :: proc(retained: ^[dynamic]string, part_path: string) -> bool {
+	if os.remove(part_path) == nil {
+		delete(part_path, context.allocator)
+		return true
+	}
+	append(retained, part_path)
+	return false
 }
 
 fetch_parallel :: proc(
@@ -2471,6 +2647,7 @@ fetch_parallel_outcomes :: proc(
 		handle:    ^CURL,
 		file:      ^os.File,
 		part_path: string,
+		proxy_list: ^slist, // borrowed proxy-header list, released with the handle
 		out_path:  string,
 		sink:      file_sink_state,
 		active:    bool,
@@ -2478,6 +2655,16 @@ fetch_parallel_outcomes :: proc(
 	}
 	window := min(len(urls), MAX_PARALLEL_WINDOW)
 	slots := make([]Parallel_Slot, window, context.allocator)
+	// Staging paths whose removal failed during the batch;
+	// retried once here at the end (see discard_part_path).
+	retained_parts := make([dynamic]string, context.allocator)
+	defer {
+		for part_path in retained_parts {
+			_ = os.remove(part_path)
+			delete(part_path, context.allocator)
+		}
+		delete(retained_parts)
+	}
 	defer {
 		for &slot in slots {
 			if slot.handle != nil {
@@ -2485,6 +2672,8 @@ fetch_parallel_outcomes :: proc(
 				api.easy_cleanup(slot.handle)
 				slot.handle = nil
 			}
+			proxy_header_release(api, slot.proxy_list)
+			slot.proxy_list = nil
 			if slot.file != nil {
 				_ = os.close(slot.file)
 				slot.file = nil
@@ -2513,6 +2702,7 @@ fetch_parallel_outcomes :: proc(
 		z_file: string,
 		connect_timeout, timeout: c.long,
 		accept_encoding: bool,
+		retained_parts: ^[dynamic]string,
 	) -> bool {
 		stage_dir := "."
 		if slash := strings.last_index_byte(out_path, '/'); slash >= 0 {
@@ -2526,16 +2716,14 @@ fetch_parallel_outcomes :: proc(
 		h := api.easy_init()
 		if h == nil {
 			_ = os.close(f)
-			_ = os.remove(part_path)
-			delete(part_path, context.allocator)
+			_ = discard_part_path(retained_parts, part_path)
 			return false
 		}
 		url_c, err := strings.clone_to_cstring(url, context.allocator)
 		if err != nil {
 			api.easy_cleanup(h)
 			_ = os.close(f)
-			_ = os.remove(part_path)
-			delete(part_path, context.allocator)
+			_ = discard_part_path(retained_parts, part_path)
 			return false
 		}
 		api.easy_setopt(h, .URL, url_c)
@@ -2551,14 +2739,15 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .WRITEDATA, &slot.sink)
 		api.easy_setopt(h, .WRITEFUNCTION, write_to_file_cb)
 		apply_ca_bundle(api, h)
+		curlrc_cfg.borrowed_proxy_list = nil
 		if !apply_curlrc_config(api, h, curlrc_cfg, url) {
 			// A configured protocol restriction or auth method
 			// could not be applied; refuse this transfer instead
 			// of running it unrestricted or with Basic credentials.
 			api.easy_cleanup(h)
+			proxy_header_release(api, curlrc_cfg.borrowed_proxy_list)
 			_ = os.close(f)
-			_ = os.remove(part_path)
-			delete(part_path, context.allocator)
+			_ = discard_part_path(retained_parts, part_path)
 			slot.handle = nil
 			slot.file = nil
 			slot.part_path = ""
@@ -2566,6 +2755,7 @@ fetch_parallel_outcomes :: proc(
 			slot.active = false
 			return false
 		}
+		slot.proxy_list = curlrc_cfg.borrowed_proxy_list
 		// MAXREDIRS is set by apply_curlrc_config above (configured
 		// max-redirs, else the default cap of 50); do not reset it here.
 		api.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
@@ -2596,9 +2786,10 @@ fetch_parallel_outcomes :: proc(
 		}
 		if api.multi_add_handle(multi, h) != .OK {
 			api.easy_cleanup(h)
+			proxy_header_release(api, slot.proxy_list)
+			slot.proxy_list = nil
 			_ = os.close(f)
-			_ = os.remove(part_path)
-			delete(part_path, context.allocator)
+			_ = discard_part_path(retained_parts, part_path)
 			slot.handle = nil
 			slot.file = nil
 			slot.part_path = ""
@@ -2622,6 +2813,7 @@ fetch_parallel_outcomes :: proc(
 		completed: ^int,
 		all_ok: ^bool,
 		accept_encoding: bool,
+		retained_parts: ^[dynamic]string,
 	) {
 		for &slot in slots {
 			if slot.active do continue
@@ -2631,7 +2823,7 @@ fetch_parallel_outcomes :: proc(
 			z_file := z_files[idx] if len(z_files) > idx else ""
 			// A spawn failure keeps the pre-filled Failed outcome.
 			slot.idx = idx
-			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, curlrc_cfg, z_file, connect_timeout, timeout, accept_encoding) {
+			if spawn_slot(api, multi, &slot, urls[idx], out_files[idx], shared_headers, curlrc_cfg, z_file, connect_timeout, timeout, accept_encoding, retained_parts) {
 				active_count^ += 1
 			} else {
 				all_ok^ = false
@@ -2640,7 +2832,7 @@ fetch_parallel_outcomes :: proc(
 		}
 	}
 
-	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+	fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding, &retained_parts)
 
 	running: c.int = 0
 	for completed < len(urls) {
@@ -2685,6 +2877,8 @@ fetch_parallel_outcomes :: proc(
 						api.multi_remove_handle(multi, slot.handle)
 						api.easy_cleanup(slot.handle)
 						slot.handle = nil
+						proxy_header_release(api, slot.proxy_list)
+						slot.proxy_list = nil
 						close_err: os.Error = nil
 						staging_failed := false
 						if slot.file != nil {
@@ -2696,14 +2890,19 @@ fetch_parallel_outcomes :: proc(
 								// Promote fresh bytes; on 304 or unmet time condition (e.g. file://)
 								// leave any existing destination untouched.
 								if status == 304 || cond_unmet != 0 {
-									if os.remove(slot.part_path) != nil {
+									if !discard_part_path(&retained_parts, slot.part_path) {
 										staging_failed = true
 										all_ok = false
 									}
 								} else if os.rename(slot.part_path, slot.out_path) != nil {
-									_ = os.remove(slot.part_path)
+									// Failed promotion: discard the staging
+									// file, retaining its path for the outer
+									// retry when even removal fails.
+									_ = discard_part_path(&retained_parts, slot.part_path)
 									staging_failed = true
 									all_ok = false
+								} else {
+									delete(slot.part_path, context.allocator)
 								}
 							} else {
 								// A close failure means the promoted bytes cannot
@@ -2711,12 +2910,11 @@ fetch_parallel_outcomes :: proc(
 								// pure transfer failure (e.g. 404) keeps its own
 								// outcome below, unless the staging file could
 								// not be cleaned up either.
-								if os.remove(slot.part_path) != nil || close_err != nil {
+								if !discard_part_path(&retained_parts, slot.part_path) || close_err != nil {
 									staging_failed = true
 								}
 								all_ok = false
 							}
-							delete(slot.part_path, context.allocator)
 							slot.part_path = ""
 							slot.out_path = ""
 						}
@@ -2730,7 +2928,7 @@ fetch_parallel_outcomes :: proc(
 				}
 			}
 		}
-		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding)
+		fill_window(api, multi, slots, urls, out_files, z_files, shared_headers, &curlrc_cfg, connect_timeout, timeout, &next_idx, &active_count, &completed, &all_ok, accept_encoding, &retained_parts)
 		if completed >= len(urls) {
 			break
 		}
@@ -2850,13 +3048,14 @@ head_content_length :: proc(
 	}
 	defer api.easy_cleanup(h)
 
-	list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
+	list, proxy_list, cok := configure_common(api, h, url, headers, connect_timeout, timeout)
 	if !cok {
 		return 0
 	}
 	defer if list != nil {
 		api.slist_free_all(list)
 	}
+	defer proxy_header_release(api, proxy_list)
 
 	api.easy_setopt(h, .HEADERDATA, &ss)
 	api.easy_setopt(h, .HEADERFUNCTION, header_cb)

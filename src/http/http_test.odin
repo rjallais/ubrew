@@ -89,6 +89,17 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_user, "no user option means no USERPWD forwarding")
+	// Long option names are case-insensitive in the curl tool
+	// (verified with `curl --libcurl` probes: `USER` and
+	// `TLSV1.2` both take effect, and `CONFIG` includes), so
+	// they parse here too; values keep their case.
+	cfg = {}
+	parse_curlrc_proxy_into("USER = Bob:Secret\nTLSV1.2\n", &cfg)
+	testing.expect(t, cfg.has_user && cfg.user == "Bob:Secret", "uppercase USER parsed, value case kept")
+	testing.expect(t, cfg.has_ssl_version && cfg.ssl_version == CURL_SSLVERSION_TLSv1_2, "uppercase TLSV1.2 parsed")
+	if include, is_include := curlrc_include_path("CONFIG = /etc/extra.curlrc"); true {
+		testing.expect(t, is_include && include == "/etc/extra.curlrc", "uppercase CONFIG include parsed")
+	}
 
 	// Short forms, SOCKS spellings, later options winning, and an
 	// explicit empty proxy (disables proxying, overriding env vars).
@@ -169,6 +180,23 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("cert = \"pkcs11:object=Client\"\ncert = /etc/client.pem\n", &cfg)
 	testing.expect(t, cfg.cert == "/etc/client.pem" && !cfg.has_cert_type, "later file cert drops implicit ENG")
+	// The bare scheme is a PKCS#11 URI too (empty path): it
+	// stays whole with implicit ENG instead of splitting into
+	// a certificate file named `pkcs11`. An explicit PROV
+	// cert-type (provider-based OpenSSL) wins over the
+	// implicit ENG.
+	cfg = {}
+	parse_curlrc_proxy_into("cert = \"pkcs11:\"\n", &cfg)
+	testing.expect(t, cfg.has_cert && cfg.cert == "pkcs11:", "bare pkcs11: cert URI preserved whole")
+	testing.expect(t, !cfg.has_key_passwd, "bare pkcs11: is not split as file:password")
+	testing.expect(t, cfg.has_cert_type && cfg.cert_type == "ENG", "bare pkcs11: selects ENG type")
+	cfg = {}
+	parse_curlrc_proxy_into("cert-type = PROV\ncert = \"pkcs11:object=Client\"\n", &cfg)
+	testing.expect(t, cfg.cert_type == "PROV", "explicit PROV cert-type wins over implicit ENG")
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-cert = \"pkcs11:\"\n", &cfg)
+	testing.expect(t, cfg.has_proxy_cert && cfg.proxy_cert == "pkcs11:", "bare pkcs11: proxy-cert URI preserved whole")
+	testing.expect(t, cfg.has_proxy_cert_type && cfg.proxy_cert_type == "ENG", "bare pkcs11: proxy-cert selects ENG type")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-cert = \"pkcs11:object=Proxy;type=cert\"\n", &cfg)
 	testing.expect(t, cfg.has_proxy_cert && cfg.proxy_cert == "pkcs11:object=Proxy;type=cert", "pkcs11 proxy-cert URI preserved whole")
@@ -254,11 +282,14 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("ntlm-wb\nno-ntlm-wb\nnegotiate\nno-negotiate\nntlm\n", &cfg)
 	testing.expect(t, cfg.http_auth == CURLAUTH_NTLM, "ntlm-wb/negotiate exclusions clear their bits")
 	// Proxy exclusions recompute the selection from the enabled
-	// set: no-proxy-basic does not demote proxy-anyauth, while
-	// removing the only selected method forwards a zero mask
-	// (PROXYAUTH=0), so configured proxy credentials cannot fall
-	// back to libcurl's default Basic mask. A valued disabling
-	// line (`proxy-digest = false`) clears the same way.
+	// set: no-proxy-basic does not demote proxy-anyauth. When
+	// nothing remains selected, no PROXYAUTH is forwarded at
+	// all (has_proxy_auth clear), as in the curl tool -- a lone
+	// no-proxy-digest excludes Digest only and leaves the
+	// default Basic proxy authentication the operator never
+	// excluded, where PROXYAUTH=0 would disable it entirely.
+	// A valued disabling line (`proxy-digest = false`) clears
+	// the same way.
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-basic\n", &cfg)
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "no-proxy-basic keeps proxy-anyauth")
@@ -266,14 +297,17 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("proxy-digest\nproxy-basic\nno-proxy-digest\n", &cfg)
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_BASIC, "proxy selection falls back after exclusion")
 	cfg = {}
+	parse_curlrc_proxy_into("no-proxy-digest\n", &cfg)
+	testing.expect(t, !cfg.has_proxy_auth, "lone no-proxy-digest forwards no PROXYAUTH, Basic default stands")
+	cfg = {}
 	parse_curlrc_proxy_into("proxy-digest\nno-proxy-digest\n", &cfg)
-	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "excluding the only proxy method forwards a zero mask")
+	testing.expect(t, !cfg.has_proxy_auth, "excluding the only proxy method forwards no PROXYAUTH")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-user = alice:secret\nproxy-digest = false\n", &cfg)
-	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "proxy-digest=false forwards a zero mask, not the Basic default")
+	testing.expect(t, !cfg.has_proxy_auth, "proxy-digest=false forwards no PROXYAUTH")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-anyauth\n", &cfg)
-	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == 0, "no-proxy-anyauth forwards a zero mask")
+	testing.expect(t, !cfg.has_proxy_auth, "no-proxy-anyauth forwards no PROXYAUTH")
 	// pinnedpubkey must be preserved for CURLOPT_PINNEDPUBLICKEY
 	// (10230); dropping it silently unpins the transfer.
 	testing.expect_value(t, int(option.PINNEDPUBLICKEY), 10230)
@@ -360,8 +394,25 @@ fake_netrc_file_seen: bool
 fake_proxy_pin_seen: bool
 @(private)
 fake_ssh_known_hosts_seen: bool
+// Captured SSH option values, copied like fake_hsts_value:
+// the MD5 and SHA-256 pins are captured separately so a test
+// can tell a wrong CURLOPT or pin string from the right one.
 @(private)
-fake_ssh_host_pub_seen: bool
+fake_ssh_known_hosts_value: [256]u8
+@(private)
+fake_ssh_known_hosts_value_len: int
+@(private)
+fake_ssh_host_pub_md5_seen: bool
+@(private)
+fake_ssh_host_pub_md5_value: [256]u8
+@(private)
+fake_ssh_host_pub_md5_value_len: int
+@(private)
+fake_ssh_host_pub_sha256_seen: bool
+@(private)
+fake_ssh_host_pub_sha256_value: [256]u8
+@(private)
+fake_ssh_host_pub_sha256_value_len: int
 @(private)
 fake_use_ssl_seen: bool
 @(private)
@@ -454,10 +505,35 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		fake_netrc_file_seen = true
 	} else if opt == .PROXY_PINNEDPUBLICKEY {
 		fake_proxy_pin_seen = true
-	} else if opt == .SSH_KNOWNHOSTS {
-		fake_ssh_known_hosts_seen = true
-	} else if opt == .SSH_HOST_PUBLIC_KEY_MD5 || opt == .SSH_HOST_PUBLIC_KEY_SHA256 {
-		fake_ssh_host_pub_seen = true
+	} else if opt == .SSH_KNOWNHOSTS || opt == .SSH_HOST_PUBLIC_KEY_MD5 || opt == .SSH_HOST_PUBLIC_KEY_SHA256 {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, cstring)
+		intrinsics.c_va_end(&ap)
+		buf: ^[256]u8
+		buf_len: ^int
+		#partial switch opt {
+		case .SSH_KNOWNHOSTS:
+			fake_ssh_known_hosts_seen = true
+			buf = &fake_ssh_known_hosts_value
+			buf_len = &fake_ssh_known_hosts_value_len
+		case .SSH_HOST_PUBLIC_KEY_MD5:
+			fake_ssh_host_pub_md5_seen = true
+			buf = &fake_ssh_host_pub_md5_value
+			buf_len = &fake_ssh_host_pub_md5_value_len
+		case .SSH_HOST_PUBLIC_KEY_SHA256:
+			fake_ssh_host_pub_sha256_seen = true
+			buf = &fake_ssh_host_pub_sha256_value
+			buf_len = &fake_ssh_host_pub_sha256_value_len
+		}
+		buf_len^ = 0
+		if value != nil {
+			bytes := cast([^]u8)value
+			for buf_len^ < len(buf^) && bytes[buf_len^] != 0 {
+				buf^[buf_len^] = bytes[buf_len^]
+				buf_len^ += 1
+			}
+		}
 	} else if opt == .USE_SSL {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
@@ -833,19 +909,48 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, !curlrc_url_is_ssh("source.example:443/pkg.tar.gz", "https"), "scheme-less host:port URL takes proto-default https")
 	testing.expect_value(t, ssh_default_known_hosts("/home/tester"), "/home/tester/.ssh/known_hosts")
 	testing.expect_value(t, ssh_default_known_hosts(""), "")
+	// With HOME unset the passwd entry supplies the home
+	// directory; a set HOME always wins.
+	testing.expect_value(t, ssh_home_dir_from("/home/env", "/home/passwd"), "/home/env")
+	testing.expect_value(t, ssh_home_dir_from("", "/home/passwd"), "/home/passwd")
+	testing.expect_value(t, ssh_home_dir_from("", ""), "")
+	// A symlinked known-hosts file (dotfiles-managed ~/.ssh)
+	// counts as the regular file it points at; a directory or
+	// a missing path does not.
+	kh_dir, kh_derr := os.make_directory_temp("", "ubrew-known-hosts-*", context.allocator)
+	if kh_derr == nil {
+		defer {
+			_ = os.remove_all(kh_dir)
+			delete(kh_dir)
+		}
+		target := fmt.tprintf("%s/known_hosts.real", kh_dir)
+		link := fmt.tprintf("%s/known_hosts", kh_dir)
+		if os.write_entire_file_from_string(target, "example.com ssh-ed25519 AAAA\n") == nil &&
+		   os.symlink(target, link) == nil {
+			testing.expect(t, ssh_known_hosts_is_file(link), "symlinked known_hosts accepted")
+			testing.expect(t, ssh_known_hosts_is_file(target), "regular known_hosts accepted")
+		}
+		testing.expect(t, !ssh_known_hosts_is_file(kh_dir), "directory is not a known-hosts file")
+		testing.expect(t, !ssh_known_hosts_is_file(fmt.tprintf("%s/missing", kh_dir)), "missing known_hosts rejected")
+	}
 	cfg = {}
 	parse_curlrc_proxy_into("user = bob:secret\nknownhosts = /tmp/known_hosts\nhostpubsha256 = AAAA\n", &cfg)
 	testing.expect(t, cfg.has_known_hosts && cfg.known_hosts == "/tmp/known_hosts", "knownhosts parsed")
 	testing.expect(t, cfg.has_host_pub_sha256 && cfg.host_pub_sha256 == "AAAA", "hostpubsha256 parsed")
 	fake_ssh_known_hosts_seen = false
-	fake_ssh_host_pub_seen = false
+	fake_ssh_host_pub_md5_seen = false
+	fake_ssh_host_pub_sha256_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "verified sftp source applies")
 	testing.expect(t, fake_ssh_known_hosts_seen, "SSH_KNOWNHOSTS forwarded for sftp")
-	testing.expect(t, fake_ssh_host_pub_seen, "host-key pin forwarded for sftp")
+	testing.expect_value(t, string(fake_ssh_known_hosts_value[:fake_ssh_known_hosts_value_len]), "/tmp/known_hosts")
+	testing.expect(t, fake_ssh_host_pub_sha256_seen, "SHA-256 host-key pin forwarded for sftp")
+	testing.expect_value(t, string(fake_ssh_host_pub_sha256_value[:fake_ssh_host_pub_sha256_value_len]), "AAAA")
+	testing.expect(t, !fake_ssh_host_pub_md5_seen, "MD5 pin not set when only SHA-256 configured")
 	fake_ssh_known_hosts_seen = false
-	fake_ssh_host_pub_seen = false
+	fake_ssh_host_pub_md5_seen = false
+	fake_ssh_host_pub_sha256_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/app.tar.gz"), "https source applies")
-	testing.expect(t, !fake_ssh_known_hosts_seen && !fake_ssh_host_pub_seen, "no SSH options set for https")
+	testing.expect(t, !fake_ssh_known_hosts_seen && !fake_ssh_host_pub_md5_seen && !fake_ssh_host_pub_sha256_seen, "no SSH options set for https")
 	fake_reject_enabled = true
 	fake_rejected_option = .SSH_KNOWNHOSTS
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "scp://example.com/app.tar.gz"), "rejected SSH_KNOWNHOSTS must refuse the transfer")
@@ -860,9 +965,12 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	// A pin alone is a verification source.
 	cfg = {}
 	parse_curlrc_proxy_into("knownhosts = \"\"\nhostpubmd5 = 0123456789abcdef0123456789abcdef\n", &cfg)
-	fake_ssh_host_pub_seen = false
+	fake_ssh_host_pub_md5_seen = false
+	fake_ssh_host_pub_sha256_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/app.tar.gz"), "pinned sftp source applies without known-hosts")
-	testing.expect(t, fake_ssh_host_pub_seen, "md5 host-key pin forwarded")
+	testing.expect(t, fake_ssh_host_pub_md5_seen, "MD5 host-key pin forwarded")
+	testing.expect_value(t, string(fake_ssh_host_pub_md5_value[:fake_ssh_host_pub_md5_value_len]), "0123456789abcdef0123456789abcdef")
+	testing.expect(t, !fake_ssh_host_pub_sha256_seen, "SHA-256 pin not set when only MD5 configured")
 	// proto-redir reaching SSH only demands host-key config when
 	// the transfer can actually redirect there: a file-only
 	// initial protocol cannot, even with proto-redir = all and
@@ -883,27 +991,29 @@ test_apply_curlrc_config_anyauth_mask_and_tls_version :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&fake_setopt_mutex)
 	api := Curl_API{easy_setopt = fake_easy_setopt}
 	fake_reject_enabled = false
-	// CURLAUTH_ANY excludes DIGEST_IE (bit 4) in curl.h:
-	// (~(1 << 4)) & 0xffffffff, asserted as an independent
-	// numeric literal so redefining the constant cannot make
-	// this pass vacuously. anyauth/proxy-anyauth must forward
-	// exactly that mask, not all 32 bits.
-	testing.expect_value(t, CURLAUTH_ANY, c.long(4294967279))
+	// CURLAUTH_ANY excludes DIGEST_IE (bit 4) and HTTPSIG
+	// (bit 8, libcurl 8.22+) in curl.h:
+	// (~((1 << 4) | (1 << 8))) & 0xffffffff, asserted as an
+	// independent numeric literal so redefining the constant
+	// cannot make this pass vacuously. anyauth/proxy-anyauth
+	// must forward exactly that mask, not all 32 bits.
+	testing.expect_value(t, CURLAUTH_ANY, c.long(4294967023))
 	testing.expect(t, CURLAUTH_ANY & c.long(1 << 4) == 0, "DIGEST_IE bit clear in CURLAUTH_ANY")
+	testing.expect(t, CURLAUTH_ANY & c.long(1 << 8) == 0, "HTTPSIG bit clear in CURLAUTH_ANY")
 	cfg: Curlrc_Proxy
 	parse_curlrc_proxy_into("anyauth\nproxy-anyauth\n", &cfg)
 	fake_http_auth_seen = false
 	fake_proxy_auth_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "anyauth config applies cleanly")
 	testing.expect(t, fake_http_auth_seen, "HTTPAUTH forwarded to libcurl handle")
-	testing.expect_value(t, fake_http_auth, c.long(4294967279))
+	testing.expect_value(t, fake_http_auth, c.long(4294967023))
 	testing.expect(t, fake_proxy_auth_seen, "PROXYAUTH forwarded to libcurl handle")
-	testing.expect_value(t, fake_proxy_auth, c.long(4294967279))
-	// Excluding BASIC from anyauth keeps DIGEST_IE excluded.
+	testing.expect_value(t, fake_proxy_auth, c.long(4294967023))
+	// Excluding BASIC from anyauth keeps DIGEST_IE/HTTPSIG excluded.
 	cfg = {}
 	parse_curlrc_proxy_into("anyauth\nno-basic\n", &cfg)
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "anyauth/no-basic applies cleanly")
-	testing.expect_value(t, fake_http_auth, c.long(4294967278))
+	testing.expect_value(t, fake_http_auth, c.long(4294967022))
 	// TLS floor spellings forward as SSLVERSION (32) with the
 	// CURL_SSLVERSION_* values, asserted numerically: tlsv1/-1
 	// is 1, tlsv1.0..1.3 are 4..7. Long names are
@@ -1136,6 +1246,15 @@ test_apply_curlrc_config_proto_default :: proc(t: ^testing.T) {
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "example.com/app.tar.gz"), "empty proto-default applies")
 	testing.expect(t, fake_default_protocol_seen, "empty DEFAULT_PROTOCOL forwarded, not dropped")
 	testing.expect_value(t, fake_default_protocol_value_len, 0)
+	// A bare or `=`-blank proto-default sets nothing in the
+	// curl tool and does not clear an earlier value (unlike
+	// the quoted empty value above, which forwards verbatim).
+	cfg = {}
+	parse_curlrc_proxy_into("proto-default\n", &cfg)
+	testing.expect(t, !cfg.has_proto_default, "bare proto-default sets nothing")
+	cfg = {}
+	parse_curlrc_proxy_into("proto-default = https\nproto-default\nproto-default =\n", &cfg)
+	testing.expect(t, cfg.has_proto_default && cfg.proto_default == "https", "later bare proto-default keeps earlier value")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_proto_default, "no proto-default option means no DEFAULT_PROTOCOL forwarding")
@@ -1291,6 +1410,94 @@ test_curlrc_candidates_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, candidates[0], "/home/.curlrc")
 	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
 	testing.expect_value(t, len(curlrc_candidates("", "", "")), 0)
+}
+
+@(private)
+fake_slist_free_count: int
+
+@(private)
+fake_slist_append :: proc "c" (list: ^slist, str: cstring) -> ^slist {
+	context = runtime.default_context()
+	node := new(slist, context.allocator)
+	node.data, _ = strings.clone_to_cstring(string(str), context.allocator)
+	if list == nil {
+		return node
+	}
+	tail := list
+	for tail.next != nil {
+		tail = tail.next
+	}
+	tail.next = node
+	return list
+}
+
+@(private)
+fake_slist_free_all :: proc "c" (list: ^slist) {
+	context = runtime.default_context()
+	fake_slist_free_count += 1
+	for node := list; node != nil; {
+		next := node.next
+		delete(node.data, context.allocator)
+		free(node, context.allocator)
+		node = next
+	}
+}
+
+@(test)
+test_proxy_header_list_retires_replaced_entries :: proc(t: ^testing.T) {
+	// Replacing the cached proxy-header list (a changed
+	// .curlrc) must free the previous slist once no handle
+	// borrows it, not leak one list per change; a list still
+	// borrowed by an in-flight transfer survives until its
+	// release.
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{slist_append = fake_slist_append, slist_free_all = fake_slist_free_all}
+	fake_slist_free_count = 0
+	first := proxy_header_list(&api, []string{"X-Proxy-Auth: one"})
+	testing.expect(t, first != nil, "first proxy header list built")
+	again := proxy_header_list(&api, []string{"X-Proxy-Auth: one"})
+	testing.expect(t, again == first, "unchanged headers reuse the cached list")
+	proxy_header_release(&api, again)
+	second := proxy_header_list(&api, []string{"X-Proxy-Auth: two"})
+	testing.expect(t, second != nil && second != first, "changed headers build a new list")
+	testing.expect_value(t, fake_slist_free_count, 0)
+	proxy_header_release(&api, first)
+	testing.expect_value(t, fake_slist_free_count, 1)
+	proxy_header_release(&api, second)
+	third := proxy_header_list(&api, []string{"X-Proxy-Auth: three"})
+	testing.expect(t, third != nil, "third proxy header list built")
+	testing.expect_value(t, fake_slist_free_count, 2)
+	proxy_header_release(&api, third)
+	proxy_header_release(&api, nil)
+}
+
+@(test)
+test_discard_part_path_retains_failed_removal :: proc(t: ^testing.T) {
+	// A staging file whose removal fails keeps its path in
+	// the retained list for the batch-end retry instead of
+	// being cleared and orphaned; a successful removal frees
+	// the path and retains nothing.
+	retained := make([dynamic]string, context.allocator)
+	defer delete(retained)
+	dir, derr := os.make_directory_temp("", "ubrew-discard-part-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	part := strings.clone(fmt.tprintf("%s/.ubrew_dl_test.part", dir), context.allocator)
+	testing.expect(t, os.write_entire_file_from_string(part, "bytes") == nil, "seed staging file")
+	testing.expect(t, discard_part_path(&retained, part), "removable staging file discarded")
+	testing.expect_value(t, len(retained), 0)
+	missing := strings.clone(fmt.tprintf("%s/no-such-dir/.ubrew_dl_test.part", dir), context.allocator)
+	testing.expect(t, !discard_part_path(&retained, missing), "failed removal reported")
+	testing.expect_value(t, len(retained), 1)
+	if len(retained) == 1 {
+		testing.expect_value(t, retained[0], missing)
+		delete(retained[0], context.allocator)
+	}
 }
 
 @(test)
