@@ -3927,7 +3927,7 @@ deferred_payload_history_only :: proc(payload: Deferred_Recovery_Payload) -> boo
 // must hold the formula lock.
 @(private)
 deferred_history_only :: proc(name: string) -> bool {
-    if len(name) == 0 || strings.contains(name, "/") {
+    if len(name) == 0 {
         return false
     }
     candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
@@ -4392,13 +4392,6 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
         remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
         return true
     }
-    if surface_history_failure && strings.contains(name, "/") {
-        // consume_deferred_recovery cannot drain slash names, so
-        // an in-process obligation would strand on disk; delete
-        // the payload and let the caller submit directly.
-        remove_deferred_recovery_file(installer.UBREW_ROOT, name, posix.pid_t(os.get_pid()))
-        return true
-    }
     removed_version := rep.removed_version if rep.removed_existing else ""
     if persist_standalone_recovery(name, version, old_version, force, snap,
         target_committed = target_committed, result_file = rep.result_file, history_event_id = rep.history_event_id,
@@ -4422,17 +4415,14 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
 // operation order against any competitor that took the lock
 // first (that competitor's own consume already drained it, and
 // this ack is then a no-op). handled is false when no obligation
-// was retained (payload persist failed, or a slash name consume
-// cannot drain): the caller falls back to direct submission.
+// was retained (payload persist failed): the caller falls back
+// to direct submission. Qualified names drain like bare ones.
 // settled is false when the obligation could not settle (lock
 // or history failure); the payload is retained for the next
 // lock holder to drain, and the caller must not submit around
 // it or the events would land out of order / twice.
 @(private)
 ack_kernel_history_obligation :: proc(name: string, rep: ^Install_Kernel_Report) -> (handled, settled: bool) {
-    if strings.contains(name, "/") {
-        return false, false
-    }
     if !rep.history_obligation_retained && !has_pending_deferred_recovery(name) {
         return false, false
     }
@@ -4720,13 +4710,20 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // competing install taking the lock next records its Install
     // before this attempt's earlier Uninstall is submitted.
     history_obligation := !record_history || caller_report != nil
-    // An in-process attempt has no result report to derive its
-    // history identity from; mint a unique one for this attempt
-    // and persist it on every payload write below, so the ack
-    // (and any later retry) settles under it while the next
+    // Every obligated attempt carries a stable history identity:
+    // an in-process attempt mints a unique one, a supervised
+    // attempt derives the same identity its parent and any
+    // deferred consumer derive from the result report. Persist
+    // it on every payload write below, so the ack (and any later
+    // retry) settles under it — never an empty ID, which
+    // history.record cannot deduplicate — while the next
     // attempt for the same formula records distinct events.
-    if history_obligation && len(rep.result_file) == 0 {
-        rep.history_event_id = new_history_event_id(f.name)
+    if history_obligation && len(rep.history_event_id) == 0 {
+        if len(rep.result_file) > 0 {
+            rep.history_event_id = deferred_history_event_id(f.name, posix.pid_t(os.get_pid()), rep.result_file)
+        } else {
+            rep.history_event_id = new_history_event_id(f.name)
+        }
     }
 
     has_install_url := (!build_from_source && len(f.bottle_url) > 0) || len(f.source_url) > 0

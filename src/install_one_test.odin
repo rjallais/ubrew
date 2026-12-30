@@ -254,9 +254,22 @@ test_write_version_report_preserves_existing_report :: proc(t: ^testing.T) {
 	testing.expect(t, stat_err2 == nil, "stat preserved report")
 	testing.expect(t, fi2.modification_time == mtime, "matching report not rewritten")
 	os.file_info_delete(fi2, context.temp_allocator)
-	// A different version still goes through the normal write.
+	// A different version still goes through the normal write,
+	// atomically: a stale .tmp symlink is never followed, and no
+	// temp sibling survives the rename.
+	victim := fmt.tprintf("%s.victim", version_path)
+	testing.expect(t, os.write_entire_file_from_string(victim, "victim") == nil, "seed symlink victim")
+	defer os.remove(victim)
+	_ = os.symlink(victim, fmt.tprintf("%s.tmp", version_path))
 	testing.expect(t, write_version_report(version_path, "3.0"), "changed version writes")
 	testing.expect(t, version_report_matches(version_path, "3.0"), "report updated")
+	testing.expect(t, !os.exists(fmt.tprintf("%s.tmp", version_path)), "no temp sibling left")
+	if data, rerr := os.read_entire_file(victim, context.allocator); rerr == nil {
+		defer delete(data, context.allocator)
+		testing.expect_value(t, string(data), "victim")
+	} else {
+		testing.expect(t, false, "victim readable")
+	}
 	testing.expect(t, !write_version_report("", "3.0"), "empty path rejected")
 	testing.expect(t, !write_version_report(version_path, ""), "empty version rejected")
 }
@@ -290,9 +303,11 @@ test_history_failed_after_ack :: proc(t: ^testing.T) {
 	// the kernel had already set the flag.
 	testing.expect(t, history_failed_after_ack(true, true, false, true, true), "unsettled ack keeps failure")
 	testing.expect(t, history_failed_after_ack(false, true, false, false, false), "unsettled ack sets failure")
-	// Unhandled ack: direct-submission fallback decides, so the
-	// prior flag carries through unchanged.
-	testing.expect(t, history_failed_after_ack(true, false, false, true, true), "unhandled ack keeps prior failure")
+	// Unhandled ack: the direct-submission fallback submits
+	// every owed event and folds its own result in, so the
+	// kernel's payload-write failure clears instead of failing
+	// an install whose fallback records both events.
+	testing.expect(t, !history_failed_after_ack(true, false, false, true, true), "unhandled ack clears prior failure for fallback")
 	testing.expect(t, !history_failed_after_ack(false, false, false, false, false), "unhandled ack keeps prior success")
 	// Clean attempt, settled ack: stays clean.
 	testing.expect(t, !history_failed_after_ack(false, true, true, true, true), "clean settled ack stays clean")

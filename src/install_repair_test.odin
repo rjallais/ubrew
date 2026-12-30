@@ -317,8 +317,11 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	// foo_bar encodes to foo_5fbar, which is also foo_5fbar's
 	// legacy filename. Bumping foo_bar must not move foo_5fbar's
 	// generation (its snapshot guard compares generations, so a
-	// borrowed bump would skip its link restoration), and a
-	// legacy marker for foo_5fbar keeps its own meaning.
+	// borrowed bump would skip its link restoration). A present
+	// shared-directory file at that name is ambiguous — it may
+	// be foo_bar's pre-namespace encoded marker or foo_5fbar's
+	// legacy marker — so it reads inconclusive for foo_5fbar
+	// rather than borrowing either generation.
 	testing.expect(t, bump_selection_generation(base, "foo_bar"), "bump foo_bar succeeds")
 	gen, ok = read_selection_generation(base, "foo_bar")
 	testing.expect(t, ok && gen == 1, "foo_bar generation bumped")
@@ -327,12 +330,14 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(fmt.tprintf("%s/db/selection-generation", base), os.perm(0o755))
 	_ = os.write_entire_file_from_string(selection_generation_legacy_path(base, "foo_5fbar"), "5\n")
 	gen, ok = read_selection_generation(base, "foo_5fbar")
-	testing.expect(t, ok && gen == 5, "foo_5fbar legacy marker still read")
+	testing.expect(t, !ok, "ambiguous shared marker inconclusive for foo_5fbar")
 	gen, ok = read_selection_generation(base, "foo_bar")
-	testing.expect(t, ok && gen == 1, "foo_bar unaffected by foo_5fbar legacy marker")
-	testing.expect(t, bump_selection_generation(base, "foo_5fbar"), "bump foo_5fbar succeeds")
+	testing.expect(t, ok && gen == 1, "foo_bar namespace marker unaffected by ambiguous shared file")
+	testing.expect(t, !bump_selection_generation(base, "foo_5fbar"), "bump over ambiguous shared marker refused")
+	_ = os.remove(selection_generation_legacy_path(base, "foo_5fbar"))
+	testing.expect(t, bump_selection_generation(base, "foo_5fbar"), "bump foo_5fbar succeeds once ambiguous file gone")
 	gen, ok = read_selection_generation(base, "foo_5fbar")
-	testing.expect(t, ok && gen == 6, "foo_5fbar bump continues from legacy generation")
+	testing.expect(t, ok && gen == 1, "foo_5fbar generation bumped in namespace")
 	gen, ok = read_selection_generation(base, "foo_bar")
 	testing.expect(t, ok && gen == 1, "foo_bar unaffected by foo_5fbar bump")
 	// A marker written at the previous encoded location (shared
@@ -395,6 +400,18 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, ok && gen == 8, "bump continues from previous-namespace generation")
 	gen, ok = read_selection_generation(prev_base, "encoded")
 	testing.expect(t, ok && gen == 0, "encoded missing marker is generation 0, not the previous namespace directory")
+
+	// A FIFO at a legacy fallback path must not block the read:
+	// only regular marker files are opened, anything else is
+	// inconclusive. (A blocking open here would hang the test.)
+	fifo_base := fmt.tprintf("%s-fifo", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/db/selection-generation", fifo_base), os.perm(0o755))
+	defer os.remove_all(fifo_base)
+	fifo_path := selection_generation_legacy_path(fifo_base, "encoded")
+	testing.expect(t, posix.mkfifo(strings.clone_to_cstring(fifo_path, context.temp_allocator), {.IRUSR, .IWUSR}) == .OK,
+		"create FIFO at legacy marker path")
+	gen, ok = read_selection_generation(fifo_base, "encoded")
+	testing.expect(t, !ok, "FIFO marker inconclusive, not opened")
 }
 
 // A parent snapshot taken while another process holds the formula

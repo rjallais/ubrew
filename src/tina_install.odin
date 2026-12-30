@@ -434,10 +434,51 @@ deferred_recovery_component_safe :: proc(s: string) -> bool {
 	return !strings.contains(s, "/") && s != "." && s != ".."
 }
 
+// deferred_recovery_name_safe reports whether name may be joined
+// into Cellar/opt paths as a formula name, qualified
+// (alice/tools/foo) included: every component is a safe package
+// name component, so a crafted payload cannot traverse out of
+// the Cellar. Qualified installs carry the same pending-history
+// obligation as bare ones; rejecting slash names here stranded
+// their history submission after the formula lock was released,
+// where a competing install could record first.
+@(private)
+deferred_recovery_name_safe :: proc(name: string) -> bool {
+	// Same charset as package_name_safe but no length cap: a
+	// near-NAME_MAX registry name must still persist its
+	// payload (keys are hash-bounded), even though no Cellar
+	// component that long can exist.
+	if len(name) == 0 || name[0] == '/' || strings.contains(name, "..") {
+		return false
+	}
+	for r in name {
+		if r == '/' || r == '-' || r == '_' || r == '@' || r == '.' || r == '+' {
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	rest := name
+	for {
+		component := rest
+		if idx := strings.index_byte(rest, '/'); idx >= 0 {
+			component = rest[:idx]
+			rest = rest[idx + 1:]
+			if len(component) == 0 || component == "." || component == ".." {
+				return false
+			}
+			continue
+		}
+		return len(component) > 0 && component != "." && component != ".."
+	}
+}
+
 @(private)
 deferred_recovery_payload_valid :: proc(payload: Deferred_Recovery_Payload, name: string) -> bool {
 	if payload.pid <= 0 || payload.name != name || len(name) == 0 ||
-	   !deferred_recovery_component_safe(name) {
+	   !deferred_recovery_name_safe(name) {
 		return false
 	}
 	if len(payload.snapshot_name) > 0 && payload.snapshot_name != name {
@@ -501,10 +542,30 @@ deferred_recovery_persist_should_fail :: proc() -> bool {
 	return false
 }
 
+// payload_with_history_event_id fills a pending-history
+// payload's empty event identity with the stable derivation
+// every consumer computes (name + attempt PID + result-report
+// basename), so the persisted record itself carries the ID its
+// events deduplicate under — including supervised attempts,
+// whose kernel identity was previously only implicit, and
+// legacy payloads written before the field existed. An empty
+// ID cannot deduplicate: a save followed by a crash before
+// acknowledgement would append the event again on replay.
+@(private)
+payload_with_history_event_id :: proc(payload: Deferred_Recovery_Payload) -> Deferred_Recovery_Payload {
+	payload := payload
+	if (payload.history_install_pending || payload.history_uninstall_pending) &&
+	   len(payload.history_event_id) == 0 {
+		payload.history_event_id = deferred_history_event_id(payload.name, posix.pid_t(payload.pid), payload.result_file)
+	}
+	return payload
+}
+
 // persist_payload_to_path atomically writes payload to an explicit
 // path (temp file + rename in the same directory).
 @(private)
 persist_payload_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> bool {
+	payload := payload_with_history_event_id(payload)
 	if deferred_recovery_persist_should_fail() {
 		return false
 	}
@@ -563,6 +624,7 @@ persist_deferred_recovery_no_replace_existed :: proc(root: string, payload: Defe
 
 @(private)
 persist_payload_no_replace_to_path :: proc(final_path: string, payload: Deferred_Recovery_Payload) -> (persisted, existed: bool) {
+	payload := payload_with_history_event_id(payload)
 	if deferred_recovery_persist_should_fail() {
 		return false, false
 	}
@@ -824,7 +886,7 @@ remove_deferred_recovery_file_if_owned :: proc(root: string, entry: Deferred_Ins
 // the same way is safe for the same reason.
 @(private)
 ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t, result_file: string) {
-	if pid <= 0 || len(name) == 0 || strings.contains(name, "/") || len(result_file) == 0 {
+	if pid <= 0 || len(name) == 0 || len(result_file) == 0 {
 		return
 	}
 	lock_fd, acquired, _ := try_acquire_formula_lock(name)
@@ -1153,7 +1215,7 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 // recovery: affected jobs stay queued and the kernel consumes the
 // payload under the formula lock before its installed check.
 has_pending_deferred_recovery :: proc(name: string) -> bool {
-	if len(name) == 0 || strings.contains(name, "/") {
+	if len(name) == 0 {
 		return false
 	}
 	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
@@ -1297,6 +1359,12 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	removed_existing := present && report.removed_existing
 	removed_version := report.removed_version if removed_existing else ""
 	removed_owned := report.removed_ubrew_owned if removed_existing else false
+	// The retained report's prior_version is the lock-time
+	// snapshot; the caller's old_version can be a stale batch
+	// snapshot a concurrent install superseded. Prefer the
+	// report's whenever it is present, for both the removal-fact
+	// merge below and the Install/Upgrade classification.
+	prior_version := report.prior_version if present else old_version
 	// Merge the payload's durable removal facts with the same
 	// prior-version preference as mark_removed_version: an early
 	// report can name an older keg removed first (foreign
@@ -1308,7 +1376,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// ownership stay paired from whichever source wins.
 	if len(payload_removed_version) > 0 &&
 	   (len(removed_version) == 0 ||
-	    (payload_removed_version == old_version && removed_version != old_version)) {
+	    (payload_removed_version == prior_version && removed_version != prior_version)) {
 		removed_existing = true
 		removed_version = payload_removed_version
 		removed_owned = payload_removed_owned
@@ -1336,7 +1404,6 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// deleted keg submits once the Uninstall succeeds.
 	if install_pending && (rec.removed_target || uninstall_settled) {
 		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
-			prior_version := report.prior_version if present else old_version
 			removed_prior := removed_existing && len(prior_version) > 0 &&
 				removed_version == prior_version
 			if len(prior_version) > 0 && prior_version != version && !removed_prior {
@@ -1464,7 +1531,7 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 // (see apply_in_process_removal); other callers leave them
 // empty and settlement relies on persisted evidence.
 consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "", removed_version := "", removed_owned := false) -> bool {
-	if len(name) == 0 || strings.contains(name, "/") {
+	if len(name) == 0 {
 		return true
 	}
 	complete := true
@@ -1574,8 +1641,29 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		// history (see apply_in_process_commitment): the final
 		// payload writes may have failed, leaving the
 		// pre-mutation payload uncommitted with no report.
+		committed_before := payload.target_committed
+		removed_before := payload.removed_version
+		uninstall_pending_before := payload.history_uninstall_pending
 		apply_in_process_commitment(&payload, committed_version, committed_event_id, committed_result_file)
 		apply_in_process_removal(&payload, removed_version, removed_owned, committed_event_id, committed_result_file)
+		if payload.target_committed != committed_before ||
+		   payload.removed_version != removed_before ||
+		   payload.history_uninstall_pending != uninstall_pending_before {
+			// Persist the folded facts before any retention
+			// branch below (unreadable report, superseded
+			// selection): they exist only in this process's
+			// memory, and retaining the on-disk payload
+			// without them discards the removal/commitment
+			// evidence the retry must settle from. A failed
+			// persist leaves the obligation unsettled
+			// (complete=false, barrier set) even if a later
+			// branch would otherwise report success.
+			if !persist_payload_to_path(path, payload) {
+				complete = false
+				history_barrier = true
+				fmt.eprintf("Warning: could not persist in-process history facts for %s; retaining recovery for retry\n", name)
+			}
+		}
 		// Read the retained report up front: pending history owed
 		// from it must be submitted before any discard below, and a
 		// still-unreadable report retains the payload while history
@@ -1890,11 +1978,6 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 				continue
 			}
 		}
-		if !payload.history_install_pending && !payload.history_uninstall_pending {
-			_ = os.remove(orphan.path)
-			remove_consumed_report(payload^)
-			continue
-		}
 		report: Install_Kernel_Report
 		report_present, report_committed, report_failed := false, false, false
 		if len(payload.result_file) > 0 {
@@ -1903,8 +1986,31 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		if report_committed && !(payload.history_uninstall_pending && !payload.history_install_pending) {
 			payload.target_committed = true
 		}
+		committed_before := payload.target_committed
+		removed_before := payload.removed_version
+		uninstall_pending_before := payload.history_uninstall_pending
 		apply_in_process_commitment(payload, committed_version, committed_event_id, committed_result_file)
 		apply_in_process_removal(payload, removed_version, removed_owned, committed_event_id, committed_result_file)
+		if payload.target_committed != committed_before ||
+		   payload.removed_version != removed_before ||
+		   payload.history_uninstall_pending != uninstall_pending_before {
+			// Persist folded in-memory facts before any
+			// retention/discard branch below, as in the main
+			// payload pass: retaining the supplement without
+			// them discards the only removal evidence, and a
+			// failed persist leaves the obligation unsettled.
+			if !persist_payload_to_path(orphan.path, payload^) {
+				complete = false
+				history_barrier = true
+				fmt.eprintf("Warning: could not persist in-process history facts for %s; retaining supplement for retry\n", name)
+			}
+		}
+		if !payload.history_install_pending && !payload.history_uninstall_pending {
+			_ = os.remove(orphan.path)
+			remove_consumed_report(payload^)
+			destroy_retained_report(&report)
+			continue
+		}
 		if report_failed {
 			complete = false
 			history_barrier = true
@@ -1963,9 +2069,6 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 // must report the history unsettled, never plain success.
 @(private)
 ack_kernel_history_obligation_committed :: proc(name: string, rep: ^Install_Kernel_Report) -> (handled, settled: bool) {
-	if strings.contains(name, "/") {
-		return false, false
-	}
 	if !rep.history_obligation_retained && !has_pending_deferred_recovery(name) {
 		return false, false
 	}
@@ -2083,7 +2186,7 @@ keg_selection_committed :: proc(name, version: string) -> bool {
 // retains the payload while it fails.
 @(private)
 attempt_stage_cleanup_complete :: proc(name, version: string, pid: posix.pid_t) -> bool {
-	if len(version) == 0 || strings.contains(name, "/") {
+	if len(version) == 0 {
 		return true
 	}
 	return installer.cleanup_bottle_stages(
@@ -3478,7 +3581,7 @@ recover_marker_owned_kegs :: proc(
 	// still-failing removal keeps recovery incomplete so the
 	// payload is retained instead of consumed with the stage
 	// stranded under the dead attempt's name.
-	if len(version) > 0 && !strings.contains(name, "/") {
+	if len(version) > 0 {
 		if !installer.cleanup_bottle_stages(cellar_dir, version, expected_pid) {
 			rec.incomplete = true
 		}
@@ -3520,7 +3623,7 @@ drain_deferred_install_reaps :: proc() {
 			// Group cleanup already happened pre-reap in
 			// install_reap_child; signalling here, after the
 			// leader was reaped, could hit a reused group ID.
-			if len(entry.version) > 0 && !strings.contains(entry.name, "/") {
+			if len(entry.version) > 0 {
 				stage_cleanup_failed = !installer.cleanup_bottle_stages(
 					fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
 					entry.version,
@@ -3537,8 +3640,7 @@ drain_deferred_install_reaps :: proc() {
 		// with the stage stranded. Lock still busy: re-queue
 		// with a bounded attempt count instead of dropping
 		// recovery.
-		needs_recovery := !strings.contains(entry.name, "/") &&
-			(entry.has_recovery || stage_cleanup_failed ||
+		needs_recovery := (entry.has_recovery || stage_cleanup_failed ||
 			 install_outcome_of_status(reaped.status) == .Failed)
 		if needs_recovery {
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
@@ -4200,7 +4302,7 @@ Install_History_Ops :: struct {
 // retained (Upgrade), and batch-end cleanup would delete it.
 @(private)
 successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read_failed: bool, child_pid: posix.pid_t, name: string) -> bool {
-	return outcome == .Installed && report_read_failed && child_pid > 0 && !strings.contains(name, "/")
+	return outcome == .Installed && report_read_failed && child_pid > 0
 }
 
 // installed_unknown_removal_history_deferred reports whether an
@@ -4219,7 +4321,7 @@ successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read
 @(private)
 installed_unknown_removal_history_deferred :: proc(outcome: Install_Outcome, protocol_failed, removed_completed, removed_owned: bool, queue_removed_version: string, child_pid: posix.pid_t, name: string) -> bool {
 	return outcome == .Installed && protocol_failed && removed_completed && removed_owned &&
-		len(queue_removed_version) == 0 && child_pid > 0 && !strings.contains(name, "/")
+		len(queue_removed_version) == 0 && child_pid > 0
 }
 
 // deferred_history_pending classifies history the parent cannot
@@ -4340,7 +4442,7 @@ unknown_version_history_failed :: proc(record_owed, have_version: bool) -> bool 
 // target with validated committed evidence.
 @(private)
 install_parent_recovery_needed :: proc(outcome: Install_Outcome, child_pid: posix.pid_t, name: string) -> bool {
-	return outcome == .Failed && child_pid > 0 && !strings.contains(name, "/")
+	return outcome == .Failed && child_pid > 0
 }
 
 // exempt_retained_result_file removes result_files[i] from the
@@ -4779,6 +4881,7 @@ run_parallel_install_tina :: proc(
 		for vf in version_files {
 			if len(vf) > 0 {
 				_ = os.remove(vf)
+				_ = os.remove(fmt.tprintf("%s.tmp", vf))
 				delete(vf, context.allocator)
 			}
 		}
@@ -4961,7 +5064,6 @@ run_parallel_install_tina :: proc(
 		// vs confirmed-absence removal.
 		commit_reported := false
 		if outcomes[i] == .Failed && len(jobs[i].version) > 0 &&
-		   !strings.contains(jobs[i].name, "/") &&
 		   (version_report_matches(jobs[i].version_file, jobs[i].version) ||
 		    child_report.committed_version == jobs[i].version) {
 			commit_reported = true
@@ -5541,7 +5643,7 @@ run_parallel_install_tina :: proc(
 				// the prior keg, so fall through to the directory
 				// check for it. Restored-backup and
 				// occupied-destination evidence above still count.
-			} else if len(jobs[i].old_version) > 0 && !strings.contains(jobs[i].name, "/") {
+			} else if len(jobs[i].old_version) > 0 {
 				old_keg_path := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, jobs[i].name, jobs[i].old_version)
 				if os.is_dir(old_keg_path) {
 					old_keg_preserved = true
@@ -5569,7 +5671,7 @@ run_parallel_install_tina :: proc(
 					have_version = true
 				}
 			}
-			if !have_version && len(jobs[i].version) > 0 && !strings.contains(jobs[i].name, "/") {
+			if !have_version && len(jobs[i].version) > 0 {
 				// Child enforces --expected-version before installing; if the
 				// report write failed (e.g. full tmpfs), recover only when the
 				// validated target keg directory exists in the Cellar.
@@ -5630,6 +5732,46 @@ run_parallel_install_tina :: proc(
 			ops.uninstall = false
 			ops.record = false
 		}
+		if unknown_version_history_failed(ops.record, have_version) &&
+		   !history_deferred && !recovery_queued && jobs[i].child_pid > 0 {
+			// The Install/Upgrade is owed but its version could
+			// not be confirmed here (version report unreadable
+			// or mismatched, target keg unvalidated). Merely
+			// exempting the report from cleanup leaves no
+			// recovery payload owning the skipped event when
+			// the child's own payload write failed, so route
+			// both events through the deferred-history queue:
+			// the payload carries the target version and
+			// removal facts, and the deferred consumer submits
+			// them exactly once under the attempt event IDs.
+			if len(retained_result_file) == 0 {
+				retained_result_file = jobs[i].result_file
+			}
+			queue_deferred_recovery(
+				jobs[i].child_pid, jobs[i].name, jobs[i].version, jobs[i].old_version,
+				jobs[i].force, false, repair_snapshots[i],
+				false, false, true,
+				result_file = retained_result_file,
+				history_install_pending = true,
+				history_uninstall_pending = true,
+				removed_version = queue_removed_version,
+				removed_ubrew_owned = queue_removed_owned,
+				attempt_result_file = jobs[i].result_file,
+			)
+			recovery_queued = true
+			report_retained = len(retained_result_file) > 0
+			history_deferred = true
+			// History remains unsettled at batch end, so the
+			// batch stays failed (see
+			// unknown_version_history_failed below, whose
+			// ops.record this deferral clears).
+			failed = true
+			ops.uninstall = false
+			ops.record = false
+			if report_retained {
+				exempt_retained_result_file(result_files, i, &retained_result_allocations)
+			}
+		}
 		// Restored/preserved evidence suppresses the Uninstall only
 		// when it concerns the very version that was removed. The
 		// evidence describes preserved_version (the parent snapshot
@@ -5653,13 +5795,14 @@ run_parallel_install_tina :: proc(
 		// retained for the deferred consumer instead of the event
 		// vanishing behind the batch result, and the batch stays
 		// failed.
-		event_id_base := ""
-		if jobs[i].child_pid > 0 && len(jobs[i].result_file) > 0 {
-			event_id_base = deferred_history_event_id(jobs[i].name, jobs[i].child_pid, jobs[i].result_file)
-		}
+		// Always a stable, non-empty identity: the result-report
+		// basename is unique to this job even when the child
+		// never spawned, and an empty ID cannot deduplicate a
+		// replay after a crash before acknowledgement.
+		event_id_base := deferred_history_event_id(jobs[i].name, jobs[i].child_pid, jobs[i].result_file)
 		uninstall_settled := !ops.uninstall || !removed_owned || removed_version_preserved
 		if ops.uninstall && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base) if len(event_id_base) > 0 else ""})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base)})
 			if !uninstall_settled {
 				failed = true
 			}
@@ -5671,9 +5814,9 @@ run_parallel_install_tina :: proc(
 		// stays false, retaining payload and report for replay.
 		if ops.record && have_version && uninstall_settled {
 			if ops.upgrade {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base) if len(event_id_base) > 0 else ""})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base)})
 			} else {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version, event_id = fmt.tprintf("%s:install", event_id_base) if len(event_id_base) > 0 else ""})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version, event_id = fmt.tprintf("%s:install", event_id_base)})
 			}
 			if !install_settled {
 				failed = true

@@ -114,6 +114,29 @@ write_entry_json :: proc(b: ^strings.Builder, e: Entry) {
 	strings.write_rune(b, '}')
 }
 
+// revision_value parses a revision field: a JSON integer, or a
+// float with an exact integral value in int range (some writers
+// emit 2.0). A non-integral float is malformed: truncating it
+// would silently rewrite the stored revision on the next save,
+// so it reports ok=false and load_checked refuses the document.
+@(private)
+revision_value :: proc(v: json.Value) -> (int, bool) {
+	if n, ok := v.(json.Integer); ok {
+		return int(n), true
+	}
+	if f, ok := v.(json.Float); ok {
+		// Bounds first: converting an out-of-range float to int
+		// is undefined, and NaN fails both comparisons.
+		if f >= -9.223372036854776e18 && f < 9.223372036854776e18 {
+			n := int(f)
+			if f64(n) == f {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
 // load is the read-only display form: any failure yields whatever
 // could be read (usually empty). Writers must use load_checked:
 // saving the empty result of a failed load would atomically replace
@@ -172,7 +195,7 @@ load_checked :: proc(allocator := context.allocator) -> (names: [dynamic]string,
 				if s, ok2 := v.(json.String); ok2 { e.version = strings.clone(string(s), allocator) } else { ok = false }
 			}
 			if v, has := item_obj["revision"]; has {
-				if n, ok2 := v.(json.Integer); ok2 { e.revision = int(n) } else if f, ok3 := v.(json.Float); ok3 { e.revision = int(f) } else { ok = false }
+				if n, ok2 := revision_value(v); ok2 { e.revision = n } else { ok = false }
 			}
 			if v, has := item_obj["action"]; has {
 				if s, ok2 := v.(json.String); ok2 { e.action = strings.clone(string(s), allocator) } else { ok = false }
@@ -184,7 +207,7 @@ load_checked :: proc(allocator := context.allocator) -> (names: [dynamic]string,
 				if s, ok2 := v.(json.String); ok2 { e.from_version = strings.clone(string(s), allocator) } else { ok = false }
 			}
 			if v, has := item_obj["from_revision"]; has {
-				if n, ok2 := v.(json.Integer); ok2 { e.from_revision = int(n) } else if f, ok3 := v.(json.Float); ok3 { e.from_revision = int(f) } else { ok = false }
+				if n, ok2 := revision_value(v); ok2 { e.from_revision = n } else { ok = false }
 			}
 			if v, has := item_obj["event_id"]; has {
 				if s, ok2 := v.(json.String); ok2 { e.event_id = strings.clone(string(s), allocator) } else { ok = false }

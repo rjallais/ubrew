@@ -322,10 +322,10 @@ test_install_parent_recovery_needed_report_failures :: proc(t: ^testing.T) {
 		testing.expect(t, !install_parent_recovery_needed(outcome, 4242, "foo"),
 			"committed/no-op child needs no parent recovery")
 	}
-	// Never-started and tap-qualified jobs have no marker-owned
-	// recovery to run.
+	// Never-started jobs have no marker-owned recovery to run;
+	// qualified names recover like bare ones.
 	testing.expect(t, !install_parent_recovery_needed(.Failed, 0, "foo"), "no child, no recovery")
-	testing.expect(t, !install_parent_recovery_needed(.Failed, 4242, "user/repo/foo"), "qualified name skipped")
+	testing.expect(t, install_parent_recovery_needed(.Failed, 4242, "user/repo/foo"), "qualified name recovers")
 	testing.expect(t, !install_parent_recovery_needed(.Skipped, 4242, "foo"), "skipped job needs no recovery")
 }
 
@@ -1053,6 +1053,75 @@ test_consume_deferred_recovery_records_pending_history_once :: proc(t: ^testing.
 }
 
 @(test)
+test_consume_persists_in_process_removal_before_report_retention :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// The surviving payload names no removal and the retained
+	// report is unreadable: consume folds this process's
+	// in-memory removal/commitment facts in, then retains for
+	// retry. Those facts must be persisted before the
+	// retention, or the retry settles the Uninstall as not
+	// owed from the stale on-disk payload.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-in-process-removal-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	keg := fmt.tprintf("%s/Cellar/foo/1.0", base)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	blocker := fmt.tprintf("%s/blocker", base)
+	_ = os.write_entire_file_from_string(blocker, "file, not a directory")
+	payload := Deferred_Recovery_Payload{
+		pid = i64(os.get_pid()),
+		name = "foo",
+		version = "1.0",
+		old_version = "0.9",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		result_file = fmt.tprintf("%s/report", blocker),
+		history_install_pending = true,
+		history_event_id = "deferred:foo:in-process-test",
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist payload without removal facts")
+	testing.expect(t, !consume_deferred_recovery("foo", "1.0", "deferred:foo:in-process-test", "", "0.9", true),
+		"unreadable report retains consume")
+	loaded, ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", posix.pid_t(os.get_pid())), "foo")
+	testing.expect(t, ok, "retained payload reloads")
+	if ok {
+		defer destroy_deferred_recovery_payload(&loaded)
+		testing.expect_value(t, loaded.removed_version, "0.9")
+		testing.expect(t, loaded.removed_ubrew_owned, "removal ownership persisted")
+		testing.expect(t, loaded.history_uninstall_pending, "Uninstall pending persisted")
+		testing.expect(t, loaded.target_committed, "commitment persisted")
+		testing.expect_value(t, loaded.history_event_id, "deferred:foo:in-process-test")
+	}
+}
+
+@(test)
 test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)
@@ -1122,6 +1191,16 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 	// Supervisor-death replay, report absent: payload facts alone
 	// settle Uninstall 0.9 + Install 1.0 (prior removed), once.
 	seed(base, "foo", 4242)
+	// The persisted payload carries its stable event identity
+	// explicitly, even though the seed left it empty (the
+	// supervised shape): replay deduplicates under it instead
+	// of appending again after a crash before acknowledgement.
+	if seeded, ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo"); ok {
+		testing.expect_value(t, seeded.history_event_id, "deferred:foo:4242:gone-report-foo")
+		destroy_deferred_recovery_payload(&seeded)
+	} else {
+		testing.expect(t, false, "seeded payload reloads")
+	}
 	testing.expect(t, has_pending_deferred_recovery("foo"), "clean-success obligation is discoverable")
 	testing.expect(t, consume_deferred_recovery("foo"), "consume replays obligation")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "committed keg preserved")
@@ -1646,6 +1725,11 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 		committed_version = "2.0",
 	}
 	submit_pending_deferred_history("merged", "2.0", "1.0", true, true, early_report, true, Marker_Recovery{}, "deferred:merged:1:report", false, "1.0", true)
+	// Same merge with a stale caller snapshot (old_version is
+	// the foreign keg a concurrent install already replaced):
+	// the report's lock-time prior_version decides which
+	// removal pair wins, not the stale snapshot.
+	submit_pending_deferred_history("stale", "2.0", "0.5", true, true, early_report, true, Marker_Recovery{}, "deferred:stale:1:report", false, "1.0", true)
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
 	bar := entries["bar"]
@@ -1665,6 +1749,12 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 	if len(merged) == 2 {
 		testing.expect(t, merged[0].action == "uninstall" && merged[0].version == "1.0", "payload prior-version Uninstall wins over early report")
 		testing.expect(t, merged[1].action == "install" && merged[1].version == "2.0", "replacement records Install, not Upgrade from deleted prior")
+	}
+	stale := entries["stale"]
+	testing.expect_value(t, len(stale), 2)
+	if len(stale) == 2 {
+		testing.expect(t, stale[0].action == "uninstall" && stale[0].version == "1.0", "report prior-version Uninstall wins over stale snapshot")
+		testing.expect(t, stale[1].action == "install" && stale[1].version == "2.0", "stale snapshot does not turn replacement into Upgrade")
 	}
 }
 
@@ -3227,7 +3317,7 @@ test_successful_child_unreadable_report_defers_history :: proc(t: ^testing.T) {
 	testing.expect(t, !successful_report_history_deferred(.Installed, false, 4242, "foo"), "readable report records at batch end")
 	testing.expect(t, !successful_report_history_deferred(.Failed, true, 4242, "foo"), "failed child uses recovery path")
 	testing.expect(t, !successful_report_history_deferred(.Installed, true, 0, "foo"), "no child pid cannot queue")
-	testing.expect(t, !successful_report_history_deferred(.Installed, true, 4242, "tap/foo"), "qualified name cannot queue")
+	testing.expect(t, successful_report_history_deferred(.Installed, true, 4242, "tap/foo"), "qualified name defers like bare")
 }
 
 @(test)
@@ -3255,8 +3345,8 @@ test_installed_unknown_removal_defers_history :: proc(t: ^testing.T) {
 		"failed child uses recovery path")
 	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 0, "foo"),
 		"no child pid cannot queue")
-	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 4242, "tap/foo"),
-		"qualified name cannot queue")
+	testing.expect(t, installed_unknown_removal_history_deferred(.Installed, true, true, true, "", 4242, "tap/foo"),
+		"qualified name defers like bare")
 }
 
 // Exit-9 batch end, end to end at the queue seam: the child

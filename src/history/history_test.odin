@@ -292,3 +292,43 @@ test_save_retries_past_stale_broader_mode_temp :: proc(t: ^testing.T) {
         testing.expect_value(t, len(infos), 2) // history.json + untouched stale temp
     }
 }
+
+@(test)
+test_load_checked_rejects_nonintegral_float_revisions :: proc(t: ^testing.T) {
+    sync.mutex_lock(&history_file_test_mutex)
+    defer sync.mutex_unlock(&history_file_test_mutex)
+    dir := fmt.tprintf("/tmp/ubrew-history-revision-test-%d", os.get_pid())
+    _ = os.remove_all(dir)
+    _ = os.make_directory_all(dir, os.perm(0o755))
+    defer _ = os.remove_all(dir)
+    old_file := HISTORY_FILE
+    defer HISTORY_FILE = old_file
+    HISTORY_FILE = fmt.tprintf("%s/history.json", dir)
+
+    // Integral floats from other writers still load.
+    testing.expect(t, os.write_entire_file_from_string(HISTORY_FILE,
+        `{"packages":{"foo":[{"version":"1.0","revision":2.0,"action":"upgrade","timestamp":"2026-01-01T00:00:00Z","from_version":"0.9","from_revision":1.0}]}}`) == nil,
+        "seed integral-float history")
+    names, entries, ok := load_checked()
+    testing.expect(t, ok, "integral float revisions load")
+    if len(entries["foo"]) == 1 {
+        testing.expect_value(t, entries["foo"][0].revision, 2)
+        testing.expect_value(t, entries["foo"][0].from_revision, 1)
+    }
+    destroy(&names, &entries)
+
+    // Non-integral floats are malformed, never truncated.
+    testing.expect(t, os.write_entire_file_from_string(HISTORY_FILE,
+        `{"packages":{"foo":[{"version":"1.0","revision":2.5,"action":"install","timestamp":"2026-01-01T00:00:00Z"}]}}`) == nil,
+        "seed fractional revision history")
+    names2, entries2, ok2 := load_checked()
+    testing.expect(t, !ok2, "fractional revision refused")
+    destroy(&names2, &entries2)
+
+    testing.expect(t, os.write_entire_file_from_string(HISTORY_FILE,
+        `{"packages":{"foo":[{"version":"1.0","revision":2,"action":"upgrade","timestamp":"2026-01-01T00:00:00Z","from_version":"0.9","from_revision":1.5}]}}`) == nil,
+        "seed fractional from_revision history")
+    names3, entries3, ok3 := load_checked()
+    testing.expect(t, !ok3, "fractional from_revision refused")
+    destroy(&names3, &entries3)
+}

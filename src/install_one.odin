@@ -129,14 +129,15 @@ Install_Kernel_Report :: struct {
 	// success (see reconcile_history_failed_after_ack).
 	history_commitment_unpersisted: bool,
 	// history_event_id: unique identity base for this attempt's
-	// history events when it has no result report to derive one
-	// from (standalone / legacy-pool in-process attempts). The
-	// kernel mints it per attempt and persists it on the
-	// pending-history payload, so retries deduplicate under the
-	// same identity while a second attempt for the same formula
-	// in the same process (`reinstall foo foo`) records its own
-	// events instead of being suppressed as a duplicate of the
-	// first. Temp-allocated; empty for supervised attempts.
+	// history events. The kernel mints it per in-process attempt
+	// (standalone / legacy pool) or derives it from the result
+	// report for a supervised attempt — the same derivation the
+	// parent and deferred consumers use — and persists it on
+	// the pending-history payload, so retries deduplicate under
+	// the same identity while a second attempt for the same
+	// formula in the same process (`reinstall foo foo`) records
+	// its own events instead of being suppressed as a duplicate
+	// of the first. Temp-allocated.
 	history_event_id: string,
 }
 
@@ -169,14 +170,21 @@ standalone_install_ok :: proc(outcome: Install_Kernel_Result, history_failed: bo
 // whose surviving payload never carried those facts settles the
 // Uninstall as not owed without recording it, so the flag stays
 // set. An unsettled ack leaves the event pending and fails; an
-// unhandled ack leaves the flag for the direct-submission
-// fallback to fold its own result into.
+// unhandled ack clears the flag for the direct-submission
+// fallback, which submits every owed event itself and folds its
+// own result back in (submit_standalone_history /
+// dag_submit_history): retaining the kernel's payload-write
+// failure would fail the install even when that fallback
+// records both events.
 history_failed_after_ack :: proc(prior_failed, handled, settled, removal_owed, removal_facts_durable: bool) -> bool {
 	if handled && settled && (!removal_owed || removal_facts_durable) {
 		return false
 	}
 	if handled && !settled {
 		return true
+	}
+	if !handled {
+		return false
 	}
 	return prior_failed
 }
@@ -439,8 +447,32 @@ write_version_report :: proc(version_file, version: string) -> bool {
 	if version_report_matches(version_file, version) {
 		return true
 	}
-	if werr := os.write_entire_file(version_file, transmute([]u8)version); werr != nil {
-		fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", version_file, werr)
+	// Atomic replace via a sibling temp file, like the result
+	// report: an in-place truncating rewrite killed mid-write
+	// (deadline SIGKILL) would destroy the previous version
+	// report, the fallback commit proof when result-report
+	// writes failed. The version path is unique per job with a
+	// single sequential writer, so a deterministic .tmp sibling
+	// is safe; O_EXCL after unlinking any stale .tmp never
+	// follows a planted symlink there.
+	tmp := fmt.tprintf("%s.tmp", version_file)
+	_ = os.remove(tmp)
+	tmp_cstr := strings.clone_to_cstring(tmp, context.temp_allocator)
+	fd := posix.open(tmp_cstr, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		fmt.eprintf("Warning: failed to write installed version report to %s: %s\n", version_file, posix.strerror(posix.errno()))
+		return false
+	}
+	written := posix.write(fd, raw_data(version), len(version))
+	close_err := posix.close(fd)
+	if written != len(version) || close_err != .OK {
+		_ = os.remove(tmp)
+		fmt.eprintf("Warning: failed to write installed version report to %s\n", version_file)
+		return false
+	}
+	if rerr := os.rename(tmp, version_file); rerr != nil {
+		_ = os.remove(tmp)
+		fmt.eprintf("Warning: failed to write installed version report to %s: %v\n", version_file, rerr)
 		return false
 	}
 	return true

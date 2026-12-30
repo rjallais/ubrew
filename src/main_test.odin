@@ -1062,6 +1062,28 @@ test_remove_formula_history_only_obligation_does_not_block_removal :: proc(t: ^t
 		testing.expect(t, bar[1].action == "install" && bar[1].version == "1.0", "Install recorded after Uninstall")
 	}
 
+	// Qualified names drain the same obligation: retire retains
+	// it instead of deleting the payload, and the ack records
+	// Uninstall then Install under the formula lock, so a
+	// competing install cannot record first.
+	qual_keg := fmt.tprintf("%s/Cellar/alice/tools/foo/1.0", base)
+	_ = os.make_directory_all(qual_keg, os.perm(0o755))
+	qual_rep := Install_Kernel_Report{removed_existing = true, removed_version = "0.9", removed_ubrew_owned = true, history_event_id = "deferred:alice/tools/foo:test"}
+	retire_standalone_recovery("alice/tools/foo", "1.0", "0.9", true, Keg_Repair_Snapshots{name = "alice/tools/foo"}, &qual_rep, true, true, true, true)
+	testing.expect(t, qual_rep.history_obligation_retained, "retire retains qualified obligation")
+	testing.expect(t, has_pending_deferred_recovery("alice/tools/foo"), "qualified obligation pending")
+	qual_handled, qual_settled := ack_kernel_history_obligation("alice/tools/foo", &qual_rep)
+	testing.expect(t, qual_handled && qual_settled, "ack drains qualified obligation")
+	testing.expect(t, !has_pending_deferred_recovery("alice/tools/foo"), "qualified obligation retired after ack")
+	names_q, entries_q := history.load(context.allocator)
+	defer history.destroy(&names_q, &entries_q)
+	qual := entries_q["alice/tools/foo"]
+	testing.expect_value(t, len(qual), 2)
+	if len(qual) == 2 {
+		testing.expect(t, qual[0].action == "uninstall" && qual[0].version == "0.9", "qualified removal Uninstall first")
+		testing.expect(t, qual[1].action == "install" && qual[1].version == "1.0", "qualified Install after Uninstall")
+	}
+
 	// Completed install interrupted before recovery retirement:
 	// the payload still carries attempt_mutated/removal flags.
 	// Consume finishes recovery but cannot record history

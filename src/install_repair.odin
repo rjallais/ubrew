@@ -80,9 +80,10 @@ selection_generation_prev_namespace_path :: proc(root, name: string) -> string {
 // selection-generation/, sharing it with legacy names. Reads fall
 // back to it so a generation bumped by the previous encoding
 // still invalidates snapshots taken before the namespace move;
-// writes never use it, so the foo_bar/foo_5fbar collision can
-// only persist for a marker already written there, and ends at
-// either formula's next bump (which lands in the namespace).
+// writes never use it. A present file whose name is ambiguous
+// with another formula's legacy marker (foo_bar/foo_5fbar) is
+// inconclusive instead of borrowed (see
+// selection_generation_shared_marker_ambiguous).
 @(private)
 selection_generation_prev_encoded_path :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/db/selection-generation/%s", root, installer.lock_key_encode(name, 255))
@@ -103,6 +104,73 @@ selection_generation_legacy_path :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/db/selection-generation/%s", root, safe)
 }
 
+// selection_generation_shared_marker_ambiguous reports whether a
+// marker file in the shared selection-generation/ directory
+// cannot be attributed to name: that directory holds both legacy
+// flattenings (`/` -> `_`) and pre-namespace encoded names, and
+// the two schemes collide — foo_bar's encoded marker is
+// foo_5fbar, which is also foo_5fbar's legacy filename. Reading
+// such a file as either formula's generation can borrow the
+// other's bump and skip a required link restoration, so an
+// ambiguous present marker is inconclusive instead. A fallback
+// is unambiguous only when no distinct valid formula name could
+// have written the same filename under the other scheme.
+@(private)
+selection_generation_shared_marker_ambiguous :: proc(name: string, encoded_fallback: bool) -> bool {
+	if encoded_fallback {
+		// encode(name) is itself a valid formula name whose
+		// legacy marker would land on this exact file.
+		return installer.lock_key_encode(name, 255) != name
+	}
+	// Legacy fallback: ambiguous when the flattened name is a
+	// valid encoding of a distinct valid formula name.
+	flat, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
+	decoded, ok := selection_generation_decode_key(flat)
+	return ok && decoded != name && package_name_safe(decoded) &&
+		installer.lock_key_encode(decoded, 255) == flat
+}
+
+// selection_generation_decode_key inverts lock_key_encode for a
+// non-truncated key: `_` introduces a two-hex-digit byte escape,
+// every other byte must be one the encoder emits literally.
+// Temp-allocated.
+@(private)
+selection_generation_decode_key :: proc(key: string) -> (string, bool) {
+	builder := strings.builder_make(context.temp_allocator)
+	hex_value :: proc(b: byte) -> (byte, bool) {
+		switch {
+		case b >= '0' && b <= '9':
+			return b - '0', true
+		case b >= 'a' && b <= 'f':
+			return b - 'a' + 10, true
+		}
+		return 0, false
+	}
+	for i := 0; i < len(key); i += 1 {
+		b := key[i]
+		if b == '_' {
+			if i + 2 >= len(key) {
+				return "", false
+			}
+			hi, ok_hi := hex_value(key[i + 1])
+			lo, ok_lo := hex_value(key[i + 2])
+			if !ok_hi || !ok_lo {
+				return "", false
+			}
+			strings.write_byte(&builder, hi << 4 | lo)
+			i += 2
+			continue
+		}
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		   (b >= '0' && b <= '9') || b == '.' || b == '-' {
+			strings.write_byte(&builder, b)
+			continue
+		}
+		return "", false
+	}
+	return strings.to_string(builder), true
+}
+
 // read_selection_generation returns the current generation and
 // whether the read was conclusive. A missing marker is generation
 // 0 (no standalone link/unlink has invalidated a snapshot yet);
@@ -114,16 +182,52 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	// missing marker is conclusively absent, any other read or
 	// parse failure is inconclusive (present distinguishes a
 	// corrupt marker from an absent one for the legacy fallback).
+	// Only a regular file is opened: a FIFO at a marker path
+	// would block a plain read indefinitely, and a symlink or
+	// device is not a marker this code wrote. The lstat gate is
+	// paired with a non-blocking, no-follow open so a swap
+	// between the two cannot reintroduce the block.
 	read_marker :: proc(path: string) -> (i64, bool, bool) {
-		data, rerr := os.read_entire_file(path, context.allocator)
-		if rerr != nil {
-			if rerr == .Not_Exist {
+		fi, ferr := os.lstat(path, context.temp_allocator)
+		if ferr != nil {
+			if ferr == .Not_Exist {
 				return 0, true, false
 			}
 			return 0, false, false
 		}
-		defer delete(data, context.allocator)
-		gen, ok := strconv.parse_i64(strings.trim_space(string(data)))
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return 0, false, true
+		}
+		fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.NONBLOCK, .NOFOLLOW})
+		if fd < 0 {
+			if posix.errno() == .ENOENT {
+				return 0, true, false
+			}
+			return 0, false, true
+		}
+		defer posix.close(fd)
+		buf: [64]byte
+		total := 0
+		for total < len(buf) {
+			n := posix.read(fd, &buf[total], uint(len(buf) - total))
+			if n < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				return 0, false, true
+			}
+			if n == 0 {
+				break
+			}
+			total += int(n)
+		}
+		if total == len(buf) {
+			// Longer than any generation this code writes.
+			return 0, false, true
+		}
+		gen, ok := strconv.parse_i64(strings.trim_space(string(buf[:total])))
 		if !ok || gen < 0 {
 			return 0, false, true
 		}
@@ -164,9 +268,17 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	// unreadable marker file at any other path stays
 	// inconclusive.
 	// No namespaced marker yet: an encoded marker written before
-	// any namespace still carries the generation.
+	// any namespace still carries the generation — unless the
+	// shared-directory file is ambiguous with another formula's
+	// legacy marker (see
+	// selection_generation_shared_marker_ambiguous), in which
+	// case its generation cannot be attributed and the read is
+	// inconclusive rather than borrowed.
 	if prev := selection_generation_prev_encoded_path(root, name); prev != prev_namespace_dir || !namespace_is_dir {
 		gen, conclusive, present = read_marker(prev)
+		if present && conclusive && selection_generation_shared_marker_ambiguous(name, true) {
+			return 0, false
+		}
 		if present || !conclusive {
 			return gen, conclusive
 		}
@@ -184,7 +296,14 @@ read_selection_generation :: proc(root, name: string) -> (i64, bool) {
 	if idx := strings.last_index_byte(legacy, '/'); idx >= 0 && len(legacy) - idx - 1 > 255 {
 		return 0, true
 	}
-	gen, conclusive, _ = read_marker(legacy)
+	gen, conclusive, present = read_marker(legacy)
+	if present && conclusive && selection_generation_shared_marker_ambiguous(name, false) {
+		// The file may be another formula's pre-namespace
+		// encoded marker (foo_bar's foo_5fbar read as
+		// foo_5fbar's legacy generation): inconclusive, never
+		// borrowed.
+		return 0, false
+	}
 	return gen, conclusive
 }
 

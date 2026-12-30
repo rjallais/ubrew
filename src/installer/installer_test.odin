@@ -1272,11 +1272,16 @@ test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
 
 	// Active repair claim holding a foreign entry: replacement
 	// must not clear the absent destination and link over it.
+	// The entry must point outside the supplied formula
+	// directory (Cellar/app/): a target under it is replaceable,
+	// not foreign, and would not cover this case.
 	bin_dir := fmt.tprintf("%s/prefix/bin", base)
 	mkdir_p(t, bin_dir)
 	dst := fmt.tprintf("%s/tool", bin_dir)
 	active_repair := fmt.tprintf("%s/.ubrew-repair-%d-104-tool", bin_dir, os.get_pid())
-	_ = os.symlink(foreign_target, active_repair)
+	repair_foreign_target := fmt.tprintf("%s/Cellar/other/1.0", base)
+	mkdir_p(t, repair_foreign_target)
+	_ = os.symlink(repair_foreign_target, active_repair)
 	index: Stranded_Claim_Index
 	stranded_claim_index_init(&index)
 	defer stranded_claim_index_destroy(&index)
@@ -1284,7 +1289,7 @@ test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, Claim_Replaceable_Link_Result.Failed)
 	testing.expect(t, !os.exists(dst), "destination not cleared over active repair claim")
 	target, terr = os.read_link(active_repair, context.temp_allocator)
-	testing.expect(t, terr == nil && target == foreign_target, "active repair claim untouched")
+	testing.expect(t, terr == nil && target == repair_foreign_target, "active repair claim untouched")
 
 	// Claim published after this pass scanned the directory:
 	// the cached scan must not let cleanup report complete
