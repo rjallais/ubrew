@@ -1516,6 +1516,37 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		`sh -c 'timeout "$SSH_TIMEOUT" ssh "$@"' -- -o BatchMode=yes`,
 	)
 	testing.expect_value(t, tap_ssh_command_transform(`timeout 10 ssh`, ""), `timeout 10 ssh`)
+	// A transparent prefix inside the wrapper is not the
+	// executable boundary: `timeout 10 env ASSIGN "$MY_SSH"`
+	// must place options after the expandable executable (env
+	// rejects -o), assignments preserved; a named program and
+	// a split-string operand behind env resolve the same way,
+	// for plink's -batch too.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" "$MY_SSH"`, "ssh"),
+		`timeout 10 env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" "$MY_SSH" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env FOO=bar ssh -o BatchMode=no`, "ssh"),
+		`timeout 10 env FOO=bar ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env -S "$MY_SSH_COMMAND"`, "ssh"),
+		`timeout 10 env -S "$MY_SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo env FOO=bar "$MY_SSH"`, "ssh"),
+		`sudo env FOO=bar "$MY_SSH" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 env FOO=bar plink -i key.ppk`, "plink"),
+		`timeout 10 env FOO=bar plink -i key.ppk -batch`,
+	)
 	// The same wrapper around plink: -batch belongs on plink,
 	// never on the wrapper at its `--`, and an existing -batch
 	// behind the wrapper still suppresses the append.

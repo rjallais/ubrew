@@ -161,10 +161,17 @@ history_writer_submit :: proc(writer: ^History_Writer, op: History_Op) -> bool {
 		added = history.record_upgrade(&h_names, &h_entries, op.name, op.version, op.old_version, event_id = op.event_id)
 	}
 	if !added {
-		// Duplicate event_id: this exact deferred event is
-		// already persisted, so submission is settled without
-		// rewriting the file.
-		return true
+		// Duplicate event_id: the event is visible, but that
+		// does not prove its save completed — the rename may
+		// have landed while directory synchronization failed,
+		// and that save reported false, so recovery retained
+		// the event and is retrying it here. Acknowledging
+		// without retrying the sync would let recovery drop
+		// its replay evidence over an unsynchronized
+		// replacement a power loss can still lose. Save the
+		// unchanged history again (rename + directory sync)
+		// and propagate any failure.
+		return history.save(h_names, h_entries)
 	}
 	return history.save(h_names, h_entries)
 }

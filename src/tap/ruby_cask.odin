@@ -782,10 +782,14 @@ write_ruby_excluded_literal_suffix :: proc(
 	if len(strings.trim_space(code)) == 0 {
 		return
 	}
+	// Keep the `0` completed-literal placeholder in the first
+	// segment: stripping it turned a postfix condition
+	// (`} if false`) into a standalone block opener, shifting
+	// every following platform block a nesting level deeper
+	// than the scanner recognizes. Segments after real
+	// semicolons are separate statements and carry no
+	// placeholder.
 	suffix := code
-	if suffix[0] == '0' {
-		suffix = suffix[1:] // completed-literal placeholder
-	}
 	if opens_heredoc {
 		if trimmed := strings.trim_space(suffix); len(trimmed) > 0 {
 			strings.write_string(builder, trimmed)
@@ -839,6 +843,41 @@ ruby_masked_segments :: proc(masked: string) -> []Ruby_Masked_Segment {
 		seg_start = i + 1
 	}
 	return segments[:]
+}
+
+// ruby_header_segment finds a cask header in a top-level
+// semicolon segment of one logical line (`ready = true; cask
+// "app" do`), replaying guard scopes segment by segment from
+// the stack enclosing the line: a header behind a helper or
+// inactive-guard opener on the same line does not count, and
+// one after a segment closing such a scope does. code is the
+// comment-stripped line, masked its trimmed literal-masked
+// form (strip_quoted_literals preserves length, so segment
+// positions map back into code at the trim offset). Returns
+// the token, the header segment's start offset in code, and
+// the depth cumulative before it.
+@(private)
+ruby_header_segment :: proc(code, stripped: string, guard_before: []Ruby_Cask_Guard_Scope) -> (token: string, seg_start, cumulative_before: int, ok: bool) {
+	masked := strings.trim_space(stripped)
+	if !strings.contains(masked, ";") {
+		return "", 0, 0, false
+	}
+	offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
+	scopes: Ruby_Cask_Guard_Scopes
+	scopes.stack = make([dynamic]Ruby_Cask_Guard_Scope, 0, len(guard_before) + 4, context.temp_allocator)
+	for scope in guard_before {
+		append(&scopes.stack, scope)
+	}
+	for seg in ruby_masked_segments(masked) {
+		seg_text := strings.trim_space(code[offset + seg.start:offset + seg.end])
+		if ruby_guard_scopes_allow_cask(&scopes) {
+			if tok, is_header := parse_cask_header_line(seg_text); is_header {
+				return tok, offset + seg.start, seg.cumulative - seg.delta, true
+			}
+		}
+		ruby_guard_scopes_apply(&scopes, strings.trim_space(masked[seg.start:seg.end]))
+	}
+	return "", 0, 0, false
 }
 
 // ruby_write_live_segments processes a masked line's segments in
@@ -963,13 +1002,18 @@ selected_cask_source :: proc(src: string) -> string {
 		// (`}` closes a hash, `; end` closes a block), so it must
 		// not have another delimiter stripped here.
 		delta_code := code
-		masked := strings.trim_space(strip_quoted_literals(delta_code, context.temp_allocator, noncode.line_locals))
+		stripped := strip_quoted_literals(delta_code, context.temp_allocator, noncode.line_locals)
+		masked := strings.trim_space(stripped)
 		// A header on this line is judged by the scopes enclosing
 		// it, before this line's own openers/closers fold in; a
 		// backslash-continued statement folds in only once it
 		// completes, judged on the joined text so a guard whose
 		// condition arrives on a continuation line still counts.
 		header_allowed := ruby_guard_scopes_allow_cask(&guard_scopes)
+		guard_before := make([dynamic]Ruby_Cask_Guard_Scope, 0, len(guard_scopes.stack), context.temp_allocator)
+		for scope in guard_scopes.stack {
+			append(&guard_before, scope)
+		}
 		was_pending := logical_depth.pending
 		pending_prefix := logical_depth.prefix
 		delta := ruby_logical_depth_delta(&logical_depth, masked)
@@ -1050,6 +1094,25 @@ selected_cask_source :: proc(src: string) -> string {
 			continue
 		}
 		if !in_selected {
+			// Header after a top-level semicolon (`ready =
+			// true; cask "app" do`): keep only from the header
+			// segment on, so a preceding statement cannot
+			// supply directives, and judge it by the scopes
+			// its own line's earlier segments establish.
+			if !was_pending && !strings.has_suffix(masked, "\\") {
+				if token, seg_start, _, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token == selected {
+					strings.write_string(&builder, strings.trim_left(code[seg_start:], " \t\r"))
+					strings.write_byte(&builder, '\n')
+					write_outer_local_bindings(&builder, noncode.line_locals)
+					depth += delta
+					if delta <= 0 {
+						break // one-line cask block
+					}
+					in_selected = true
+					cask_depth = depth
+					continue
+				}
+			}
 			if header_allowed {
 				if token, ok := parse_cask_header_line(trimmed); ok && token == selected {
 					strings.write_string(&builder, line)
@@ -1273,11 +1336,16 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			code = code[:comment_idx]
 		}
 		trimmed := strings.trim_space(code)
-		masked := strings.trim_space(strip_quoted_literals(code, context.temp_allocator, noncode.line_locals))
+		stripped := strip_quoted_literals(code, context.temp_allocator, noncode.line_locals)
+		masked := strings.trim_space(stripped)
 		// As in selected_cask_source: judge a header by its
 		// enclosing scopes, and fold a continued statement in
 		// only once it completes, on the joined text.
 		header_allowed := ruby_guard_scopes_allow_cask(&guard_scopes)
+		guard_before := make([dynamic]Ruby_Cask_Guard_Scope, 0, len(guard_scopes.stack), context.temp_allocator)
+		for scope in guard_scopes.stack {
+			append(&guard_before, scope)
+		}
 		was_pending := logical_depth.pending
 		pending_prefix := logical_depth.prefix
 		delta := ruby_logical_depth_delta(&logical_depth, masked)
@@ -1364,6 +1432,26 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 				depth = 0
 			}
 			continue
+		}
+		// Another cask's header after a top-level semicolon
+		// (`ready = true; cask "other" do`): keep the preceding
+		// top-level statement, drop the header segment on, and
+		// exclude the body while its block remains open.
+		if !was_pending && !strings.has_suffix(masked, "\\") {
+			if token, seg_start, cumulative_before, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token != selected {
+				if preceding := strings.trim_space(code[:seg_start]); len(preceding) > 0 {
+					strings.write_string(&builder, preceding)
+					strings.write_byte(&builder, '\n')
+				}
+				if depth + delta > depth + cumulative_before {
+					excluded_from = depth + cumulative_before
+				}
+				depth += delta
+				if depth < 0 {
+					depth = 0
+				}
+				continue
+			}
 		}
 		// Another cask's body at top level (or inside a top-level
 		// OS guard, like the selected cask itself) is out of
@@ -4112,12 +4200,38 @@ top_level_cask_token :: proc(src: string) -> (string, bool) {
 		if len(logical) == 0 {
 			continue
 		}
-		if ruby_guard_scopes_allow_cask(&guard_scopes) {
-			if token, ok := parse_cask_header_line(logical); ok {
-				return token, true
+		// Process top-level semicolon segments in order: a
+		// header after another statement on the same line
+		// (`ready = true; cask "app" do`) is still a top-level
+		// header, while one behind a helper/guard opener on
+		// that line is judged by the scope that opener
+		// establishes. Segment positions come from the masked
+		// line (semicolons inside literals do not split);
+		// strip_quoted_literals preserves length, so they map
+		// back into logical at the trim offset. A leading or
+		// trailing joining space keeps the whole-line
+		// judgement (the header parser rejects it).
+		stripped := strip_quoted_literals(logical, context.temp_allocator, noncode.line_locals)
+		masked := strings.trim_space(stripped)
+		if leading_space || trailing_space || !strings.contains(masked, ";") {
+			if ruby_guard_scopes_allow_cask(&guard_scopes) {
+				if token, ok := parse_cask_header_line(logical); ok {
+					return token, true
+				}
 			}
+			ruby_guard_scopes_apply(&guard_scopes, masked)
+			continue
 		}
-		ruby_guard_scopes_apply(&guard_scopes, strings.trim_space(strip_quoted_literals(logical, context.temp_allocator, noncode.line_locals)))
+		offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
+		for seg in ruby_masked_segments(masked) {
+			seg_text := strings.trim_space(logical[offset + seg.start:offset + seg.end])
+			if ruby_guard_scopes_allow_cask(&guard_scopes) {
+				if token, ok := parse_cask_header_line(seg_text); ok {
+					return token, true
+				}
+			}
+			ruby_guard_scopes_apply(&guard_scopes, strings.trim_space(masked[seg.start:seg.end]))
+		}
 	}
 	return "", false
 }
@@ -7725,24 +7839,26 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		}
 		tracker.literal = {}
 		remainder := line[rest:]
+		if len(strings.trim_space(remainder)) > 0 {
+			// The suffix follows a completed literal operand,
+			// and must keep that context from the first scan:
+			// returned bare, a postfix conditional
+			// (`} if false`) read as a new conditional block
+			// and a division (`} / 2 # <<EOS`) opened regexp
+			// state, so comment detection missed the `#` and
+			// the comment's heredoc marker was queued,
+			// swallowing the following checksum. Prefix the
+			// same `0` operand placeholder
+			// strip_quoted_literals leaves for a masked
+			// literal before comment detection, so every scan
+			// of the suffix (and every consumer judging it)
+			// sees the operand it follows. Real closures stay
+			// visible after it (`0; end`, `0}`).
+			remainder = fmt.tprintf("0%s", remainder)
+		}
 		code := remainder
 		if comment_idx := find_unquoted_comment_index(remainder, tracker.line_locals); comment_idx >= 0 {
 			code = remainder[:comment_idx]
-		}
-		if len(strings.trim_space(code)) > 0 {
-			// The suffix follows a completed literal operand,
-			// and must keep that context: returned bare, a
-			// postfix conditional (`} if false`) read as a new
-			// conditional block and a division (`} / 2`) opened
-			// regexp state, each leaving the enclosing scope
-			// open past its `end`. Prefix the same `0` operand
-			// placeholder strip_quoted_literals leaves for a
-			// masked literal, so every scan of the suffix (and
-			// every consumer judging it) sees the operand it
-			// follows. Real closures stay visible after it
-			// (`0; end`, `0}`).
-			remainder = fmt.tprintf("0%s", remainder)
-			code = fmt.tprintf("0%s", code)
 		}
 		if strings.contains(code, "<<") {
 			queue_heredoc_terminators(tracker, code)

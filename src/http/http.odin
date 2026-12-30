@@ -159,6 +159,8 @@ option :: enum c.int {
 	// host key, so an impersonated source server receives the
 	// forwarded credentials before checksum verification.
 	// Numbers from curl.h.
+	AWS_SIGV4                  = OPTTYPE_OBJECTPOINT + 305,
+	SSH_PRIVATE_KEYFILE        = OPTTYPE_OBJECTPOINT + 153,
 	SSH_KNOWNHOSTS             = OPTTYPE_OBJECTPOINT + 183,
 	SSH_HOST_PUBLIC_KEY_MD5    = OPTTYPE_OBJECTPOINT + 162,
 	SSH_HOST_PUBLIC_KEY_SHA256 = OPTTYPE_OBJECTPOINT + 311,
@@ -423,6 +425,19 @@ Curlrc_Proxy :: struct {
 	// configured in .curlrc rejects the transfer.
 	http_auth:       c.long,
 	has_http_auth:   bool,
+	// AWS SigV4 signing (`aws-sigv4 = provider[:region[:service]]`),
+	// forwarded as CURLOPT_AWS_SIGV4 with the CURLAUTH_AWS_SIGV4
+	// bit added to the HTTPAUTH mask, as in the curl tool.
+	// Without forwarding, `user = ACCESS:SECRET` beside it went
+	// out as Basic credentials — the signing secret itself sent
+	// to the origin as a password. An empty provider (bare
+	// `aws-sigv4`, `aws-sigv4 = ""`, or a leading colon) is
+	// invalid_aws_sigv4: the tool errors on it, and apply
+	// refuses rather than sign with a guessed provider or fall
+	// back to Basic. A later valid value clears the flag.
+	aws_sigv4:         string,
+	has_aws_sigv4:     bool,
+	invalid_aws_sigv4: bool,
 	// Protocol restrictions (`proto`/`proto-redir`), expanded to
 	// the explicit comma-separated list CURLOPT_PROTOCOLS_STR /
 	// CURLOPT_REDIR_PROTOCOLS_STR accept (libcurl rejects the
@@ -1124,6 +1139,17 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			set_http_auth(cfg, CURLAUTH_NTLM_WB, name == "ntlm-wb" && curlrc_bool_value(raw_value, true))
 		case "anyauth", "no-anyauth":
 			set_http_auth(cfg, CURLAUTH_ANY, name == "anyauth" && curlrc_bool_value(raw_value, true))
+		case "aws-sigv4":
+			// Not a boolean toggle (no no-aws-sigv4 form in
+			// the tool): the value is the provider string,
+			// and the SigV4 bit accumulates into the auth
+			// mask like the method toggles above, in either
+			// order (`basic` beside it keeps both, as the
+			// tool emits).
+			cfg.aws_sigv4 = value
+			cfg.has_aws_sigv4 = true
+			cfg.invalid_aws_sigv4 = len(value) == 0 || value[0] == ':'
+			set_http_auth(cfg, CURLAUTH_AWS_SIGV4, true)
 		case "proto":
 			cfg.proto = curlrc_expand_protocols(value, false)
 			cfg.has_proto = true
@@ -1929,7 +1955,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
 	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status ||
-	   cfg.invalid_header_file {
+	   cfg.invalid_header_file || cfg.invalid_aws_sigv4 {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to
@@ -1973,6 +1999,21 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		// Basic mask, so proceeding would send USERPWD as Basic
 		// credentials the user never configured.
 		if api.easy_setopt(h, .HTTPAUTH, cfg.http_auth) != .E_OK {
+			return false
+		}
+	}
+	if cfg.has_aws_sigv4 {
+		// Fail closed like HTTPAUTH: a libcurl that rejects
+		// AWS_SIGV4 (pre-7.75, or built without SigV4) would
+		// otherwise send USERPWD under whatever mask remains
+		// — Basic by default — leaking the signing secret.
+		aws_c, aws_err := strings.clone_to_cstring(cfg.aws_sigv4, context.allocator)
+		if aws_err != nil {
+			return false
+		}
+		aws_rc := api.easy_setopt(h, .AWS_SIGV4, aws_c)
+		delete(aws_c, context.allocator)
+		if aws_rc != .E_OK {
 			return false
 		}
 	}
@@ -2202,6 +2243,19 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		}
 		if cfg.has_host_pub_sha256 &&
 		   !apply_checked_string(api, h, .SSH_HOST_PUBLIC_KEY_SHA256, cfg.host_pub_sha256) {
+			return false
+		}
+		// The configured `key` is the SSH private key for
+		// sftp/scp sources: CURLOPT_SSLKEY below is TLS-only,
+		// so without SSH_PRIVATE_KEYFILE libcurl tries only
+		// its default key files and a source needing the
+		// configured key fails authentication. Checked like
+		// the host-key settings: a libcurl built without SSH
+		// must refuse rather than authenticate with a
+		// different (default) key. SSLKEY still forwards for
+		// HTTPS client certificates below.
+		if cfg.has_key && len(cfg.key) > 0 &&
+		   !apply_checked_string(api, h, .SSH_PRIVATE_KEYFILE, cfg.key) {
 			return false
 		}
 	}

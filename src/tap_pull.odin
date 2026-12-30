@@ -1787,6 +1787,30 @@ tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> in
 					if is_named(words[k], names) {
 						return k
 					}
+					// A transparent prefix inside the wrapper
+					// (`timeout 10 env SSH_AUTH_SOCK=... "$MY_SSH"`):
+					// env/command/exec is not the executable
+					// boundary, and stopping there inserted
+					// SSH options onto env, which rejects
+					// them. Resolve the nested command first:
+					// a named program behind the prefix is
+					// the boundary, an expandable one is the
+					// candidate (options land after it,
+					// assignments preserved ahead of it), and
+					// a split-string operand is its own
+					// boundary. Only a prefix that resolves
+					// deeper (idx > 0) counts; a plain word
+					// resolves to itself.
+					if idx, via_split := tap_ssh_program_index_detailed(words[k:segment_end], true); idx > 0 || via_split {
+						resolved := k + idx
+						if is_named(words[resolved], names) || via_split {
+							return resolved
+						}
+						if tap_shell_word_expandable(words[resolved]) && expandable_candidate < 0 {
+							expandable_candidate = resolved
+						}
+						break walk
+					}
 					if nested, nested_known := tap_wrapper_spec(tap_program_basename(words[k])); nested_known {
 						spec = nested
 						leading = spec.leading

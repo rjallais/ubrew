@@ -2454,3 +2454,86 @@ test_cask_artifact_manifest_unclean_and_symlink_records :: proc(t: ^testing.T) {
 		testing.expect(t, new_records[0].symlink, "producer marks symlink records")
 	}
 }
+
+// An unreadable claim publication record is inconclusive, not
+// conclusive absence: it may name a claim published after the
+// cached scan, and treating it as skippable let recovery reuse
+// the stale scan and report complete cleanup while the claim
+// still held an owned link. A directory in the registry stands
+// in for the unreadable record (its read fails, not Not_Exist).
+@(test)
+test_registry_unreadable_record_inconclusive :: proc(t: ^testing.T) {
+	base := test_cellar(t, "registry-unreadable")
+	defer os.remove_all(base)
+	dir := fmt.tprintf("%s/bin", base)
+	mkdir_p(t, dir)
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	unknown, conclusive := registry_unknown_claim_for(&index, dir, "tool")
+	testing.expect(t, !unknown && conclusive, "no registry records is conclusive absence")
+	mkdir_p(t, fmt.tprintf("%s/.ubrew-remove-1-1-tool", claim_registry_dir(dir)))
+	defer os.remove_all(claim_registry_dir(dir))
+	unknown, conclusive = registry_unknown_claim_for(&index, dir, "tool")
+	testing.expect(t, !unknown && !conclusive, "unreadable registry record is inconclusive")
+}
+
+// BIN_DIR replaced by a regular file: no recorded link can
+// exist beneath it, so manifest symlink removal and the bin
+// sweep both complete (preserving the replacement file)
+// instead of retaining the Caskroom entry on every retry.
+@(test)
+test_bin_dir_replaced_by_file_cleanup_completes :: proc(t: ^testing.T) {
+	base := test_cellar(t, "bin-dir-file")
+	defer os.remove_all(base)
+	bin_dir := fmt.tprintf("%s/bin", base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	write_test_file(t, bin_dir, "replacement")
+	records := []Cask_Artifact_Record{{path = fmt.tprintf("%s/tool", bin_dir), symlink = true}}
+	complete, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, complete, "manifest link under non-directory bin counts as absent")
+	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "bin sweep over non-directory bin completes")
+	testing.expect(t, os.is_file(bin_dir), "replacement bin file preserved")
+	// A dangling symlink bin dir likewise holds no links.
+	dangling := fmt.tprintf("%s/dangling-bin", base)
+	_ = os.symlink(fmt.tprintf("%s/gone", base), dangling)
+	testing.expect(t, remove_owned_cask_links(dangling, cask_dir), "bin sweep over dangling symlink bin completes")
+}
+
+// Recovery filenames stay within NAME_MAX for versions that
+// fit a keg directory: a 235-byte target version and a
+// 238-byte installed version previously overflowed their
+// marker names and aborted the install/switch. Short versions
+// keep the historical spelling; truncated keys are distinct
+// per version and the marker content records the full version
+// for readers recovering it from the rack scan.
+@(test)
+test_recovery_marker_names_bounded :: proc(t: ^testing.T) {
+	testing.expect_value(t, target_marker_name("1.2.3"), ".ubrew_target_1.2.3.active")
+	testing.expect_value(t, backup_dir_name("1.2.3"), ".ubrew_bak_1.2.3")
+	testing.expect_value(t, backup_marker_name("1.2.3"), ".ubrew_bak_1.2.3.active")
+	testing.expect_value(t, target_marker_text("4242", "1.2.3"), "4242\n")
+	long_target := strings.repeat("a", 235, context.temp_allocator)
+	testing.expect(t, len(target_marker_name(long_target)) <= 255, "235-byte target marker within NAME_MAX")
+	long_installed := strings.repeat("b", 238, context.temp_allocator)
+	testing.expect(t, len(backup_marker_name(long_installed)) <= 255, "238-byte backup marker within NAME_MAX")
+	testing.expect(t, len(backup_dir_name(long_installed)) <= 255, "238-byte backup dir within NAME_MAX")
+	other := strings.concatenate({strings.repeat("b", 237, context.temp_allocator), "c"}, context.temp_allocator)
+	testing.expect(t, backup_dir_name(long_installed) != backup_dir_name(other), "distinct long versions key distinct backups")
+	text := backup_marker_text("4242", long_installed)
+	testing.expect_value(t, marker_owner_pid(text), "4242")
+	testing.expect_value(t, marker_recorded_version(text), long_installed)
+	testing.expect_value(t, marker_recorded_version("4242\n"), "")
+	// The bounded names are actually creatable.
+	base := test_cellar(t, "bounded-markers")
+	defer os.remove_all(base)
+	testing.expect(t, os.write_entire_file_from_string(
+		fmt.tprintf("%s/%s", base, target_marker_name(long_target)), target_marker_text("4242", long_target)) == nil,
+		"bounded target marker created")
+	testing.expect(t, os.make_directory(fmt.tprintf("%s/%s", base, backup_dir_name(long_installed)), os.perm(0o755)) == nil,
+		"bounded backup dir created")
+	testing.expect(t, os.write_entire_file_from_string(
+		fmt.tprintf("%s/%s", base, backup_marker_name(long_installed)), text) == nil,
+		"bounded backup marker created")
+}

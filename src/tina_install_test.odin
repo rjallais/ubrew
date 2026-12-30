@@ -3393,11 +3393,14 @@ test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.
 	_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base))
 	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
 
-	// An overlong old_version makes lstat on the parked path fail
-	// with ENAMETOOLONG (root-proof, like the ENOTDIR fixtures):
+	// A regular file where the parked path's parent component
+	// would be makes lstat fail with ENOTDIR (root-proof):
 	// inspection unknown, neither present nor confirmed absent.
-	long_old := strings.repeat("1", 300, context.temp_allocator)
-	rec := recover_marker_owned_kegs("foo", "2.0", long_old, "4242")
+	// (An overlong old_version no longer serves: bounded backup
+	// names make its parked path inspectable, and confirmed
+	// absence there correctly commits.)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_bak_blocker", foo_cellar), "")
+	rec := recover_marker_owned_kegs("foo", "2.0", "blocker/1.0", "4242")
 	testing.expect(t, rec.incomplete && !rec.removed_target && !rec.committed_target, "uninspectable parked backup retains recovery")
 	testing.expect(t, os.is_dir(keg), "completed replacement retained while parked inspection unknown")
 	testing.expect(t, os.exists(marker), "marker retained while parked inspection unknown")
@@ -4450,4 +4453,112 @@ test_deferred_recovery_main_exists_foreign_and_unreadable :: proc(t: ^testing.T)
 	testing.expect(t, os.symlink("org_repo_foo-4242.json", legacy_path) == nil, "seed unreadable legacy record")
 	testing.expect(t, !os.exists(legacy_path), "stat fails on the legacy symlink loop")
 	testing.expect(t, deferred_recovery_main_exists(base, "org/repo/foo", 4242), "unreadable legacy record counts as present")
+}
+
+// org/repo/foo's current key (org_2frepo_2ffoo) is the plain
+// name of a distinct formula: its pending record at the same
+// recycled PID must never be replaced by org/repo/foo's write.
+// The new record goes to the alternate namespace, which the
+// candidate scan and path derivation both read, and updates
+// stay there.
+@(test)
+test_deferred_recovery_foreign_record_not_replaced :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-foreign-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	foreign_payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "org_2frepo_2ffoo",
+		version = "1.0",
+		snapshot_name = "org_2frepo_2ffoo",
+		history_install_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, foreign_payload), "persist foreign formula payload")
+	foreign_path := deferred_recovery_path(base, "org_2frepo_2ffoo", 4242)
+
+	own := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "org/repo/foo",
+		version = "2.0",
+		snapshot_name = "org/repo/foo",
+		history_install_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, own), "persist colliding formula payload")
+	kept, kept_ok, _ := load_deferred_recovery(foreign_path, "org_2frepo_2ffoo")
+	testing.expect(t, kept_ok, "foreign record still loads")
+	if kept_ok {
+		defer destroy_deferred_recovery_payload(&kept)
+		testing.expect_value(t, kept.version, "1.0")
+	}
+	own_path := deferred_recovery_path(base, "org/repo/foo", 4242)
+	testing.expect(t, own_path != foreign_path, "own record in alternate namespace")
+	loaded, loaded_ok, _ := load_deferred_recovery(own_path, "org/repo/foo")
+	testing.expect(t, loaded_ok, "own record loads from alternate namespace")
+	if loaded_ok {
+		defer destroy_deferred_recovery_payload(&loaded)
+		testing.expect_value(t, loaded.version, "2.0")
+	}
+	candidates, scan_ok := deferred_recovery_candidate_paths(base, "org/repo/foo")
+	testing.expect(t, scan_ok, "candidate scan succeeds")
+	found_own := false
+	for candidate in candidates {
+		if candidate == own_path {
+			found_own = true
+		}
+	}
+	testing.expect(t, found_own, "candidate scan finds alternate-namespace record")
+	testing.expect(t, deferred_recovery_main_exists(base, "org/repo/foo", 4242), "main exists sees alternate record")
+	// Updates stay in the alternate namespace.
+	own.version = "3.0"
+	testing.expect(t, persist_deferred_recovery(base, own), "update own payload")
+	testing.expect_value(t, deferred_recovery_path(base, "org/repo/foo", 4242), own_path)
+	kept2, kept2_ok, _ := load_deferred_recovery(foreign_path, "org_2frepo_2ffoo")
+	testing.expect(t, kept2_ok, "foreign record survives update")
+	if kept2_ok {
+		defer destroy_deferred_recovery_payload(&kept2)
+		testing.expect_value(t, kept2.version, "1.0")
+	}
+}
+
+// Removal-fact merges prefer the pair naming the prior
+// version: an early report naming foreign version 1 must not
+// overwrite or outrank the durable payload's prior version 2
+// (owned), or history records Upgrade 2 -> 3 instead of
+// Uninstall 2 before Install 3.
+@(test)
+test_merge_removed_facts_prior_preference :: proc(t: ^testing.T) {
+	version, owned := merge_removed_facts("1", false, "2", true, "2")
+	testing.expect_value(t, version, "2")
+	testing.expect(t, owned, "ownership stays paired with the winning version")
+	version, owned = merge_removed_facts("2", true, "1", false, "2")
+	testing.expect_value(t, version, "2")
+	testing.expect(t, owned, "prior pair already current stands")
+	version, owned = merge_removed_facts("", false, "1", false, "2")
+	testing.expect_value(t, version, "1")
+	testing.expect(t, !owned, "empty current takes candidate pair")
+	version, owned = merge_removed_facts("1", false, "", false, "2")
+	testing.expect_value(t, version, "1")
+	// Supplement merge applies the same preference.
+	dst := Deferred_Recovery_Payload{
+		name = strings.clone("foo", context.allocator),
+		old_version = strings.clone("2", context.allocator),
+		removed_version = strings.clone("1", context.allocator),
+	}
+	defer destroy_deferred_recovery_payload(&dst)
+	src := Deferred_Recovery_Payload{
+		name = "foo", old_version = "2",
+		removed_version = "2", removed_ubrew_owned = true,
+	}
+	merge_deferred_supplement(&dst, src)
+	testing.expect_value(t, dst.removed_version, "2")
+	testing.expect(t, dst.removed_ubrew_owned, "supplement prior pair wins in merge")
 }

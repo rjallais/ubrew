@@ -4309,7 +4309,7 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
         return .Unknown
     }
     defer delete(data, context.allocator)
-    if strings.trim_space(string(data)) == expected_pid {
+    if installer.marker_owner_pid(string(data)) == expected_pid {
         return .Owned
     }
     return .Foreign
@@ -4990,7 +4990,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     strings.has_prefix(info.name, ".ubrew_stage_") {
                     continue
                 }
-                bak := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, info.name)
+                bak := fmt.tprintf("%s/%s", cellar_dir, installer.backup_dir_name(info.name))
                 if !os.exists(bak) && !os.exists(fmt.tprintf("%s.active", bak)) {
                     parkable = true
                     break
@@ -5025,8 +5025,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     continue
                 }
                 orig := fmt.aprintf("%s/%s", cellar_dir, info.name, allocator = context.allocator)
-                bak := fmt.aprintf("%s/.ubrew_bak_%s", cellar_dir, info.name, allocator = context.allocator)
-                marker := fmt.aprintf("%s.active", bak, allocator = context.allocator)
+                bak := fmt.aprintf("%s/%s", cellar_dir, installer.backup_dir_name(info.name), allocator = context.allocator)
+                marker := fmt.aprintf("%s/%s", cellar_dir, installer.backup_marker_name(info.name), allocator = context.allocator)
                 // Marker before rename (under the formula lock): a kill
                 // between rename and marker write would leave a parked
                 // keg recovery cannot prove ownership of. A kill after
@@ -5040,7 +5040,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     delete(marker, context.allocator)
                     continue
                 }
-                marker_text := fmt.tprintf("%s\n", owner_pid)
+                marker_text := installer.backup_marker_text(owner_pid, info.name)
                 if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                     fmt.eprintf("Error: failed to write backup marker %s: %v\n", marker, werr)
                     delete(orig, context.allocator)
@@ -5088,7 +5088,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // surviving incomplete keg.
             if !retain_target_marker {
                 if tdata, terr := os.read_entire_file(target_marker, context.allocator); terr == nil {
-                    owned := strings.trim_space(string(tdata)) == owner_pid
+                    owned := installer.marker_owner_pid(string(tdata)) == owner_pid
                     delete(tdata, context.allocator)
                     if owned {
                         _ = os.remove(target_marker)
@@ -5150,8 +5150,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 recovery_persisted_before_mutation = true
                 rep.history_obligation_retained = rep.history_obligation_retained || history_obligation
             }
-            marker := fmt.aprintf("%s/.ubrew_target_%s.active", cellar_dir, f.version, allocator = context.allocator)
-            marker_text := fmt.tprintf("%s\n", owner_pid)
+            marker := fmt.aprintf("%s/%s", cellar_dir, installer.target_marker_name(f.version), allocator = context.allocator)
+            marker_text := installer.target_marker_text(owner_pid, f.version)
             if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
                 fmt.eprintf("Error: failed to write target marker %s: %v\n", marker, werr)
                 delete(marker, context.allocator)
@@ -5197,7 +5197,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // (target directory pre-existed): cleanup, persistence and the
         // defer above must all see the same marker.
         if len(target_marker) == 0 && f.version != "" && !strings.contains(f.name, "/") {
-            candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
+            candidate := fmt.aprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, installer.target_marker_name(f.version), allocator = context.allocator)
             // Adopt on .Unknown too: a marker that exists but cannot be
             // read may be this attempt's, and cleanup must treat it as
             // inconclusive (retain + persist) rather than never seeing
@@ -5432,13 +5432,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         }
         if !parked_cleanup_pending && f.version != "" && !strings.contains(f.name, "/") {
             if len(target_marker) == 0 {
-                candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)
+                candidate := fmt.aprintf("%s/%s/%s", installer.CELLAR_DIR, f.name, installer.target_marker_name(f.version), allocator = context.allocator)
                 switch kernel_marker_ownership(candidate, owner_pid) {
                 case .Owned:
                     target_marker = candidate
                     retain_target_marker = true
                 case .Absent:
-                    marker_text := fmt.tprintf("%s\n", owner_pid)
+                    marker_text := installer.target_marker_text(owner_pid, f.version)
                     if os.write_entire_file(candidate, transmute([]u8)marker_text) == nil {
                         target_marker = candidate
                         retain_target_marker = true
@@ -5454,7 +5454,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 case .Owned:
                     retain_target_marker = true
                 case .Absent:
-                    marker_text := fmt.tprintf("%s\n", owner_pid)
+                    marker_text := installer.target_marker_text(owner_pid, f.version)
                     if os.write_entire_file(target_marker, transmute([]u8)marker_text) == nil {
                         retain_target_marker = true
                     }

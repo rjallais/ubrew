@@ -490,6 +490,20 @@ fake_default_protocol_seen: bool
 fake_default_protocol_value: [256]u8
 @(private)
 fake_default_protocol_value_len: int
+@(private)
+fake_aws_sigv4_seen: bool
+@(private)
+fake_aws_sigv4_value: [256]u8
+@(private)
+fake_aws_sigv4_value_len: int
+@(private)
+fake_ssh_key_seen: bool
+@(private)
+fake_ssh_key_value: [256]u8
+@(private)
+fake_ssh_key_value_len: int
+@(private)
+fake_sslkey_seen: bool
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -584,6 +598,32 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 				fake_default_protocol_value_len += 1
 			}
 		}
+	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, cstring)
+		intrinsics.c_va_end(&ap)
+		buf: ^[256]u8
+		buf_len: ^int
+		if opt == .AWS_SIGV4 {
+			fake_aws_sigv4_seen = true
+			buf = &fake_aws_sigv4_value
+			buf_len = &fake_aws_sigv4_value_len
+		} else {
+			fake_ssh_key_seen = true
+			buf = &fake_ssh_key_value
+			buf_len = &fake_ssh_key_value_len
+		}
+		buf_len^ = 0
+		if value != nil {
+			bytes := cast([^]u8)value
+			for buf_len^ < len(buf^) && bytes[buf_len^] != 0 {
+				buf^[buf_len^] = bytes[buf_len^]
+				buf_len^ += 1
+			}
+		}
+	} else if opt == .SSLKEY {
+		fake_sslkey_seen = true
 	} else if opt == .SSL_CIPHER_LIST {
 		fake_ciphers_seen = true
 	} else if opt == .TLS13_CIPHERS {
@@ -2032,4 +2072,65 @@ test_head_content_length_returns_length :: proc(t: ^testing.T) {
 	if !live_tests_enabled() do return
 	n := head_content_length("https://formulae.brew.sh/api/cask.json")
 	testing.expect(t, n > 0, "head_content_length should return a positive length")
+}
+
+// aws-sigv4 beside `user` must sign, never send the secret as
+// Basic: the SigV4 bit joins the HTTPAUTH mask (no BASIC unless
+// separately configured) and the provider string forwards as
+// CURLOPT_AWS_SIGV4 (10305). A libcurl rejecting it, or an empty
+// provider, refuses the transfer. For sftp/scp the configured
+// `key` additionally forwards as SSH_PRIVATE_KEYFILE (10153);
+// SSLKEY alone is TLS-only and libcurl would try only default
+// SSH key files.
+@(test)
+test_apply_curlrc_aws_sigv4_and_ssh_key :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	testing.expect_value(t, int(option.AWS_SIGV4), 10305)
+	testing.expect_value(t, int(option.SSH_PRIVATE_KEYFILE), 10153)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("user = AKID:SECRET\naws-sigv4 = \"aws:us-east-1:s3\"\n", &cfg)
+	testing.expect(t, cfg.has_aws_sigv4 && cfg.aws_sigv4 == "aws:us-east-1:s3", "aws-sigv4 parsed")
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_AWS_SIGV4, "SigV4 bit only, no Basic")
+	fake_reject_enabled = false
+	fake_aws_sigv4_seen = false
+	fake_http_auth_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "aws-sigv4 applies cleanly")
+	testing.expect(t, fake_aws_sigv4_seen, "AWS_SIGV4 forwarded")
+	testing.expect_value(t, string(fake_aws_sigv4_value[:fake_aws_sigv4_value_len]), "aws:us-east-1:s3")
+	testing.expect(t, fake_http_auth_seen && fake_http_auth & CURLAUTH_BASIC == 0, "no Basic mask carries the secret")
+	testing.expect(t, fake_http_auth & CURLAUTH_AWS_SIGV4 != 0, "SigV4 mask forwarded")
+	fake_reject_enabled = true
+	fake_rejected_option = .AWS_SIGV4
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected AWS_SIGV4 must refuse, not fall back to Basic")
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into("basic\naws-sigv4 = \"aws:eu-west-1:s3\"\n", &cfg)
+	testing.expect(t, cfg.http_auth == (CURLAUTH_BASIC | CURLAUTH_AWS_SIGV4), "basic beside aws-sigv4 accumulates, as in the tool")
+	cfg = {}
+	parse_curlrc_proxy_into("user = AKID:SECRET\naws-sigv4 = \"\"\n", &cfg)
+	testing.expect(t, cfg.invalid_aws_sigv4, "empty aws-sigv4 provider is invalid")
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "empty provider refuses instead of Basic")
+	cfg = {}
+	parse_curlrc_proxy_into("aws-sigv4 = \"\"\naws-sigv4 = \"aws:us-east-1:s3\"\n", &cfg)
+	testing.expect(t, !cfg.invalid_aws_sigv4, "later valid aws-sigv4 clears invalid")
+	// SSH key: sftp source with a host pin (so host-key
+	// verification passes) forwards key as SSH_PRIVATE_KEYFILE
+	// and still as SSLKEY for TLS.
+	cfg = {}
+	parse_curlrc_proxy_into("key = /home/u/.ssh/id_test\nhostpubsha256 = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", &cfg)
+	fake_ssh_key_seen = false
+	fake_sslkey_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/x"), "sftp config applies cleanly")
+	testing.expect(t, fake_ssh_key_seen, "SSH_PRIVATE_KEYFILE forwarded for sftp")
+	testing.expect_value(t, string(fake_ssh_key_value[:fake_ssh_key_value_len]), "/home/u/.ssh/id_test")
+	testing.expect(t, fake_sslkey_seen, "SSLKEY still forwarded")
+	fake_reject_enabled = true
+	fake_rejected_option = .SSH_PRIVATE_KEYFILE
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "sftp://example.com/x"), "rejected SSH_PRIVATE_KEYFILE must refuse")
+	fake_reject_enabled = false
+	fake_ssh_key_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "https config applies cleanly")
+	testing.expect(t, !fake_ssh_key_seen, "no SSH key option on https transfers")
 }

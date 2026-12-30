@@ -457,3 +457,35 @@ test_history_lock_acquisition_times_out_under_stalled_holder :: proc(t: ^testing
 		posix.close(fd2)
 	}
 }
+
+// A duplicate event_id must not acknowledge success without
+// retrying the save: the visible event may come from a rename
+// whose directory synchronization failed (that save reported
+// false and recovery retained the event). With the directory
+// read-only the retry save cannot land, so the duplicate
+// submit must report failure and recovery keeps its evidence.
+@(test)
+test_history_writer_duplicate_resaves :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("duplicate-resave")
+	dir := os.dir(history.HISTORY_FILE)
+	defer {
+		history.HISTORY_FILE = old_hist
+		_ = os.chmod(dir, os.perm(0o755))
+		os.remove_all(root)
+	}
+	if posix.getuid() == 0 {
+		return // root ignores directory write permission
+	}
+	testing.expect(t, os.make_directory_all(dir, os.perm(0o755)) == nil, "history dir created")
+	valid := "{\"packages\":{\"tree\":[{\"version\":\"9.1.0\",\"revision\":0,\"action\":\"install\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"event_id\":\"evt-1\"}]}}\n"
+	testing.expect(t, os.write_entire_file_from_string(history.HISTORY_FILE, valid) == nil, "valid history written")
+	lock_path := fmt.tprintf("%s.lock", history.HISTORY_FILE)
+	testing.expect(t, os.write_entire_file_from_string(lock_path, "") == nil, "lock file pre-created")
+	writer: History_Writer
+	op := History_Op{kind = .Install, name = "tree", version = "9.1.0", event_id = "evt-1"}
+	testing.expect(t, history_writer_submit(&writer, op), "duplicate submit succeeds when the resave lands")
+	testing.expect(t, os.chmod(dir, os.perm(0o555)) == nil, "history dir made read-only")
+	testing.expect(t, !history_writer_submit(&writer, op),
+		"duplicate submit must retry the save and report its failure, not acknowledge an unsynchronized event")
+}

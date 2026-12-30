@@ -405,13 +405,32 @@ deferred_recovery_legacy_key :: proc(name: string, max_len: int) -> string {
 	return installer.lock_key_encode(name, max_len)
 }
 
+// deferred_recovery_alt_key is the separate namespace new
+// records use when the current-key path is occupied by another
+// formula's record: org/repo/foo's current key
+// (org_2frepo_2ffoo) is also the plain name — and therefore
+// the legacy/current key — of the distinct formula
+// org_2frepo_2ffoo, whose pending record at the same recycled
+// PID must never be replaced by org/repo/foo's write. The
+// `~v2~` prefix cannot occur in any legacy flattened key
+// (formula names carry no `~`) or plain encoded key (`~`
+// encodes as _7e; only a truncated key's `~h` suffix contains
+// one, never at the start), so the namespace is disjoint from
+// every record another formula could already own.
+@(private)
+deferred_recovery_alt_key :: proc(name: string, max_len: int) -> string {
+	return fmt.tprintf("~v2~%s", deferred_recovery_key(name, max_len - 4))
+}
+
 // deferred_recovery_keys lists the filename keys a scanner must
 // read for name: the current unambiguous key first, then the
-// legacy flattened key when it differs. Temp-allocated.
+// alternate-namespace key, then the legacy flattened key when
+// it differs. Temp-allocated.
 @(private)
 deferred_recovery_keys :: proc(name: string, max_len: int) -> []string {
-	keys := make([dynamic]string, 0, 2, context.temp_allocator)
+	keys := make([dynamic]string, 0, 3, context.temp_allocator)
 	append(&keys, deferred_recovery_key(name, max_len))
+	append(&keys, deferred_recovery_alt_key(name, max_len))
 	if legacy := deferred_recovery_legacy_key(name, max_len); legacy != keys[0] {
 		append(&keys, legacy)
 	}
@@ -444,14 +463,36 @@ deferred_supplement_key :: proc(name: string) -> string {
 @(private)
 deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
 	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
-	legacy_key := deferred_recovery_legacy_key(name, 239)
-	if legacy_key == deferred_recovery_main_key(name) {
-		return current
-	}
-	legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
-	if payload, ok, _ := load_deferred_recovery(legacy, name); ok {
+	alt := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_alt_key(name, 239), pid)
+	// An own record already in the alternate namespace stays
+	// the record to update or retire, even if the current
+	// path has since freed up: splitting one attempt across
+	// both paths would strand whichever copy a consumer
+	// settles first.
+	if payload, ok, _ := load_deferred_recovery(alt, name); ok {
 		destroy_deferred_recovery_payload(&payload)
-		return legacy
+		return alt
+	}
+	legacy_key := deferred_recovery_legacy_key(name, 239)
+	if legacy_key != deferred_recovery_main_key(name) {
+		legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
+		if payload, ok, _ := load_deferred_recovery(legacy, name); ok {
+			destroy_deferred_recovery_payload(&payload)
+			return legacy
+		}
+	}
+	// A valid record belonging to another formula at the
+	// current path (see deferred_recovery_alt_key) is never
+	// replaced: new records go to the alternate namespace,
+	// which every scanner reads. An unreadable or invalid
+	// record keeps the current path — it may be this
+	// formula's own torn record, and the write paths'
+	// existing contracts govern it.
+	if payload, ok, _, foreign_record := load_deferred_recovery_ex(current, name); foreign_record {
+		destroy_deferred_recovery_payload(&payload)
+		return alt
+	} else if ok {
+		destroy_deferred_recovery_payload(&payload)
 	}
 	return current
 }
@@ -491,16 +532,13 @@ deferred_recovery_main_at_path :: proc(path, name: string) -> bool {
 // other, and does not by itself retain orphan supplements.
 @(private)
 deferred_recovery_main_exists :: proc(root, name: string, pid: posix.pid_t) -> bool {
-	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
-	if deferred_recovery_main_at_path(current, name) {
-		return true
+	for key in deferred_recovery_keys(name, 239) {
+		path := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), key, pid)
+		if deferred_recovery_main_at_path(path, name) {
+			return true
+		}
 	}
-	legacy_key := deferred_recovery_legacy_key(name, 239)
-	if legacy_key == deferred_recovery_main_key(name) {
-		return false
-	}
-	legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
-	return deferred_recovery_main_at_path(legacy, name)
+	return false
 }
 
 // deferred_recovery_tmp_path is the atomic-write temp file for a
@@ -1289,6 +1327,29 @@ deferred_supplement_standalone_obligation :: proc(payload: Deferred_Recovery_Pay
 		len(payload.version) > 0 && payload.removed_version == payload.version
 }
 
+// merge_removed_facts folds a candidate completed-removal pair
+// into the current one with the prior-version preference
+// mark_removed_version applies: an early report can name an
+// older keg removed first (foreign version 1) while a durable
+// payload records the prior version 2 removed afterwards, its
+// later report writes having failed. Keeping the early pair
+// would record no Uninstall for the prior version and turn the
+// replacement into an Upgrade from the deleted keg, and
+// rewriting it over the payload would destroy the newer facts.
+// The candidate wins when the current pair is empty, or when
+// the candidate names the prior version and the current pair
+// does not. Version and ownership stay paired from whichever
+// source wins.
+@(private)
+merge_removed_facts :: proc(current_version: string, current_owned: bool, candidate_version: string, candidate_owned: bool, prior_version: string) -> (string, bool) {
+	if len(candidate_version) > 0 &&
+	   (len(current_version) == 0 ||
+	    (len(prior_version) > 0 && candidate_version == prior_version && current_version != prior_version)) {
+		return candidate_version, candidate_owned
+	}
+	return current_version, current_owned
+}
+
 // merge_deferred_supplement folds a supplement's evidence into dst
 // (the main payload or an entry-shaped payload): history flags merge
 // settlement-aware, retained/committed/mutation evidence ORs, and
@@ -1364,10 +1425,16 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 		delete(dst.version, context.allocator)
 		dst.version = strings.clone(src.version, context.allocator)
 	}
-	if len(dst.removed_version) == 0 && len(src.removed_version) > 0 {
-		delete(dst.removed_version, context.allocator)
-		dst.removed_version = strings.clone(src.removed_version, context.allocator)
-		dst.removed_ubrew_owned = src.removed_ubrew_owned
+	{
+		prior := dst.old_version if len(dst.old_version) > 0 else src.old_version
+		merged_version, merged_owned := merge_removed_facts(
+			dst.removed_version, dst.removed_ubrew_owned,
+			src.removed_version, src.removed_ubrew_owned, prior)
+		if merged_version != dst.removed_version {
+			delete(dst.removed_version, context.allocator)
+			dst.removed_version = strings.clone(merged_version, context.allocator)
+			dst.removed_ubrew_owned = merged_owned
+		}
 	}
 	// old_version is deliberately not filled from the supplement:
 	// dst is the child's payload, whose lock-time prior version is
@@ -1565,12 +1632,13 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// Uninstall for the prior version and turn the replacement
 	// into an Upgrade from the deleted keg. Version and
 	// ownership stay paired from whichever source wins.
-	if len(payload_removed_version) > 0 &&
-	   (len(removed_version) == 0 ||
-	    (payload_removed_version == prior_version && removed_version != prior_version)) {
+	merged_version, merged_owned := merge_removed_facts(
+		removed_version, removed_owned,
+		payload_removed_version, payload_removed_owned, prior_version)
+	if len(merged_version) > 0 {
 		removed_existing = true
-		removed_version = payload_removed_version
-		removed_owned = payload_removed_owned
+		removed_version = merged_version
+		removed_owned = merged_owned
 	}
 	writer: History_Writer
 	if uninstall_pending {
@@ -1696,9 +1764,13 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 	if !identity_matches {
 		return
 	}
-	if len(payload.removed_version) == 0 {
-		payload.removed_version = strings.clone(removed_version, context.allocator)
-		payload.removed_ubrew_owned = removed_owned
+	merged_version, merged_owned := merge_removed_facts(
+		payload.removed_version, payload.removed_ubrew_owned,
+		removed_version, removed_owned, payload.old_version)
+	if merged_version != payload.removed_version {
+		delete(payload.removed_version, context.allocator)
+		payload.removed_version = strings.clone(merged_version, context.allocator)
+		payload.removed_ubrew_owned = merged_owned
 	}
 	if !payload.history_uninstall_settled {
 		payload.history_uninstall_pending = true
@@ -2358,7 +2430,7 @@ deferred_recovery_markers_owned_in :: proc(cellar_dir: string, pid: posix.pid_t)
 			unknown = true
 			continue
 		}
-		matches := strings.trim_space(string(data)) == pid_text
+		matches := installer.marker_owner_pid(string(data)) == pid_text
 		delete(data, context.allocator)
 		if matches {
 			owned = true
@@ -2653,9 +2725,14 @@ queue_deferred_recovery :: proc(
 			effective_committed = effective_committed || src.target_committed
 			effective_mutated = effective_mutated || src.attempt_mutated
 			effective_removal_in_progress = effective_removal_in_progress || src.removal_in_progress
-			if len(effective_removed_version) == 0 && len(src.removed_version) > 0 {
-				effective_removed_version = src.removed_version
-				effective_removed_owned = src.removed_ubrew_owned
+			{
+				prior := existing.old_version if existing_ok && len(existing.old_version) > 0 else src.old_version
+				if len(prior) == 0 {
+					prior = old_version
+				}
+				effective_removed_version, effective_removed_owned = merge_removed_facts(
+					effective_removed_version, effective_removed_owned,
+					src.removed_version, src.removed_ubrew_owned, prior)
 			}
 			if len(effective_result_file) == 0 {
 				effective_result_file = src.result_file
@@ -2737,10 +2814,10 @@ queue_deferred_recovery :: proc(
 		effective_history_uninstall_pending, effective_history_uninstall_settled = merge_history_flags(
 			effective_history_uninstall_pending, effective_history_uninstall_settled,
 			existing.history_uninstall_pending, existing.history_uninstall_settled)
-		if len(effective_removed_version) == 0 && len(existing.removed_version) > 0 {
-			effective_removed_version = existing.removed_version
-			effective_removed_owned = existing.removed_ubrew_owned
-		}
+		effective_removed_version, effective_removed_owned = merge_removed_facts(
+			effective_removed_version, effective_removed_owned,
+			existing.removed_version, existing.removed_ubrew_owned,
+			existing.old_version if len(existing.old_version) > 0 else old_version)
 		if len(effective_result_file) == 0 {
 			effective_result_file = existing.result_file
 		}
@@ -3399,7 +3476,7 @@ recover_marker_owned_kegs :: proc(
 			fmt.eprintf("Warning: could not inspect committed target keg %s; retaining recovery for retry\n", target_path)
 			rec.incomplete = true
 		}
-		target_marker := fmt.tprintf("%s/.ubrew_target_%s.active", cellar_dir, version)
+		target_marker := fmt.tprintf("%s/%s", cellar_dir, installer.target_marker_name(version))
 		tdata, terr := os.read_entire_file(target_marker, context.allocator)
 		if terr != nil && terr != .Not_Exist {
 			// The marker exists but cannot be read: ownership of the
@@ -3409,7 +3486,7 @@ recover_marker_owned_kegs :: proc(
 			rec.incomplete = true
 		}
 		if terr == nil {
-			matches := strings.trim_space(string(tdata)) == expected_pid
+			matches := installer.marker_owner_pid(string(tdata)) == expected_pid
 			rec.target_marker_owned = matches
 			delete(tdata, context.allocator)
 			if matches {
@@ -3425,7 +3502,7 @@ recover_marker_owned_kegs :: proc(
 				// before opt links finish, so without it a kill
 				// mid-opt-link would declare an unlinked keg committed
 				// and skip repair.
-				parked_path := fmt.tprintf("%s/.ubrew_bak_%s", cellar_dir, old_version)
+				parked_path := fmt.tprintf("%s/%s", cellar_dir, installer.backup_dir_name(old_version))
 				if target_state == .Unknown && !target_committed {
 					fmt.eprintf("Warning: could not inspect target keg %s; retaining recovery for retry\n", target_path)
 					rec.incomplete = true
@@ -3769,8 +3846,21 @@ recover_marker_owned_kegs :: proc(
 				}
 				if len(ver) == 0 do continue
 				bak_path := fmt.tprintf("%s/%s%s", cellar_dir, prefix, ver)
-				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
 				marker_path := fmt.tprintf("%s.active", bak_path)
+				// A bounded backup name truncates a long
+				// version to a hashed key; the marker
+				// content records the full version, which
+				// is the restore destination. An unreadable
+				// marker keeps the key spelling:
+				// restore_parked_keg then fails closed and
+				// retains both for retry.
+				if marker_data, merr := os.read_entire_file(marker_path, context.temp_allocator); merr == nil {
+					if recorded := installer.marker_recorded_version(string(marker_data)); len(recorded) > 0 &&
+					   !strings.contains(recorded, "/") && recorded != "." && recorded != ".." {
+						ver = recorded
+					}
+				}
+				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
 				// Only restore backups owned by this attempt's child PID,
 				// and never delete a keg recreated at orig_path meanwhile:
 				// the marker proves ownership of the backup, not of the
@@ -4010,9 +4100,16 @@ drain_deferred_install_reaps :: proc() {
 					if len(entry.history_event_id) == 0 && len(existing.history_event_id) > 0 {
 						entry.history_event_id = strings.clone(existing.history_event_id, context.allocator)
 					}
-					if len(entry.removed_version) == 0 && len(existing.removed_version) > 0 {
-						entry.removed_version = strings.clone(existing.removed_version, context.allocator)
-						entry.removed_ubrew_owned = existing.removed_ubrew_owned
+					{
+						merged_version, merged_owned := merge_removed_facts(
+							entry.removed_version, entry.removed_ubrew_owned,
+							existing.removed_version, existing.removed_ubrew_owned,
+							existing.old_version)
+						if merged_version != entry.removed_version {
+							delete(entry.removed_version, context.allocator)
+							entry.removed_version = strings.clone(merged_version, context.allocator)
+							entry.removed_ubrew_owned = merged_owned
+						}
 					}
 					if prefer_existing_snapshot(entry.snapshot.inspection_failed, entry.snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
@@ -4103,9 +4200,16 @@ drain_deferred_install_reaps :: proc() {
 				if len(entry.history_event_id) == 0 && len(src.history_event_id) > 0 {
 					entry.history_event_id = strings.clone(src.history_event_id, context.allocator)
 				}
-				if len(entry.removed_version) == 0 && len(src.removed_version) > 0 {
-					entry.removed_version = strings.clone(src.removed_version, context.allocator)
-					entry.removed_ubrew_owned = src.removed_ubrew_owned
+				{
+					prior := entry.old_version if len(entry.old_version) > 0 else src.old_version
+					merged_version, merged_owned := merge_removed_facts(
+						entry.removed_version, entry.removed_ubrew_owned,
+						src.removed_version, src.removed_ubrew_owned, prior)
+					if merged_version != entry.removed_version {
+						delete(entry.removed_version, context.allocator)
+						entry.removed_version = strings.clone(merged_version, context.allocator)
+						entry.removed_ubrew_owned = merged_owned
+					}
 				}
 				if !child_payload_merged && len(entry.old_version) == 0 && len(src.old_version) > 0 {
 					delete(entry.old_version, context.allocator)
@@ -5394,6 +5498,15 @@ run_parallel_install_tina :: proc(
 		// the child payload's durable facts when queueing merges.
 		queue_removed_version := child_report.removed_version if child_report.removed_existing else ""
 		queue_removed_owned := child_report.removed_ubrew_owned
+		// The child payload's durable removal pair, filled in
+		// when the payload is inspected under the lock below:
+		// it can name a newer removal than the early report
+		// (see merge_removed_facts), and both the queued
+		// evidence and batch-end history must use the merged
+		// pair, never the stale early one alone.
+		payload_removed_version := ""
+		payload_removed_owned := false
+		payload_prior_version := ""
 		if protocol_failed {
 			queue_removed_version = validated_early_removed_version(
 				child_report, report_present, removed_completed, removed_owned)
@@ -5537,6 +5650,13 @@ run_parallel_install_tina :: proc(
 				identity_mismatch := existing_ok &&
 					deferred_attempt_report_mismatch(existing.result_file, jobs[i].result_file)
 				if existing_ok && !identity_mismatch {
+					payload_removed_version = strings.clone(existing.removed_version, context.temp_allocator)
+					payload_removed_owned = existing.removed_ubrew_owned
+					payload_prior_version = strings.clone(existing.old_version, context.temp_allocator)
+					queue_removed_version, queue_removed_owned = merge_removed_facts(
+						queue_removed_version, queue_removed_owned,
+						payload_removed_version, payload_removed_owned,
+						payload_prior_version if len(payload_prior_version) > 0 else jobs[i].old_version)
 					child_target_retained = existing.target_retained
 					child_removal_in_progress = existing.removal_in_progress
 					child_target_committed = child_target_committed || existing.target_committed
@@ -5638,9 +5758,11 @@ run_parallel_install_tina :: proc(
 					// naming when the report does not survive.
 					evidence_removed_version := queue_removed_version
 					evidence_removed_owned := queue_removed_owned
-					if len(evidence_removed_version) == 0 && existing_ok && !identity_mismatch {
-						evidence_removed_version = existing.removed_version
-						evidence_removed_owned = existing.removed_ubrew_owned
+					if existing_ok && !identity_mismatch {
+						evidence_removed_version, evidence_removed_owned = merge_removed_facts(
+							evidence_removed_version, evidence_removed_owned,
+							existing.removed_version, existing.removed_ubrew_owned,
+							existing.old_version if len(existing.old_version) > 0 else jobs[i].old_version)
 					}
 					evidence_attempt_mutated := (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete
 					if protocol_failed {
@@ -6000,6 +6122,22 @@ run_parallel_install_tina :: proc(
 			// corroborates the pair, or the Uninstall record is
 			// skipped for a removal that provably completed.
 			removed_version = validated_early_removed_version(child_report, report_present, removed_completed, removed_owned)
+		}
+		// Merge the payload's durable pair before classifying:
+		// an early report naming foreign version 1 must not
+		// suppress the Uninstall for prior version 2 the
+		// payload proves, nor turn the replacement into an
+		// Upgrade from the deleted keg.
+		{
+			merge_prior := payload_prior_version if len(payload_prior_version) > 0 else prior_version
+			merged_version, merged_owned := merge_removed_facts(
+				removed_version, removed_owned,
+				payload_removed_version, payload_removed_owned, merge_prior)
+			if merged_version != removed_version {
+				removed_version = merged_version
+				removed_owned = merged_owned
+				removed_completed = true
+			}
 		}
 		removed_prior := removed_completed && len(prior_version) > 0 && removed_version == prior_version
 		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known, removed_prior)

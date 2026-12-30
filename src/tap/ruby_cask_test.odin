@@ -3269,3 +3269,69 @@ test_parse_ruby_cask_empty_heredoc_delimiter :: proc(t: ^testing.T) {
 	_, _, bad_ok := find_heredoc_terminator("caveats <<'")
 	testing.expect(t, !bad_ok, "unterminated heredoc delimiter rejected")
 }
+
+// A cask header after a top-level semicolon is a real header:
+// header discovery, validation, and source selection all
+// process semicolon segments in order. A header behind a
+// helper opener on the same line still does not count.
+@(test)
+test_cask_header_after_semicolon :: proc(t: ^testing.T) {
+	fixture := "ready = true; cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	testing.expect(t, has_cask_header(fixture), "header after semicolon recognized")
+	testing.expect(t, cask_ruby_valid(fixture, "app"), "cask after semicolon validates")
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse succeeds")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	nested := "def helper; cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\nend\nend\n"
+	testing.expect(t, !has_cask_header(nested), "header inside helper on same line rejected")
+}
+
+// An excluded endless helper whose multiline literal closes
+// with a postfix condition (`} if false`) must keep operand
+// context in the emitted suffix: bare `if false` read as a
+// block opener and shifted both platform blocks a level
+// deeper than the scanner recognizes, so the later block won.
+@(test)
+test_excluded_literal_postfix_suffix :: proc(t: ^testing.T) {
+	fixture := "cask \"app\" do\n" +
+		"  def helper = %q{\ntext\n} if false\n" +
+		"  on_linux do\n    url \"https://example.com/linux.tar.gz\"\n  end\n" +
+		"  on_macos do\n    url \"https://example.com/mac.zip\"\n  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse succeeds")
+	// The host platform block wins, not whichever came last.
+	when ODIN_OS == .Darwin {
+		testing.expect_value(t, c.url, "https://example.com/mac.zip")
+	} else {
+		testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
+	}
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+// A multiline literal closing into a division with a heredoc
+// marker in the trailing comment (`} / 2 # <<EOS`) must keep
+// operand context before comment detection: scanned bare, the
+// suffix read as a regexp, the comment was missed, and its EOS
+// was queued as a heredoc terminator that swallowed the
+// declared checksum.
+@(test)
+test_literal_suffix_division_comment_heredoc :: proc(t: ^testing.T) {
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n    note = %q{\ntext\n} / 2 # <<EOS\n  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "parse succeeds")
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

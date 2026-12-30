@@ -645,7 +645,7 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		fmt.eprintf("Warning: could not read ownership marker %s: %v\n", marker_path, merr)
 		return .Failed
 	}
-	owned := strings.trim_space(string(data)) == expected_pid
+	owned := installer.marker_owner_pid(string(data)) == expected_pid
 	delete(data, context.allocator)
 	if !owned {
 		return .Not_Owned

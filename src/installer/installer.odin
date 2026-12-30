@@ -1948,7 +1948,21 @@ registry_unknown_claim_for :: proc(index: ^Stranded_Claim_Index, dir, base: stri
 	defer os.file_info_slice_delete(infos, context.temp_allocator)
 	for info in infos {
 		content, rerr := os.read_entire_file(fmt.tprintf("%s/%s", claim_registry_dir(dir), info.name), context.temp_allocator)
-		if rerr != nil || string(content) != base {
+		if rerr != nil {
+			// Only confirmed absence is safe to skip (the
+			// record settled between listing and reading).
+			// Any other read failure may hide a claim
+			// published after the cached scan: report
+			// inconclusive so recovery refreshes the scan
+			// instead of reusing it and reporting complete
+			// cleanup while the claim still holds an owned
+			// link.
+			if rerr == .Not_Exist {
+				continue
+			}
+			return false, false
+		}
+		if string(content) != base {
 			continue
 		}
 		known := false
@@ -3313,9 +3327,9 @@ ensure_recovery_marker :: proc(name, version: string) {
 	if len(version) == 0 || strings.contains(name, "/") {
 		return
 	}
-	marker := fmt.tprintf("%s/%s/.ubrew_target_%s.active", CELLAR_DIR, name, version)
+	marker := fmt.tprintf("%s/%s/%s", CELLAR_DIR, name, target_marker_name(version))
 	if !os.exists(marker) {
-		marker_text := fmt.tprintf("%d\n", os.get_pid())
+		marker_text := target_marker_text(fmt.tprintf("%d", os.get_pid()), version)
 		if werr := os.write_entire_file(marker, transmute([]u8)marker_text); werr != nil {
 			fmt.eprintf("Warning: failed to write recovery marker %s: %v\n", marker, werr)
 		}
@@ -4208,6 +4222,98 @@ link_formula_keg :: proc(name, version: string, keg_only: bool = false) -> bool 
 		return false
 	}
 	return write_opt_links(name, version)
+}
+
+// recovery_version_key bounds the version component of a
+// recovery filename to max_key bytes: a version that fits is
+// used verbatim (the historical spelling every reader
+// derives), a longer one is keyed by a truncated head plus a
+// hash of the whole version, so distinct long versions still
+// get distinct names within NAME_MAX. The full version is
+// preserved in the marker content (recovery_marker_text) for
+// readers that must recover it from the name alone.
+recovery_version_key :: proc(version: string, max_key: int) -> string {
+	if len(version) <= max_key {
+		return version
+	}
+	digest := hash.hash_bytes(hash.Algorithm.SHA256, transmute([]u8)version, context.temp_allocator)
+	encoded, _ := hex.encode(digest[:8], context.temp_allocator)
+	suffix := strings.concatenate({"-", string(encoded)}, context.temp_allocator)
+	head := max_key - len(suffix)
+	if head < 0 {
+		head = 0
+	}
+	return strings.concatenate({version[:head], suffix}, context.temp_allocator)
+}
+
+// Target ownership marker basename: `.ubrew_target_<key>.active`
+// stays within NAME_MAX (255) for any version that fits a keg
+// directory itself — a 235-byte version previously overflowed
+// the marker name (256 bytes) and aborted the install before
+// mutation. Every constructor and reader derives the name
+// here so they cannot disagree.
+target_marker_name :: proc(version: string) -> string {
+	return fmt.tprintf(".ubrew_target_%s.active", recovery_version_key(version, 255 - len(".ubrew_target_.active")))
+}
+
+// Parked-backup directory and marker basenames, bounded the
+// same way: the marker (`.ubrew_bak_<key>.active`) is the
+// binding constraint, so both share its key and a reader
+// deriving one from the other stays in sync. A 238-byte
+// installed version previously overflowed the backup marker
+// and aborted a forced switch to a short replacement.
+backup_dir_name :: proc(version: string) -> string {
+	return fmt.tprintf(".ubrew_bak_%s", recovery_version_key(version, 255 - len(".ubrew_bak_.active")))
+}
+
+backup_marker_name :: proc(version: string) -> string {
+	return fmt.tprintf("%s.active", backup_dir_name(version))
+}
+
+// recovery_marker_text is the ownership marker content: the
+// owner PID on the first line, plus the full version on a
+// second line when the filename key truncated it, so a reader
+// scanning the rack can recover the original version the
+// bounded name no longer spells. Ownership checks compare the
+// first line only.
+recovery_marker_text :: proc(pid, version: string, key: string) -> string {
+	if key == version {
+		return fmt.tprintf("%s\n", pid)
+	}
+	return fmt.tprintf("%s\n%s\n", pid, version)
+}
+
+target_marker_text :: proc(pid, version: string) -> string {
+	return recovery_marker_text(pid, version,
+		recovery_version_key(version, 255 - len(".ubrew_target_.active")))
+}
+
+backup_marker_text :: proc(pid, version: string) -> string {
+	return recovery_marker_text(pid, version,
+		recovery_version_key(version, 255 - len(".ubrew_bak_.active")))
+}
+
+// marker_owner_pid returns the first line of marker content
+// (the owner PID), tolerating the version line
+// recovery_marker_text adds for truncated keys.
+marker_owner_pid :: proc(content: string) -> string {
+	trimmed := strings.trim_space(content)
+	if idx := strings.index_byte(trimmed, '\n'); idx >= 0 {
+		return strings.trim_space(trimmed[:idx])
+	}
+	return trimmed
+}
+
+// marker_recorded_version returns the full version a marker
+// recorded on its second line, or "" when it recorded none
+// (the filename key spells the version in full).
+marker_recorded_version :: proc(content: string) -> string {
+	trimmed := strings.trim_space(content)
+	idx := strings.index_byte(trimmed, '\n')
+	if idx < 0 {
+		return ""
+	}
+	return strings.trim_space(trimmed[idx + 1:])
 }
 
 // bottle_stage_prefix names an extraction stage directory inside the
@@ -5418,6 +5524,21 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 			removed_desktop = true
 			clear_desktop_mime_defaults(os.base(record.path))
 		}
+		// A confirmed non-directory ancestor (e.g. BIN_DIR
+		// replaced by a regular file) proves no recorded
+		// artifact can exist beneath it: the record is
+		// complete and the replacement ancestor preserved,
+		// like remove_cask_artifact's absence handling.
+		// Without this, symlink-record removal fails ENOTDIR
+		// on every retry and uninstall retains the Caskroom
+		// entry forever. Permission or unknown inspection
+		// failures are not absence
+		// (artifact_path_confirmed_absent rejects them), and
+		// the general owned-link path keeps its stricter
+		// uninspectable-is-incomplete policy.
+		if artifact_path_confirmed_absent(record.path) {
+			continue
+		}
 		is_symlink := record.symlink
 		if !is_symlink {
 			if fi, ferr := os.lstat(record.path, context.temp_allocator); ferr == nil {
@@ -5454,7 +5575,16 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 remove_owned_cask_links :: proc(bin_dir, cask_dir: string, index: ^Stranded_Claim_Index = nil) -> bool {
 	infos, err := os.read_directory_by_path(bin_dir, -1, context.allocator)
 	if err != nil {
-		return err == .Not_Exist || artifact_path_confirmed_absent(bin_dir)
+		// Absent bin dir, a non-directory ancestor, or bin_dir
+		// itself replaced by a regular file / dangling symlink
+		// (artifact_path_confirmed_absent judges ancestors
+		// only, so bin_dir itself needs its own check): no
+		// owned link can exist beneath it, the replacement is
+		// preserved, and uninstall must not retain the
+		// Caskroom entry on every retry. Permission or unknown
+		// failures still report incomplete.
+		return err == .Not_Exist || artifact_path_confirmed_absent(bin_dir) ||
+			artifact_dir_confirmed_absent(bin_dir)
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
 	own_index: Stranded_Claim_Index
@@ -6767,6 +6897,36 @@ clear_desktop_mime_defaults :: proc(desktop_filename: string) {
 // parent directory (removal failed for another reason) or an
 // uninspectable ancestor returns false. The replacement ancestor
 // itself is never touched.
+// artifact_dir_confirmed_absent reports whether path itself is
+// confirmed not a directory that could hold entries: a regular
+// file or other non-directory, or a symlink to one (or dangling).
+// A directory, a symlink to one, a missing path, and any
+// permission/unknown inspection failure return false — only the
+// confirmed non-directory proves absence beneath it.
+@(private)
+artifact_dir_confirmed_absent :: proc(path: string) -> bool {
+	fi, err := os.lstat(path, context.temp_allocator)
+	if err != nil {
+		return false
+	}
+	type := fi.type
+	os.file_info_delete(fi, context.temp_allocator)
+	#partial switch type {
+	case .Directory:
+		return false
+	case .Symlink:
+		target_fi, target_err := os.stat(path, context.temp_allocator)
+		if target_err == nil {
+			target_type := target_fi.type
+			os.file_info_delete(target_fi, context.temp_allocator)
+			return target_type != .Directory
+		}
+		return target_err == .Not_Exist
+	case:
+		return true
+	}
+}
+
 @(private)
 artifact_path_confirmed_absent :: proc(path: string) -> bool {
 	trimmed := strings.trim_right(path, "/")
