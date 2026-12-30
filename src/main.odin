@@ -3935,14 +3935,22 @@ deferred_history_only :: proc(name: string) -> bool {
         return false
     }
     supplement_paths, _, supplement_scan_ok := deferred_supplement_paths(installer.UBREW_ROOT, name)
-    if !supplement_scan_ok || (len(candidate_paths) == 0 && len(supplement_paths) == 0) {
+    if !supplement_scan_ok {
         return false
     }
+    // Records proven to belong to the colliding other formula
+    // (legacy flattened key) are not this formula's obligations:
+    // skip them; at least one own record must remain.
+    own_records := 0
     for path in candidate_paths {
-        payload, ok, _ := load_deferred_recovery(path, name)
+        payload, ok, _, foreign_record := load_deferred_recovery_ex(path, name)
+        if foreign_record {
+            continue
+        }
         if !ok {
             return false
         }
+        own_records += 1
         history_only := deferred_payload_history_only(payload)
         pid := posix.pid_t(payload.pid)
         destroy_deferred_recovery_payload(&payload)
@@ -3954,10 +3962,14 @@ deferred_history_only :: proc(name: string) -> bool {
         }
     }
     for path in supplement_paths {
-        payload, ok, _ := load_deferred_recovery(path, name)
+        payload, ok, _, foreign_record := load_deferred_recovery_ex(path, name)
+        if foreign_record {
+            continue
+        }
         if !ok {
             return false
         }
+        own_records += 1
         history_only := deferred_payload_history_only(payload)
         pid := posix.pid_t(payload.pid)
         destroy_deferred_recovery_payload(&payload)
@@ -3968,7 +3980,7 @@ deferred_history_only :: proc(name: string) -> bool {
             return false
         }
     }
-    return true
+    return own_records > 0
 }
 
 // queue_removal_history_obligation durably queues this removal's
@@ -5405,6 +5417,19 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // retained) fall back to acknowledgement-time verification
         // via history_commitment_unpersisted.
         rep.history_commitment_unpersisted = true
+        if rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
+            // The completed removal's facts exist only in
+            // this report: neither final write carried them
+            // into the surviving payload, whose pending
+            // Uninstall a competing consumer can therefore
+            // settle as not owed. history_failed must stay
+            // set (the earlier retained obligation kept
+            // retire_standalone_recovery from setting it) so
+            // reconciliation decides from persisted Uninstall
+            // evidence instead of reporting plain success
+            // over a lost Uninstall.
+            rep.history_failed = true
+        }
         if !parked_cleanup_pending && f.version != "" && !strings.contains(f.name, "/") {
             if len(target_marker) == 0 {
                 candidate := fmt.aprintf("%s/%s/.ubrew_target_%s.active", installer.CELLAR_DIR, f.name, f.version, allocator = context.allocator)

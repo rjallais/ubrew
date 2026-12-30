@@ -5207,21 +5207,56 @@ install_cask :: proc(c: cask.Cask) -> bool {
 Cask_Artifact_Record :: struct {
 	path: string `json:"path"`,
 	tree: bool   `json:"tree,omitempty"`,
+	// symlink: the artifact was created as a symlink into this
+	// cask's Caskroom directory (binary/AppImage links), so
+	// removal must prove current ownership before deleting:
+	// another cask may have replaced the link since. Absent in
+	// older receipts; removal then judges the current entry
+	// type instead (see remove_cask_artifact_records).
+	symlink: bool `json:"symlink,omitempty"`,
+}
+
+// normalize_cask_artifact_path returns path as a clean absolute
+// path (temp-allocated), or "" when it cannot be made one.
+// Recorded paths are built by joining configured directories
+// (UBREW_BIN=/tmp/ubrew-bin/ records /tmp/ubrew-bin//tool), and
+// the manifest reader must be able to trust what the producer
+// wrote: persisting the unclean join made every uninstall
+// reject its own receipt as malformed.
+@(private)
+normalize_cask_artifact_path :: proc(path: string) -> string {
+	cleaned, _ := filepath.clean(path, context.temp_allocator)
+	if !filepath.is_abs(cleaned) {
+		absolute, aerr := filepath.abs(cleaned, context.temp_allocator)
+		if aerr != nil {
+			return ""
+		}
+		cleaned = absolute
+	}
+	if len(cleaned) <= 1 {
+		return "" // never record the filesystem root
+	}
+	return cleaned
 }
 
 @(private)
-record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: string, tree := false) {
+record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: string, tree := false, symlink := false) {
 	if records == nil || len(path) == 0 {
 		return
 	}
+	normalized := normalize_cask_artifact_path(path)
+	if len(normalized) == 0 {
+		return
+	}
 	for existing in records {
-		if existing.path == path && existing.tree == tree {
+		if existing.path == normalized && existing.tree == tree && existing.symlink == symlink {
 			return
 		}
 	}
 	append(records, Cask_Artifact_Record{
-		path = strings.clone(path, context.temp_allocator),
+		path = normalized,
 		tree = tree,
+		symlink = symlink,
 	})
 }
 
@@ -5234,7 +5269,9 @@ Cask_Artifact_Manifest_State :: enum {
 // read_cask_artifact_manifest reads the persisted artifact
 // manifest from cask_dir's install receipt. Records are
 // validated before any deletion is based on them: absolute,
-// lexically clean, never the cask directory or an ancestor of
+// free of ".." traversal (redundant separators from an unclean
+// configured directory are normalized, see below), never the
+// cask directory or an ancestor of
 // it, never a protected root, and tree records must pass the
 // same safe-directory test generic artifacts use.
 read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record, Cask_Artifact_Manifest_State) {
@@ -5270,8 +5307,19 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 		if !has_path || !path_ok || len(path) <= 1 || path[0] != '/' {
 			return nil, .Malformed
 		}
+		// Accept records this producer already wrote unclean
+		// (a trailing-slash UBREW_BIN recorded //tool) when
+		// normalization is purely lexical tidying — redundant
+		// separators, "." segments, a trailing slash. A ".."
+		// segment is traversal and stays malformed however it
+		// cleans, as does anything cleaning to the root.
+		for segment in strings.split(string(path), "/", context.temp_allocator) {
+			if segment == ".." {
+				return nil, .Malformed
+			}
+		}
 		cleaned, _ := filepath.clean(string(path), context.temp_allocator)
-		if cleaned != string(path) {
+		if len(cleaned) <= 1 || !filepath.is_abs(cleaned) {
 			return nil, .Malformed
 		}
 		tree := false
@@ -5282,13 +5330,22 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 			}
 			tree = bool(tree_bool)
 		}
-		if cleaned == cask_dir || strings.has_prefix(cask_dir, fmt.tprintf("%s/", cleaned)) {
+		symlink := false
+		if symlink_val, has_symlink := obj["symlink"]; has_symlink {
+			symlink_bool, symlink_ok := symlink_val.(json.Boolean)
+			if !symlink_ok {
+				return nil, .Malformed
+			}
+			symlink = bool(symlink_bool)
+		}
+		clean_cask_dir, _ := filepath.clean(cask_dir, context.temp_allocator)
+		if cleaned == clean_cask_dir || strings.has_prefix(clean_cask_dir, fmt.tprintf("%s/", cleaned)) {
 			return nil, .Malformed
 		}
 		if tree && !is_safe_to_remove_dir(cleaned) {
 			return nil, .Malformed
 		}
-		append(&records, Cask_Artifact_Record{path = cleaned, tree = tree})
+		append(&records, Cask_Artifact_Record{path = cleaned, tree = tree, symlink = symlink})
 	}
 	return records[:], .Present
 }
@@ -5296,13 +5353,42 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 // remove_cask_artifact_records removes every manifest record,
 // reporting whether all removals succeeded and whether a
 // .desktop record was among them (mime defaults cleared here,
-// desktop database refresh left to the caller).
-remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record) -> (ok: bool, removed_desktop: bool) {
+// desktop database refresh left to the caller). Symlink records
+// — and any record whose current entry is a symlink, which
+// covers receipts written before the symlink field existed —
+// are removed only through ownership-claimed cleanup scoped to
+// cask_dir: the manifest records a destination, not permanent
+// ownership of it, and another cask's replacement link at that
+// destination must survive. Copied artifacts keep the plain
+// removal path. index is the caller's per-pass stranded-claim
+// index, shared with the owned-link sweep.
+remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: string, index: ^Stranded_Claim_Index = nil) -> (ok: bool, removed_desktop: bool) {
+	own_index: Stranded_Claim_Index
+	idx := index
+	if idx == nil {
+		stranded_claim_index_init(&own_index)
+		idx = &own_index
+	}
+	defer if idx == &own_index {
+		stranded_claim_index_destroy(&own_index)
+	}
 	ok = true
 	for record in records {
 		if strings.has_suffix(record.path, ".desktop") {
 			removed_desktop = true
 			clear_desktop_mime_defaults(os.base(record.path))
+		}
+		is_symlink := record.symlink
+		if !is_symlink {
+			if fi, ferr := os.lstat(record.path, context.temp_allocator); ferr == nil {
+				is_symlink = fi.type == .Symlink
+				os.file_info_delete(fi, context.temp_allocator)
+			}
+		}
+		if is_symlink {
+			complete, _ := remove_owned_link_matching(record.path, cask_dir, "", true, idx)
+			ok = complete && ok
+			continue
 		}
 		if record.tree && os.is_dir(record.path) && !is_safe_to_remove_dir(record.path) {
 			fmt.printf("ubrew: refusing to remove protected artifact directory %s\n", record.path)
@@ -5319,19 +5405,35 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record) -> (ok: bo
 // those: the stale-artifact cover for installs predating the
 // manifest, and for links whose names the current artifact list
 // no longer declares. Foreign links and regular files are
-// preserved by remove_owned_link's claim-and-rejudge.
-remove_owned_cask_links :: proc(bin_dir, cask_dir: string) -> bool {
+// preserved by the claim-and-rejudge removal. One
+// Stranded_Claim_Index serves the whole sweep (the caller's,
+// shared with manifest removal, or a local one): a fresh index
+// per link rescanned the destination directory for stranded
+// claims every time, quadratic in the bin directory's size —
+// including font removals with no owned bin links at all.
+remove_owned_cask_links :: proc(bin_dir, cask_dir: string, index: ^Stranded_Claim_Index = nil) -> bool {
 	infos, err := os.read_directory_by_path(bin_dir, -1, context.allocator)
 	if err != nil {
 		return err == .Not_Exist || artifact_path_confirmed_absent(bin_dir)
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
+	own_index: Stranded_Claim_Index
+	idx := index
+	if idx == nil {
+		stranded_claim_index_init(&own_index)
+		idx = &own_index
+	}
+	defer if idx == &own_index {
+		stranded_claim_index_destroy(&own_index)
+	}
 	ok := true
 	for info in infos {
 		if info.type != .Symlink {
 			continue
 		}
-		ok = remove_owned_link(strings.clone(info.fullpath, context.temp_allocator), cask_dir) && ok
+		cleaned, _ := filepath.clean(info.fullpath, context.temp_allocator)
+		complete, _ := remove_owned_link_matching(cleaned, cask_dir, "", true, idx)
+		ok = complete && ok
 	}
 	return ok
 }
@@ -5435,6 +5537,9 @@ install_cask_locked :: proc(c: cask.Cask) -> bool {
 	return false
 }
 
+@(private)
+cask_receipt_tmp_counter: i64
+
 // write_cask_metadata records a successful cask install in the
 // Homebrew-compatible Caskroom metadata layout:
 // `<Caskroom>/<token>/.metadata/<version>/<timestamp>/Casks/<token>.json`
@@ -5534,7 +5639,26 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string, records: []C
 		return false
 	}
 	defer delete(payload)
-	if os.write_entire_file(receipt_path, payload) != nil {
+	// Publish the receipt atomically (temp file in the same
+	// directory + rename): an in-place truncating write that
+	// fails after opening leaves an empty/truncated receipt,
+	// which uninstall reads as a malformed manifest and can
+	// never clear (the guard is fail-closed by design). A
+	// failed write here leaves the receipt either complete
+	// (the previous one) or absent, and an absent receipt
+	// takes the legacy removal path. The temp name is unique
+	// per process and write; a killed writer leaves at most a
+	// stale temp sibling in .metadata.
+	metadata_dir := fmt.tprintf("%s/%s/.metadata", CASKROOM_DIR, flat)
+	tmp_path := fmt.tprintf("%s/.INSTALL_RECEIPT.json.tmp-%d-%d", metadata_dir, os.get_pid(),
+		intrinsics.atomic_add(&cask_receipt_tmp_counter, i64(1)))
+	if os.write_entire_file(tmp_path, payload) != nil {
+		_ = os.remove(tmp_path)
+		fmt.printf("Error: failed to write cask install receipt %s\n", receipt_path)
+		return false
+	}
+	if os.rename(tmp_path, receipt_path) != nil {
+		_ = os.remove(tmp_path)
 		fmt.printf("Error: failed to write cask install receipt %s\n", receipt_path)
 		return false
 	}
@@ -5711,7 +5835,7 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 				fmt.printf("Error: failed symlinking binary to %s: %v\n", dst, err)
 				return false
 			}
-			record_cask_artifact(records, dst)
+			record_cask_artifact(records, dst, symlink = true)
 			installed += 1
 		}
 	}
@@ -6385,7 +6509,7 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 				fmt.printf("Error: failed symlinking AppImage artifact %s: %v\n", dst, err)
 				return false
 			}
-			record_cask_artifact(records, dst)
+			record_cask_artifact(records, dst, symlink = true)
 			installed += 1
 		case cask.App_Artifact:
 			name_resolved := resolve_arch_placeholders(a.name)
@@ -6426,7 +6550,7 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 			if err := os.symlink(src, dst); err != nil {
 				fmt.printf("==> Warning: failed symlinking binary %s: %v\n", a.source, err)
 			} else {
-				record_cask_artifact(records, dst)
+				record_cask_artifact(records, dst, symlink = true)
 				installed += 1
 			}
 		case cask.Font_Artifact:
@@ -6854,10 +6978,15 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	// cask. A malformed manifest fails the removal rather than
 	// guessing: the Caskroom entry stays for a retry.
 	caskroom_cask_dir := fmt.tprintf("%s/%s", CASKROOM_DIR, flat)
+	// One stranded-claim index for manifest symlink records and
+	// the owned-link sweep alike (see remove_owned_cask_links).
+	claim_index: Stranded_Claim_Index
+	stranded_claim_index_init(&claim_index)
+	defer stranded_claim_index_destroy(&claim_index)
 	manifest, manifest_state := read_cask_artifact_manifest(caskroom_cask_dir)
 	switch manifest_state {
 	case .Present:
-		manifest_ok, manifest_desktop := remove_cask_artifact_records(manifest)
+		manifest_ok, manifest_desktop := remove_cask_artifact_records(manifest, caskroom_cask_dir, &claim_index)
 		artifacts_ok = manifest_ok && artifacts_ok
 		removed_desktop = removed_desktop || manifest_desktop
 	case .Malformed:
@@ -6865,7 +6994,7 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		artifacts_ok = false
 	case .Absent:
 	}
-	artifacts_ok = remove_owned_cask_links(BIN_DIR, caskroom_cask_dir) && artifacts_ok
+	artifacts_ok = remove_owned_cask_links(BIN_DIR, caskroom_cask_dir, &claim_index) && artifacts_ok
 	if !is_font {
 		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
 		had_fonts := os.is_dir(fonts_dir)

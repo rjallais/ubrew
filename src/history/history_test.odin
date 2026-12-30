@@ -311,6 +311,7 @@ test_load_checked_rejects_nonintegral_float_revisions :: proc(t: ^testing.T) {
         "seed integral-float history")
     names, entries, ok := load_checked()
     testing.expect(t, ok, "integral float revisions load")
+    testing.expect_value(t, len(entries["foo"]), 1)
     if len(entries["foo"]) == 1 {
         testing.expect_value(t, entries["foo"][0].revision, 2)
         testing.expect_value(t, entries["foo"][0].from_revision, 1)

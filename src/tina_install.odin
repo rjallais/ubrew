@@ -376,16 +376,28 @@ deferred_recovery_dir :: proc(root: string) -> string {
 }
 
 // deferred_recovery_key bounds the formula component of a recovery
-// filename to max_len bytes. Short names keep the historical
-// `/` -> `_` spelling, so existing payload files and the
-// `<key>-<digits>.json` scanner shape are unchanged. A name too
-// long for the bound (or carrying `~`, which the bounded encoding
-// reserves as its hash marker) uses installer.lock_key_encode:
-// truncated with a `~h` + SHA-256 suffix, so distinct long names
-// sharing a prefix still key distinct files, and a truncated key
-// cannot collide with any short name's plain spelling.
+// filename to max_len bytes, unambiguously: installer.lock_key_encode
+// escapes every byte outside [A-Za-z0-9.-] as _xx (so `/` is _2f and
+// `_` itself is _5f), and hash-truncates past the bound. The previous
+// `/` -> `_` flattening collided org/repo/foo with org_repo_foo on
+// one record path, and the later install read, rejected, and deleted
+// the earlier formula's recovery record. Plain names (foo, foo-bar)
+// keep their historical spelling. New payloads and supplements are
+// always written under this key; scanners additionally read the
+// legacy flattened spelling (deferred_recovery_legacy_key) so a
+// record written before this change is still found by its own
+// formula — and loaders skip a valid record belonging to another
+// formula instead of deleting it (see load_deferred_recovery_ex).
 @(private)
 deferred_recovery_key :: proc(name: string, max_len: int) -> string {
+	return installer.lock_key_encode(name, max_len)
+}
+
+// deferred_recovery_legacy_key is the pre-encoding key: `/` -> `_`
+// for short names, hash-bounded otherwise. Read-only compatibility
+// for records already on disk; never used for new writes.
+@(private)
+deferred_recovery_legacy_key :: proc(name: string, max_len: int) -> string {
 	safe, _ := strings.replace_all(name, "/", "_", context.temp_allocator)
 	if len(safe) <= max_len && !strings.contains(safe, "~") {
 		return safe
@@ -393,12 +405,25 @@ deferred_recovery_key :: proc(name: string, max_len: int) -> string {
 	return installer.lock_key_encode(name, max_len)
 }
 
+// deferred_recovery_keys lists the filename keys a scanner must
+// read for name: the current unambiguous key first, then the
+// legacy flattened key when it differs. Temp-allocated.
+@(private)
+deferred_recovery_keys :: proc(name: string, max_len: int) -> []string {
+	keys := make([dynamic]string, 0, 2, context.temp_allocator)
+	append(&keys, deferred_recovery_key(name, max_len))
+	if legacy := deferred_recovery_legacy_key(name, max_len); legacy != keys[0] {
+		append(&keys, legacy)
+	}
+	return keys[:]
+}
+
 // Key bounds reserve worst-case digit counts so the full basename
 // stays within NAME_MAX (255) for any PID/sequence: main payload
 // `<key>-<pid>.json` reserves 10 PID digits (239 = 255-1-10-5);
 // supplement `<key>-<pid>.supplement-<pid>-<seq>.json` also
 // reserves a 19-digit sequence (197 = 255-1-10-12-10-1-19-5).
-// Each scanner derives the same key as its writer.
+// Each scanner derives the same keys as its writer.
 @(private)
 deferred_recovery_main_key :: proc(name: string) -> string {
 	return deferred_recovery_key(name, 239)
@@ -409,9 +434,49 @@ deferred_supplement_key :: proc(name: string) -> string {
 	return deferred_recovery_key(name, 197)
 }
 
+// deferred_recovery_path is the main payload path for name+pid:
+// the current-key path, unless a valid record for this same
+// formula already sits at the legacy flattened path, in which
+// case that record is the one to read, update, or retire (a
+// legacy record belonging to the colliding other formula is
+// never adopted: the stored name must match). New records are
+// therefore always created under the unambiguous key.
 @(private)
 deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
-	return fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
+	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
+	legacy_key := deferred_recovery_legacy_key(name, 239)
+	if legacy_key == deferred_recovery_main_key(name) {
+		return current
+	}
+	legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
+	if payload, ok, _ := load_deferred_recovery(legacy, name); ok {
+		destroy_deferred_recovery_payload(&payload)
+		return legacy
+	}
+	return current
+}
+
+// deferred_recovery_main_exists reports whether a main payload
+// for name+pid exists under either key spelling. A legacy-path
+// record proven to belong to another formula does not count;
+// an unreadable/invalid legacy record does (it may be this
+// formula's torn record, so orphan supplements stay retained).
+@(private)
+deferred_recovery_main_exists :: proc(root, name: string, pid: posix.pid_t) -> bool {
+	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
+	if os.exists(current) {
+		return true
+	}
+	legacy_key := deferred_recovery_legacy_key(name, 239)
+	if legacy_key == deferred_recovery_main_key(name) {
+		return false
+	}
+	legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
+	if !os.exists(legacy) {
+		return false
+	}
+	_, ok, _, foreign_record := load_deferred_recovery_ex(legacy, name)
+	return ok || !foreign_record
 }
 
 // deferred_recovery_tmp_path is the atomic-write temp file for a
@@ -661,6 +726,20 @@ persist_payload_no_replace_to_path :: proc(final_path: string, payload: Deferred
 // proceeding) from an invalid payload (safe to discard). A file that
 // vanished between listing and reading is neither: nothing to retain.
 load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool, read_failed: bool) {
+	payload, ok, read_failed, _ = load_deferred_recovery_ex(path, name)
+	return payload, ok, read_failed
+}
+
+// load_deferred_recovery_ex is load_deferred_recovery plus the
+// foreign verdict: the record parses and is valid for its own
+// stored formula name, which differs from name. Such a record
+// reached this scan only through the legacy flattened key
+// collision (org/repo/foo vs org_repo_foo); it is another
+// formula's recovery state and must be skipped, never deleted
+// as unusable — deleting it strands that formula's pending
+// history and lets an incomplete keg pass as installed.
+@(private)
+load_deferred_recovery_ex :: proc(path, name: string) -> (payload: Deferred_Recovery_Payload, ok: bool, read_failed: bool, foreign_record: bool) {
 	data, rerr := os.read_entire_file(path, context.allocator)
 	if rerr != nil {
 		// Decide from the read error itself: os.exists folds every
@@ -670,18 +749,20 @@ load_deferred_recovery :: proc(path, name: string) -> (payload: Deferred_Recover
 		// incomplete target could read as completed. Only a
 		// confirmed Not_Exist is absence; every other error retains
 		// the payload and blocks proceeding.
-		return {}, false, rerr != .Not_Exist
+		return {}, false, rerr != .Not_Exist, false
 	}
 	defer delete(data, context.allocator)
 	if uerr := json.unmarshal(data, &payload); uerr != nil {
 		destroy_deferred_recovery_payload(&payload)
-		return {}, false, false
+		return {}, false, false, false
 	}
 	if !deferred_recovery_payload_valid(payload, name) {
+		foreign_record = len(payload.name) > 0 && payload.name != name &&
+			deferred_recovery_payload_valid(payload, payload.name)
 		destroy_deferred_recovery_payload(&payload)
-		return {}, false, false
+		return {}, false, false, foreign_record
 	}
-	return payload, true, false
+	return payload, true, false, false
 }
 
 // deferred_recovery_candidate_paths lists persisted payload files for
@@ -696,7 +777,14 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> (paths: []strin
 		path:  string,
 		mtime: i64,
 	}
-	prefix := fmt.tprintf("%s-", deferred_recovery_main_key(name))
+	// Both key spellings: current unambiguous and legacy
+	// flattened (see deferred_recovery_keys). A legacy-spelling
+	// file may belong to the colliding other formula; loaders
+	// skip those without deleting them.
+	prefixes := make([dynamic]string, 0, 2, context.temp_allocator)
+	for key in deferred_recovery_keys(name, 239) {
+		append(&prefixes, fmt.tprintf("%s-", key))
+	}
 	candidates := make([dynamic]Candidate, context.temp_allocator)
 	dir := deferred_recovery_dir(root)
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
@@ -708,22 +796,31 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> (paths: []strin
 	}
 	defer os.file_info_slice_delete(infos, context.allocator)
 	for info in infos {
-		if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
-		   !strings.has_suffix(info.name, ".json") {
+		if info.type != .Regular || !strings.has_suffix(info.name, ".json") {
 			continue
 		}
-		pid_part := info.name[len(prefix):len(info.name) - len(".json")]
-		if len(pid_part) == 0 {
-			continue
-		}
-		digits := true
-		for i in 0 ..< len(pid_part) {
-			if pid_part[i] < '0' || pid_part[i] > '9' {
-				digits = false
+		matched := false
+		for prefix in prefixes {
+			if !strings.has_prefix(info.name, prefix) {
+				continue
+			}
+			pid_part := info.name[len(prefix):len(info.name) - len(".json")]
+			if len(pid_part) == 0 {
+				continue
+			}
+			digits := true
+			for i in 0 ..< len(pid_part) {
+				if pid_part[i] < '0' || pid_part[i] > '9' {
+					digits = false
+					break
+				}
+			}
+			if digits {
+				matched = true
 				break
 			}
 		}
-		if !digits {
+		if !matched {
 			continue
 		}
 		append(&candidates, Candidate{
@@ -746,7 +843,17 @@ deferred_recovery_candidate_paths :: proc(root, name: string) -> (paths: []strin
 
 @(private)
 remove_deferred_recovery_file :: proc(root, name: string, pid: posix.pid_t) {
-	_ = os.remove(deferred_recovery_path(root, name, pid))
+	// Remove this formula's record under either key spelling,
+	// but only a record proven to be its own: the legacy path
+	// may hold the colliding other formula's record, which is
+	// never this attempt's to delete.
+	for key in deferred_recovery_keys(name, 239) {
+		path := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), key, pid)
+		if payload, ok, _ := load_deferred_recovery(path, name); ok {
+			destroy_deferred_recovery_payload(&payload)
+			_ = os.remove(path)
+		}
+	}
 }
 
 // report_basename is the per-attempt identity component of a
@@ -1021,7 +1128,10 @@ deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids:
 		pid:   posix.pid_t,
 		mtime: i64,
 	}
-	prefix := fmt.tprintf("%s-", deferred_supplement_key(name))
+	prefixes := make([dynamic]string, 0, 2, context.temp_allocator)
+	for key in deferred_recovery_keys(name, 197) {
+		append(&prefixes, fmt.tprintf("%s-", key))
+	}
 	dir := deferred_recovery_dir(root)
 	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
 	if err != nil {
@@ -1033,26 +1143,37 @@ deferred_supplement_paths :: proc(root, name: string) -> (paths: []string, pids:
 	defer os.file_info_slice_delete(infos, context.allocator)
 	found := make([dynamic]Found, context.temp_allocator)
 	for info in infos {
-		if info.type != .Regular || !strings.has_prefix(info.name, prefix) ||
-		   !strings.has_suffix(info.name, ".json") {
+		if info.type != .Regular || !strings.has_suffix(info.name, ".json") {
 			continue
 		}
-		rest := info.name[len(prefix):len(info.name) - len(".json")]
-		marker := strings.index(rest, ".supplement-")
-		if marker <= 0 {
-			continue
-		}
-		pid_part := rest[:marker]
 		pid_value := 0
-		digits := true
-		for i in 0 ..< len(pid_part) {
-			if pid_part[i] < '0' || pid_part[i] > '9' {
-				digits = false
+		matched := false
+		for prefix in prefixes {
+			if !strings.has_prefix(info.name, prefix) {
+				continue
+			}
+			rest := info.name[len(prefix):len(info.name) - len(".json")]
+			marker := strings.index(rest, ".supplement-")
+			if marker <= 0 {
+				continue
+			}
+			pid_part := rest[:marker]
+			value := 0
+			digits := true
+			for i in 0 ..< len(pid_part) {
+				if pid_part[i] < '0' || pid_part[i] > '9' {
+					digits = false
+					break
+				}
+				value = value * 10 + int(pid_part[i] - '0')
+			}
+			if digits && value > 0 {
+				pid_value = value
+				matched = true
 				break
 			}
-			pid_value = pid_value * 10 + int(pid_part[i] - '0')
 		}
-		if !digits || pid_value <= 0 {
+		if !matched {
 			continue
 		}
 		append(&found, Found{
@@ -1093,9 +1214,14 @@ load_deferred_supplements :: proc(root, name: string, pid: posix.pid_t) -> (supp
 		if pid > 0 && pids[i] != pid {
 			continue
 		}
-		payload, ok, failed := load_deferred_recovery(path, name)
+		payload, ok, failed, foreign_record := load_deferred_recovery_ex(path, name)
 		if failed {
 			read_failed = true
+			continue
+		}
+		if foreign_record {
+			// Another formula's record under the legacy
+			// flattened key: skip it, never delete it.
 			continue
 		}
 		if !ok {
@@ -1219,11 +1345,33 @@ has_pending_deferred_recovery :: proc(name: string) -> bool {
 		return false
 	}
 	candidate_paths, scan_ok := deferred_recovery_candidate_paths(installer.UBREW_ROOT, name)
-	if !scan_ok || len(candidate_paths) > 0 {
+	if !scan_ok {
 		return true
 	}
+	// A legacy-key file proven to belong to the colliding other
+	// formula is not this formula's pending recovery; anything
+	// else (own, unreadable, invalid) counts, as before.
+	for path in candidate_paths {
+		if payload, ok, _, foreign_record := load_deferred_recovery_ex(path, name); ok {
+			destroy_deferred_recovery_payload(&payload)
+			return true
+		} else if !foreign_record {
+			return true
+		}
+	}
 	supplement_paths, _, supplement_ok := deferred_supplement_paths(installer.UBREW_ROOT, name)
-	return !supplement_ok || len(supplement_paths) > 0
+	if !supplement_ok {
+		return true
+	}
+	for path in supplement_paths {
+		if payload, ok, _, foreign_record := load_deferred_recovery_ex(path, name); ok {
+			destroy_deferred_recovery_payload(&payload)
+			return true
+		} else if !foreign_record {
+			return true
+		}
+	}
+	return false
 }
 
 // retained_report_evidence re-reads a child result report retained
@@ -1562,7 +1710,13 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		if history_barrier {
 			break
 		}
-		payload, ok, read_failed := load_deferred_recovery(path, name)
+		payload, ok, read_failed, foreign_record := load_deferred_recovery_ex(path, name)
+		if foreign_record {
+			// Another formula's record reached through the
+			// legacy flattened key collision: not this
+			// formula's recovery, and never deleted here.
+			continue
+		}
 		if !ok {
 			if read_failed {
 				// Valid payload may be temporarily unreadable: deleting
@@ -1949,7 +2103,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			break
 		}
 		payload := &orphan.payload
-		if os.exists(deferred_recovery_path(installer.UBREW_ROOT, name, posix.pid_t(payload.pid))) {
+		if deferred_recovery_main_exists(installer.UBREW_ROOT, name, posix.pid_t(payload.pid)) {
 			continue
 		}
 		if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {

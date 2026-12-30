@@ -705,7 +705,9 @@ test_deferred_recovery_long_formula_name :: proc(t: ^testing.T) {
 	testing.expect(t, len(deferred_recovery_main_key(long_a)) <= 239, "main key bounded")
 	testing.expect(t, len(deferred_supplement_key(long_a)) <= 197, "supplement key bounded")
 	testing.expect_value(t, deferred_recovery_main_key("foo"), "foo")
-	testing.expect_value(t, deferred_recovery_main_key("org/repo/foo"), "org_repo_foo")
+	testing.expect_value(t, deferred_recovery_main_key("org/repo/foo"), "org_2frepo_2ffoo")
+	testing.expect(t, deferred_recovery_main_key("org/repo/foo") != deferred_recovery_main_key("org_repo_foo"), "slash and underscore names key distinct payloads")
+	testing.expect(t, deferred_supplement_key("org/repo/foo") != deferred_supplement_key("org_repo_foo"), "slash and underscore names key distinct supplements")
 
 	payload := Deferred_Recovery_Payload{
 		pid = 4242,
@@ -4102,4 +4104,70 @@ test_consume_competitor_first_retained_marker_records_install :: proc(t: ^testin
 		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "1.0", "Uninstall recorded first")
 		testing.expect(t, foo_entries[1].action == "install" && foo_entries[1].version == "2.0", "Install recorded second")
 	}
+}
+
+@(test)
+test_deferred_recovery_key_collision_legacy_records :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// org/repo/foo and org_repo_foo shared one flattened record
+	// path: the later install read the earlier formula's record,
+	// rejected it, and deleted it. New records key unambiguously;
+	// a legacy flattened record is still found by its own
+	// formula and skipped (never deleted) by the colliding one.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-collision-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+
+	legacy_payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "org/repo/foo",
+		version = "2.0",
+		history_install_pending = true,
+	}
+	// Seed the legacy flattened spelling directly.
+	legacy_path := fmt.tprintf("%s/db/deferred-recovery/org_repo_foo-4242.json", base)
+	testing.expect(t, persist_payload_to_path(legacy_path, legacy_payload), "seed legacy payload")
+	legacy_supplement := fmt.tprintf("%s/db/deferred-recovery/org_repo_foo-4242.supplement-4243-1.json", base)
+	testing.expect(t, persist_payload_to_path(legacy_supplement, legacy_payload), "seed legacy supplement")
+
+	// Own formula finds it; the colliding formula's loaders skip
+	// it without deleting it.
+	own_candidates, own_ok := deferred_recovery_candidate_paths(base, "org/repo/foo")
+	testing.expect(t, own_ok && len(own_candidates) == 1, "own formula scans legacy record")
+	other_candidates, other_ok := deferred_recovery_candidate_paths(base, "org_repo_foo")
+	testing.expect(t, other_ok && len(other_candidates) == 1, "colliding formula scan reaches legacy record")
+	_, load_ok, _, foreign_record := load_deferred_recovery_ex(legacy_path, "org_repo_foo")
+	testing.expect(t, !load_ok && foreign_record, "legacy record is foreign to colliding formula")
+	supplements, supplement_failed := load_deferred_supplements(base, "org_repo_foo", 0)
+	testing.expect(t, !supplement_failed && len(supplements) == 0, "foreign supplement skipped")
+	destroy_deferred_supplements(&supplements)
+	testing.expect(t, os.exists(legacy_path), "foreign main record not deleted")
+	testing.expect(t, os.exists(legacy_supplement), "foreign supplement not deleted")
+
+	// New writes for the colliding formula use its own key and
+	// leave the legacy record intact; removal likewise.
+	other_payload := legacy_payload
+	other_payload.name = "org_repo_foo"
+	testing.expect(t, persist_deferred_recovery(base, other_payload), "persist colliding formula payload")
+	testing.expect(t, os.exists(legacy_path), "legacy record survives colliding persist")
+	testing.expect(t, deferred_recovery_path(base, "org_repo_foo", 4242) != legacy_path, "colliding formula keys its own path")
+	remove_deferred_recovery_file(base, "org_repo_foo", 4242)
+	testing.expect(t, os.exists(legacy_path), "legacy record survives colliding removal")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "org_repo_foo", 4242)), "colliding record removed")
+
+	// The owning formula still resolves, loads, and retires it.
+	testing.expect_value(t, deferred_recovery_path(base, "org/repo/foo", 4242), legacy_path)
+	loaded, loaded_ok, _ := load_deferred_recovery(legacy_path, "org/repo/foo")
+	testing.expect(t, loaded_ok, "legacy record loads for its own formula")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	remove_deferred_recovery_file(base, "org/repo/foo", 4242)
+	testing.expect(t, !os.exists(legacy_path), "own legacy record retired")
 }

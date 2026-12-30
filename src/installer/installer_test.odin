@@ -2338,7 +2338,7 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 	records, state2 := read_cask_artifact_manifest(cask_dir)
 	testing.expect_value(t, state2, Cask_Artifact_Manifest_State.Present)
 	testing.expect_value(t, len(records), 2)
-	ok, removed_desktop := remove_cask_artifact_records(records)
+	ok, removed_desktop := remove_cask_artifact_records(records, cask_dir)
 	testing.expect(t, ok && removed_desktop, "manifest records removed")
 	testing.expect(t, !os.exists(stale_copy), "stale copy removed")
 	testing.expect(t, !os.exists(stale_tree), "stale tree removed")
@@ -2354,5 +2354,60 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 		_ = os.write_entire_file_from_string(receipt, bad)
 		_, bad_state := read_cask_artifact_manifest(cask_dir)
 		testing.expect_value(t, bad_state, Cask_Artifact_Manifest_State.Malformed)
+	}
+}
+
+@(test)
+test_cask_artifact_manifest_unclean_and_symlink_records :: proc(t: ^testing.T) {
+	// A trailing-slash UBREW_BIN recorded //tool: the reader
+	// accepts the safely-normalized record (no ".." traversal)
+	// instead of rejecting its own receipt forever, and the
+	// producer now records clean absolute paths. A symlink
+	// record whose destination another cask has replaced is
+	// preserved; an owned symlink record is removed.
+	base := test_cellar(t, "cask-manifest-unclean")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/.metadata", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/Caskroom/other/1.0", base))
+	mkdir_p(t, fmt.tprintf("%s/bin", base))
+	write_test_file(t, fmt.tprintf("%s/1.0/tool", cask_dir), "tool")
+	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/tool", base), "other")
+	owned_link := fmt.tprintf("%s/bin/tool", base)
+	foreign_link := fmt.tprintf("%s/bin/tool-old", base)
+	_ = os.symlink(fmt.tprintf("%s/1.0/tool", cask_dir), owned_link)
+	_ = os.symlink(fmt.tprintf("%s/Caskroom/other/1.0/tool", base), foreign_link)
+	receipt := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
+	manifest := fmt.tprintf(
+		`{{"ubrew_artifacts":[{{"path":%q,"symlink":true}},{{"path":%q,"symlink":true}}]}}`,
+		fmt.tprintf("%s/bin//tool", base), foreign_link,
+	)
+	_ = os.write_entire_file_from_string(receipt, manifest)
+	records, state := read_cask_artifact_manifest(cask_dir)
+	testing.expect_value(t, state, Cask_Artifact_Manifest_State.Present)
+	testing.expect_value(t, len(records), 2)
+	if len(records) == 2 {
+		testing.expect_value(t, records[0].path, owned_link)
+		testing.expect(t, records[0].symlink, "symlink record round-trips")
+	}
+	ok, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "manifest removal succeeds")
+	_, owned_err := os.read_link(owned_link, context.temp_allocator)
+	testing.expect(t, owned_err != nil, "owned symlink record removed")
+	testing.expect(t, os.exists(foreign_link), "another cask's replacement link preserved")
+
+	// Traversal stays malformed however it cleans.
+	_ = os.write_entire_file_from_string(receipt, fmt.tprintf(`{{"ubrew_artifacts":[{{"path":%q}}]}}`, fmt.tprintf("%s/bin/../etc/tool", base)))
+	_, bad_state := read_cask_artifact_manifest(cask_dir)
+	testing.expect_value(t, bad_state, Cask_Artifact_Manifest_State.Malformed)
+
+	// The producer records clean absolute paths.
+	new_records := make([dynamic]Cask_Artifact_Record, 0, 2, context.temp_allocator)
+	record_cask_artifact(&new_records, fmt.tprintf("%s/bin//tool", base), symlink = true)
+	testing.expect_value(t, len(new_records), 1)
+	if len(new_records) == 1 {
+		testing.expect_value(t, new_records[0].path, owned_link)
+		testing.expect(t, new_records[0].symlink, "producer marks symlink records")
 	}
 }

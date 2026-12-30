@@ -3207,3 +3207,43 @@ test_parse_ruby_cask_backtick_method_name :: proc(t: ^testing.T) {
 	testing.expect(t, ruby_backtick_is_method_name("def `(cmd)", 4), "def backtick is a method name")
 	testing.expect(t, !ruby_backtick_is_method_name("x = `ls`", 4), "command literal stays a literal")
 }
+
+@(test)
+test_parse_ruby_cask_multiline_string_hides_directives :: proc(t: ^testing.T) {
+	// A directive-like line inside an ordinary multiline quoted
+	// string (caveats '...\nsha256 ""\n') is string content, not
+	// a directive: it must not replace the real checksum or URL
+	// in the download-field scan or its fallbacks.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"  binary \"app\"\n" +
+		"  caveats '\nsha256 \"\"\nurl \"https://evil.example/app.tar.gz\"\n'\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "multiline-caveats cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
+}
+
+@(test)
+test_parse_ruby_cask_empty_heredoc_delimiter :: proc(t: ^testing.T) {
+	// Ruby accepts <<'' with an empty line as terminator. The
+	// body (here a =begin line) is heredoc text; the checksum
+	// after the empty terminator line stays visible.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  caveats <<''\n=begin\n\n  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "empty-heredoc cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	// The preflight heredoc consumer accepts it too.
+	term, _, term_ok := find_heredoc_terminator("caveats <<''")
+	testing.expect(t, term_ok && term == "", "empty heredoc terminator found")
+	// A missing closing quote is still rejected.
+	_, _, bad_ok := find_heredoc_terminator("caveats <<'")
+	testing.expect(t, !bad_ok, "unterminated heredoc delimiter rejected")
+}

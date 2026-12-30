@@ -1451,41 +1451,44 @@ test_proxy_header_list_retires_replaced_entries :: proc(t: ^testing.T) {
 	// .curlrc) must free the previous slist once no handle
 	// borrows it, not leak one list per change; a list still
 	// borrowed by an in-flight transfer survives until its
-	// release.
+	// release. The fake drives an isolated cache instance:
+	// real fixture transfers through a developer .curlrc
+	// proxy-header use the production cache in parallel and
+	// must neither enter this cache (polluting the fake
+	// free count when replaced) nor be freed through the
+	// fake API in cleanup.
 	sync.mutex_lock(&fake_setopt_mutex)
 	defer sync.mutex_unlock(&fake_setopt_mutex)
 	api := Curl_API{slist_append = fake_slist_append, slist_free_all = fake_slist_free_all}
+	cache: Proxy_Header_Cache
 	fake_slist_free_count = 0
-	first := proxy_header_list(&api, []string{"X-Proxy-Auth: one"})
+	first := proxy_header_list_in(&cache, &api, []string{"X-Proxy-Auth: one"})
 	testing.expect(t, first != nil, "first proxy header list built")
-	again := proxy_header_list(&api, []string{"X-Proxy-Auth: one"})
+	again := proxy_header_list_in(&cache, &api, []string{"X-Proxy-Auth: one"})
 	testing.expect(t, again == first, "unchanged headers reuse the cached list")
-	proxy_header_release(&api, again)
-	second := proxy_header_list(&api, []string{"X-Proxy-Auth: two"})
+	proxy_header_release_in(&cache, &api, again)
+	second := proxy_header_list_in(&cache, &api, []string{"X-Proxy-Auth: two"})
 	testing.expect(t, second != nil && second != first, "changed headers build a new list")
 	testing.expect_value(t, fake_slist_free_count, 0)
-	proxy_header_release(&api, first)
+	proxy_header_release_in(&cache, &api, first)
 	testing.expect_value(t, fake_slist_free_count, 1)
-	proxy_header_release(&api, second)
-	third := proxy_header_list(&api, []string{"X-Proxy-Auth: three"})
+	proxy_header_release_in(&cache, &api, second)
+	third := proxy_header_list_in(&cache, &api, []string{"X-Proxy-Auth: three"})
 	testing.expect(t, third != nil, "third proxy header list built")
 	testing.expect_value(t, fake_slist_free_count, 2)
-	proxy_header_release(&api, third)
-	proxy_header_release(&api, nil)
-	// Leave no fake entry in the process-global cache: a later
-	// test or transfer through a different Curl_API would reuse
-	// the fake slist or free test-owned data with the real
-	// slist_free_all. Free the cached entry through the fake API
-	// and clear the cache (retired entries are all settled).
-	sync.mutex_lock(&g_proxy_header_mu)
-	testing.expect_value(t, len(g_proxy_header_retired), 0)
-	if g_proxy_header_current != nil {
-		proxy_header_free_entry(&api, g_proxy_header_current)
-		g_proxy_header_current = nil
+	proxy_header_release_in(&cache, &api, third)
+	proxy_header_release_in(&cache, &api, nil)
+	// Free the isolated cache's remaining entry through the
+	// fake API (retired entries are all settled).
+	sync.mutex_lock(&cache.mu)
+	testing.expect_value(t, len(cache.retired), 0)
+	if cache.current != nil {
+		proxy_header_free_entry(&api, cache.current)
+		cache.current = nil
 	}
-	delete(g_proxy_header_retired)
-	g_proxy_header_retired = nil
-	sync.mutex_unlock(&g_proxy_header_mu)
+	delete(cache.retired)
+	cache.retired = nil
+	sync.mutex_unlock(&cache.mu)
 	testing.expect_value(t, fake_slist_free_count, 3)
 }
 

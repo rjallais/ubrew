@@ -1472,7 +1472,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	picked_url := ""
 	picked_sha := ""
 
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	// A url/sha256 directive sharing its line with a trailing block
 	// closure (`url "..."; end`) is extracted under the current scope
 	// first; the closure itself is applied before the next line.
@@ -4142,7 +4142,7 @@ extract_cask_token :: proc(src: string) -> string {
 extract_cask_string_field :: proc(src, key: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -4213,7 +4213,7 @@ parse_simple_symbol_hash :: proc(src, key: string) -> ([dynamic]string, [dynamic
 
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -4400,7 +4400,7 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 	in_sha256 := false
 	stmt := strings.builder_make(context.temp_allocator)
 	defer strings.builder_destroy(&stmt)
-	noncode: Ruby_Noncode_Tracker
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	for line in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
@@ -7379,12 +7379,16 @@ Ruby_Noncode_Tracker :: struct {
 	literal:          Ruby_Literal_State,
 	// track_quotes: carry ordinary single/double/backtick quote
 	// state across lines, so a header or field inside a multiline
-	// string is not treated as code. Set by header validation and
-	// the structural scope filters (selected-cask and
-	// variable-scope); left off where permissive recovery from a
-	// malformed unterminated quote matters more (the downstream
-	// preflight and variable extraction scanners keep quotes
-	// line-scoped there).
+	// string is not treated as code. Set by header validation, the
+	// structural scope filters (selected-cask and variable-scope),
+	// and the download-field scanners and their fallbacks
+	// (extract_active_cask_fields, extract_cask_string_field,
+	// parse_simple_symbol_hash, find_sha256_value_for_key): a
+	// directive-like line inside a multiline caveats string must
+	// not replace the real url/sha256. Left off where permissive
+	// recovery from a malformed unterminated quote matters more
+	// (the downstream preflight and variable extraction scanners
+	// keep quotes line-scoped there).
 	track_quotes:     bool,
 	// in_data_section: a column-zero __END__ marker outside tracked
 	// non-code content ended the program; every later line is DATA
@@ -7868,7 +7872,10 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 			// scanning would stop at the hyphen and reject the
 			// opener, leaving the body to be scanned as code.
 			end := strings.index_byte(code[start:], quote)
-			if end <= 0 {
+			// end == 0 is Ruby's empty delimiter (<<''): the
+			// terminator is an empty line. Only a missing
+			// closing quote (end < 0) rejects the opener.
+			if end < 0 {
 				search_from = pos + 2
 				continue
 			}
@@ -7936,7 +7943,7 @@ find_heredoc_terminator :: proc(code_part: string, locals: []string = nil) -> (t
 			// Quoted delimiter through its closing quote (hyphens
 			// and spaces included), as in queue_heredoc_terminators.
 			end := strings.index_byte(after[1:], first_ch)
-			if end <= 0 {
+			if end < 0 { // empty delimiter <<'' is valid; see queue_heredoc_terminators
 				search_from = pos + 2
 				continue
 			}

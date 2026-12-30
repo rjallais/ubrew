@@ -123,10 +123,12 @@ Install_Kernel_Report :: struct {
 	// pending-history obligation) failed, leaving the
 	// pre-mutation payload target_committed=false with no result
 	// report. A competing consumer before the acknowledgement
-	// could settle the pending Install as not owed unless
+	// could settle the pending Install (and, after a forced
+	// replacement, the pending Uninstall, whose removal facts
+	// then exist only in this report) as not owed unless
 	// attempt-owned marker evidence was retained; the ack must
-	// verify the Install actually persisted before reporting
-	// success (see reconcile_history_failed_after_ack).
+	// verify both owed events actually persisted before
+	// reporting success (see reconcile_history_failed_after_ack).
 	history_commitment_unpersisted: bool,
 	// history_event_id: unique identity base for this attempt's
 	// history events. The kernel mints it per in-process attempt
@@ -261,6 +263,18 @@ install_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> 
 // carrying this attempt's Uninstall settles it instead.
 reconcile_history_failed_after_ack :: proc(name: string, rep: ^Install_Kernel_Report, handled, settled, removal_owed, removal_facts_durable: bool) -> bool {
 	failed := history_failed_after_ack(rep.history_failed, handled, settled, removal_owed, removal_facts_durable)
+	if rep.history_commitment_unpersisted && handled && settled && removal_owed &&
+	   !removal_history_persisted(name, rep) {
+		// Both final payload writes failed after a forced
+		// replacement, so the removal facts existed only in
+		// memory: a competing consumer may have settled the
+		// surviving payload's Uninstall as not owed before
+		// this ack could apply them. Success requires the
+		// Uninstall in persisted history (the ack recording
+		// it first satisfies this); missing, it is lost and
+		// must surface instead of plain success.
+		return true
+	}
 	if rep.history_commitment_unpersisted && handled && settled &&
 	   !install_history_persisted(name, rep) {
 		// The Install never reached persisted history: a

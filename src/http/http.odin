@@ -1460,15 +1460,25 @@ Proxy_Header_Entry :: struct {
 	retired: bool, // replaced in the cache; free at refs == 0
 }
 
+// Proxy_Header_Cache is one proxy-header slist cache. Production
+// transfers share g_proxy_header_cache; the cache is a struct (not
+// loose globals) so tests can drive a fake Curl_API against an
+// isolated instance: a real transfer through the developer's
+// .curlrc proxy-header must never enter the fake's cache, where
+// its replacement or cleanup would free a real slist through the
+// fake API and pollute the fake free-count assertions.
 @(private)
-g_proxy_header_mu: sync.Mutex
+Proxy_Header_Cache :: struct {
+	mu:      sync.Mutex,
+	current: ^Proxy_Header_Entry,
+	retired: [dynamic]^Proxy_Header_Entry,
+}
+
 @(private)
-g_proxy_header_current: ^Proxy_Header_Entry
-@(private)
-g_proxy_header_retired: [dynamic]^Proxy_Header_Entry
+g_proxy_header_cache: Proxy_Header_Cache
 
 // proxy_header_free_entry frees a retired, unborrowed entry.
-// Caller holds g_proxy_header_mu.
+// Caller holds the owning cache's mu.
 @(private)
 proxy_header_free_entry :: proc(api: ^Curl_API, entry: ^Proxy_Header_Entry) {
 	if entry.list != nil && api.slist_free_all != nil {
@@ -1484,11 +1494,16 @@ proxy_header_free_entry :: proc(api: ^Curl_API, entry: ^Proxy_Header_Entry) {
 // the borrowing handle is done with the transfer.
 @(private)
 proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
+	return proxy_header_list_in(&g_proxy_header_cache, api, headers)
+}
+
+@(private)
+proxy_header_list_in :: proc(cache: ^Proxy_Header_Cache, api: ^Curl_API, headers: []string) -> ^slist {
 	key := strings.join(headers, "\n", context.temp_allocator)
-	sync.guard(&g_proxy_header_mu)
-	if g_proxy_header_current != nil && g_proxy_header_current.key == key {
-		g_proxy_header_current.refs += 1
-		return g_proxy_header_current.list
+	sync.guard(&cache.mu)
+	if cache.current != nil && cache.current.key == key {
+		cache.current.refs += 1
+		return cache.current.list
 	}
 	list, ok := build_headers_slist(api, headers)
 	if !ok {
@@ -1498,20 +1513,20 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 	entry.list = list
 	entry.key = strings.clone(key, context.allocator)
 	entry.refs = 1
-	if old := g_proxy_header_current; old != nil {
+	if old := cache.current; old != nil {
 		old.retired = true
 		delete(old.key, context.allocator)
 		old.key = ""
 		if old.refs == 0 {
 			proxy_header_free_entry(api, old)
 		} else {
-			if g_proxy_header_retired.allocator.procedure == nil {
-				g_proxy_header_retired = make([dynamic]^Proxy_Header_Entry, context.allocator)
+			if cache.retired.allocator.procedure == nil {
+				cache.retired = make([dynamic]^Proxy_Header_Entry, context.allocator)
 			}
-			append(&g_proxy_header_retired, old)
+			append(&cache.retired, old)
 		}
 	}
-	g_proxy_header_current = entry
+	cache.current = entry
 	return list
 }
 
@@ -1520,19 +1535,24 @@ proxy_header_list :: proc(api: ^Curl_API, headers: []string) -> ^slist {
 // releases it.
 @(private)
 proxy_header_release :: proc(api: ^Curl_API, list: ^slist) {
+	proxy_header_release_in(&g_proxy_header_cache, api, list)
+}
+
+@(private)
+proxy_header_release_in :: proc(cache: ^Proxy_Header_Cache, api: ^Curl_API, list: ^slist) {
 	if list == nil {
 		return
 	}
-	sync.guard(&g_proxy_header_mu)
-	if g_proxy_header_current != nil && g_proxy_header_current.list == list {
-		g_proxy_header_current.refs -= 1
+	sync.guard(&cache.mu)
+	if cache.current != nil && cache.current.list == list {
+		cache.current.refs -= 1
 		return
 	}
-	for entry, i in g_proxy_header_retired {
+	for entry, i in cache.retired {
 		if entry.list == list {
 			entry.refs -= 1
 			if entry.refs == 0 {
-				ordered_remove(&g_proxy_header_retired, i)
+				ordered_remove(&cache.retired, i)
 				proxy_header_free_entry(api, entry)
 			}
 			return
