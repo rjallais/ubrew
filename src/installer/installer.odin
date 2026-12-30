@@ -1808,11 +1808,49 @@ stranded_claim_index_destroy :: proc(index: ^Stranded_Claim_Index) {
 @(private)
 claim_sequence_mu: sync.Mutex
 
+// claim_dir_identity returns the one canonical identity of a
+// destination directory for claim coordination: the claim lock
+// name and the claim registry directory both derive from it, so
+// two commands spelling the same directory differently (a
+// symlinked UBREW_PREFIX alias, `.`/`..` segments, a relative
+// spelling) still exclude each other and find each other's
+// registry records instead of keying on the raw spelling. A
+// directory that does not exist yet canonicalizes through its
+// longest existing ancestor, with the absent tail appended
+// lexically, so an absent destination keeps a defined identity
+// (and the same one its alias spellings produce) and still
+// takes the recovery path it took before. Temp-allocated.
+@(private)
+claim_dir_identity :: proc(dir: string) -> string {
+	cleaned, _ := filepath.clean(dir, context.temp_allocator)
+	if !filepath.is_abs(cleaned) {
+		if absolute, aerr := filepath.abs(cleaned, context.temp_allocator); aerr == nil {
+			cleaned = absolute
+		}
+	}
+	suffix := ""
+	cur := cleaned
+	for {
+		if canon_c := canonical_realpath(cur); canon_c != nil {
+			joined := fmt.tprintf("%s%s", string(canon_c), suffix)
+			posix.free(canon_c)
+			identity, _ := filepath.clean(joined, context.temp_allocator)
+			return identity
+		}
+		parent, base := claim_destination_dir(cur)
+		if len(base) == 0 || parent == cur {
+			return cleaned
+		}
+		suffix = fmt.tprintf("/%s%s", base, suffix)
+		cur = parent
+	}
+}
+
 @(private)
 acquire_claim_dir_lock :: proc(dir: string) -> (posix.FD, bool) {
 	locks_dir := fmt.tprintf("%s/db/locks", UBREW_ROOT)
 	_ = os.make_directory_all(locks_dir, os.perm(0o755))
-	lock_path := fmt.tprintf("%s/claim-%s.lock", locks_dir, lock_key_encode(dir, 240))
+	lock_path := fmt.tprintf("%s/claim-%s.lock", locks_dir, lock_key_encode(claim_dir_identity(dir), 240))
 	fd := posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
 	if fd == -1 {
 		return -1, false
@@ -1861,8 +1899,8 @@ release_claim_dir_lock :: proc(fd: posix.FD) {
 // Claim registry: before a claim is published, its claimer
 // records it under UBREW_ROOT/db/claims/<dir key>/<claim name>
 // with the destination basename as content, and removes the
-// record when the claim settles. A recovery decision for an
-// absent destination consults the registry for its directory:
+// record when the claim settles. A recovery decision consults
+// the registry for its directory, present destination or not:
 // a record naming that destination whose claim this pass's
 // index does not know means a claim was published after the
 // cached directory scan (its claimer may have died
@@ -1876,7 +1914,7 @@ release_claim_dir_lock :: proc(fd: posix.FD) {
 // and a stale record only costs one rescan.
 @(private)
 claim_registry_dir :: proc(dir: string) -> string {
-	return fmt.tprintf("%s/db/claims/%s", UBREW_ROOT, lock_key_encode(dir, 240))
+	return fmt.tprintf("%s/db/claims/%s", UBREW_ROOT, lock_key_encode(claim_dir_identity(dir), 240))
 }
 
 @(private)
@@ -1915,7 +1953,10 @@ registry_unknown_claim_for :: proc(index: ^Stranded_Claim_Index, dir, base: stri
 		}
 		known := false
 		for claim in index.claims {
-			if !claim.settled && claim.dir == dir && claim_basename(claim.claim_path) == info.name {
+			// Directory identity, not raw spelling: a claim
+			// indexed under an alias of dir is the same claim
+			// the registry record names.
+			if !claim.settled && claim_dir_identity(claim.dir) == claim_dir_identity(dir) && claim_basename(claim.claim_path) == info.name {
 				known = true
 				break
 			}
@@ -2507,21 +2548,20 @@ recover_stranded_claims_locked :: proc(
 	repair_failed_dir, repair_canon: string,
 ) -> (complete, restored: bool, removed: int) {
 	dir, base := claim_destination_dir(path)
-	// An absent destination is where a claim published after
-	// the cached scan would hide: refresh the scan when the
-	// directory changed since it was taken.
-	absent := false
-	if _, ferr := os.lstat(path, context.temp_allocator); ferr == .Not_Exist {
-		absent = true
-	}
+	// A claim published after the cached scan can hide behind
+	// a present destination too: a competing claim sequence
+	// may have moved this pass's link into its claim name and
+	// a third party then recreated the destination, so the
+	// destination reads present (and foreign) while the claim
+	// still holds the owned link. Consult the registry
+	// regardless of destination presence, refreshing the scan
+	// when it names an unknown claim or cannot be read.
 	fresh_if_changed := false
 	force_rescan := false
-	if absent {
-		if unknown, conclusive := registry_unknown_claim_for(index, dir, base); unknown {
-			force_rescan = true
-		} else if !conclusive {
-			fresh_if_changed = true
-		}
+	if unknown, conclusive := registry_unknown_claim_for(index, dir, base); unknown {
+		force_rescan = true
+	} else if !conclusive {
+		fresh_if_changed = true
 	}
 	if !ensure_stranded_claims_scanned(index, dir, fresh_if_changed, force_rescan) {
 		return false, false, 0

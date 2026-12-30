@@ -3290,7 +3290,19 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // target_committed=false leaves a healthy target with no marker
 // that the retry's superseded branch settles with the Install
 // history not owed. A failed commitment persist retains marker
-// and recovery (incomplete) for retry.
+// and recovery (incomplete) for retry. The removal decision is
+// made durable at the same gate, before any link or keg removal:
+// the persisted copy clears target_committed and settles a pending
+// Install as not owed. Otherwise a pass interrupted after deleting
+// an owned target whose receipt is missing (so validated
+// commitment no longer preserves it) but before the caller clears
+// those fields would leave the payload still carrying
+// target_committed=true with the Install pending; the retry finds
+// the target absent, removed_target reads false, and the Install
+// for the deleted keg submits once the Uninstall settles. If that
+// clearing write fails, the target is not deleted either —
+// retained evidence already on disk does not cover it, since that
+// copy may still carry the commitment and pending Install.
 @(private)
 recover_marker_owned_kegs :: proc(
 	name, version, old_version, expected_pid: string,
@@ -3488,11 +3500,36 @@ recover_marker_owned_kegs :: proc(
 					conservative := evidence_payload^
 					conservative.target_retained = true
 					conservative.attempt_mutated = true
+					// This pass has conclusively decided to
+					// remove the target (no committed or
+					// signal-committed branch), so its
+					// Install is not owed: clear the
+					// commitment and settle that flag in
+					// the same durable write, before the
+					// keg is deleted (see the function
+					// comment). Settling, not just
+					// clearing pending, also stops a stale
+					// supplement copy from resurrecting
+					// the pending Install on merge, and
+					// makes the retained report's
+					// committed_version harmless on the
+					// retry (an uninstall-only payload
+					// never regains target_committed).
+					removal_clearing_needed := conservative.target_committed ||
+						conservative.history_install_pending
+					conservative.target_committed = false
+					if conservative.history_install_pending {
+						conservative.history_install_pending = false
+						conservative.history_install_settled = true
+					}
 					if persist_deferred_recovery(installer.UBREW_ROOT, conservative) {
 						rec.retained_evidence_persisted = true
 						evidence_payload.target_retained = true
 						evidence_payload.attempt_mutated = true
-					} else if retained_evidence_already_persisted {
+						evidence_payload.target_committed = false
+						evidence_payload.history_install_pending = conservative.history_install_pending
+						evidence_payload.history_install_settled = conservative.history_install_settled
+					} else if retained_evidence_already_persisted && !removal_clearing_needed {
 						rec.retained_evidence_persisted = true
 					} else {
 						evidence_blocked = true
@@ -4265,6 +4302,17 @@ drain_deferred_install_reaps :: proc() {
 				entry.recovery_persisted = true
 				entry.target_retained = entry.target_retained || evidence_payload.target_retained
 				entry.attempt_mutated = entry.attempt_mutated || evidence_payload.attempt_mutated
+				// The evidence gate durably cleared the
+				// commitment and settled the pending
+				// Install before removing the target;
+				// carry that into the entry so a later
+				// drain persist (e.g. history still
+				// unsettled behind an unreadable report)
+				// cannot overwrite the cleared payload
+				// with the stale pending Install.
+				entry.target_committed = evidence_payload.target_committed
+				entry.history_install_pending = evidence_payload.history_install_pending
+				entry.history_install_settled = evidence_payload.history_install_settled
 			}
 			if rec.committed_evidence_persisted {
 				entry.has_recovery = true

@@ -534,6 +534,16 @@ Curlrc_Proxy :: struct {
 	// tool sent them on every download, so dropping them breaks
 	// authenticated archive endpoints (401) that relied on them.
 	headers:         [dynamic]string,
+	// invalid_header_file: a `header`/`proxy-header` value of
+	// the form `@path` named a file that could not be read
+	// during config loading (see append_curlrc_header). The
+	// curl tool expands such a file into one header per line;
+	// proceeding without those headers could send the transfer
+	// unauthenticated (or to the proxy without its auth header)
+	// where the tool sent them, so apply refuses the transfer.
+	// Sticky: headers accumulate and no later option removes
+	// one, so a later readable header does not clear it.
+	invalid_header_file: bool,
 	// Netrc credentials (`netrc`/`netrc-optional`/`netrc-file`):
 	// libcurl ignores netrc by default, so the mode (required vs
 	// optional) and any configured credential-file path must be
@@ -998,6 +1008,51 @@ curlrc_is_pkcs11_uri :: proc(value: string) -> bool {
 	return len(value) >= 7 && strings.equal_fold(value[:7], "pkcs11:")
 }
 
+// append_curlrc_header appends one `header`/`proxy-header`
+// value to headers, expanding the curl tool's `@path` form: the
+// file's lines become individual headers in place, in order,
+// interleaved with any inline headers around the option. Empty
+// lines are skipped, whitespace-only lines are kept verbatim,
+// and CRLF endings lose the CR (verified with `curl --libcurl`
+// probes); a final line without a newline still counts. The
+// file content is temp-allocated and never freed, like the
+// .curlrc content itself (load_curlrc_proxy_into), so the line
+// views appended here stay valid until transfer cleanup on
+// both the single (configure_common) and parallel
+// (fetch_parallel_outcomes snapshot) paths, whose slists copy
+// the strings anyway. An unreadable file (missing, a
+// directory, an empty path) sets invalid_header_file so apply
+// refuses the transfer instead of sending it without the
+// configured headers; `@-` (stdin in the curl tool) is refused
+// the same way rather than consuming the process's stdin,
+// which repeated per-transfer config loads would drain.
+@(private)
+append_curlrc_header :: proc(cfg: ^Curlrc_Proxy, headers: ^[dynamic]string, value: string) {
+	if headers.allocator.procedure == nil {
+		headers^ = make([dynamic]string, context.temp_allocator)
+	}
+	if len(value) == 0 || value[0] != '@' {
+		append(headers, value)
+		return
+	}
+	path := value[1:]
+	if len(path) == 0 || path == "-" {
+		cfg.invalid_header_file = true
+		return
+	}
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		cfg.invalid_header_file = true
+		return
+	}
+	for line in strings.split_lines(string(data), context.temp_allocator) {
+		if len(line) == 0 {
+			continue
+		}
+		append(headers, line)
+	}
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -1344,15 +1399,9 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.host_pub_sha256 = value
 			cfg.has_host_pub_sha256 = true
 		case "proxy-header":
-			if cfg.proxy_headers.allocator.procedure == nil {
-				cfg.proxy_headers = make([dynamic]string, context.temp_allocator)
-			}
-			append(&cfg.proxy_headers, value)
+			append_curlrc_header(cfg, &cfg.proxy_headers, value)
 		case "header":
-			if cfg.headers.allocator.procedure == nil {
-				cfg.headers = make([dynamic]string, context.temp_allocator)
-			}
-			append(&cfg.headers, value)
+			append_curlrc_header(cfg, &cfg.headers, value)
 		case "netrc":
 			cfg.netrc = CURL_NETRC_REQUIRED if curlrc_bool_value(raw_value, true) else CURL_NETRC_IGNORED
 			cfg.has_netrc = true
@@ -1412,8 +1461,18 @@ load_curlrc_proxy_into :: proc(path: string, cfg: ^Curlrc_Proxy, depth: int) {
 // location $HOME/.config/curlrc last when XDG_CONFIG_HOME is unset).
 // XDG precedes $HOME/.curlrc: when both exist curl reads the XDG
 // file, so checking HOME first would apply the wrong proxy config.
+// When HOME is unset (cron, systemd units, `env -i`) the account's
+// passwd home (passwd_home, resolved by curlrc_path) still
+// supplies a final .curlrc candidate, as the curl tool's getpwuid
+// fallback does; without it a proxy/credentials config in the
+// account home is silently skipped in exactly the unattended
+// contexts that rely on it. The passwd home gets no .config/curlrc
+// candidate: the default-XDG location is derived from $HOME (or
+// $CURL_HOME), and with HOME unset the curl tool does not check
+// <passwd-home>/.config/curlrc (verified by strace against curl
+// 8.5), so reading one here would apply a config the tool ignores.
 @(private)
-curlrc_candidates :: proc(curl_home, xdg, home: string) -> [dynamic]string {
+curlrc_candidates :: proc(curl_home, xdg, home: string, passwd_home := "") -> [dynamic]string {
 	candidates := make([dynamic]string, context.temp_allocator)
 	if len(curl_home) > 0 {
 		append(&candidates, fmt.tprintf("%s/.curlrc", curl_home))
@@ -1426,16 +1485,28 @@ curlrc_candidates :: proc(curl_home, xdg, home: string) -> [dynamic]string {
 		if len(xdg) == 0 {
 			append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
 		}
+	} else if len(passwd_home) > 0 {
+		append(&candidates, fmt.tprintf("%s/.curlrc", passwd_home))
 	}
 	return candidates
 }
 
 @(private)
 curlrc_path :: proc() -> string {
+	home := os.get_env("HOME", context.temp_allocator)
+	// Env-then-passwd home resolution, as ssh_home_dir does for
+	// the default known-hosts file; the passwd entry is only
+	// consulted when HOME is unset, preserving the precedence
+	// above (CURL_HOME and XDG still win over the account home).
+	passwd_home := ""
+	if len(home) == 0 {
+		passwd_home = passwd_home_dir()
+	}
 	candidates := curlrc_candidates(
 		os.get_env("CURL_HOME", context.temp_allocator),
 		os.get_env("XDG_CONFIG_HOME", context.temp_allocator),
-		os.get_env("HOME", context.temp_allocator),
+		home,
+		passwd_home,
 	)
 	for candidate in candidates {
 		if os.is_file(candidate) {
@@ -1758,19 +1829,12 @@ ssh_home_dir_from :: proc(env_home, passwd_home: string) -> string {
 	return passwd_home
 }
 
-// ssh_home_dir resolves the user's home directory for the
-// default known-hosts file. $HOME wins; when it is unset (cron,
-// systemd units, `env -i`) the passwd entry for the real uid
-// supplies it, as OpenSSH does, so an existing
-// ~/.ssh/known_hosts still verifies SSH sources instead of the
-// transfer failing closed for a missing environment variable.
-// Temp-allocated.
+// passwd_home_dir returns the account's home directory from
+// the passwd entry for the real uid, or "" when there is none.
+// Shared by ssh_home_dir and curlrc_path, which both fall back
+// to it when $HOME is unset. Temp-allocated.
 @(private)
-ssh_home_dir :: proc() -> string {
-	env_home := os.get_env("HOME", context.temp_allocator)
-	if len(env_home) > 0 {
-		return env_home
-	}
+passwd_home_dir :: proc() -> string {
 	passwd_home := ""
 	sizes := []int{1024, 4096, 16384}
 	for size in sizes {
@@ -1786,7 +1850,23 @@ ssh_home_dir :: proc() -> string {
 		}
 		break
 	}
-	return ssh_home_dir_from(env_home, passwd_home)
+	return passwd_home
+}
+
+// ssh_home_dir resolves the user's home directory for the
+// default known-hosts file. $HOME wins; when it is unset (cron,
+// systemd units, `env -i`) the passwd entry for the real uid
+// supplies it, as OpenSSH does, so an existing
+// ~/.ssh/known_hosts still verifies SSH sources instead of the
+// transfer failing closed for a missing environment variable.
+// Temp-allocated.
+@(private)
+ssh_home_dir :: proc() -> string {
+	env_home := os.get_env("HOME", context.temp_allocator)
+	if len(env_home) > 0 {
+		return env_home
+	}
+	return ssh_home_dir_from(env_home, passwd_home_dir())
 }
 
 // ssh_known_hosts_is_file reports whether path is an existing
@@ -1817,7 +1897,9 @@ ssh_known_hosts_is_file :: proc(path: string) -> bool {
 // configured proto-default is rejected,
 // configured ssl-reqd/cert-status requirement, TLS version
 // floor/ceiling, CRL list, or max-redirs limit is rejected (or
-// max-redirs/tls-max was unparseable), or a configured HTTP/proxy
+// max-redirs/tls-max was unparseable), a configured
+// header/proxy-header `@file` could not be read during config
+// loading, or a configured HTTP/proxy
 // auth method is rejected by libcurl (e.g.
 // NTLM in a build without it): the caller must refuse the transfer
 // rather than proceed without the restriction the user configured,
@@ -1846,11 +1928,14 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// URL, never written back into cfg, so a shared parallel
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
-	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status {
+	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status ||
+	   cfg.invalid_header_file {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to
-		// configure.
+		// configure, and running without an unreadable header
+		// file's headers would send the transfer without the
+		// credentials the operator configured.
 		return false
 	}
 	set_string_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) {
@@ -2653,6 +2738,13 @@ fetch_parallel_outcomes :: proc(
 	// Rereading the config per slot could pair the batch's
 	// snapshotted credentials with a rotated trust policy.
 	curlrc_cfg := load_curlrc()
+	if curlrc_cfg.invalid_header_file {
+		// An unreadable header/proxy-header `@file`: refuse the
+		// batch up front (every slot's apply_curlrc_config would
+		// refuse anyway) rather than staging files for transfers
+		// that must not run without the configured headers.
+		return false
+	}
 	shared_headers, hdr_ok := build_headers_slist(api, merge_curlrc_headers(curlrc_cfg.headers[:], headers)[:])
 	if !hdr_ok {
 		return false

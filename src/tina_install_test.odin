@@ -3137,6 +3137,174 @@ test_recovery_evidence_write_failure_leaves_links_unchanged :: proc(t: ^testing.
 }
 
 @(test)
+test_recovery_removed_target_install_settled_before_deletion :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	// An owned target whose receipt is missing is removed even
+	// though the payload carries validated target_committed=true
+	// and a pending Install. The removal decision must be durable
+	// before the keg is deleted: a pass interrupted after the
+	// deletion but before the caller clears those fields would
+	// otherwise leave them on disk, and the retry — target absent,
+	// removed_target false — would record the Install for the
+	// deleted keg once the pending Uninstall settles. Pass 1 runs
+	// recovery and stops before any caller settlement (the
+	// interruption); pass 2 is the retry consume, which must
+	// record only the Uninstall. If the clearing write itself
+	// fails, the target must not be deleted at all, even when
+	// retained-target evidence was already durable.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-removed-target-settled-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+	defer deferred_recovery_persist_fail_next = 0
+
+	// Old 1.0 selection still present; owned 2.0 target linked in
+	// but with no receipt, so committed evidence cannot preserve
+	// it. A foreign 0.9 keg was already removed by the attempt.
+	setup :: proc(base, name, pid_text: string) {
+		cellar := fmt.tprintf("%s/Cellar/%s", base, name)
+		_ = os.make_directory_all(fmt.tprintf("%s/1.0/bin", cellar), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/2.0/bin", cellar), os.perm(0o755))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/bin/%s", cellar, name), "old")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/2.0/bin/%s", cellar, name), "failed")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/1.0/INSTALL_RECEIPT.json", cellar), "{\"source\":\"ubrew\"}")
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/.ubrew_target_2.0.active", cellar), pid_text)
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/bin", base), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+		_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+		_ = os.symlink(fmt.tprintf("%s/2.0/bin/%s", cellar, name), fmt.tprintf("%s/prefix/bin/%s", base, name))
+		_ = os.symlink(fmt.tprintf("%s/2.0", cellar), fmt.tprintf("%s/prefix/opt/%s", base, name))
+		_ = os.symlink(fmt.tprintf("../../../Cellar/%s/2.0", name), fmt.tprintf("%s/prefix/var/homebrew/linked/%s", base, name))
+		_ = os.write_entire_file_from_string(fmt.tprintf("%s/%s-report", base, name),
+			"removed_existing=1\nremoved_ubrew_owned=1\nremoved_version=0.9\nprior_version=1.0\ncommitted_version=2.0\n")
+	}
+	payload_for :: proc(base, name: string, pid: i64) -> Deferred_Recovery_Payload {
+		return Deferred_Recovery_Payload{
+			pid = pid,
+			name = name,
+			version = "2.0",
+			old_version = "1.0",
+			attempt_mutated = true,
+			snapshot_name = name,
+			snapshot_failed_version = "2.0",
+			snapshot_old_linked_version = "1.0",
+			snapshot_old_prefix_opt = fmt.tprintf("../Cellar/%s/1.0", name),
+			snapshot_old_hb_opt = fmt.tprintf("../Cellar/%s/1.0", name),
+			snapshot_old_version = "1.0",
+			target_committed = true,
+			result_file = fmt.tprintf("%s/%s-report", base, name),
+			history_install_pending = true,
+			history_uninstall_pending = true,
+			removed_version = "0.9",
+			removed_ubrew_owned = true,
+		}
+	}
+
+	// Pass 1: recovery deletes the target, then the process stops
+	// before the caller settles or clears anything.
+	setup(base, "foo", "4242\n")
+	payload := payload_for(base, "foo", 4242)
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist foo payload")
+	rec := recover_marker_owned_kegs("foo", "2.0", "1.0", "4242",
+		payload.target_retained, payload.target_committed,
+		&payload, payload.target_retained)
+	testing.expect(t, rec.removed_target && !rec.incomplete, "pass 1 removes the receipt-less target")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/2.0", base)), "target deleted in pass 1")
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "payload survives the interruption")
+	if loaded_ok {
+		testing.expect(t, !loaded.target_committed, "commitment cleared durably before deletion")
+		testing.expect(t, !loaded.history_install_pending && loaded.history_install_settled,
+			"Install settled as not owed before deletion")
+		testing.expect(t, loaded.history_uninstall_pending, "Uninstall still pending for the retry")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	testing.expect(t, !os.exists(history.HISTORY_FILE), "nothing recorded before the interruption")
+
+	// Pass 2: the retry finds the target absent; only the proven
+	// Uninstall records, never the Install for the deleted keg.
+	testing.expect(t, consume_deferred_recovery("foo"), "retry consume completes")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "foo", 4242)), "payload consumed on retry")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/foo/1.0", base)), "old keg preserved")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/foo/2.0", base)), "deleted target stays deleted")
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 1)
+	if len(foo_entries) == 1 {
+		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "0.9",
+			"only the proven Uninstall recorded on retry")
+	}
+	testing.expect(t, consume_deferred_recovery("foo"), "second consume is a no-op")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 1)
+
+	// Clearing write fails: retained evidence is already durable,
+	// but that copy still carries the commitment and pending
+	// Install, so the target must stay until the clearing lands.
+	setup(base, "bar", "4243\n")
+	payload = payload_for(base, "bar", 4243)
+	payload.target_retained = true
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist bar payload")
+	deferred_recovery_persist_fail_next = 1
+	rec = recover_marker_owned_kegs("bar", "2.0", "1.0", "4243",
+		payload.target_retained, payload.target_committed,
+		&payload, true)
+	testing.expect(t, rec.incomplete && !rec.removed_target, "clearing write failure retains recovery")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/Cellar/bar/2.0", base)), "target not deleted when clearing fails")
+	testing.expect(t, os.exists(fmt.tprintf("%s/Cellar/bar/.ubrew_target_2.0.active", base)), "marker retained")
+	_, bin_err := os.read_link(fmt.tprintf("%s/prefix/bin/bar", base), context.temp_allocator)
+	testing.expect(t, bin_err == nil, "staging link unchanged when clearing fails")
+	loaded, loaded_ok, _ = load_deferred_recovery(deferred_recovery_path(base, "bar", 4243), "bar")
+	testing.expect(t, loaded_ok && loaded.target_committed && loaded.history_install_pending,
+		"uncleared payload retained with the target")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+
+	// Retry once the write succeeds: deletion proceeds and the
+	// payload on disk is already cleared.
+	rec = recover_marker_owned_kegs("bar", "2.0", "1.0", "4243",
+		payload.target_retained, payload.target_committed,
+		&payload, true)
+	testing.expect(t, rec.removed_target && !rec.incomplete, "retry removes the target once clearing persists")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/Cellar/bar/2.0", base)), "target deleted on retry")
+	loaded, loaded_ok, _ = load_deferred_recovery(deferred_recovery_path(base, "bar", 4243), "bar")
+	testing.expect(t, loaded_ok && !loaded.target_committed &&
+		!loaded.history_install_pending && loaded.history_install_settled &&
+		loaded.history_uninstall_pending, "retry payload cleared before deletion")
+	if loaded_ok {
+		destroy_deferred_recovery_payload(&loaded)
+	}
+}
+
+@(test)
 test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)

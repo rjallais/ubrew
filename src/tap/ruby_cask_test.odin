@@ -1764,6 +1764,28 @@ test_parse_ruby_cask_download_fields_scoped_to_selected_cask :: proc(t: ^testing
 	testing.expect(t, ok9d, "paren-do cask parses")
 	testing.expect_value(t, c9d.sha256, real_sha)
 
+	// `handlers[0]do` inside a helper: the closing bracket bounds
+	// the `do`, so the block counts toward helper exclusion and
+	// the sha256 after the helper survives. A receiver-qualified
+	// `handlers[0].do` is a method name, not a block opener.
+	testing.expect(t, ruby_has_do_token(`handlers[0]do`), "do after closing bracket counts")
+	bracket_do_count, _ := ruby_do_token_counts(`handlers[0]do`)
+	testing.expect_value(t, bracket_do_count, 1)
+	testing.expect(t, !ruby_has_do_token(`handlers[0].do`), "receiver-qualified do is a method name")
+	bracket_do := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    handlers[0]do\n" +
+		"      1\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + real_sha + "\"\n" +
+		"end\n"
+	c9e, ok9e := parse_ruby_cask(bracket_do, "app")
+	defer destroy_ruby_cask(c9e)
+	testing.expect(t, ok9e, "bracket-do helper cask parses")
+	testing.expect_value(t, c9e.sha256, real_sha)
+
 	// An unparenthesized default argument (`def helper value = 1`)
 	// is a regular definition requiring `end`, not an endless one:
 	// treating it as endless made the helper's `end` close the

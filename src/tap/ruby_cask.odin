@@ -2129,8 +2129,9 @@ ruby_receiver_dot_before :: proc(s: string, i: int) -> bool {
 
 // ruby_do_boundary_before reports whether the `do` at s[i] is
 // bounded before by a token boundary: the start of the text,
-// whitespace, `;`, a closing parenthesis (`cask("app")do`), or a
-// completed literal. Masking leaves a standalone `0` placeholder
+// whitespace, `;`, a closing parenthesis (`cask("app")do`), a
+// closing bracket (`handlers[0]do` — the block binds to the `[]`
+// call), or a completed literal. Masking leaves a standalone `0` placeholder
 // for a literal, so `cask "app"do` masks to `cask      0do` and
 // the placeholder is the boundary; a digit glued to an identifier
 // (`foo0do`) is part of that identifier and bounds nothing, as do
@@ -2144,7 +2145,7 @@ ruby_do_boundary_before :: proc(s: string, i: int) -> bool {
 		return true
 	}
 	switch s[i - 1] {
-	case ' ', '\t', ';', ')':
+	case ' ', '\t', ';', ')', ']':
 		return true
 	case '0':
 		return i == 1 || !(is_ident_start(s[i - 2]) ||

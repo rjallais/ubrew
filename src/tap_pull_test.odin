@@ -1469,4 +1469,113 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`sh -c 'exec env -S "plink -pw" "$0" "$@"'`, "plink"),
 		`sh -c 'exec env -S "plink -pw" "$0" "$@"' -- -batch`,
 	)
+	// An unsupported wrapper around SSH (`timeout "$SSH_TIMEOUT"
+	// ssh` with an explicit ssh variant): ssh is timeout's
+	// argument, not a program in command position, so the
+	// invocation search misses it. Treating timeout as the
+	// transport inserted -o BatchMode=yes before its expandable
+	// operand, which timeout rejects; the options belong at the
+	// ssh boundary instead, ahead of any expandable SSH argument
+	// and with an explicit BatchMode=no after it still rewritten.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" ssh`, "ssh"),
+		`timeout "$SSH_TIMEOUT" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" ssh -o BatchMode=no`, "ssh"),
+		`timeout "$SSH_TIMEOUT" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" ssh $SSH_OPTS`, "ssh"),
+		`timeout "$SSH_TIMEOUT" ssh -o BatchMode=yes $SSH_OPTS`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 /usr/bin/ssh -i "$REVIEW_KEY"`, "ssh"),
+		`timeout 10 /usr/bin/ssh -o BatchMode=yes -i "$REVIEW_KEY"`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout -- "$SSH_TIMEOUT" ssh`, "ssh"),
+		`timeout -- "$SSH_TIMEOUT" ssh -o BatchMode=yes`,
+	)
+	// Setup before the wrapper, and the wrapper inside a shell -c
+	// script, resolve to the same boundary; auto-detection still
+	// preserves the command, as timeout proves no variant to Git.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && timeout "$SSH_TIMEOUT" ssh`, "ssh"),
+		`cd "$HOME" && timeout "$SSH_TIMEOUT" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sh -c 'timeout "$SSH_TIMEOUT" ssh "$@"' --`, "ssh"),
+		`sh -c 'timeout "$SSH_TIMEOUT" ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(t, tap_ssh_command_transform(`timeout 10 ssh`, ""), `timeout 10 ssh`)
+	// The same wrapper around plink: -batch belongs on plink,
+	// never on the wrapper at its `--`, and an existing -batch
+	// behind the wrapper still suppresses the append.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" plink -i key.ppk`, "plink"),
+		`timeout "$SSH_TIMEOUT" plink -i key.ppk -batch`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout -- "$SSH_TIMEOUT" plink -i key.ppk`, "plink"),
+		`timeout -- "$SSH_TIMEOUT" plink -i key.ppk -batch`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" plink -batch -i key.ppk`, "plink"),
+		`timeout "$SSH_TIMEOUT" plink -batch -i key.ppk`,
+	)
+	// A heredoc command is preserved exactly: space-joining the
+	// tokenized words indents the delimiter line (` EOF `), which
+	// no longer terminates the heredoc, swallowing the SSH
+	// command after it. Both helpers preserve it, glued and
+	// tab-stripping spellings alike, and no BatchMode rewrite
+	// inside or after it is attempted.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<EOF >/dev/null\nsetup\nEOF\nexec ssh", "ssh"),
+		"cat <<EOF >/dev/null\nsetup\nEOF\nexec ssh",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<EOF >/dev/null\nsetup\nEOF\nexec plink -i key.ppk", "plink"),
+		"cat <<EOF >/dev/null\nsetup\nEOF\nexec plink -i key.ppk",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<-EOF\n\tsetup\n\tEOF\nssh -o BatchMode=no", "ssh"),
+		"cat <<-EOF\n\tsetup\n\tEOF\nssh -o BatchMode=no",
+	)
+	// `<<` that is not a heredoc operator keeps the normal
+	// rewriting: quoted, inside a substitution, in a comment, or
+	// a <<< herestring with no delimiter line to break.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`ssh -o 'ProxyCommand=cat <<EOF'`, "ssh"),
+		`ssh -o 'ProxyCommand=cat <<EOF' -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`FOO=$((1<<2)) ssh`, "ssh"),
+		`FOO=$((1<<2)) ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("ssh # <<EOF\necho done", "ssh"),
+		"ssh -o BatchMode=yes \n echo done",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cat <<<word; ssh`, "ssh"),
+		`cat <<<word ; ssh -o BatchMode=yes`,
+	)
 }

@@ -1573,6 +1573,63 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 	return split_candidate
 }
 
+// tap_ssh_wrapped_invocation_index locates a named SSH (or plink)
+// program passed as an argument to an unsupported wrapper command,
+// e.g. `timeout "$SSH_TIMEOUT" ssh` under an explicit ssh variant.
+// tap_ssh_invocation_index cannot find it: it only judges programs
+// in command position (start, or after a separator), and here
+// `timeout` is the program while `ssh` is its argument, so the
+// fallback treated timeout as the transport and the expandable-word
+// scan inserted `-o BatchMode=yes` before "$SSH_TIMEOUT", which
+// timeout rejects. The first named token after a simple command's
+// program is the boundary instead: scanning and inserting from
+// there keeps the wrapper's own operands (expandable or not, and
+// any `--` ending its options) ahead of the enforced options,
+// which land on SSH. A redirection target or an assignment value
+// that merely spells ssh (`2> ssh`, `FOO=/usr/bin/ssh`) is not the
+// boundary. Callers use this only when tap_ssh_invocation_index
+// found neither a named invocation nor a split-string boundary, so
+// a named invocation anywhere still outranks a wrapped one.
+@(private)
+tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> int {
+	command_start := true
+	segment_program := -1
+	for i in 0 ..< len(words) {
+		if command_start {
+			segment_program = -1
+			if idx, via_split := tap_ssh_program_index_detailed(words[i:], true); idx >= 0 && !via_split {
+				segment_program = i + idx
+			}
+			command_start = false
+		}
+		if tap_shell_is_separator(words[i]) {
+			command_start = true
+			continue
+		}
+		switch words[i] {
+		case "then", "do", "else":
+			command_start = true
+			continue
+		}
+		if segment_program < 0 || i <= segment_program {
+			continue
+		}
+		if is_redirection, attached := tap_shell_redirection(words[i - 1]); is_redirection && !attached {
+			continue // redirection target, not a program
+		}
+		if strings.contains(tap_shell_decode(words[i]), "=") {
+			continue // assignment value, not a program
+		}
+		program := tap_program_basename(words[i])
+		for name in names {
+			if program == name {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // Tap_Shell_Raw_Edit is one replacement in a raw (still-quoted)
 // shell word: raw[start:end] is replaced by text, already encoded
 // for the quoting context at that span (see
@@ -2477,8 +2534,13 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	// Setup commands may precede the SSH invocation inside the
 	// script (`cd "$HOME" && exec ssh "$@"`): options belong at
 	// SSH, never before the setup command's expandable operand.
+	// An unsupported wrapper around SSH (`timeout "$T" ssh "$@"`)
+	// is the same boundary one level down: ssh is the wrapper's
+	// argument, not a program in command position.
 	if invocation := tap_ssh_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
 		program_idx = invocation
+	} else if wrapped := tap_ssh_wrapped_invocation_index(inner[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
+		program_idx = wrapped
 	}
 	// A split-string body at the invocation (`exec env -S
 	// 'ssh -oBatchMode=no' "$@"`) carries its setting ahead of
@@ -2687,8 +2749,86 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	return true
 }
 
+// tap_shell_has_heredoc reports whether command contains an
+// unquoted heredoc operator (`<<EOF`, `<<-EOF`, glued or spaced).
+// Rewriting such a command through tap_shell_words and joining the
+// words with single spaces corrupts it: newline tokens gain a
+// leading space, so the delimiter line (` EOF `) no longer
+// terminates the heredoc and the SSH command after it is swallowed
+// as heredoc text. Callers preserve heredoc commands unchanged
+// instead. The scan is conservative: `<<` inside single/double
+// quotes, after a backslash escape, inside a substitution
+// (`$((1<<2))`, `$(...)`, backticks), or in a #-comment is not a
+// heredoc operator, and a `<<<` herestring has no delimiter line
+// to break, so those commands keep the normal rewriting. An
+// unquoted `<<` that is really an arithmetic shift in a standalone
+// `((...))` command is preserved too; losing the enforced option
+// there is safe, breaking the transport is not.
+@(private)
+tap_shell_has_heredoc :: proc(command: string) -> bool {
+	quote: u8 = 0
+	i := 0
+	for i < len(command) {
+		c := command[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if c == '\\' && i + 1 < len(command) {
+			i += 2
+			continue
+		}
+		if end := tap_shell_skip_substitution(command, i); end > i {
+			i = end
+			continue
+		}
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '#' &&
+		   (i == 0 || command[i - 1] == ' ' || command[i - 1] == '\t' ||
+		    command[i - 1] == '\n' || command[i - 1] == ';' ||
+		    command[i - 1] == '|' || command[i - 1] == '&' ||
+		    command[i - 1] == '(') {
+			// Comment: skip to the newline ending it.
+			for i < len(command) && command[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == '<' && i + 1 < len(command) && command[i + 1] == '<' {
+			if i + 2 < len(command) && command[i + 2] == '<' &&
+			   (i + 3 >= len(command) || command[i + 3] != '<') {
+				i += 3 // <<< herestring: no delimiter line
+				continue
+			}
+			return true
+		}
+		i += 1
+	}
+	return false
+}
+
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
+	if tap_shell_has_heredoc(command) {
+		// Space-joining the tokenized words would indent the
+		// heredoc delimiter line and break termination (see
+		// tap_shell_has_heredoc); preserve the command exactly.
+		return command
+	}
 	words := tap_shell_words(command)
 	if len(words) == 0 {
 		// Whitespace-only command (e.g. GIT_SSH_COMMAND=" " with
@@ -2708,10 +2848,19 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		// Compound command with setup before SSH (`cd "$HOME"
 		// && exec ssh "$@"` as the whole GIT_SSH_COMMAND):
 		// scan and insert at the SSH invocation, not at the
-		// setup command.
+		// setup command. Behind an unsupported wrapper
+		// (`timeout "$SSH_TIMEOUT" ssh`) ssh is the wrapper's
+		// argument rather than a program in command position,
+		// so the invocation search misses it and timeout would
+		// be treated as the transport, receiving the inserted
+		// -o before its expandable operand; the wrapped
+		// boundary is where scanning and insertion belong.
 		if invocation := tap_ssh_invocation_index(words[:], []string{"ssh", "ssh.exe"}); invocation >= 0 {
 			program_idx = invocation
 			scan_idx = invocation
+		} else if wrapped := tap_ssh_wrapped_invocation_index(words[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
+			program_idx = wrapped
+			scan_idx = wrapped
 		}
 	}
 	if script_idx < 0 {
@@ -2886,6 +3035,11 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 // tap_ssh_ensure_batch_flag appends plink/putty's -batch unless present.
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
+	if tap_shell_has_heredoc(command) {
+		// As in tap_ssh_ensure_batch_mode: preserve heredoc
+		// commands exactly instead of space-joining them.
+		return command
+	}
 	words := tap_shell_words(command)
 	if len(words) == 0 {
 		// Whitespace-only command: preserve it for Git to
@@ -2901,6 +3055,12 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 		if invocation := tap_ssh_invocation_index(words[:], []string{"plink", "plink.exe", "putty", "putty.exe"}); invocation >= 0 {
 			program_idx = invocation
 			scan_idx = invocation
+		} else if wrapped := tap_ssh_wrapped_invocation_index(words[:], []string{"plink", "plink.exe", "putty", "putty.exe"}); wrapped >= 0 {
+			// Unsupported wrapper (`timeout -- "$T" plink`):
+			// scan from plink, or -batch lands on the wrapper
+			// (at its `--`) instead of on plink.
+			program_idx = wrapped
+			scan_idx = wrapped
 		}
 	}
 	if script_idx < 0 {

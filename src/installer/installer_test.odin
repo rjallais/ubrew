@@ -1315,6 +1315,49 @@ test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
 	target, terr = os.read_link(late_claim, context.temp_allocator)
 	testing.expect(t, terr == nil && target == keg, "late active claim untouched")
 
+	// Same late claim, but the destination was recreated with a
+	// foreign link after the claim moved the owned link aside:
+	// the present destination must not hide the claim from the
+	// registry check, or cleanup reports complete while the
+	// claim still holds the keg's link.
+	present_dir := fmt.tprintf("%s/present", base)
+	mkdir_p(t, present_dir)
+	present_index: Stranded_Claim_Index
+	stranded_claim_index_init(&present_index)
+	defer stranded_claim_index_destroy(&present_index)
+	testing.expect(t, ensure_stranded_claims_scanned(&present_index, present_dir), "initial present-dir scan conclusive")
+	present_claim := fmt.tprintf("%s/.ubrew-remove-%d-107-tool", present_dir, os.get_pid())
+	testing.expect(t, register_claim_publication(present_dir, fmt.tprintf(".ubrew-remove-%d-107-tool", os.get_pid()), "tool"),
+		"present claim registered")
+	defer unregister_claim_publication(present_claim)
+	_ = os.symlink(keg, present_claim)
+	_ = os.symlink(fmt.tprintf("%s/Cellar/bar/1.0", base), fmt.tprintf("%s/tool", present_dir))
+	present_complete, _ := remove_owned_link_matching(fmt.tprintf("%s/tool", present_dir), keg, "", true, &present_index)
+	testing.expect(t, !present_complete, "claim behind present destination keeps cleanup incomplete")
+	target, terr = os.read_link(present_claim, context.temp_allocator)
+	testing.expect(t, terr == nil && target == keg, "present active claim untouched")
+
+	// Claim coordination keys on the canonical directory
+	// identity: a symlinked alias and the real directory share
+	// one registry (and lock) key, including for a destination
+	// directory that does not exist yet under either spelling.
+	real_dir := fmt.tprintf("%s/real-bin", base)
+	mkdir_p(t, real_dir)
+	alias_dir := fmt.tprintf("%s/alias-bin", base)
+	_ = os.symlink(real_dir, alias_dir)
+	testing.expect_value(t, claim_dir_identity(alias_dir), claim_dir_identity(real_dir))
+	testing.expect_value(t, claim_registry_dir(alias_dir), claim_registry_dir(real_dir))
+	testing.expect_value(t, claim_dir_identity(fmt.tprintf("%s/absent/sub", alias_dir)),
+		claim_dir_identity(fmt.tprintf("%s/absent/sub", real_dir)))
+	testing.expect(t, register_claim_publication(alias_dir, ".ubrew-remove-1-1-tool", "tool"),
+		"alias claim registered")
+	defer unregister_claim_publication(fmt.tprintf("%s/.ubrew-remove-1-1-tool", alias_dir))
+	alias_index: Stranded_Claim_Index
+	stranded_claim_index_init(&alias_index)
+	defer stranded_claim_index_destroy(&alias_index)
+	unknown, conclusive := registry_unknown_claim_for(&alias_index, real_dir, "tool")
+	testing.expect(t, unknown && conclusive, "registry record found through the real spelling")
+
 	// Bounded active claim with no metadata: its destination is
 	// unknown, so cleanup in its directory is incomplete and the
 	// claim is retained for its claimer.

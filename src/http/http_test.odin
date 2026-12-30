@@ -1412,6 +1412,92 @@ test_curlrc_candidates_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, candidates[0], "/home/.curlrc")
 	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
 	testing.expect_value(t, len(curlrc_candidates("", "", "")), 0)
+	// With HOME unset the passwd home still supplies a final
+	// .curlrc candidate (curl's getpwuid fallback), after
+	// CURL_HOME and XDG, but no .config/curlrc under it: the
+	// default XDG location derives from $HOME, which is unset.
+	candidates = curlrc_candidates("", "", "", "/passwd")
+	testing.expect_value(t, len(candidates), 1)
+	testing.expect_value(t, candidates[0], "/passwd/.curlrc")
+	candidates = curlrc_candidates("/curlhome", "/xdg", "", "/passwd")
+	testing.expect_value(t, len(candidates), 3)
+	testing.expect_value(t, candidates[0], "/curlhome/.curlrc")
+	testing.expect_value(t, candidates[1], "/xdg/curlrc")
+	testing.expect_value(t, candidates[2], "/passwd/.curlrc")
+	candidates = curlrc_candidates("", "", "", "")
+	testing.expect_value(t, len(candidates), 0)
+	// A set HOME wins outright: the passwd home is not
+	// consulted, so no candidate is added for it.
+	candidates = curlrc_candidates("", "", "/home", "/passwd")
+	testing.expect_value(t, len(candidates), 2)
+	testing.expect_value(t, candidates[0], "/home/.curlrc")
+	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
+}
+
+@(test)
+test_curlrc_header_file_expansion :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	// `header = @path` / `proxy-header = @path` expand the file
+	// into one header per line during config loading, as the
+	// curl tool does; appending the literal `@path` would send
+	// a bogus header and drop the configured credentials.
+	dir, derr := os.make_directory_temp("", "ubrew-curlrc-headers-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	headers_path := fmt.tprintf("%s/headers.txt", dir)
+	proxy_path := fmt.tprintf("%s/proxy-headers.txt", dir)
+	// Blank line skipped, CRLF stripped, whitespace-only line
+	// kept verbatim, final line needs no trailing newline.
+	testing.expect(t, os.write_entire_file_from_string(headers_path, "Authorization: Bearer token\n\nX-File: one\r\n   \nX-Last: two") == nil, "seed header file")
+	testing.expect(t, os.write_entire_file_from_string(proxy_path, "X-Proxy-Auth: token\n") == nil, "seed proxy header file")
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into(
+		fmt.tprintf("header = \"X-Inline: before\"\nheader = @%s\n-H \"X-Inline: after\"\nproxy-header = \"@%s\"\n", headers_path, proxy_path),
+		&cfg,
+	)
+	testing.expect(t, !cfg.invalid_header_file, "readable header files are not invalid")
+	testing.expect_value(t, len(cfg.headers), 6)
+	if len(cfg.headers) == 6 {
+		testing.expect_value(t, cfg.headers[0], "X-Inline: before")
+		testing.expect_value(t, cfg.headers[1], "Authorization: Bearer token")
+		testing.expect_value(t, cfg.headers[2], "X-File: one")
+		testing.expect_value(t, cfg.headers[3], "   ")
+		testing.expect_value(t, cfg.headers[4], "X-Last: two")
+		testing.expect_value(t, cfg.headers[5], "X-Inline: after")
+	}
+	testing.expect_value(t, len(cfg.proxy_headers), 1)
+	if len(cfg.proxy_headers) == 1 {
+		testing.expect_value(t, cfg.proxy_headers[0], "X-Proxy-Auth: token")
+	}
+	// An unreadable header file refuses the transfer instead of
+	// sending it without the configured headers, and appends no
+	// literal `@path` header. The flag is sticky: a later
+	// readable header does not clear it.
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	fake_reject_enabled = false
+	cfg = {}
+	parse_curlrc_proxy_into(fmt.tprintf("header = @%s/missing.txt\nheader = \"X-Inline: after\"\n", dir), &cfg)
+	testing.expect(t, cfg.invalid_header_file, "unreadable header file flagged")
+	testing.expect_value(t, len(cfg.headers), 1)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "unreadable header file must refuse the transfer")
+	cfg = {}
+	parse_curlrc_proxy_into(fmt.tprintf("proxy-header = @%s/missing.txt\n", dir), &cfg)
+	testing.expect(t, cfg.invalid_header_file, "unreadable proxy-header file flagged")
+	testing.expect_value(t, len(cfg.proxy_headers), 0)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "unreadable proxy-header file must refuse the transfer")
+	// `@` with no path and `@-` (stdin) refuse rather than
+	// append a literal or consume the process's stdin.
+	cfg = {}
+	parse_curlrc_proxy_into("header = @\n", &cfg)
+	testing.expect(t, cfg.invalid_header_file, "bare @ header flagged")
+	cfg = {}
+	parse_curlrc_proxy_into("header = @-\n", &cfg)
+	testing.expect(t, cfg.invalid_header_file, "@- header flagged, stdin not consumed")
 }
 
 @(private)

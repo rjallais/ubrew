@@ -353,6 +353,28 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 		}
 		remaining = remaining[n:]
 	}
+	// Synchronize the temp file's contents before the rename
+	// and the containing directory after it, so a reported
+	// success is durable, not merely visible: recovery deletes
+	// its replay evidence (payload and report) on this success,
+	// and atomic replacement alone would let a kernel crash or
+	// power loss drop the recorded event with nothing left to
+	// replay. A sync failure reports false like any other save
+	// failure (history_writer_submit propagates it), so the
+	// caller retains that evidence and retries; the event_id
+	// deduplication makes the retry safe when the rename had
+	// already landed. A filesystem offering no sync at all
+	// (some FUSE/NFS mounts reject it with EINVAL) is the one
+	// exception, as with claim metadata: the written file still
+	// survives a process crash, and refusing every save there
+	// would lose history outright instead of only its
+	// power-loss durability.
+	if serr := sync_history_file(tmp_file); serr != nil && !history_sync_unsupported(serr) {
+		_ = os.close(tmp_file)
+		_ = os.remove(tmp_path)
+		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, serr)
+		return false
+	}
 	if cerr := os.close(tmp_file); cerr != nil {
 		_ = os.remove(tmp_path)
 		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, cerr)
@@ -363,7 +385,56 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, rerr)
 		return false
 	}
+	if derr := sync_history_dir(dir); derr != nil && !history_sync_unsupported(derr) {
+		fmt.printf("Warning: failed to write history to %s: %v\n", HISTORY_FILE, derr)
+		return false
+	}
 	return true
+}
+
+// sync_history_file flushes f to stable storage. On macOS a
+// plain fsync does not guarantee the data reaches the drive on
+// power loss, so F_FULLFSYNC is used where the filesystem
+// supports it, falling back to fsync when it does not.
+@(private)
+sync_history_file :: proc(f: ^os.File) -> os.Error {
+	when ODIN_OS == .Darwin {
+		// F_FULLFSYNC (51) has no posix.FCNTL_Cmd member.
+		if posix.fcntl(posix.FD(os.fd(f)), posix.FCNTL_Cmd(51)) == 0 {
+			return nil
+		}
+	}
+	return os.sync(f)
+}
+
+// sync_history_dir fsyncs dir so the rename that replaced
+// HISTORY_FILE within it is durable.
+@(private)
+sync_history_dir :: proc(dir: string) -> os.Error {
+	fd, err := os.open(dir)
+	if err != nil {
+		return err
+	}
+	defer os.close(fd)
+	return os.sync(fd)
+}
+
+// history_sync_unsupported reports whether a sync failure means
+// the filesystem offers no sync at all, as opposed to a real
+// I/O failure (see save).
+@(private)
+history_sync_unsupported :: proc(err: os.Error) -> bool {
+	if err == .Unsupported {
+		return true
+	}
+	code, is_platform := os.is_platform_error(err)
+	if !is_platform {
+		return false
+	}
+	return code == i32(posix.Errno.EINVAL) ||
+	       code == i32(posix.Errno.ENOTSUP) ||
+	       code == i32(posix.Errno.EOPNOTSUPP) ||
+	       code == i32(posix.Errno.ENOSYS)
 }
 
 @(private)
