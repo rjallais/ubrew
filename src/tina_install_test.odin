@@ -13,6 +13,7 @@ package main
 
 import "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -4170,4 +4171,76 @@ test_deferred_recovery_key_collision_legacy_records :: proc(t: ^testing.T) {
 	}
 	remove_deferred_recovery_file(base, "org/repo/foo", 4242)
 	testing.expect(t, !os.exists(legacy_path), "own legacy record retired")
+}
+
+@(test)
+test_deferred_recovery_main_exists_foreign_and_unreadable :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	// Orphan supplements settle only when no main payload for
+	// the attempt remains, so this check must apply the same
+	// own-versus-foreign validation to both key spellings and
+	// fail closed on an unreadable record: a foreign legacy
+	// record at the current-key path (org_2frepo_2ffoo is both
+	// org/repo/foo's current key and that formula's legacy
+	// spelling) must not retain the supplement, and a legacy
+	// record whose stat/read fails must not read as absent.
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-main-exists-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	dir := fmt.tprintf("%s/db/deferred-recovery", base)
+
+	// Absent under both spellings.
+	testing.expect(t, !deferred_recovery_main_exists(base, "org/repo/foo", 4242), "no main payload")
+
+	// Foreign legacy record at the current-key path: not this
+	// formula's main payload, but it is its owner's (found via
+	// the owner's legacy spelling).
+	foreign_payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "org_2frepo_2ffoo",
+		version = "2.0",
+		history_install_pending = true,
+	}
+	current_path := fmt.tprintf("%s/org_2frepo_2ffoo-4242.json", dir)
+	testing.expect(t, persist_payload_to_path(current_path, foreign_payload), "seed foreign record at current-key path")
+	testing.expect(t, !deferred_recovery_main_exists(base, "org/repo/foo", 4242), "foreign record at current-key path does not count")
+	testing.expect(t, deferred_recovery_main_exists(base, "org_2frepo_2ffoo", 4242), "foreign record counts for its owner")
+
+	// This formula's own legacy record still counts despite
+	// the foreign record at the current-key path, and the
+	// successful load behind the check frees its payload.
+	own_payload := foreign_payload
+	own_payload.name = "org/repo/foo"
+	legacy_path := fmt.tprintf("%s/org_repo_foo-4242.json", dir)
+	testing.expect(t, persist_payload_to_path(legacy_path, own_payload), "seed own legacy record")
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	backing := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+	own_exists := deferred_recovery_main_exists(base, "org/repo/foo", 4242)
+	context.allocator = backing
+	testing.expect(t, own_exists, "own legacy record counts past foreign current-key record")
+	testing.expect_value(t, len(track.allocation_map), 0)
+	mem.tracking_allocator_destroy(&track)
+	_ = os.remove(legacy_path)
+	_ = os.remove(current_path)
+
+	// An invalid (torn) record at the current-key path counts:
+	// it may be this formula's, so supplements stay retained.
+	testing.expect(t, os.write_entire_file_from_string(current_path, "{torn") == nil, "seed torn current-key record")
+	testing.expect(t, deferred_recovery_main_exists(base, "org/repo/foo", 4242), "torn current-key record counts")
+	_ = os.remove(current_path)
+
+	// A legacy record that cannot be stat'ed or read (symlink
+	// loop: ELOOP, not Not_Exist) counts as present instead of
+	// letting the orphan supplement settle without it.
+	testing.expect(t, os.symlink("org_repo_foo-4242.json", legacy_path) == nil, "seed unreadable legacy record")
+	testing.expect(t, !os.exists(legacy_path), "stat fails on the legacy symlink loop")
+	testing.expect(t, deferred_recovery_main_exists(base, "org/repo/foo", 4242), "unreadable legacy record counts as present")
 }

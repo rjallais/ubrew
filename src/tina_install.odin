@@ -456,15 +456,43 @@ deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
 	return current
 }
 
+// deferred_recovery_main_at_path reports whether the record at
+// path counts as name's main payload. A record proven to belong
+// to another formula does not count (a legacy flattened record
+// can sit at either spelling of a colliding formula's key); an
+// unreadable or invalid record does (it may be this formula's
+// torn record, so orphan supplements stay retained). The load
+// decides first: only a confirmed Not_Exist is absence, and
+// every other read error is present, matching
+// load_deferred_recovery_ex's fail-closed contract — os.exists
+// alone folds a stat failure into "absent". os.exists is only
+// the tie-break between that confirmed absence and a record
+// that was read but did not validate.
+@(private)
+deferred_recovery_main_at_path :: proc(path, name: string) -> bool {
+	payload, ok, read_failed, foreign_record := load_deferred_recovery_ex(path, name)
+	if ok {
+		destroy_deferred_recovery_payload(&payload)
+		return true
+	}
+	if read_failed {
+		return true
+	}
+	if foreign_record {
+		return false
+	}
+	return os.exists(path)
+}
+
 // deferred_recovery_main_exists reports whether a main payload
-// for name+pid exists under either key spelling. A legacy-path
-// record proven to belong to another formula does not count;
-// an unreadable/invalid legacy record does (it may be this
-// formula's torn record, so orphan supplements stay retained).
+// for name+pid exists under either key spelling, applying the
+// same own-versus-foreign validation to both: a foreign record
+// at one spelling does not mask this formula's record at the
+// other, and does not by itself retain orphan supplements.
 @(private)
 deferred_recovery_main_exists :: proc(root, name: string, pid: posix.pid_t) -> bool {
 	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
-	if os.exists(current) {
+	if deferred_recovery_main_at_path(current, name) {
 		return true
 	}
 	legacy_key := deferred_recovery_legacy_key(name, 239)
@@ -472,11 +500,7 @@ deferred_recovery_main_exists :: proc(root, name: string, pid: posix.pid_t) -> b
 		return false
 	}
 	legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
-	if !os.exists(legacy) {
-		return false
-	}
-	_, ok, _, foreign_record := load_deferred_recovery_ex(legacy, name)
-	return ok || !foreign_record
+	return deferred_recovery_main_at_path(legacy, name)
 }
 
 // deferred_recovery_tmp_path is the atomic-write temp file for a
