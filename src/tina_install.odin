@@ -1306,14 +1306,33 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 	// report and transfers ownership to recovery, so the consumer
 	// may delete the report once history settles.
 	dst.report_parent_pending = false
+	// Judged before the history merge below folds src's own
+	// settlement in (see the commitment merge).
+	dst_settled_against_commitment := dst.history_install_settled ||
+		(dst.target_retained && !dst.target_committed)
 	dst.history_install_pending, dst.history_install_settled = merge_history_flags(
 		dst.history_install_pending, dst.history_install_settled,
 		src.history_install_pending, src.history_install_settled)
 	dst.history_uninstall_pending, dst.history_uninstall_settled = merge_history_flags(
 		dst.history_uninstall_pending, dst.history_uninstall_settled,
 		src.history_uninstall_pending, src.history_uninstall_settled)
+	// Commitment evidence merges only into a payload that has not
+	// already settled against it: a removal decision persisted in
+	// the main payload clears target_committed and settles the
+	// Install as not owed (recover_marker_owned_kegs), and a
+	// retained-but-uncommitted payload carries that same decision
+	// while cleanup is pending. A stale supplement written before
+	// the decision must not restore target_committed over it, or
+	// the retry preserves (and records an Install for) a keg
+	// recovery already decided to remove — the settlement-aware
+	// history merge above already refuses to resurrect the
+	// pending flag, and the commitment must follow it. A
+	// supplement carrying both retained and committed evidence
+	// still contributes its commitment.
 	dst.target_retained = dst.target_retained || src.target_retained
-	dst.target_committed = dst.target_committed || src.target_committed
+	if !dst_settled_against_commitment {
+		dst.target_committed = dst.target_committed || src.target_committed
+	}
 	dst.attempt_mutated = dst.attempt_mutated || src.attempt_mutated
 	dst.removal_in_progress = dst.removal_in_progress || src.removal_in_progress
 	dst.force = dst.force || src.force
@@ -2014,6 +2033,16 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 				}
 				payload.target_retained = false
 				payload.target_committed = false
+				if !payload.history_install_pending {
+					// The removed target's Install is settled
+					// (recorded, or not owed) even when it
+					// was never pending in this payload: the
+					// settled state stops a stale supplement
+					// merge from restoring its commitment
+					// over the removal (see
+					// merge_deferred_supplement).
+					payload.history_install_settled = true
+				}
 				if history_settled && len(payload.result_file) > 0 {
 					remove_consumed_report(payload)
 					delete(payload.result_file, context.allocator)
@@ -3515,13 +3544,20 @@ recover_marker_owned_kegs :: proc(
 					// committed_version harmless on the
 					// retry (an uninstall-only payload
 					// never regains target_committed).
+					// Settle unconditionally, not only when
+					// pending here: the pending flag and the
+					// commitment may live only in a
+					// supplement, and the settled state in
+					// this payload is what stops the
+					// supplement merge from restoring either
+					// over the removal decision (see
+					// merge_deferred_supplement).
 					removal_clearing_needed := conservative.target_committed ||
-						conservative.history_install_pending
+						conservative.history_install_pending ||
+						!conservative.history_install_settled
 					conservative.target_committed = false
-					if conservative.history_install_pending {
-						conservative.history_install_pending = false
-						conservative.history_install_settled = true
-					}
+					conservative.history_install_pending = false
+					conservative.history_install_settled = true
 					if persist_deferred_recovery(installer.UBREW_ROOT, conservative) {
 						rec.retained_evidence_persisted = true
 						evidence_payload.target_retained = true
@@ -4044,6 +4080,11 @@ drain_deferred_install_reaps :: proc() {
 					continue
 				}
 				entry.has_recovery = true
+				// As in merge_deferred_supplement: a settled or
+				// retained-uncommitted entry must not regain
+				// commitment from a stale supplement.
+				entry_settled_against_commitment := entry.history_install_settled ||
+					(entry.target_retained && !entry.target_committed)
 				entry.history_install_pending, entry.history_install_settled = merge_history_flags(
 					entry.history_install_pending, entry.history_install_settled,
 					src.history_install_pending, src.history_install_settled)
@@ -4051,7 +4092,9 @@ drain_deferred_install_reaps :: proc() {
 					entry.history_uninstall_pending, entry.history_uninstall_settled,
 					src.history_uninstall_pending, src.history_uninstall_settled)
 				entry.target_retained = entry.target_retained || src.target_retained
-				entry.target_committed = entry.target_committed || src.target_committed
+				if !entry_settled_against_commitment {
+					entry.target_committed = entry.target_committed || src.target_committed
+				}
 				entry.attempt_mutated = entry.attempt_mutated || src.attempt_mutated
 				entry.removal_in_progress = entry.removal_in_progress || src.removal_in_progress
 				if len(entry.result_file) == 0 && len(src.result_file) > 0 {

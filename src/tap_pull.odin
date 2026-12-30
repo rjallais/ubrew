@@ -1581,53 +1581,226 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 // `timeout` is the program while `ssh` is its argument, so the
 // fallback treated timeout as the transport and the expandable-word
 // scan inserted `-o BatchMode=yes` before "$SSH_TIMEOUT", which
-// timeout rejects. The first named token after a simple command's
-// program is the boundary instead: scanning and inserting from
-// there keeps the wrapper's own operands (expandable or not, and
+// timeout rejects. Scanning and inserting from the wrapped program
+// instead keeps the wrapper's own operands (expandable or not, and
 // any `--` ending its options) ahead of the enforced options,
 // which land on SSH. A redirection target or an assignment value
 // that merely spells ssh (`2> ssh`, `FOO=/usr/bin/ssh`) is not the
-// boundary. Callers use this only when tap_ssh_invocation_index
+// boundary, but a program path that merely contains '=' is
+// (`/opt/key=prod/ssh`): only a leading NAME= shape is an
+// assignment. Callers use this only when tap_ssh_invocation_index
 // found neither a named invocation nor a split-string boundary, so
 // a named invocation anywhere still outranks a wrapped one.
+//
+// The first named token is not always the boundary: it may be a
+// wrapper option's operand (`sudo -u ssh "$SSH_COMMAND"` runs the
+// expandable command as user ssh; inserting after that ssh hands
+// -o to sudo). Known wrappers are therefore walked with their own
+// option grammar — operand-taking options consume their operand,
+// leading operands (timeout's duration, flock's file) are skipped,
+// and the first command word decides: named is the boundary, a
+// nested known wrapper is walked in turn, and an expandable word
+// is a candidate boundary (the transport under the explicit
+// variant, as with `env "$MY_SSH"`) that a named boundary in a
+// later segment still outranks. Behind an unknown wrapper, a
+// named token directly after a bare option word is ambiguous —
+// flag or operand-taking, it cannot be told apart — so it is
+// skipped rather than guessed at.
 @(private)
 tap_ssh_wrapped_invocation_index :: proc(words: []string, names: []string) -> int {
-	command_start := true
-	segment_program := -1
-	for i in 0 ..< len(words) {
-		if command_start {
-			segment_program = -1
-			if idx, via_split := tap_ssh_program_index_detailed(words[i:], true); idx >= 0 && !via_split {
-				segment_program = i + idx
-			}
-			command_start = false
+	Wrapper_Spec :: struct {
+		operand_short: string, // short-option letters taking an operand
+		operand_long:  []string, // long options taking a separate operand
+		leading:       int, // non-option operands before the command
+		assignments:   bool, // NAME=value words precede the command
+		list_clears:   bool, // taskset: -c list replaces the mask operand
+	}
+	spec_for :: proc(program: string) -> (Wrapper_Spec, bool) {
+		switch program {
+		case "sudo", "sudo.exe":
+			return {"ughpCTDRUrtcae",
+				[]string{"user", "group", "host", "prompt", "close-from",
+					"command-timeout", "chdir", "chroot", "other-user",
+					"role", "type", "login-class", "auth-type"}, 0, true, false}, true
+		case "doas":
+			return {"uC", nil, 0, true, false}, true
+		case "timeout", "timeout.exe":
+			return {"ks", []string{"kill-after", "signal"}, 1, false, false}, true
+		case "nice":
+			return {"n", []string{"adjustment"}, 0, false, false}, true
+		case "ionice":
+			return {"cnPup", []string{"class", "level", "pgid", "uid", "pid"}, 0, false, false}, true
+		case "stdbuf":
+			return {"ioe", []string{"input", "output", "error"}, 0, false, false}, true
+		case "flock":
+			return {"wEc", []string{"timeout", "conflict-exit-code", "command"}, 1, false, false}, true
+		case "setsid", "nohup":
+			return {"", nil, 0, false, false}, true
+		case "chrt":
+			return {"PTDp", []string{"period", "runtime", "deadline", "pid"}, 1, false, false}, true
+		case "taskset":
+			return {"cp", []string{"cpu-list", "pid"}, 1, false, true}, true
+		case "runuser":
+			return {"ugGcsw",
+				[]string{"user", "group", "supp-group", "command", "shell",
+					"whitelist-environment"}, 0, false, false}, true
+		case "chroot":
+			return {"ug", []string{"userspec", "groups"}, 1, false, false}, true
+		case "watch":
+			return {"n", []string{"interval"}, 0, false, false}, true
 		}
-		if tap_shell_is_separator(words[i]) {
-			command_start = true
-			continue
+		return {}, false
+	}
+	is_named :: proc(word: string, names: []string) -> bool {
+		if tap_shell_assignment_shaped(tap_shell_decode(word)) {
+			return false
 		}
-		switch words[i] {
-		case "then", "do", "else":
-			command_start = true
-			continue
-		}
-		if segment_program < 0 || i <= segment_program {
-			continue
-		}
-		if is_redirection, attached := tap_shell_redirection(words[i - 1]); is_redirection && !attached {
-			continue // redirection target, not a program
-		}
-		if strings.contains(tap_shell_decode(words[i]), "=") {
-			continue // assignment value, not a program
-		}
-		program := tap_program_basename(words[i])
+		program := tap_program_basename(word)
 		for name in names {
 			if program == name {
-				return i
+				return true
 			}
 		}
+		return false
 	}
-	return -1
+	// heuristic_scan finds the first named token in words[from:end]
+	// that is not a redirection target, an assignment value, or
+	// directly behind a bare option word (see above).
+	heuristic_scan :: proc(words: []string, from, end: int, names: []string) -> int {
+		for k in from ..< end {
+			if k > 0 {
+				if is_redirection, attached := tap_shell_redirection(words[k - 1]); is_redirection && !attached {
+					continue // redirection target, not a program
+				}
+			}
+			if !is_named(words[k], names) {
+				continue
+			}
+			if k > from {
+				prev := tap_shell_decode(words[k - 1])
+				if len(prev) >= 2 && prev[0] == '-' && prev != "--" &&
+				   !strings.contains(prev, "=") {
+					continue // possibly that option's operand
+				}
+			}
+			return k
+		}
+		return -1
+	}
+
+	expandable_candidate := -1
+	i := 0
+	for i < len(words) {
+		segment_end := len(words)
+		for j in i ..< len(words) {
+			if tap_shell_is_separator(words[j]) {
+				segment_end = j
+				break
+			}
+			switch words[j] {
+			case "then", "do", "else":
+				segment_end = j
+			}
+			if segment_end == j {
+				break
+			}
+		}
+		segment_program := -1
+		if idx, via_split := tap_ssh_program_index_detailed(words[i:segment_end], true); idx >= 0 && !via_split {
+			segment_program = i + idx
+		}
+		if segment_program >= 0 {
+			if spec, known := spec_for(tap_program_basename(words[segment_program])); known {
+				leading := spec.leading
+				options_done := false
+				k := segment_program + 1
+				walk: for k < segment_end {
+					if is_redirection, attached := tap_shell_redirection(words[k]); is_redirection {
+						k += 1 if attached else 2
+						continue
+					}
+					w := tap_shell_decode(words[k])
+					if !options_done && w == "--" {
+						options_done = true
+						k += 1
+						continue
+					}
+					if !options_done && len(w) > 2 && w[0] == '-' && w[1] == '-' {
+						// Long option: --name=value carries its
+						// operand; a bare operand-taking name
+						// consumes the next word.
+						name := w[2:]
+						if !strings.contains(name, "=") {
+							for operand_name in spec.operand_long {
+								if name == operand_name {
+									if spec.list_clears && name == "cpu-list" {
+										leading = 0
+									}
+									k += 1
+									break
+								}
+							}
+						}
+						k += 1
+						continue
+					}
+					if !options_done && len(w) >= 2 && w[0] == '-' && w != "-" {
+						// Short-option cluster (or a legacy
+						// numeric adjustment, `nice -10`): an
+						// operand-taking letter consumes the
+						// rest of the word, or the next word
+						// when it ends the cluster.
+						consumed_next := false
+						for j := 1; j < len(w); j += 1 {
+							if strings.index_byte(spec.operand_short, w[j]) >= 0 {
+								if spec.list_clears && w[j] == 'c' {
+									leading = 0
+								}
+								consumed_next = j == len(w) - 1
+								break
+							}
+						}
+						k += 2 if consumed_next else 1
+						continue
+					}
+					if spec.assignments && tap_shell_assignment_shaped(w) {
+						k += 1
+						continue
+					}
+					if leading > 0 {
+						leading -= 1
+						k += 1
+						continue
+					}
+					// The wrapper's command word.
+					if is_named(words[k], names) {
+						return k
+					}
+					if nested, nested_known := spec_for(tap_program_basename(words[k])); nested_known {
+						spec = nested
+						leading = spec.leading
+						options_done = false
+						k += 1
+						continue
+					}
+					if named_at := heuristic_scan(words, k + 1, segment_end, names); named_at >= 0 {
+						return named_at
+					}
+					if tap_shell_word_expandable(words[k]) && expandable_candidate < 0 {
+						expandable_candidate = k
+					}
+					break walk
+				}
+			} else if named_at := heuristic_scan(words, segment_program + 1, segment_end, names); named_at >= 0 {
+				return named_at
+			}
+		}
+		if segment_end >= len(words) {
+			break
+		}
+		i = segment_end + 1
+	}
+	return expandable_candidate
 }
 
 // Tap_Shell_Raw_Edit is one replacement in a raw (still-quoted)
@@ -2749,24 +2922,45 @@ tap_ssh_rewrite_embedded_batch_mode :: proc(words: ^[dynamic]string, script_idx:
 	return true
 }
 
-// tap_shell_has_heredoc reports whether command contains an
-// unquoted heredoc operator (`<<EOF`, `<<-EOF`, glued or spaced).
-// Rewriting such a command through tap_shell_words and joining the
-// words with single spaces corrupts it: newline tokens gain a
-// leading space, so the delimiter line (` EOF `) no longer
-// terminates the heredoc and the SSH command after it is swallowed
-// as heredoc text. Callers preserve heredoc commands unchanged
-// instead. The scan is conservative: `<<` inside single/double
-// quotes, after a backslash escape, inside a substitution
-// (`$((1<<2))`, `$(...)`, backticks), or in a #-comment is not a
-// heredoc operator, and a `<<<` herestring has no delimiter line
-// to break, so those commands keep the normal rewriting. An
-// unquoted `<<` that is really an arithmetic shift in a standalone
-// `((...))` command is preserved too; losing the enforced option
-// there is safe, breaking the transport is not.
+// tap_shell_heredoc_split scans command for its first heredoc
+// batch — the operators on one logical line (`<<EOF`, `<<-EOF`,
+// glued or spaced) and the bodies that follow that line's newline
+// in operator order. found reports whether any heredoc operator
+// was seen; ok reports whether every body terminated, in which
+// case prefix_end is the index just past the last delimiter line
+// (including its newline): command[:prefix_end] is byte-exact
+// heredoc text that rewriting must preserve, and the remainder is
+// ordinary shell text the caller may transform on its own.
+// Rewriting the whole command through tap_shell_words and joining
+// the words with single spaces would corrupt the heredoc: newline
+// tokens gain a leading space, so the delimiter line (` EOF `) no
+// longer terminates it and the SSH command after it is swallowed
+// as heredoc text.
+//
+// The scan is conservative: `<<` inside single/double quotes,
+// after a backslash escape, inside a substitution (`$((1<<2))`,
+// `$(...)`, backticks), or in a #-comment is not a heredoc
+// operator, and a `<<<` herestring has no delimiter line to break.
+// A bare `<<` inside an arithmetic command (`((1<<2)); ssh`,
+// `for ((i=1<<2;;))`) is a shift, not a heredoc: arithmetic
+// context is tracked from a `((` in command position (start, or
+// after a separator or keyword) to its matching `))`. A span that
+// hits a newline or — outside a for loop — a `;` before closing
+// is not arithmetic but nested subshells, whose heredocs stay
+// visible to the scan; an unterminated or unparseable heredoc
+// reports found without ok, so callers preserve the command.
 @(private)
-tap_shell_has_heredoc :: proc(command: string) -> bool {
+tap_shell_heredoc_split :: proc(command: string) -> (prefix_end: int, found, ok: bool) {
+	Heredoc :: struct {
+		delimiter:  string,
+		strip_tabs: bool,
+	}
+	batch: [dynamic]Heredoc
+	defer delete(batch)
 	quote: u8 = 0
+	command_start := true
+	prev_word := ""
+	word_start := -1
 	i := 0
 	for i < len(command) {
 		c := command[i]
@@ -2808,26 +3002,230 @@ tap_shell_has_heredoc :: proc(command: string) -> bool {
 			}
 			continue
 		}
+		// Arithmetic command: `((` in command position opens a
+		// context where `<<` shifts. The span must close on the
+		// same line (semicolons only in a for loop's header);
+		// otherwise it is nested subshells and the scan falls
+		// through to judge the inner text normally.
+		if c == '(' && i + 1 < len(command) && command[i + 1] == '(' &&
+		   (command_start || prev_word == "for") {
+			depth := 0
+			j := i
+			arithmetic := false
+			span: for j < len(command) {
+				sc := command[j]
+				if sc == '\n' || (sc == ';' && prev_word != "for") {
+					break span
+				}
+				if sc == '\\' && j + 1 < len(command) {
+					j += 2
+					continue
+				}
+				if end := tap_shell_skip_substitution(command, j); end > j {
+					j = end
+					continue
+				}
+				if sc == '\'' || sc == '"' {
+					j += 1
+					for j < len(command) && command[j] != sc {
+						if sc == '"' && command[j] == '\\' {
+							j += 1
+						}
+						j += 1
+					}
+					j += 1
+					continue
+				}
+				if sc == '(' {
+					depth += 1
+				} else if sc == ')' {
+					depth -= 1
+					if depth == 0 {
+						arithmetic = true
+						j += 1
+						break span
+					}
+				}
+				j += 1
+			}
+			if arithmetic {
+				i = j
+				command_start = false
+				prev_word = ""
+				word_start = -1
+				continue
+			}
+		}
 		if c == '<' && i + 1 < len(command) && command[i + 1] == '<' {
 			if i + 2 < len(command) && command[i + 2] == '<' &&
 			   (i + 3 >= len(command) || command[i + 3] != '<') {
 				i += 3 // <<< herestring: no delimiter line
 				continue
 			}
-			return true
+			j := i + 2
+			strip_tabs := false
+			if j < len(command) && command[j] == '-' {
+				strip_tabs = true
+				j += 1
+			}
+			for j < len(command) && (command[j] == ' ' || command[j] == '\t') {
+				j += 1
+			}
+			// The delimiter word, quote-removed: the body ends
+			// at a line spelling exactly this.
+			delimiter := strings.builder_make(context.temp_allocator)
+			for j < len(command) {
+				dc := command[j]
+				if dc == ' ' || dc == '\t' || dc == '\n' || dc == '\r' ||
+				   dc == ';' || dc == '|' || dc == '&' || dc == '<' ||
+				   dc == '>' || dc == '(' || dc == ')' {
+					break
+				}
+				if dc == '\\' && j + 1 < len(command) {
+					strings.write_byte(&delimiter, command[j + 1])
+					j += 2
+					continue
+				}
+				if dc == '$' && j + 2 < len(command) && command[j + 1] == '\'' {
+					j += 1 // $'EOF': ANSI-C quoting, delimiter EOF
+					dc = '\''
+				}
+				if dc == '\'' || dc == '"' {
+					j += 1
+					for j < len(command) && command[j] != dc && command[j] != '\n' {
+						if dc == '"' && command[j] == '\\' && j + 1 < len(command) &&
+						   (command[j + 1] == '$' || command[j + 1] == '`' ||
+						    command[j + 1] == '"' || command[j + 1] == '\\') {
+							j += 1
+						}
+						strings.write_byte(&delimiter, command[j])
+						j += 1
+					}
+					if j < len(command) && command[j] == dc {
+						j += 1
+					}
+					continue
+				}
+				strings.write_byte(&delimiter, dc)
+				j += 1
+			}
+			delimiter_text := strings.to_string(delimiter)
+			if len(delimiter_text) == 0 {
+				return 0, true, false
+			}
+			append(&batch, Heredoc{
+				delimiter = delimiter_text,
+				strip_tabs = strip_tabs,
+			})
+			i = j
+			command_start = false
+			prev_word = ""
+			word_start = -1
+			continue
+		}
+		if c == '\n' && len(batch) > 0 {
+			// Bodies start after this newline, in operator
+			// order, each ending at its delimiter line.
+			pos := i + 1
+			for heredoc in batch {
+				terminated := false
+				for pos <= len(command) {
+					line_end := pos
+					for line_end < len(command) && command[line_end] != '\n' {
+						line_end += 1
+					}
+					line := command[pos:line_end]
+					if len(line) > 0 && line[len(line) - 1] == '\r' {
+						line = line[:len(line) - 1]
+					}
+					if heredoc.strip_tabs {
+						line = strings.trim_left(line, "\t")
+					}
+					next := line_end + 1 if line_end < len(command) else line_end
+					if line == heredoc.delimiter {
+						pos = next
+						terminated = true
+						break
+					}
+					if line_end >= len(command) {
+						pos = line_end
+						break
+					}
+					pos = next
+				}
+				if !terminated {
+					return 0, true, false
+				}
+			}
+			return pos, true, true
+		}
+		// Track command position for the arithmetic check: a bare
+		// word ends at whitespace or a separator character, and
+		// separators and command-introducing keywords reopen
+		// command position for the next word.
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' ||
+		   c == '|' || c == '&' || c == '(' || c == ')' || c == '<' || c == '>' {
+			if word_start >= 0 {
+				prev_word = command[word_start:i]
+				word_start = -1
+				switch prev_word {
+				case "then", "do", "else", "if", "elif", "while", "until", "for", "!", "{":
+					command_start = true
+				case:
+					command_start = false
+				}
+			}
+			if c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' {
+				command_start = true
+				if c != '(' {
+					prev_word = ""
+				}
+			}
+			i += 1
+			continue
+		}
+		if word_start < 0 {
+			word_start = i
 		}
 		i += 1
 	}
-	return false
+	return 0, len(batch) > 0, false
+}
+
+// tap_ssh_transform_after_heredoc handles a command containing a
+// heredoc for the ensure helpers: the heredoc prefix is preserved
+// byte-exact (space-joining its tokenized words would indent the
+// delimiter line and break termination; see
+// tap_shell_heredoc_split), and only the text after the delimiter
+// line is transformed, and only when it names the transport —
+// directly, wrapped, or as a known wrapper's expandable command.
+// A suffix with no named transport (`done`, `echo done`) is not
+// where the enforced option belongs, and an unterminated heredoc
+// preserves the whole command. handled=false means no heredoc
+// was present and the caller transforms the command normally.
+@(private)
+tap_ssh_transform_after_heredoc :: proc(command: string, names: []string, transform: proc(string) -> string) -> (string, bool) {
+	prefix_end, found, ok := tap_shell_heredoc_split(command)
+	if !found {
+		return "", false
+	}
+	if ok && prefix_end < len(command) {
+		suffix := command[prefix_end:]
+		words := tap_shell_words(suffix)
+		if tap_ssh_invocation_index(words[:], names) >= 0 ||
+		   tap_ssh_wrapped_invocation_index(words[:], names) >= 0 {
+			return strings.concatenate(
+				{command[:prefix_end], transform(suffix)}, context.temp_allocator), true
+		}
+	}
+	return command, true
 }
 
 @(private)
 tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
-	if tap_shell_has_heredoc(command) {
-		// Space-joining the tokenized words would indent the
-		// heredoc delimiter line and break termination (see
-		// tap_shell_has_heredoc); preserve the command exactly.
-		return command
+	if result, handled := tap_ssh_transform_after_heredoc(
+		command, []string{"ssh", "ssh.exe"}, tap_ssh_ensure_batch_mode); handled {
+		return result
 	}
 	words := tap_shell_words(command)
 	if len(words) == 0 {
@@ -3035,10 +3433,10 @@ tap_is_batch_mode_assignment :: proc(s: string) -> bool {
 // tap_ssh_ensure_batch_flag appends plink/putty's -batch unless present.
 @(private)
 tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
-	if tap_shell_has_heredoc(command) {
-		// As in tap_ssh_ensure_batch_mode: preserve heredoc
-		// commands exactly instead of space-joining them.
-		return command
+	if result, handled := tap_ssh_transform_after_heredoc(
+		command, []string{"plink", "plink.exe", "putty", "putty.exe"},
+		tap_ssh_ensure_batch_flag); handled {
+		return result
 	}
 	words := tap_shell_words(command)
 	if len(words) == 0 {

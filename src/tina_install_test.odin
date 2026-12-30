@@ -2222,6 +2222,45 @@ test_queue_deferred_recovery_preserves_child_old_version :: proc(t: ^testing.T) 
 }
 
 @(test)
+test_merge_deferred_supplement_honors_settled_removal :: proc(t: ^testing.T) {
+	// A removal decision persisted in the main payload clears
+	// target_committed and settles the Install as not owed; a
+	// stale supplement written before the decision must not
+	// restore either on merge, or the retry preserves (and
+	// records an Install for) the keg recovery removed.
+	dst := Deferred_Recovery_Payload{
+		target_retained = true,
+		history_install_settled = true,
+		history_uninstall_pending = true,
+	}
+	merge_deferred_supplement(&dst, Deferred_Recovery_Payload{
+		target_committed = true,
+		history_install_pending = true,
+	})
+	testing.expect(t, !dst.target_committed, "settled removal keeps commitment cleared")
+	testing.expect(t, !dst.history_install_pending, "settled removal keeps Install settled")
+	testing.expect(t, dst.history_uninstall_pending, "Uninstall obligation survives")
+
+	// Retained-but-uncommitted alone (cleanup still pending, the
+	// Install never pending in the main payload) is the same
+	// decision and blocks the stale commitment too.
+	dst = Deferred_Recovery_Payload{target_retained = true}
+	merge_deferred_supplement(&dst, Deferred_Recovery_Payload{target_committed = true})
+	testing.expect(t, !dst.target_committed, "retained target does not regain commitment")
+
+	// Without a settled removal, supplement commitment evidence
+	// still merges, including a supplement carrying both retained
+	// and committed evidence.
+	dst = Deferred_Recovery_Payload{history_install_pending = true}
+	merge_deferred_supplement(&dst, Deferred_Recovery_Payload{
+		target_retained = true,
+		target_committed = true,
+	})
+	testing.expect(t, dst.target_committed, "unsettled payload adopts commitment")
+	testing.expect(t, dst.target_retained, "retained evidence merges")
+}
+
+@(test)
 test_submit_pending_deferred_history_recovery_committed_target :: proc(t: ^testing.T) {
 	sync.guard(&hist_test_mutex)
 	root, old_hist := setup_temp_history("pending-recovery-committed")

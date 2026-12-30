@@ -1534,26 +1534,52 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform(`timeout "$SSH_TIMEOUT" plink -batch -i key.ppk`, "plink"),
 		`timeout "$SSH_TIMEOUT" plink -batch -i key.ppk`,
 	)
-	// A heredoc command is preserved exactly: space-joining the
-	// tokenized words indents the delimiter line (` EOF `), which
-	// no longer terminates the heredoc, swallowing the SSH
-	// command after it. Both helpers preserve it, glued and
-	// tab-stripping spellings alike, and no BatchMode rewrite
-	// inside or after it is attempted.
+	// A heredoc's bytes are preserved exactly — space-joining the
+	// tokenized words would indent the delimiter line (` EOF `),
+	// which no longer terminates the heredoc, swallowing the SSH
+	// command after it — but the command after the delimiter is
+	// ordinary shell text and still gets the enforced option,
+	// glued and tab-stripping spellings alike, for plink's -batch
+	// as well as ssh's BatchMode.
 	testing.expect_value(
 		t,
 		tap_ssh_command_transform("cat <<EOF >/dev/null\nsetup\nEOF\nexec ssh", "ssh"),
-		"cat <<EOF >/dev/null\nsetup\nEOF\nexec ssh",
+		"cat <<EOF >/dev/null\nsetup\nEOF\nexec ssh -o BatchMode=yes",
 	)
 	testing.expect_value(
 		t,
 		tap_ssh_command_transform("cat <<EOF >/dev/null\nsetup\nEOF\nexec plink -i key.ppk", "plink"),
-		"cat <<EOF >/dev/null\nsetup\nEOF\nexec plink -i key.ppk",
+		"cat <<EOF >/dev/null\nsetup\nEOF\nexec plink -i key.ppk -batch",
 	)
 	testing.expect_value(
 		t,
 		tap_ssh_command_transform("cat <<-EOF\n\tsetup\n\tEOF\nssh -o BatchMode=no", "ssh"),
-		"cat <<-EOF\n\tsetup\n\tEOF\nssh -o BatchMode=no",
+		"cat <<-EOF\n\tsetup\n\tEOF\nssh -o BatchMode=yes",
+	)
+	// Multiple heredocs on one line consume their bodies in
+	// operator order before the SSH command; a quoted delimiter
+	// matches its unquoted line. A suffix naming no transport
+	// (`done`, `echo done`) is left exactly as written, as is an
+	// unterminated heredoc.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<'A' <<B\none\nA\ntwo\nB\nssh", "ssh"),
+		"cat <<'A' <<B\none\nA\ntwo\nB\nssh -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("while read -r x; do cat <<EOF\n$x\nEOF\ndone", "ssh"),
+		"while read -r x; do cat <<EOF\n$x\nEOF\ndone",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<EOF\nsetup\nEOF\necho done", "ssh"),
+		"cat <<EOF\nsetup\nEOF\necho done",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("cat <<EOF\nsetup\nexec ssh", "ssh"),
+		"cat <<EOF\nsetup\nexec ssh",
 	)
 	// `<<` that is not a heredoc operator keeps the normal
 	// rewriting: quoted, inside a substitution, in a comment, or
@@ -1577,5 +1603,82 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		t,
 		tap_ssh_command_transform(`cat <<<word; ssh`, "ssh"),
 		`cat <<<word ; ssh -o BatchMode=yes`,
+	)
+	// A bare shift in an arithmetic command is not a heredoc
+	// operator: the SSH command after it still gets BatchMode,
+	// in a standalone, conditional, and for-loop arithmetic
+	// command alike.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`((1<<2)); ssh`, "ssh"),
+		`((1<<2)) ; ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`if ((x<<2)); then ssh; fi`, "ssh"),
+		`if ((x<<2)) ; then ssh -o BatchMode=yes ; fi`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`for ((i=1<<2;i<3;i++)); do ssh; done`, "ssh"),
+		`for ((i=1<<2 ; i<3 ; i++)) ; do ssh -o BatchMode=yes ; done`,
+	)
+	// A wrapper option's operand that spells ssh is not the
+	// transport: `sudo -u ssh` runs the expandable command as
+	// user ssh, so the enforced option belongs after that
+	// command, never on sudo. Known wrappers' options and
+	// leading operands are walked to the real command word.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo -u ssh "$SSH_COMMAND"`, "ssh"),
+		`sudo -u ssh "$SSH_COMMAND" -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo -u root ssh`, "ssh"),
+		`sudo -u root ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo --user=root -- ssh`, "ssh"),
+		`sudo --user=root -- ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout -s TERM -k 5 10 ssh`, "ssh"),
+		`timeout -s TERM -k 5 10 ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout -v 10 ssh`, "ssh"),
+		`timeout -v 10 ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`nice -n 10 ssh`, "ssh"),
+		`nice -n 10 ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo timeout 10 ssh`, "ssh"),
+		`sudo timeout 10 ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`sudo -u ssh plink -i key.ppk`, "plink"),
+		`sudo -u ssh plink -i key.ppk -batch`,
+	)
+	// A program path that merely contains '=' is still the
+	// transport, while an assignment value spelling ssh is not
+	// the boundary.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 /opt/key=prod/ssh`, "ssh"),
+		`timeout 10 /opt/key=prod/ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`mywrap FOO=/usr/bin/ssh ssh`, "ssh"),
+		`mywrap FOO=/usr/bin/ssh ssh -o BatchMode=yes`,
 	)
 }
