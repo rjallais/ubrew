@@ -519,7 +519,13 @@ fake_timeout_ms_seen: bool
 @(private)
 fake_timeout_ms: c.long
 @(private)
-fake_low_speed_seen: bool
+fake_low_speed_limit_seen: bool
+@(private)
+fake_low_speed_limit: c.long
+@(private)
+fake_low_speed_time_seen: bool
+@(private)
+fake_low_speed_time: c.long
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -626,8 +632,12 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		case .TIMEOUT_MS:
 			fake_timeout_ms_seen = true
 			fake_timeout_ms = value
-		case .LOW_SPEED_LIMIT, .LOW_SPEED_TIME:
-			fake_low_speed_seen = true
+		case .LOW_SPEED_LIMIT:
+			fake_low_speed_limit_seen = true
+			fake_low_speed_limit = value
+		case .LOW_SPEED_TIME:
+			fake_low_speed_time_seen = true
+			fake_low_speed_time = value
 		}
 	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER {
 		ap: intrinsics.c_va_list
@@ -2204,18 +2214,24 @@ test_apply_curlrc_oauth2_bearer_and_max_time :: proc(t: ^testing.T) {
 	// Deadline precedence, shared by single and parallel paths.
 	fake_timeout_seen = false
 	fake_timeout_ms_seen = false
-	fake_low_speed_seen = false
+	fake_low_speed_limit_seen = false
+	fake_low_speed_time_seen = false
 	apply_transfer_timeout(&api, nil, 0, cfg.max_time_ms, cfg.has_max_time)
 	testing.expect(t, fake_timeout_ms_seen && fake_timeout_ms == 2500, "configured max-time applies at caller timeout 0")
-	testing.expect(t, !fake_timeout_seen && !fake_low_speed_seen, "no caller timeout or low-speed beside max-time")
+	testing.expect(t, !fake_timeout_seen && !fake_low_speed_limit_seen && !fake_low_speed_time_seen, "no caller timeout or low-speed beside max-time")
 	fake_timeout_ms_seen = false
 	apply_transfer_timeout(&api, nil, 30, cfg.max_time_ms, cfg.has_max_time)
 	testing.expect(t, fake_timeout_seen && fake_timeout == 30, "explicit caller timeout wins over max-time")
-	testing.expect(t, !fake_timeout_ms_seen && !fake_low_speed_seen, "max-time not applied beside caller timeout")
+	testing.expect(t, !fake_timeout_ms_seen && !fake_low_speed_limit_seen && !fake_low_speed_time_seen, "max-time not applied beside caller timeout")
 	fake_timeout_seen = false
 	apply_transfer_timeout(&api, nil, 0, 0, false)
-	testing.expect(t, fake_low_speed_seen, "low-speed fallback when neither supplies a deadline")
+	testing.expect(t, fake_low_speed_limit_seen && fake_low_speed_limit == 1, "low-speed limit 1 in fallback")
+	testing.expect(t, fake_low_speed_time_seen && fake_low_speed_time == 60, "low-speed time 60 in fallback")
 	testing.expect(t, !fake_timeout_seen && !fake_timeout_ms_seen, "no deadline option in fallback")
+	// The short -m form maps to max-time too.
+	cfg = {}
+	parse_curlrc_proxy_into("-m 4\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 4000, "-m short form parsed as max-time")
 	// max-time = 0 clears an earlier value, as in the tool.
 	cfg = {}
 	parse_curlrc_proxy_into("max-time = 2\nmax-time = 0\n", &cfg)

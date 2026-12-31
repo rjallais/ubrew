@@ -1151,6 +1151,38 @@ test_consume_persists_in_process_removal_before_report_retention :: proc(t: ^tes
 		testing.expect(t, !bar_loaded.removed_ubrew_owned, "foreign removal ownership persisted as foreign")
 		testing.expect(t, !bar_loaded.history_uninstall_pending, "no Uninstall pending for a foreign keg")
 	}
+	// Durable owned removal plus an in-process foreign prior
+	// removal: the owned fact and its pending Uninstall
+	// survive, and the prior removal records separately.
+	baz_keg := fmt.tprintf("%s/Cellar/baz/1.0", base)
+	_ = os.make_directory_all(baz_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", baz_keg), "{}")
+	baz_payload := Deferred_Recovery_Payload{
+		pid = i64(os.get_pid()),
+		name = "baz",
+		version = "1.0",
+		old_version = "0.9",
+		snapshot_name = "baz",
+		snapshot_failed_version = "1.0",
+		result_file = fmt.tprintf("%s/report", blocker),
+		history_install_pending = true,
+		history_uninstall_pending = true,
+		history_event_id = "deferred:baz:in-process-test",
+		removed_version = "0.5",
+		removed_ubrew_owned = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, baz_payload), "persist baz payload with owned removal")
+	testing.expect(t, !consume_deferred_recovery("baz", "1.0", "deferred:baz:in-process-test", "", "0.9", false),
+		"unreadable report retains baz consume")
+	baz_loaded, baz_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "baz", posix.pid_t(os.get_pid())), "baz")
+	testing.expect(t, baz_ok, "retained baz payload reloads")
+	if baz_ok {
+		defer destroy_deferred_recovery_payload(&baz_loaded)
+		testing.expect_value(t, baz_loaded.removed_version, "0.5")
+		testing.expect(t, baz_loaded.removed_ubrew_owned, "owned removal fact preserved")
+		testing.expect(t, baz_loaded.removed_prior, "foreign prior removal recorded separately")
+		testing.expect(t, baz_loaded.history_uninstall_pending, "owned Uninstall still pending")
+	}
 }
 
 @(test)
@@ -1762,8 +1794,26 @@ test_submit_pending_deferred_history_upgrade_and_removed_target :: proc(t: ^test
 	// the report's lock-time prior_version decides which
 	// removal pair wins, not the stale snapshot.
 	submit_pending_deferred_history("stale", "2.0", "0.5", true, true, early_report, true, Marker_Recovery{}, "deferred:stale:1:report", false, "1.0", true)
+	// Durable owned removal of an older keg, foreign prior
+	// removal in the report: the owned Uninstall still records
+	// and the replacement is an Install, not an Upgrade from
+	// the deleted prior keg.
+	foreign_prior_report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = false,
+		removed_version = "1.0",
+		prior_version = "1.0",
+		committed_version = "2.0",
+	}
+	submit_pending_deferred_history("ownedforeign", "2.0", "1.0", true, true, foreign_prior_report, true, Marker_Recovery{}, "deferred:ownedforeign:1:report", false, "0.5", true)
 	names, entries := history.load(context.allocator)
 	defer history.destroy(&names, &entries)
+	owned_foreign := entries["ownedforeign"]
+	testing.expect_value(t, len(owned_foreign), 2)
+	if len(owned_foreign) == 2 {
+		testing.expect(t, owned_foreign[0].action == "uninstall" && owned_foreign[0].version == "0.5", "owned obligation Uninstall recorded")
+		testing.expect(t, owned_foreign[1].action == "install" && owned_foreign[1].version == "2.0", "foreign prior removal records Install")
+	}
 	bar := entries["bar"]
 	testing.expect_value(t, len(bar), 2)
 	if len(bar) == 2 {

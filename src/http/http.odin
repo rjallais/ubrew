@@ -775,7 +775,7 @@ curlrc_unquote :: proc(value: string) -> string {
 }
 
 // curlrc_option splits one config line into option name and raw
-// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`/`-1`
+// value. Accepts long names with or without `--`, short `-x`/`-U`/`-u`/`-p`/`-m`/`-1`
 // forms, and whitespace/`=`/`:` separators. ok=false for blank,
 // comment, and unparseable lines.
 @(private)
@@ -804,6 +804,8 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "cert"
 		case 'H':
 			name = "header"
+		case 'm':
+			name = "max-time"
 		case 'n':
 			name = "netrc"
 		case '1':
