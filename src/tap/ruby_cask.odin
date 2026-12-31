@@ -5079,6 +5079,11 @@ Ruby_Pending_Loop :: struct {
 Ruby_Local_Opener :: struct {
 	pos:  int,
 	hard: bool,
+	// depth is the scan depth before this opener: a
+	// conditional between two same-segment blocks consumes a
+	// depth level no opener reports, so the opener's index
+	// is not its depth and the inner frame outlived its end.
+	depth: int,
 }
 
 @(private)
@@ -5894,7 +5899,7 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 	openers := make([dynamic]Ruby_Local_Opener, 0, len(frames), context.temp_allocator)
 	for frame in frames {
 		if frame.truncate && frame.opener_pos >= 0 {
-			append(&openers, Ruby_Local_Opener{pos = frame.opener_pos, hard = frame.opener_hard})
+			append(&openers, Ruby_Local_Opener{pos = frame.opener_pos, hard = frame.opener_hard, depth = frame.depth_before})
 		}
 	}
 	result.openers = openers[:]
@@ -6240,6 +6245,16 @@ percent_literal_end :: proc(s: string, i: int, locals: []string = nil) -> int {
 
 @(private)
 percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, operand_local_override := -1) -> int {
+	// A % in method-name position (`def %(other)`, `def
+	// self.%(other)`, the `:%` symbol, `alias %`) names the
+	// modulo operator method, not a percent literal: reading
+	// `%(other)` as a literal left the parameter unrecorded,
+	// so a later `other %q+1` opened a literal hiding the
+	// sha256. Same position rule as the backtick operator;
+	// `caveats %(text)` keeps its literal.
+	if ruby_backtick_is_method_name(s, i) {
+		return -1
+	}
 	j := i + 1
 	if j >= len(s) {
 		return -1
@@ -7655,17 +7670,26 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 			len(result.openers) <= delta
 		base_frames := len(tracker.local_frames)
 		if multi {
-			for opener, k in result.openers {
+			for opener in result.openers {
 				append(&tracker.local_frames, Ruby_Local_Frame{
 					names = make([dynamic]string, 0, 4, context.temp_allocator),
-					depth = tracker.local_depth + k,
+					depth = tracker.local_depth + opener.depth,
 					hard  = opener.hard,
 				})
 			}
 		} else if pushed {
+			// A single block after a conditional on the same
+			// segment (`if x then items.each do |caveats|`)
+			// opens at the conditional's depth, not the
+			// segment base: its parameter must die at the
+			// block's end, one level before the conditional's.
+			frame_depth := tracker.local_depth
+			if !merged && len(result.openers) == 1 {
+				frame_depth += result.openers[0].depth
+			}
 			append(&tracker.local_frames, Ruby_Local_Frame{
 				names = make([dynamic]string, 0, 4, context.temp_allocator),
-				depth = tracker.local_depth,
+				depth = frame_depth,
 				hard  = result.opener_hard && !opener_in_prefix,
 			})
 		}
@@ -7832,6 +7856,65 @@ ruby_tracker_record_heredoc_body :: proc(tracker: ^Ruby_Noncode_Tracker, line: s
 	}
 }
 
+// ruby_tracker_record_literal_continuation records locals bound
+// by interpolation code on a multiline literal's continuation
+// line: `note = "#{` / `total = 10` / `}"` binds total in the
+// enclosing scope, but the continuation returned as non-code
+// without recording it, so a later `total %q+1` read as a
+// percent literal hiding the sha256. The line is replayed
+// through a copy of the literal state byte by byte; bytes
+// consumed while the innermost frame is interpolation code
+// are code, everything else (literal text, nested literal
+// bodies, the closing delimiter and the remainder after it,
+// which the caller records as ordinary code) is masked out.
+@(private)
+ruby_tracker_record_literal_continuation :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) {
+	if !tracker.literal.interpolating && tracker.literal.stack_count == 0 {
+		return
+	}
+	if len(tracker.local_frames) == 0 {
+		return
+	}
+	state := tracker.literal
+	code := make([]byte, len(line), context.temp_allocator)
+	for i in 0 ..< len(code) {
+		code[i] = ' '
+	}
+	i := 0
+	for i < len(line) {
+		in_interp := state.stack_count > 0 &&
+			state.stack[state.stack_count - 1].kind == 'i'
+		rest, closed := ruby_literal_continuation(&state, line[i:])
+		next := i + rest
+		if next <= i {
+			next = i + 1
+		}
+		if in_interp {
+			for k in i ..< min(next, len(line)) {
+				code[k] = line[k]
+			}
+		}
+		if closed {
+			break
+		}
+		i = next
+	}
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
+	_ = ruby_scan_local_assignments(string(code), &set)
+	// Nested interpolation inside a nested literal on this
+	// line is already code above; assignments in the masked
+	// scan's own literals were blanked by the mask, so also
+	// extract from the code text as the single-line path does.
+	ruby_record_interpolation_locals(string(code), ruby_tracker_visible_locals(tracker), &set)
+	for entry in set.entries {
+		if entry.pos < 0 {
+			continue
+		}
+		ruby_tracker_frame_add(&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+	}
+}
+
 // ruby_effective_code_line returns the code portion of line, or
 // ("", false) when the line is heredoc body/terminator, block-comment
 // text, multiline percent-literal content, or the __END__ marker /
@@ -7870,6 +7953,7 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		return "", false
 	}
 	if tracker.literal.active {
+		ruby_tracker_record_literal_continuation(tracker, line)
 		rest, closed := ruby_literal_continuation(&tracker.literal, line)
 		if !closed {
 			return "", false

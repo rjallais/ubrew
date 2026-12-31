@@ -5380,6 +5380,24 @@ Cask_Artifact_Record :: struct {
 	digest: string `json:"digest,omitempty"`,
 }
 
+// cask_artifact_file_digest streams a regular file through
+// SHA-256 in fixed chunks: reading each tree entry whole into
+// the temp allocator retained every file's buffer for the whole
+// digest, so a 500MiB tree held ~500MiB of payload beside the
+// entry index during install recording and manifest removal.
+@(private)
+cask_artifact_file_digest :: proc(path: string) -> (string, bool) {
+	digest, herr := hash.hash_file_by_name(hash.Algorithm.SHA256, path, false, context.temp_allocator)
+	if herr != nil {
+		return "", false
+	}
+	encoded, enc_err := hex.encode(digest, context.temp_allocator)
+	if enc_err != nil {
+		return "", false
+	}
+	return strings.to_lower(string(encoded), context.temp_allocator), true
+}
+
 // cask_artifact_digest computes the content identity recorded
 // for a copied artifact: a regular file's SHA-256, or for a
 // tree the SHA-256 of its sorted entries (relative path, type,
@@ -5396,16 +5414,7 @@ cask_artifact_digest :: proc(path: string, tree: bool) -> (string, bool) {
 		if type != .Regular {
 			return "", false
 		}
-		data, rerr := os.read_entire_file(path, context.temp_allocator)
-		if rerr != nil {
-			return "", false
-		}
-		digest := hash.hash_bytes(hash.Algorithm.SHA256, data, context.temp_allocator)
-		encoded, enc_err := hex.encode(digest, context.temp_allocator)
-		if enc_err != nil {
-			return "", false
-		}
-		return strings.to_lower(string(encoded), context.temp_allocator), true
+		return cask_artifact_file_digest(path)
 	}
 	if type != .Directory {
 		return "", false
@@ -5421,16 +5430,11 @@ cask_artifact_digest :: proc(path: string, tree: bool) -> (string, bool) {
 		}
 		#partial switch info.type {
 		case .Regular:
-			data, rerr := os.read_entire_file(info.fullpath, context.temp_allocator)
-			if rerr != nil {
+			file_digest, digest_ok := cask_artifact_file_digest(info.fullpath)
+			if !digest_ok {
 				return "", false
 			}
-			digest := hash.hash_bytes(hash.Algorithm.SHA256, data, context.temp_allocator)
-			encoded, enc_err := hex.encode(digest, context.temp_allocator)
-			if enc_err != nil {
-				return "", false
-			}
-			append(&entries, fmt.tprintf("%s\x00file\x00%s", rel, string(encoded)))
+			append(&entries, fmt.tprintf("%s\x00file\x00%s", rel, file_digest))
 		case .Symlink:
 			target, lerr := os.read_link(info.fullpath, context.temp_allocator)
 			if lerr != nil {
@@ -5614,6 +5618,114 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 	return records[:], .Present
 }
 
+// cask_artifact_type_mismatch reports whether the entry at path
+// is proven to be a different kind than the record describes
+// (a recorded file replaced by a directory, a recorded tree by
+// a regular file, either by a special file): a foreign
+// replacement to preserve, completing the record, rather than
+// an inspection failure to retry forever. Absence and
+// uninspectable entries are not mismatches.
+@(private)
+cask_artifact_type_mismatch :: proc(path: string, tree: bool) -> bool {
+	fi, ferr := os.lstat(path, context.temp_allocator)
+	if ferr != nil {
+		return false
+	}
+	type := fi.type
+	os.file_info_delete(fi, context.temp_allocator)
+	return type != (.Directory if tree else .Regular)
+}
+
+// remove_copied_cask_artifact_claimed deletes a copied artifact
+// whose digest matched the record, claiming it first: the
+// per-cask lock does not exclude another cask's install copying
+// a new file to the same generic target between the digest
+// check and a plain delete, which removed the other cask's
+// file while its receipt still listed it. The destination is
+// renamed no-replace to a claim sibling, the claimed entry is
+// re-digested, and only an exact match is deleted; a changed
+// or type-replaced entry is restored and completes the record
+// (it is no longer ours), an uninspectable one is restored and
+// stays incomplete, and a destination recreated meanwhile is
+// never clobbered. Where the filesystem cannot claim
+// atomically, the digest is rechecked immediately before a
+// plain remove, as for owned links.
+@(private)
+remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index: ^Stranded_Claim_Index) -> bool {
+	lock_fd, lock_ok := claim_dir_lock_guard(record.path)
+	if !lock_ok {
+		fmt.printf("ubrew: could not acquire claim lock for %s; leaving it in place\n", record.path)
+		return false
+	}
+	defer release_claim_dir_lock(lock_fd)
+	claim_path, meta_path, claim_result := claim_destination(index, ".ubrew-remove-", record.path)
+	switch claim_result {
+	case .Claimed:
+	case .Unsupported:
+		warn_rename_no_replace_unsupported(index)
+		current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
+		if !digest_ok {
+			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist ||
+			   cask_artifact_type_mismatch(record.path, record.tree) {
+				return true
+			}
+			return false
+		}
+		if current_digest != record.digest {
+			return true // replacement preserved
+		}
+		return remove_cask_artifact(record.path, record.tree)
+	case .Failed, .Exhausted:
+		// No atomic claim: a plain remove could delete a
+		// competitor's replacement. Confirmed absence, a
+		// type replacement, or changed content completes;
+		// anything else stays incomplete for retry.
+		current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
+		if !digest_ok {
+			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist ||
+			   cask_artifact_type_mismatch(record.path, record.tree) {
+				return true
+			}
+			fmt.printf("ubrew: could not claim copied artifact %s for removal; leaving it in place\n", record.path)
+			return false
+		}
+		if current_digest != record.digest {
+			return true
+		}
+		fmt.printf("ubrew: could not claim copied artifact %s for removal; leaving it in place\n", record.path)
+		return false
+	}
+	defer note_claim_operation_complete(claim_path, meta_path)
+	claimed_digest, digest_ok := cask_artifact_digest(claim_path, record.tree)
+	if digest_ok && claimed_digest == record.digest {
+		if !remove_cask_artifact(claim_path, record.tree) {
+			if restore_claim(index, claim_path, record.path) {
+				_ = remove_claim_metadata(meta_path)
+			} else {
+				fmt.printf("ubrew: claimed copied artifact retained at %s\n", claim_path)
+			}
+			return false
+		}
+		return remove_claim_metadata(meta_path)
+	}
+	// The entry actually claimed changed since the check (or
+	// could not be verified): restore it without replacing
+	// anything recreated at the destination. A proven change
+	// or type replacement completes the record; an
+	// uninspectable entry of the recorded type may still be
+	// ours, so it stays incomplete for retry.
+	proven_foreign := (digest_ok && claimed_digest != record.digest) ||
+		cask_artifact_type_mismatch(claim_path, record.tree)
+	if restore_claim(index, claim_path, record.path) {
+		if proven_foreign {
+			fmt.printf("ubrew: preserving %s: content changed since install\n", record.path)
+		}
+		return proven_foreign && remove_claim_metadata(meta_path)
+	}
+	fmt.printf("ubrew: copied artifact %s changed during removal; displaced entry retained at %s\n", record.path, claim_path)
+	return false
+}
+
 // remove_cask_artifact_records removes every manifest record,
 // reporting whether all removals succeeded and whether a
 // .desktop record was among them (mime defaults cleared here,
@@ -5717,6 +5829,18 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 				clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 				continue
 			}
+			// A proven type replacement (recorded file now a
+			// directory, recorded tree now a file) is a
+			// foreign entry to preserve, completing the
+			// record like changed content; only a genuine
+			// inspection failure of the recorded type stays
+			// incomplete, or every retry fails on the same
+			// replacement and retains the Caskroom entry.
+			if cask_artifact_type_mismatch(record.path, record.tree) {
+				fmt.printf("ubrew: preserving %s: replaced since install\n", record.path)
+				clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+				continue
+			}
 			fmt.printf("ubrew: could not verify copied artifact %s; leaving it in place\n", record.path)
 			ok = false
 			continue
@@ -5726,7 +5850,7 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 			continue
 		}
-		ok = remove_cask_artifact(record.path, record.tree) && ok
+		ok = remove_copied_cask_artifact_claimed(record, idx) && ok
 		clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 	}
 	return ok, removed_desktop
@@ -6147,6 +6271,61 @@ materialize_preflight_files :: proc(extract_dir: string, preflight_files: []cask
 	return true
 }
 
+// generic_dir_destination_prepare makes a generic directory
+// artifact's destination safe to copy onto and later record
+// as owned. cp -R into an existing populated directory merges
+// the source inside it, and recording the whole destination
+// then made uninstall delete the user's pre-existing files
+// with the copied tree. An absent destination is ready; an
+// empty directory is removed so the copy lands at the target
+// itself; a populated destination is cleared only when a
+// prior manifest record (the installed receipt's, or one
+// recorded earlier in this install) proves this cask owns
+// its exact current content — a reinstall of its own tree.
+// Anything else refuses, preserving the user's files.
+@(private)
+generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
+	fi, ferr := os.lstat(dest, context.temp_allocator)
+	if ferr != nil {
+		return ferr == .Not_Exist
+	}
+	type := fi.type
+	os.file_info_delete(fi, context.temp_allocator)
+	if type != .Directory {
+		return false
+	}
+	infos, rerr := os.read_directory_by_path(dest, -1, context.allocator)
+	if rerr != nil {
+		return false
+	}
+	empty := len(infos) == 0
+	os.file_info_slice_delete(infos, context.allocator)
+	if empty {
+		return os.remove(dest) == nil
+	}
+	if !is_safe_to_remove_dir(dest) {
+		return false
+	}
+	normalized := normalize_cask_artifact_path(dest)
+	if len(normalized) == 0 {
+		return false
+	}
+	proven_ours :: proc(records: []Cask_Artifact_Record, normalized, dest: string) -> bool {
+		for record in records {
+			if record.path == normalized && record.tree && len(record.digest) > 0 {
+				current_digest, digest_ok := cask_artifact_digest(dest, true)
+				return digest_ok && current_digest == record.digest
+			}
+		}
+		return false
+	}
+	if proven_ours(prior_records, normalized, dest) ||
+	   (current_records != nil && proven_ours(current_records[:], normalized, dest)) {
+		return os.remove_all(dest) == nil
+	}
+	return false
+}
+
 install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
 	if len(c.url) == 0 {
 		fmt.println("Error: Cask has no download URL.")
@@ -6277,6 +6456,14 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 	// Track installed .desktop files for desktop database and MIME registration
 	installed_desktop_files := make([dynamic]string, context.temp_allocator)
 
+	// Prior manifest, for proving a populated generic
+	// directory destination is this cask's own earlier tree
+	// before clearing it (see generic_dir_destination_prepare).
+	prior_records, prior_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flat))
+	if prior_state != .Present {
+		prior_records = nil
+	}
+
 	// Copy generic artifacts to target
 	for art in c.artifacts {
 		if ga, ok := art.(cask.Generic_Artifact); ok {
@@ -6303,6 +6490,10 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 			_ = os.make_directory_all(parent_dir, os.perm(0o755))
 
 			if os.is_dir(src) {
+				if !generic_dir_destination_prepare(resolved_target, prior_records, records) {
+					fmt.printf("Error: refusing to copy generic directory artifact over existing destination %s (not empty and not proven to be this cask's own tree); leaving it in place\n", resolved_target)
+					return false
+				}
 				// Copy directory recursively
 				if !platform.cp_fallback(src, resolved_target) {
 					fmt.printf("Error: failed copying generic directory artifact to %s\n", resolved_target)
@@ -6325,7 +6516,6 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 					_ = os.write_entire_file_from_string(resolved_target, new_text)
 				}
 			}
-			record_cask_artifact(records, resolved_target, generic_is_dir)
 			if strings.has_suffix(resolved_target, "custom_allowed_browsers") {
 				if contents, err := os.read_entire_file_from_path(resolved_target, context.temp_allocator); err == nil {
 					text := string(contents)
@@ -6333,6 +6523,11 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 					_ = os.write_entire_file_from_string(resolved_target, new_text)
 				}
 			}
+			// Record after every post-copy adjustment: recording
+			// before the custom_allowed_browsers append made
+			// manifest cleanup treat the installer's own change
+			// as a foreign replacement and leave the file behind.
+			record_cask_artifact(records, resolved_target, generic_is_dir)
 
 			installed += 1
 		}

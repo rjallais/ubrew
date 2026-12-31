@@ -1150,11 +1150,84 @@ curlrc_max_time_ms :: proc(value: string) -> (c.long, bool) {
 	if i != len(value) {
 		return 0, false
 	}
-	seconds, parse_ok := strconv.parse_f64(value)
-	if !parse_ok || seconds < 0 || seconds != seconds || seconds > 9.0e15 {
+	// Convert the decimal exactly: binary floating point turns
+	// 1.001s into 1000.999...ms, truncating to 1000 instead of
+	// the tool's 1001. The mantissa digits (integer and fraction
+	// concatenated) scale by 10^(exponent - fraction digits + 3);
+	// a negative scale truncates sub-millisecond residue, as the
+	// tool does, without rounding genuine fractions up.
+	mantissa := make([dynamic]byte, 0, len(value), context.temp_allocator)
+	frac_digits := 0
+	seen_dot := false
+	idx := 0
+	if idx < len(value) && value[idx] == '+' {
+		idx += 1
+	}
+	for idx < len(value) && ((value[idx] >= '0' && value[idx] <= '9') || value[idx] == '.') {
+		if value[idx] == '.' {
+			seen_dot = true
+		} else {
+			append(&mantissa, value[idx])
+			if seen_dot {
+				frac_digits += 1
+			}
+		}
+		idx += 1
+	}
+	exponent := 0
+	if idx < len(value) && (value[idx] == 'e' || value[idx] == 'E') {
+		idx += 1
+		exp_sign := 1
+		if idx < len(value) && (value[idx] == '+' || value[idx] == '-') {
+			if value[idx] == '-' {
+				exp_sign = -1
+			}
+			idx += 1
+		}
+		for idx < len(value) && value[idx] >= '0' && value[idx] <= '9' {
+			// Clamp: beyond this the result is certainly
+			// either over the cap or truncated to zero.
+			if exponent < 100000 {
+				exponent = exponent * 10 + int(value[idx] - '0')
+			}
+			idx += 1
+		}
+		exponent *= exp_sign
+	}
+	// Strip leading zeros; an all-zero mantissa is the cleared
+	// deadline whatever the exponent says.
+	start := 0
+	for start < len(mantissa) && mantissa[start] == '0' {
+		start += 1
+	}
+	if start == len(mantissa) {
+		return 0, true
+	}
+	digit_bytes := mantissa[start:]
+	scale := exponent - frac_digits + 3
+	if scale < 0 {
+		if -scale >= len(digit_bytes) {
+			return 0, true // sub-millisecond: truncates to zero
+		}
+		digit_bytes = digit_bytes[:len(digit_bytes) + scale]
+		scale = 0
+	}
+	// Cap at 9e18ms (9e15s, the previous float bound): more
+	// digits than that cannot fit the c.long deadline.
+	if len(digit_bytes) + scale > 19 {
 		return 0, false
 	}
-	return c.long(seconds * 1000), true
+	result: i128 = 0
+	for d in digit_bytes {
+		result = result * 10 + i128(d - '0')
+	}
+	for _ in 0 ..< scale {
+		result *= 10
+	}
+	if result > 9_000_000_000_000_000_000 {
+		return 0, false
+	}
+	return c.long(result), true
 }
 
 // curlrc_split_cert splits a `cert file:password` value at the

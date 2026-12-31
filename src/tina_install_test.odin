@@ -1561,6 +1561,22 @@ test_ack_deferred_history_payload_binds_attempt_identity :: proc(t: ^testing.T) 
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "parked", 4246)), "payload acked once markers are gone")
 	testing.expect_value(t, supplement_count(base, "parked"), 0)
 
+	// Extraction-stage cleanup incomplete (rack unenumerable:
+	// a regular file where Cellar/<name> belongs): the payload
+	// is the stage's only retry record and ack retains it even
+	// though history settled and no marker survives. Once the
+	// stage cleanup can complete, the same ack retires it.
+	seed(base, "staged", fmt.tprintf("%s/ubrew_inst_result_old", base), 4247)
+	_ = os.make_directory_all(fmt.tprintf("%s/Cellar", base), os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/Cellar/staged", base), "not a rack")
+	ack_deferred_history_payload("staged", 4247, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, os.exists(deferred_recovery_path(base, "staged", 4247)), "payload retained while stage cleanup incomplete")
+	testing.expect_value(t, supplement_count(base, "staged"), 1)
+	_ = os.remove(fmt.tprintf("%s/Cellar/staged", base))
+	ack_deferred_history_payload("staged", 4247, "/tmp/ubrew_inst_result_old")
+	testing.expect(t, !os.exists(deferred_recovery_path(base, "staged", 4247)), "payload acked once stage cleanup completes")
+	testing.expect_value(t, supplement_count(base, "staged"), 0)
+
 	// Identity helpers: basename comparison, empty never
 	// matches and is never a proven mismatch.
 	testing.expect(t, deferred_attempt_report_matches("/a/report-1", "/b/report-1"), "same basename matches")
@@ -4662,4 +4678,103 @@ test_deferred_recovery_unreadable_alt_kept :: proc(t: ^testing.T) {
 	// unreadable record (root-proof read failure).
 	testing.expect(t, os.make_directory(alt, os.perm(0o755)) == nil, "plant unreadable alt record")
 	testing.expect_value(t, deferred_recovery_path(base, "org/repo/foo", 4242), alt)
+}
+
+// A pending standalone payload with no recorded report at a
+// PID a later supervised child reuses, for a different
+// version, is that earlier attempt's obligation: queueing the
+// child must not merge its version into the earlier payload's
+// commitment/event identity (recording a version never
+// installed under the earlier event), nor inherit that
+// identity. The child queues beside it as a supplement.
+@(test)
+test_queue_deferred_recovery_foreign_standalone_payload :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-foreign-standalone-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	sync.mutex_lock(&deferred_install_reap_mu)
+	for &entry in deferred_install_reaps {
+		destroy_deferred_entry(&entry)
+	}
+	deferred_install_reaps = nil
+	sync.mutex_unlock(&deferred_install_reap_mu)
+	defer {
+		sync.mutex_lock(&deferred_install_reap_mu)
+		for &entry in deferred_install_reaps {
+			destroy_deferred_entry(&entry)
+		}
+		deferred_install_reaps = nil
+		sync.mutex_unlock(&deferred_install_reap_mu)
+	}
+
+	standalone := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "1.0",
+		snapshot_name = "foo",
+		snapshot_failed_version = "1.0",
+		target_committed = true,
+		history_install_pending = true,
+		history_event_id = "deferred:foo:4242:standalone-1",
+	}
+	testing.expect(t, persist_deferred_recovery(base, standalone), "persist standalone payload")
+	queue_deferred_recovery(
+		4242, "foo", "2.0", "1.0", false, true,
+		Keg_Repair_Snapshots{name = "foo", failed_version = "2.0"},
+		history_install_pending = true,
+		attempt_result_file = fmt.tprintf("%s/ubrew_inst_result_child", base),
+	)
+	loaded, loaded_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "foo", 4242), "foo")
+	testing.expect(t, loaded_ok, "standalone payload still loads")
+	if loaded_ok {
+		testing.expect_value(t, loaded.version, "1.0")
+		testing.expect_value(t, loaded.history_event_id, "deferred:foo:4242:standalone-1")
+		testing.expect(t, loaded.target_committed, "standalone commitment retained")
+		destroy_deferred_recovery_payload(&loaded)
+	}
+	supplements, supplement_read_failed := load_deferred_supplements(base, "foo", 4242)
+	defer destroy_deferred_supplements(&supplements)
+	testing.expect(t, !supplement_read_failed, "supplements readable")
+	testing.expect_value(t, len(supplements), 1)
+	if len(supplements) == 1 {
+		child := supplements[0].payload
+		testing.expect_value(t, child.version, "2.0")
+		testing.expect(t, !child.target_committed, "child does not inherit standalone commitment")
+		testing.expect(t, child.history_event_id != "deferred:foo:4242:standalone-1",
+			"child does not inherit standalone event identity")
+		testing.expect(t, deferred_supplement_identity_mismatch(child, standalone),
+			"child supplement is a different attempt than standalone payload")
+	}
+	sync.mutex_lock(&deferred_install_reap_mu)
+	testing.expect_value(t, len(deferred_install_reaps), 1)
+	if len(deferred_install_reaps) == 1 {
+		testing.expect_value(t, deferred_install_reaps[0].version, "2.0")
+		testing.expect(t, deferred_install_reaps[0].history_event_id != "deferred:foo:4242:standalone-1",
+			"queued entry does not inherit standalone event identity")
+	}
+	sync.mutex_unlock(&deferred_install_reap_mu)
 }

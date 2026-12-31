@@ -2461,6 +2461,115 @@ test_cask_artifact_manifest_copied_identity :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_file(legacy), "legacy record without identity preserved")
 }
 
+// A recorded copied file replaced by a directory (and a
+// recorded tree replaced by a file) is a foreign replacement
+// to preserve, completing removal instead of failing every
+// retry on the same entry. The claimed removal re-digests
+// what it actually claimed, so a replacement landing between
+// the caller's digest check and the delete is restored, not
+// deleted.
+@(test)
+test_cask_artifact_manifest_type_replacement_and_claim :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-manifest-type-replacement")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/.metadata", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/share", base))
+
+	file_now_dir := fmt.tprintf("%s/share/helper", base)
+	write_test_file(t, file_now_dir, "app-a")
+	file_digest, _ := cask_artifact_digest(file_now_dir, false)
+	_ = os.remove(file_now_dir)
+	mkdir_p(t, file_now_dir)
+	write_test_file(t, fmt.tprintf("%s/user-data", file_now_dir), "mine")
+
+	tree_now_file := fmt.tprintf("%s/share/app-data", base)
+	mkdir_p(t, tree_now_file)
+	write_test_file(t, fmt.tprintf("%s/data", tree_now_file), "x")
+	tree_digest, _ := cask_artifact_digest(tree_now_file, true)
+	_ = os.remove_all(tree_now_file)
+	write_test_file(t, tree_now_file, "user file")
+
+	records := []Cask_Artifact_Record{
+		{path = file_now_dir, digest = file_digest},
+		{path = tree_now_file, tree = true, digest = tree_digest},
+	}
+	ok, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "type replacements complete manifest removal")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/user-data", file_now_dir)), "replacement directory preserved")
+	testing.expect(t, os.is_file(tree_now_file), "replacement file preserved")
+
+	// Claimed removal with content replaced after the digest
+	// check: the claimed entry is re-digested and restored.
+	raced := fmt.tprintf("%s/share/raced", base)
+	write_test_file(t, raced, "app-a")
+	raced_digest, _ := cask_artifact_digest(raced, false)
+	write_test_file(t, raced, "app-b-new-copy")
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	testing.expect(t, remove_copied_cask_artifact_claimed(
+		Cask_Artifact_Record{path = raced, digest = raced_digest}, &index),
+		"claimed removal of replacement completes")
+	raced_data, raced_err := os.read_entire_file(raced, context.temp_allocator)
+	testing.expect(t, raced_err == nil && string(raced_data) == "app-b-new-copy",
+		"another cask's newly copied file restored, not deleted")
+
+	// Claimed removal of the exact recorded content deletes it.
+	write_test_file(t, raced, "app-a")
+	testing.expect(t, remove_copied_cask_artifact_claimed(
+		Cask_Artifact_Record{path = raced, digest = raced_digest}, &index),
+		"claimed removal of recorded copy completes")
+	testing.expect(t, !os.exists(raced), "recorded copy deleted through claim")
+}
+
+// A generic directory artifact must not copy into a
+// populated destination and record the user's files as owned:
+// only an absent/empty destination, or a tree a prior manifest
+// proves is this cask's own exact content, is cleared.
+@(test)
+test_generic_dir_destination_prepare :: proc(t: ^testing.T) {
+	base := test_cellar(t, "generic-dir-destination")
+	defer os.remove_all(base)
+	dest := fmt.tprintf("%s/config/app", base)
+	mkdir_p(t, dest)
+	write_test_file(t, fmt.tprintf("%s/user-settings", dest), "mine")
+	testing.expect(t, !generic_dir_destination_prepare(dest, nil),
+		"populated foreign destination refused")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/user-settings", dest)),
+		"user files preserved on refusal")
+
+	// Proven own tree (prior manifest digest matches): cleared.
+	digest, digest_ok := cask_artifact_digest(dest, true)
+	testing.expect(t, digest_ok, "digest of existing tree")
+	prior := []Cask_Artifact_Record{{path = normalize_cask_artifact_path(dest), tree = true, digest = digest}}
+	testing.expect(t, generic_dir_destination_prepare(dest, prior),
+		"proven own tree cleared for reinstall")
+	testing.expect(t, !os.exists(dest), "own tree removed before copy")
+
+	// Changed since the record: no longer proven, refused.
+	mkdir_p(t, dest)
+	write_test_file(t, fmt.tprintf("%s/user-settings", dest), "changed")
+	testing.expect(t, !generic_dir_destination_prepare(dest, prior),
+		"changed tree refused despite prior record")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/user-settings", dest)),
+		"changed tree preserved")
+
+	// Empty directory and absent destination are ready; a
+	// regular file in the way is refused.
+	empty := fmt.tprintf("%s/empty", base)
+	mkdir_p(t, empty)
+	testing.expect(t, generic_dir_destination_prepare(empty, nil), "empty destination ready")
+	testing.expect(t, !os.exists(empty), "empty destination removed so copy lands at target")
+	testing.expect(t, generic_dir_destination_prepare(fmt.tprintf("%s/absent", base), nil),
+		"absent destination ready")
+	file_dest := fmt.tprintf("%s/a-file", base)
+	write_test_file(t, file_dest, "x")
+	testing.expect(t, !generic_dir_destination_prepare(file_dest, nil),
+		"file destination refused")
+	testing.expect(t, os.is_file(file_dest), "file destination preserved")
+}
+
 // An interrupted sweep's stranded claim hiding a competitor's
 // link (original destination absent) is recovered through its
 // original destination by the next sweep, encoded and

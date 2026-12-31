@@ -2295,6 +2295,27 @@ test_apply_curlrc_oauth2_bearer_and_max_time :: proc(t: ^testing.T) {
 	testing.expect(t, fake_low_speed_limit_seen && fake_low_speed_limit == 1, "low-speed limit 1 in fallback")
 	testing.expect(t, fake_low_speed_time_seen && fake_low_speed_time == 60, "low-speed time 60 in fallback")
 	testing.expect(t, !fake_timeout_seen && !fake_timeout_ms_seen, "no deadline option in fallback")
+	// Decimal conversion is exact, not binary-float truncated:
+	// 1.001s is 1001ms (float multiplication gives 1000.999...),
+	// while genuine sub-millisecond residue still truncates.
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 1.001\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 1001, "max-time 1.001 parsed to 1001ms")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 4.004\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 4004, "max-time 4.004 parsed to 4004ms")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 1.0019\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 1001, "sub-millisecond residue truncates, not rounds")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 1.0009\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 1000, "1.0009 truncates to 1000ms")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 2.5e-3\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 2, "exponent form 2.5e-3 parsed to 2ms")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 1e16\n", &cfg)
+	testing.expect(t, cfg.invalid_max_time, "max-time beyond cap refused")
 	// The short -m form maps to max-time too.
 	cfg = {}
 	parse_curlrc_proxy_into("-m 4\n", &cfg)

@@ -1414,7 +1414,13 @@ upgrade_request_kinds :: proc(req: Upgrade_Request, formula_only, cask_only: boo
 	return !cask_only, !formula_only
 }
 
-bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) {
+// bundle_install_entries installs Brewfile entries, reporting
+// whether every tap/formula/cask installation succeeded: a
+// failure (e.g. the per-cask lock directory uncreatable) must
+// fail the bundle command instead of writing its lockfile and
+// exiting successfully over a missing entry.
+bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) -> bool {
+	ok := true
 	pkgs_to_upgrade := make([dynamic]Upgrade_Request, context.temp_allocator)
 	for e in entries {
 		if e.kind == "tap" {
@@ -1435,6 +1441,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 				fmt.printf("Tapping %s...\n", e.name)
 				if !tap.tap_add(e.name, e.url) {
 					fmt.printf("Error: Failed to tap %s\n", e.name)
+					ok = false
 				}
 			}
 			if e.trusted {
@@ -1446,6 +1453,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 				fmt.printf("Installing %s...\n", e.name)
 				if !install_formula_by_name(e.name, false) {
 					fmt.printf("Error: Failed to install formula %s\n", e.name)
+					ok = false
 				}
 			} else {
 				fmt.printf("Using %s\n", e.name)
@@ -1458,6 +1466,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 				fmt.printf("Installing cask %s...\n", e.name)
 				if !install_cask_by_token(e.name) {
 					fmt.printf("Error: Failed to install cask %s\n", e.name)
+					ok = false
 				}
 			} else {
 				fmt.printf("Using %s\n", e.name)
@@ -1472,6 +1481,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 	if len(pkgs_to_upgrade) > 0 {
 		run_upgrade_internal(nil, pkgs_to_upgrade[:])
 	}
+	return ok
 }
 
 write_brewfile_lock :: proc(brewfile_path: string, entries: []Brewfile_Entry) {
@@ -1989,7 +1999,9 @@ run_bundle :: proc(args: []string) {
 		if upgrade_opt {
 			upgrade_active = true
 		}
-		bundle_install_entries(entries, upgrade_active)
+		if !bundle_install_entries(entries, upgrade_active) {
+			os.exit(1)
+		}
 	}
 
 	if subcommand == "install" {
@@ -2004,7 +2016,9 @@ run_bundle :: proc(args: []string) {
 		if upgrade_opt {
 			upgrade_active = true
 		}
-		bundle_install_entries(entries, upgrade_active)
+		if !bundle_install_entries(entries, upgrade_active) {
+			os.exit(1)
+		}
 		write_brewfile_lock(brewfile_path, entries)
 		return
 	}
@@ -9861,6 +9875,33 @@ cask_replacement_dir_occupied :: proc(dir: string) -> bool {
 	return len(infos) > 0
 }
 
+// cask_upgrade_replacement_matches reports whether the fetched
+// replacement provably comes from the installed cask's recorded
+// source. Removal metadata is resolved from the receipt, but
+// when the recorded tap is untapped between fetching the
+// replacement and removal, that fetch can fall back to a
+// registry record with the same qualified name whose owner
+// matches the receipt — removal then succeeds with the
+// registry artifact list and the retained tap object installs
+// unchecked, silently switching source. Judging the retained
+// replacement against the receipt up front keeps the refusal
+// the still-tapped case already produced. Unknown recorded
+// provenance (legacy receipt) establishes nothing and allows.
+@(private)
+cask_upgrade_replacement_matches :: proc(recorded_tap, recorded_token, replacement_tap, replacement_token, installed_name: string) -> bool {
+	if recorded_tap == "" {
+		return true
+	}
+	basename := recorded_token
+	if basename == "" {
+		basename = replacement_token
+	}
+	if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
+		basename = basename[idx + 1:]
+	}
+	return cask_removal_metadata_matches(recorded_tap, replacement_tap, replacement_token, basename, installed_name)
+}
+
 // upgrade_one_cask replaces the selected installed cask with its
 // replacement, holding the per-cask lock(s) across both removal
 // and installation: releasing the removal lock before installing
@@ -9908,6 +9949,17 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 	}
 	if pkg.cask_installed_name == "" {
 		fmt.printf("Error: Failed to remove old version of cask %s\n", pkg.name)
+		return false
+	}
+	// The replacement must come from the installed cask's
+	// recorded source (see cask_upgrade_replacement_matches):
+	// checked against the receipt the fingerprint pins, before
+	// any removal, so untapping between fetch and removal
+	// cannot switch the upgrade to a different source.
+	recorded_tap, recorded_token, _ := cask_receipt_source(
+		fmt.tprintf("%s/%s", installer.CASKROOM_DIR, pkg.cask_installed_name))
+	if !cask_upgrade_replacement_matches(recorded_tap, recorded_token, replacement.tap, replacement.token, pkg.cask_installed_name) {
+		fmt.printf("Error: replacement for %s resolved to %s from %s, not the installed cask from %s; leaving installed cask in place\n", pkg.lookup_name, replacement.token, replacement.tap, recorded_tap)
 		return false
 	}
 	first, second := cask_upgrade_lock_flats(pkg.cask_installed_name, install_flat)

@@ -2151,6 +2151,117 @@ tap_ssh_wrapper_command_operand :: proc(words: []string) -> (int, int) {
 	return -1, 0
 }
 
+// tap_ssh_resolve_wrapper_command resolves the command word
+// behind known wrappers at program_idx (`timeout 10 sh -c
+// 'exec "$SSH" "$@"' --`, `sudo -u root timeout 10 ssh`),
+// walking each wrapper's option grammar and any transparent
+// prefix (env/command/exec) inside it, so the shell -c
+// boundary and option scan start at the actual transport
+// instead of the wrapper: inserting after `timeout` put -o
+// where the shell consumed it as $0. flock/runuser stop the
+// walk — their command-string form is rewritten inside the
+// string by tap_ssh_rewrite_wrapper_command_string — and an
+// unresolvable wrapper keeps program_idx, leaving the
+// caller's invocation/wrapped searches as they were.
+@(private)
+tap_ssh_resolve_wrapper_command :: proc(words: []string, program_idx: int) -> int {
+	segment_end := len(words)
+	for j in program_idx ..< len(words) {
+		if tap_shell_is_separator(words[j]) {
+			segment_end = j
+			break
+		}
+		switch words[j] {
+		case "then", "do", "else":
+			segment_end = j
+		}
+		if segment_end == j {
+			break
+		}
+	}
+	k := program_idx
+	for k < segment_end {
+		program := tap_program_basename(words[k])
+		if program == "flock" || program == "runuser" {
+			return k
+		}
+		spec, known := tap_wrapper_spec(program)
+		if !known {
+			return k
+		}
+		leading := spec.leading
+		options_done := false
+		cmd := -1
+		walk: for w_idx := k + 1; w_idx < segment_end; {
+			if is_redirection, attached := tap_shell_redirection(words[w_idx]); is_redirection {
+				w_idx += 1 if attached else 2
+				continue
+			}
+			w := tap_shell_decode(words[w_idx])
+			if !options_done && w == "--" {
+				options_done = true
+				w_idx += 1
+				continue
+			}
+			if !options_done && len(w) > 2 && w[0] == '-' && w[1] == '-' {
+				name := w[2:]
+				if !strings.contains(name, "=") {
+					for operand_name in spec.operand_long {
+						if name == operand_name {
+							if spec.list_clears && name == "cpu-list" {
+								leading = 0
+							}
+							w_idx += 1
+							break
+						}
+					}
+				}
+				w_idx += 1
+				continue
+			}
+			if !options_done && len(w) >= 2 && w[0] == '-' && w != "-" {
+				consumed_next := false
+				for j := 1; j < len(w); j += 1 {
+					if strings.index_byte(spec.operand_short, w[j]) >= 0 {
+						if spec.list_clears && w[j] == 'c' {
+							leading = 0
+						}
+						consumed_next = j == len(w) - 1
+						break
+					}
+				}
+				w_idx += 2 if consumed_next else 1
+				continue
+			}
+			if spec.assignments && tap_shell_assignment_shaped(w) {
+				w_idx += 1
+				continue
+			}
+			if leading > 0 {
+				leading -= 1
+				w_idx += 1
+				continue
+			}
+			cmd = w_idx
+			break walk
+		}
+		if cmd < 0 {
+			return program_idx
+		}
+		// Transparent prefix inside the wrapper
+		// (`timeout 10 env FOO=bar sh -c ...`): resolve
+		// through it to the actual command word.
+		if idx, via_split := tap_ssh_program_index_detailed(words[cmd:segment_end], true); idx > 0 || via_split {
+			cmd += idx
+			if via_split {
+				return cmd
+			}
+		}
+		k = cmd
+	}
+	return program_idx
+}
+
 // tap_ssh_rewrite_wrapper_command_string enforces BatchMode (or
 // plink's -batch) inside a flock/runuser command-string operand
 // in words, editing the operand word in place so its quoting and
@@ -4112,6 +4223,7 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 	if program_idx < 0 {
 		program_idx = 0 // explicit ssh variant: first word is the program
 	}
+	program_idx = tap_ssh_resolve_wrapper_command(words[:], program_idx)
 	// Behind a shell -c wrapper, SSH's own argument list starts
 	// after the $0 placeholder; scan and insert only there.
 	scan_idx, needs_placeholder, _, script_idx := tap_shell_c_boundary(words, program_idx)
@@ -4333,6 +4445,7 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 	if program_idx < 0 {
 		program_idx = 0 // explicit plink variant: first word is the program
 	}
+	program_idx = tap_ssh_resolve_wrapper_command(words[:], program_idx)
 	scan_idx, needs_placeholder, _, script_idx := tap_shell_c_boundary(words, program_idx)
 	if script_idx < 0 {
 		boundary_found := false

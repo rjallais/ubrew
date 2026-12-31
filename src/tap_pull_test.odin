@@ -498,6 +498,29 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec "$REVIEW_SSH" "$@"' --`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
 	)
+	// Behind a known wrapper the shell boundary still applies:
+	// inserting before the placeholder made the shell consume
+	// -o as $0 and forwarded BatchMode=yes/-- to the transport.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' --`, "", "ssh"),
+		`core.sshCommand=timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sudo -u root timeout 10 sh -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=sudo -u root timeout 10 sh -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`timeout 10 env FOO=bar sh -c 'exec ssh "$@"' --`, "", "ssh"),
+		`core.sshCommand=timeout 10 env FOO=bar sh -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`timeout 10 sh -c 'exec plink "$@"' --`, "", "plink"),
+		`core.sshCommand=timeout 10 sh -c 'exec plink "$@"' -- -batch`,
+	)
 	// A named $0 placeholder works the same, and an existing
 	// forwarded BatchMode=no is rewritten in place.
 	testing.expect_value(

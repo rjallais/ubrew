@@ -1353,3 +1353,33 @@ test_retire_standalone_recovery_reports_persist_failure :: proc(t: ^testing.T) {
 	testing.expect(t, !rep.history_failed, "earlier retained obligation keeps history_failed false")
 	testing.expect(t, retire_standalone_recovery("foo", "2.0", "1.0", false, snap, &rep, true, true, true, true), "successful persist reports true")
 }
+
+// Bundle installation reports its outcome so the command can
+// fail (and skip the lockfile) when an entry fails to install,
+// instead of exiting successfully over a missing entry.
+@(test)
+test_bundle_install_entries_reports_outcome :: proc(t: ^testing.T) {
+	testing.expect(t, bundle_install_entries(nil, false), "empty bundle succeeds")
+	skipped := []Brewfile_Entry{{kind = "mas", name = "12345"}}
+	testing.expect(t, bundle_install_entries(skipped, false), "unsupported entries are skipped, not failures")
+}
+
+// An upgrade replacement must provably come from the installed
+// cask's recorded source: a tap replacement over a registry
+// install (owner-only recorded tap) is refused even though
+// removal metadata could fall back to the registry record.
+@(test)
+test_cask_upgrade_replacement_matches :: proc(t: ^testing.T) {
+	testing.expect(t, cask_upgrade_replacement_matches("alice", "alice/tools/app", "alice", "alice/tools/app", "alice-tools-app"),
+		"registry replacement matches registry install")
+	testing.expect(t, !cask_upgrade_replacement_matches("alice", "alice/tools/app", "alice/tools", "app", "alice-tools-app"),
+		"tap replacement over registry install refused")
+	testing.expect(t, cask_upgrade_replacement_matches("alice/tools", "app", "alice/tools", "app", "app"),
+		"tap replacement matches tap install")
+	testing.expect(t, !cask_upgrade_replacement_matches("alice/tools", "app", "bob/tools", "app", "app"),
+		"other tap replacement refused")
+	testing.expect(t, cask_upgrade_replacement_matches("", "", "alice/tools", "app", "app"),
+		"unknown recorded provenance allows")
+	testing.expect(t, cask_upgrade_replacement_matches("homebrew/cask", "app", "homebrew/cask", "app", "app"),
+		"homebrew replacement matches")
+}

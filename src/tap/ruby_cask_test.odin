@@ -3268,6 +3268,88 @@ test_parse_ruby_cask_backtick_method_name :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_parse_ruby_cask_percent_method_name :: proc(t: ^testing.T) {
+	// `def %(other)` defines the modulo operator method: the
+	// % opens no percent literal, its parameter is recorded,
+	// and a later `other %q+1` is modulo by q — not a literal
+	// swallowing the checksum. `caveats %(text)` stays a literal.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def %(other)\n" +
+		"    unused = other %q+1\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "percent-method cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect_value(t, percent_literal_end("def %(other)", 4), -1)
+	testing.expect_value(t, percent_literal_end("def self.%(other)", 9), -1)
+	testing.expect(t, percent_literal_end("caveats %(text)", 8) > 8, "caveats percent literal stays a literal")
+}
+
+@(test)
+test_parse_ruby_cask_nested_block_depth_with_conditional :: proc(t: ^testing.T) {
+	// A conditional between two same-segment block openers
+	// consumes a depth level no opener reports: the inner
+	// block's parameter must still die at the inner end, or
+	// `caveats %q{` reads as modulo, the literal never opens,
+	// and its =begin line swallows the checksum. The
+	// single-block-after-conditional shape likewise.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixtures := []string{
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    items.each do |outer| if true then items.each do |caveats|\n" +
+		"    end\n" +
+		"    end\n" +
+		"    caveats %q{\n=begin\n}\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n",
+		"cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    if true then items.each do |caveats|\n" +
+		"    end\n" +
+		"    caveats %q{\n=begin\n}\n" +
+		"    end\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n",
+	}
+	for fixture in fixtures {
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "nested-block cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+}
+
+@(test)
+test_parse_ruby_cask_multiline_interpolation_binding :: proc(t: ^testing.T) {
+	// A local assigned inside a multiline interpolation binds
+	// in the enclosing scope: dropping it made a later
+	// `total %q+1` a percent literal swallowing the sha256.
+	// Literal text on continuation lines binds nothing.
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper(q = 2)\n" +
+		"    note = \"#{\n" +
+		"      total = 10\n" +
+		"    }\"\n" +
+		"    unused = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\nend\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "multiline-interpolation cask parses")
+	testing.expect_value(t, c.sha256, sha)
+}
+
+@(test)
 test_parse_ruby_cask_multiline_string_hides_directives :: proc(t: ^testing.T) {
 	// A directive-like line inside an ordinary multiline quoted
 	// string (caveats '...\nsha256 ""\n') is string content, not

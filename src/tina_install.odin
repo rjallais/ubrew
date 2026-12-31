@@ -1005,8 +1005,18 @@ deferred_supplement_identity_mismatch :: proc(supplement, main: Deferred_Recover
 	if deferred_attempt_report_mismatch(supplement.result_file, main.result_file) {
 		return true
 	}
-	return len(supplement.history_event_id) > 0 && len(main.history_event_id) > 0 &&
-		supplement.history_event_id != main.history_event_id
+	if len(supplement.history_event_id) > 0 && len(main.history_event_id) > 0 &&
+		supplement.history_event_id != main.history_event_id {
+		return true
+	}
+	// An empty recorded report is unknown identity only when
+	// the versions agree: a supplement for a different version
+	// than the main payload at a recycled PID is another
+	// attempt's record, and merging it would record that
+	// version's history under this payload's event identity.
+	return !deferred_attempt_report_matches(supplement.result_file, main.result_file) &&
+		len(supplement.version) > 0 && len(main.version) > 0 &&
+		supplement.version != main.version
 }
 
 // remove_deferred_recovery_file_if_owned deletes the main payload
@@ -1095,6 +1105,18 @@ ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t, result_file
 	if payload, ok, _ := load_deferred_recovery(main_path, name); ok {
 		if posix.pid_t(payload.pid) == pid &&
 		   deferred_attempt_report_matches(payload.result_file, result_file) {
+			// A successful bottle install can leave its
+			// extraction stage behind (stage cleanup failed)
+			// with the target marker already removed on
+			// return: this payload is the stage's only retry
+			// record, and deleting it strands the stage while
+			// a later same-version install returns NoOp
+			// without retrying. Retry the stage cleanup
+			// first; retain every record while it fails.
+			if !attempt_stage_cleanup_complete(name, payload.version, pid) {
+				destroy_deferred_recovery_payload(&payload)
+				return
+			}
 			_ = os.remove(main_path)
 		}
 		destroy_deferred_recovery_payload(&payload)
@@ -1110,7 +1132,8 @@ ack_deferred_history_payload :: proc(name: string, pid: posix.pid_t, result_file
 				// to retire.
 				if posix.pid_t(payload.pid) == pid &&
 				   !deferred_supplement_standalone_obligation(payload) &&
-				   deferred_attempt_report_matches(payload.result_file, result_file) {
+				   deferred_attempt_report_matches(payload.result_file, result_file) &&
+				   attempt_stage_cleanup_complete(name, payload.version, pid) {
 					_ = os.remove(path)
 				}
 				destroy_deferred_recovery_payload(&payload)
@@ -2747,6 +2770,12 @@ queue_deferred_recovery :: proc(
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
 	existing_read_failed := false
+	// existing_foreign: the payload at this PID path is a
+	// different attempt's standalone obligation (no recorded
+	// report, a different version): it keeps its own version,
+	// commitment, and event identity, and this attempt queues
+	// beside it as a supplement instead of merging into it.
+	existing_foreign := false
 	supplements: [dynamic]Deferred_Supplement
 	supplement_read_failed := false
 	defer destroy_deferred_supplements(&supplements)
@@ -2765,7 +2794,11 @@ queue_deferred_recovery :: proc(
 			destroy_deferred_recovery_payload(&existing)
 			return
 		}
-		if existing_ok && len(effective_history_event_id) == 0 {
+		if existing_ok && len(existing.result_file) == 0 &&
+		   len(existing.version) > 0 && len(version) > 0 && existing.version != version {
+			existing_foreign = true
+		}
+		if existing_ok && !existing_foreign && len(effective_history_event_id) == 0 {
 			effective_history_event_id = existing.history_event_id
 		}
 		// Supplement records from an earlier lock-blocked parent
@@ -2785,6 +2818,13 @@ queue_deferred_recovery :: proc(
 				// PID: leave it for its own consumer.
 				continue
 			}
+			if len(src.result_file) == 0 && len(src.version) > 0 &&
+			   len(version) > 0 && src.version != version {
+				// Empty report, different version: another
+				// attempt's obligation, not this attempt's
+				// evidence (see existing_foreign).
+				continue
+			}
 			effective_history_install_pending, effective_history_install_settled = merge_history_flags(
 				effective_history_install_pending, effective_history_install_settled,
 				src.history_install_pending, src.history_install_settled)
@@ -2796,7 +2836,7 @@ queue_deferred_recovery :: proc(
 			effective_mutated = effective_mutated || src.attempt_mutated
 			effective_removal_in_progress = effective_removal_in_progress || src.removal_in_progress
 			{
-				prior := existing.old_version if existing_ok && len(existing.old_version) > 0 else src.old_version
+				prior := existing.old_version if existing_ok && !existing_foreign && len(existing.old_version) > 0 else src.old_version
 				if len(prior) == 0 {
 					prior = old_version
 				}
@@ -2872,7 +2912,7 @@ queue_deferred_recovery :: proc(
 	// effective_snapshot may borrow existing's strings; it is freed
 	// manually after the persist and entry clone below (a defer in
 	// this scope would run before those uses).
-	if existing_ok {
+	if existing_ok && !existing_foreign {
 		effective_old_version = existing.old_version
 		effective_retained = effective_retained || existing.target_retained
 		effective_committed = effective_committed || existing.target_committed
@@ -2988,6 +3028,17 @@ queue_deferred_recovery :: proc(
 		if !persisted {
 			fmt.eprintf("Warning: could not persist deferred recovery for %s; it will only be retried by this process\n", name)
 		}
+	} else if existing_foreign {
+		// The main payload path holds the earlier standalone
+		// obligation: publish this attempt beside it as a
+		// supplement (its own version and identity), which the
+		// consumer settles once that payload is gone, instead
+		// of overwriting it with this child's version under
+		// the earlier event identity.
+		persisted = persist_deferred_supplement(installer.UBREW_ROOT, effective_payload)
+		if !persisted {
+			fmt.eprintf("Warning: could not persist deferred recovery supplement for %s; pending history will only be retried by this process\n", name)
+		}
 	} else if existing_read_failed {
 		// The unreadable payload stays untouched, but this
 		// parent's additional evidence (pending history, retained
@@ -3039,7 +3090,9 @@ queue_deferred_recovery :: proc(
 		// different attempt at this recycled PID: it keeps its own
 		// version/identity and this attempt queues separately.
 		if entry.pid == pid && entry.name == name &&
-		   !deferred_attempt_report_mismatch(deferred_entry_attempt_result_file(entry), expected_attempt_file) {
+		   !deferred_attempt_report_mismatch(deferred_entry_attempt_result_file(entry), expected_attempt_file) &&
+		   (entry.version == version ||
+		    deferred_attempt_report_matches(deferred_entry_attempt_result_file(entry), expected_attempt_file)) {
 			if entry.has_recovery {
 				delete(entry.old_version, context.allocator)
 				delete(entry.snapshot.name, context.allocator)
