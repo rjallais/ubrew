@@ -2965,3 +2965,26 @@ test_cask_sha256_unresolved_fails_closed :: proc(t: ^testing.T) {
 	write_test_file(t, dl_path, "abc")
 	testing.expect(t, download_cask_archive(cask.Cask{token = "app", url = "https://example.com/app.tar.gz", sha256_declared = true, sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}, dl_path), "matching pre-seeded archive passes the gate")
 }
+
+// An encoded claim name must leave room for its partial-removal
+// metadata sibling (`<claim name>.meta`): a 251-255 byte encoded
+// name passed the old check, then metadata creation failed with
+// ENAMETOOLONG and cleanup restored the remainder as foreign
+// content. Such basenames use the bounded metadata-backed form.
+@(test)
+test_claim_entry_name_reserves_metadata_suffix :: proc(t: ^testing.T) {
+	saw_bounded := false
+	for base_len in 200 ..= 255 {
+		base := strings.repeat("a", base_len, context.temp_allocator)
+		name, encoded := claim_entry_name(".ubrew-remove-", fmt.tprintf("/bin/%s", base), 7)
+		if encoded {
+			testing.expectf(t, len(name) + len(CLAIM_METADATA_SUFFIX) <= 255,
+				"encoded claim name leaves room for .meta (%d bytes)", len(name))
+		} else {
+			saw_bounded = true
+			testing.expectf(t, len(name) + len(CLAIM_METADATA_SUFFIX) <= 255,
+				"bounded claim name leaves room for .meta (%d bytes)", len(name))
+		}
+	}
+	testing.expect(t, saw_bounded, "near-NAME_MAX basenames use the bounded claim form")
+}

@@ -1633,7 +1633,11 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 
 // tap_shell_c_wrapper_after_setup locates a shell `-c` wrapper
 // in command position after setup commands (`cd "$HOME" && sh
-// -c 'exec ssh "$@"' --`): the boundary check on the first
+// -c 'exec ssh "$@"' --`, also behind a known wrapper: `cd
+// "$HOME" && timeout 10 sh -c 'exec ssh "$@"' --`, where the
+// candidate must be resolved through the wrapper before the
+// boundary check or timeout itself is judged and no shell
+// boundary is found): the boundary check on the first
 // program (cd) finds no wrapper and the invocation search finds
 // no named SSH inside the quoted script, so insertion landed on
 // the setup command (`cd -o BatchMode=yes "$HOME"`). Scanning
@@ -1646,7 +1650,7 @@ tap_shell_c_wrapper_after_setup :: proc(words: [dynamic]string) -> (program_idx,
 	for i in 0 ..< len(words) {
 		if command_start {
 			if idx, via_split := tap_ssh_program_index_detailed(words[i:], true); idx >= 0 && !via_split {
-				candidate := i + idx
+				candidate := tap_ssh_resolve_wrapper_command(words[:], i + idx)
 				boundary, placeholder, _, script := tap_shell_c_boundary(words, candidate)
 				if script >= 0 {
 					return candidate, boundary, placeholder, script, true

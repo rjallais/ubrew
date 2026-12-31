@@ -1347,7 +1347,10 @@ owned_link_target :: proc(abs_target, owner_dir, canon_dir: string, exact_keg: b
 // original path is recoverable after an interruption. The usual
 // form encodes it in the name alone:
 // `<prefix><pid>-<seq>-<basename>` (encoded=true). A near-NAME_MAX
-// basename that would push that name past the filesystem limit
+// basename that would leave no room for the partial-removal
+// metadata sibling (`<claim name>.meta`, appended by
+// write_partial_claim_metadata when deleting a claimed tree
+// fails partway) within the filesystem limit
 // instead gets the bounded form `<prefix><pid>-<seq>`
 // (encoded=false), which does not embed the basename at all: the
 // original basename is then persisted in a durable metadata
@@ -1359,7 +1362,7 @@ claim_entry_name :: proc(prefix, path: string, seq: i64) -> (name: string, encod
 		base = path[idx + 1:]
 	}
 	name = fmt.tprintf("%s%d-%d-%s", prefix, os.get_pid(), seq, base)
-	if len(name) > 255 {
+	if len(name) + len(CLAIM_METADATA_SUFFIX) > 255 {
 		return fmt.tprintf("%s%d-%d", prefix, os.get_pid(), seq), false
 	}
 	return name, true

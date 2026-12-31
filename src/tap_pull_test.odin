@@ -1985,3 +1985,34 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		`mywrap FOO=/usr/bin/ssh ssh -o BatchMode=yes`,
 	)
 }
+
+// Setup plus a known wrapper around a shell -c transport
+// (`cd "$HOME" && timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"'
+// --`): the shell-boundary check must resolve through timeout
+// to sh, or no boundary is found and the enforced options land
+// on the setup command (`cd -o BatchMode=yes ...`), which cd
+// rejects. Setup plus a plain shell and a bare timeout wrapper
+// keep their existing boundaries.
+@(test)
+test_ssh_setup_timeout_shell_boundary :: proc(t: ^testing.T) {
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' --`, "ssh"),
+		`cd "$HOME" && timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && sh -c 'exec "$REVIEW_SSH" "$@"' --`, "ssh"),
+		`cd "$HOME" && sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' --`, "ssh"),
+		`timeout 10 sh -c 'exec "$REVIEW_SSH" "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && timeout 10 sh -c 'exec plink "$@"' --`, "plink"),
+		`cd "$HOME" && timeout 10 sh -c 'exec plink "$@"' -- -batch`,
+	)
+}

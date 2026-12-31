@@ -3100,7 +3100,7 @@ test_parse_ruby_cask_rescue_binding_forms :: proc(t: ^testing.T) {
 	// in the rescue body read as an unterminated percent literal
 	// that swallowed the helper's terminators and the sha256
 	// after it, leaving an empty checksum.
-	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	rescues := []string{
 		"rescue => total",
 		"rescue StandardError => total",
@@ -3644,4 +3644,82 @@ test_literal_suffix_division_comment_heredoc :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "parse succeeds")
 	testing.expect_value(t, c.url, "https://example.com/app.tar.gz")
 	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+// A predicate suffix before a modifier keyword (`enabled? if
+// true`) is a value, not a ternary operator: counting the `if`
+// as a block opener left helper exclusion active past its `end`
+// and silently dropped the declared sha256. A genuine ternary
+// branch opener (`cond ? if true ... end : 2`) still opens.
+@(test)
+test_predicate_suffix_modifier_keeps_sha256 :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	bodies := []string{
+		"    enabled? if true\n",
+		"    enabled? unless false\n",
+		"    foo! if true\n",
+		"    value = cond ? if true then 1 end : 2\n",
+	}
+	for body in bodies {
+		fixture := strings.concatenate([]string{
+			"cask \"app\" do\n",
+			"  url \"https://example.com/app.tar.gz\"\n",
+			"  def helper\n", body,
+			"  end\n",
+			"  sha256 \"", sha, "\"\n",
+			"end\n",
+		}, context.temp_allocator)
+		c, ok := parse_ruby_cask(fixture, "app")
+		testing.expect(t, ok, "predicate/ternary helper cask parses")
+		testing.expect_value(t, c.sha256, sha)
+		destroy_ruby_cask(c)
+	}
+}
+
+// `end!=nil` is the closing keyword followed by a comparison,
+// not a bang method `end!`: consuming the `!` as a suffix missed
+// the closure, left helper exclusion active, and dropped the
+// declared sha256.
+@(test)
+test_end_bang_equals_closer_keeps_sha256 :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    result = begin\n" +
+		"      1\n" +
+		"    end!=nil\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "end!=nil helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
+}
+
+// An interpolation binding on the block-opener line
+// (`each do "#{caveats = 10}"`) is block-local: recording its
+// position relative to the interpolation body placed it before
+// the opener, so it leaked into the parent frame past `end` and
+// a later `caveats %q{` read as modulo, hiding the sha256
+// behind a block comment.
+@(test)
+test_interpolation_binding_block_local_keeps_sha256 :: proc(t: ^testing.T) {
+	sha :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fixture := "cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    [1].each do \"#{caveats = 10}\"\n" +
+		"    end\n" +
+		"    caveats %q{\n" +
+		"=begin\n" +
+		"    }\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "interpolation-binding helper cask parses")
+	testing.expect_value(t, c.sha256, sha)
 }

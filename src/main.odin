@@ -3218,13 +3218,19 @@ unlink_formula_bins :: proc(name: string) -> (removed: int, complete: bool) {
         canon = fmt.tprintf("%s/", string(canon_c))
     }
     complete = true
+    // One stranded-claim index for the whole pass: a fresh index
+    // per link re-enumerated the bin directory each time
+    // (O(owned x entries)).
+    index: installer.Stranded_Claim_Index
+    installer.stranded_claim_index_init(&index)
+    defer installer.stranded_claim_index_destroy(&index)
     for info in infos {
         path := fmt.tprintf("%s/%s", bin_dir, info.name)
         // The check is spelling-agnostic: read_directory_by_path resolves
         // fullpaths through /proc/self/fd, which may spell a symlinked
         // prefix (e.g. /home -> var/home) differently from CELLAR_DIR.
         if installer.link_belongs_to_formula(path, formula_dir) {
-            if !installer.remove_owned_formula_link(path, formula_marker, canon) {
+            if link_complete, _ := installer.remove_owned_formula_link_indexed(path, formula_marker, canon, &index); !link_complete {
                 complete = false
             } else if _, lerr := os.lstat(path, context.temp_allocator); lerr == .Not_Exist {
                 removed += 1

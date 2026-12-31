@@ -2192,6 +2192,28 @@ ruby_word_qualified_before :: proc(s: string, start: int) -> bool {
 	return s[j] == ':' && j > 0 && s[j - 1] == ':'
 }
 
+// ruby_question_is_predicate_suffix reports whether the '?' at
+// s[j] is a predicate-method suffix glued to an identifier
+// (`enabled? if true` is a postfix condition on the call), as
+// opposed to a ternary operator (`cond ? if true ... end : x`,
+// `(cond)? if ...`, `1 ? if ...`), where the '?' is spaced from
+// or follows a non-identifier operand. Counting the postfix
+// keyword as a block opener left helper exclusion active past
+// its `end` and dropped the declared checksum.
+@(private)
+ruby_question_is_predicate_suffix :: proc(s: string, j: int) -> bool {
+	if j <= 0 || s[j] != '?' {
+		return false
+	}
+	k := j - 1
+	for k >= 0 && (is_ident_start(s[k]) || (s[k] >= '0' && s[k] <= '9')) {
+		k -= 1
+	}
+	// The glued run must start as an identifier (`foo1?`), not a
+	// number (`1?` is a ternary/character-literal context).
+	return k + 1 < j && is_ident_start(s[k + 1])
+}
+
 // ruby_nested_expr_opener_count counts block-expression openers
 // in masked segment s that sit in expression position after
 // another token: `= begin` (a parameter default or assignment),
@@ -2238,7 +2260,7 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 		// A trailing predicate/bang suffix belongs to the
 		// method name: `begin?`/`begin!` call a method, they
 		// do not open a `begin` block.
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			i += 1
 		}
 		word := s[start:i]
@@ -2282,7 +2304,8 @@ ruby_nested_expr_opener_count_excluding :: proc(s: string, exclude_start: int) -
 		     prev == '{' || prev == '|' || prev == '&' || prev == '*' ||
 		     prev == '~' || prev == '^' || prev == '<' || prev == '>' ||
 		     prev == '+' || prev == '-' || prev == '/' || prev == '%' ||
-		     prev == '?' || prev == ';':
+		     prev == ';' ||
+		     (prev == '?' && !ruby_question_is_predicate_suffix(s, j)):
 			// ';' reaches here only in an endless body or
 			// parameter default, which the caller does not
 			// split into segments (`= if x; while y do`).
@@ -2356,7 +2379,7 @@ ruby_word_token_start :: proc(s, word: string) -> int {
 		}
 		// Predicate/bang suffixes belong to the method name
 		// (`def?` is not the `def` keyword).
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			i += 1
 		}
 		if s[start:i] == word {
@@ -2483,7 +2506,7 @@ ruby_blank_method_names :: proc(s: string) -> string {
 				for k in start ..< i {
 					bytes[k] = ' '
 				}
-				if i < len(s) && (s[i] == '?' || s[i] == '!') {
+				if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 					i += 1
 				}
 			case s[i] >= '0' && s[i] <= '9':
@@ -2547,7 +2570,7 @@ ruby_blank_method_names :: proc(s: string) -> string {
 		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
 			i += 1
 		}
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			i += 1 // predicate/bang method, not the keyword
 			continue
 		}
@@ -2690,7 +2713,7 @@ ruby_nested_do_delta :: proc(s, primary_kw: string) -> int {
 			i += 1
 		}
 		word := s[start:i]
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			i += 1 // predicate/bang method, not the keyword
 			continue
 		}
@@ -2784,7 +2807,8 @@ ruby_expr_opener_position :: proc(s: string, start: int, word: string) -> bool {
 	     prev == '{' || prev == '|' || prev == '&' || prev == '*' ||
 	     prev == '~' || prev == '^' || prev == '<' || prev == '>' ||
 	     prev == '+' || prev == '-' || prev == '/' || prev == '%' ||
-	     prev == '?' || prev == ';':
+	     prev == ';' ||
+	     (prev == '?' && !ruby_question_is_predicate_suffix(s, j)):
 		return true
 	case prev == ':':
 		return j + 1 < start // ternary/hash value, not a symbol
@@ -2903,7 +2927,7 @@ ruby_end_closer_count :: proc(s: string) -> int {
 		for i < len(s) && (is_ident_start(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
 			i += 1
 		}
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			i += 1 // predicate/bang method name, not the keyword
 		}
 		if s[start:i] != "end" {
@@ -5746,7 +5770,7 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 		}
 		word := s[start:i]
 		suffix := byte(0)
-		if i < len(s) && (s[i] == '?' || s[i] == '!') {
+		if i < len(s) && (s[i] == '?' || (s[i] == '!' && !(i + 1 < len(s) && s[i + 1] == '='))) {
 			suffix = s[i]
 			i += 1
 		}
@@ -5896,10 +5920,27 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			modifier_guard := (prev_word == "return" || prev_word == "yield") &&
 				(word == "if" || word == "unless" ||
 				 word == "while" || word == "until")
+			// A predicate suffix (`enabled? if true`) is a
+			// value, so the keyword is a modifier; only a
+			// ternary '?' puts it in expression position.
+			question_j := start - 1
+			for question_j >= 0 && (s[question_j] == ' ' || s[question_j] == '\t') {
+				question_j -= 1
+			}
+			ternary_question := prev_char == '?' && question_j >= 0 &&
+				s[question_j] == '?' &&
+				!ruby_question_is_predicate_suffix(s, question_j)
+			// Likewise a bang suffix (`foo! if true`) is a
+			// value; only a negation '!' opens an expression.
+			negation_bang := prev_char == '!' && question_j >= 0 &&
+				s[question_j] == '!' &&
+				!(question_j > 0 && (is_ident_start(s[question_j - 1]) ||
+					(s[question_j - 1] >= '0' && s[question_j - 1] <= '9') ||
+					s[question_j - 1] == '?' || s[question_j - 1] == '!'))
 			expr_position := !modifier_guard && (statement_start || prev_char == '=' ||
 				prev_char == '(' || prev_char == '[' || prev_char == '{' ||
 				prev_char == ',' || prev_char == '|' || prev_char == '&' ||
-				prev_char == '!' || prev_char == '?' || prev_char == ':' ||
+				negation_bang || ternary_question || prev_char == ':' ||
 				prev_word == "then" || prev_word == "do" || prev_word == "else" ||
 				prev_word == "elsif" || prev_word == "when" || prev_word == "return" ||
 				prev_word == "yield" || prev_word == "and" || prev_word == "or" ||
@@ -6236,10 +6277,14 @@ ruby_try_multiple_assignment :: proc(s: string, start: int, set: ^Ruby_Local_Set
 // interpolation, so a masked scan never sees the assignment
 // and a later `total %q+1` read as a percent literal. Single-
 // quoted literals do not interpolate and bind nothing. Nested
-// interpolations recurse. Positions recorded are relative to
-// the interpolation body; callers only test membership.
+// interpolations recurse. Positions recorded are offset by
+// base (the position of s in the caller's segment), so they
+// compare directly against the segment's opener positions:
+// recording them relative to the interpolation body placed a
+// block-local binding (`each do "#{caveats = 10}"`) before the
+// block opener, leaking it into the parent frame past `end`.
 @(private)
-ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby_Local_Set) {
+ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby_Local_Set, base: int = 0) {
 	i := 0
 	for i < len(s) {
 		c := s[i]
@@ -6259,7 +6304,7 @@ ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby
 			}
 			i += 1
 		case c == '"' || c == '`':
-			i = ruby_scan_interpolating_literal(s, i + 1, c, locals, set)
+			i = ruby_scan_interpolating_literal(s, i + 1, c, locals, set, base)
 		case c == '%':
 			end := percent_literal_end_depth(s, i, 0, locals)
 			if end < 0 {
@@ -6271,7 +6316,7 @@ ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby
 				letter = s[i + 1]
 			}
 			if ruby_percent_interpolating(letter) {
-				ruby_record_interpolation_bodies(s[i:end], locals, set)
+				ruby_record_interpolation_bodies(s[i:end], locals, set, base + i)
 			}
 			i = end
 		case c == '/':
@@ -6280,7 +6325,7 @@ ruby_record_interpolation_locals :: proc(s: string, locals: []string, set: ^Ruby
 				i += 1 // division
 				continue
 			}
-			ruby_record_interpolation_bodies(s[i:end], locals, set)
+			ruby_record_interpolation_bodies(s[i:end], locals, set, base + i)
 			i = end
 		case:
 			i += 1
@@ -6299,6 +6344,7 @@ ruby_scan_interpolating_literal :: proc(
 	quote: byte,
 	locals: []string,
 	set: ^Ruby_Local_Set,
+	base: int = 0,
 ) -> int {
 	i := pos
 	for i < len(s) {
@@ -6309,7 +6355,7 @@ ruby_scan_interpolating_literal :: proc(
 			return i + 1
 		case '#':
 			if i + 1 < len(s) && s[i + 1] == '{' {
-				i = ruby_record_interpolation_body(s, i, locals, set)
+				i = ruby_record_interpolation_body(s, i, locals, set, base)
 			} else {
 				i += 1
 			}
@@ -6324,7 +6370,7 @@ ruby_scan_interpolating_literal :: proc(
 // `#{...}` inside literal text s (a percent/regexp literal,
 // delimiters included).
 @(private)
-ruby_record_interpolation_bodies :: proc(s: string, locals: []string, set: ^Ruby_Local_Set) {
+ruby_record_interpolation_bodies :: proc(s: string, locals: []string, set: ^Ruby_Local_Set, base: int = 0) {
 	i := 0
 	for i + 1 < len(s) {
 		if s[i] == '\\' {
@@ -6332,7 +6378,7 @@ ruby_record_interpolation_bodies :: proc(s: string, locals: []string, set: ^Ruby
 			continue
 		}
 		if s[i] == '#' && s[i + 1] == '{' {
-			i = ruby_record_interpolation_body(s, i, locals, set)
+			i = ruby_record_interpolation_body(s, i, locals, set, base)
 			continue
 		}
 		i += 1
@@ -6349,6 +6395,7 @@ ruby_record_interpolation_body :: proc(
 	pos: int,
 	locals: []string,
 	set: ^Ruby_Local_Set,
+	base: int = 0,
 ) -> int {
 	body_start := pos + 2
 	// ruby_interp_end expects the position of the '#' and
@@ -6360,8 +6407,16 @@ ruby_record_interpolation_body :: proc(
 	body_end := end - 1 if closed else end
 	body := s[body_start:body_end]
 	masked := strip_quoted_literals(body, context.temp_allocator, locals)
+	// The masked scan records positions relative to the body;
+	// shift the entries it added into segment coordinates.
+	before := len(set.entries)
 	_ = ruby_scan_local_assignments(masked, set)
-	ruby_record_interpolation_locals(body, locals, set)
+	for k in before ..< len(set.entries) {
+		if set.entries[k].pos >= 0 {
+			set.entries[k].pos += base + body_start
+		}
+	}
+	ruby_record_interpolation_locals(body, locals, set, base + body_start)
 	return end
 }
 
