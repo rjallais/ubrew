@@ -504,6 +504,22 @@ fake_ssh_key_value: [256]u8
 fake_ssh_key_value_len: int
 @(private)
 fake_sslkey_seen: bool
+@(private)
+fake_bearer_seen: bool
+@(private)
+fake_bearer_value: [256]u8
+@(private)
+fake_bearer_value_len: int
+@(private)
+fake_timeout_seen: bool
+@(private)
+fake_timeout: c.long
+@(private)
+fake_timeout_ms_seen: bool
+@(private)
+fake_timeout_ms: c.long
+@(private)
+fake_low_speed_seen: bool
 
 @(private)
 fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any) -> code {
@@ -598,7 +614,22 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 				fake_default_protocol_value_len += 1
 			}
 		}
-	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE {
+	} else if opt == .TIMEOUT || opt == .TIMEOUT_MS || opt == .LOW_SPEED_LIMIT || opt == .LOW_SPEED_TIME {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
+		#partial switch opt {
+		case .TIMEOUT:
+			fake_timeout_seen = true
+			fake_timeout = value
+		case .TIMEOUT_MS:
+			fake_timeout_ms_seen = true
+			fake_timeout_ms = value
+		case .LOW_SPEED_LIMIT, .LOW_SPEED_TIME:
+			fake_low_speed_seen = true
+		}
+	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
 		value := intrinsics.c_va_arg(&ap, cstring)
@@ -609,6 +640,10 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			fake_aws_sigv4_seen = true
 			buf = &fake_aws_sigv4_value
 			buf_len = &fake_aws_sigv4_value_len
+		} else if opt == .XOAUTH2_BEARER {
+			fake_bearer_seen = true
+			buf = &fake_bearer_value
+			buf_len = &fake_bearer_value_len
 		} else {
 			fake_ssh_key_seen = true
 			buf = &fake_ssh_key_value
@@ -2133,4 +2168,70 @@ test_apply_curlrc_aws_sigv4_and_ssh_key :: proc(t: ^testing.T) {
 	fake_ssh_key_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "https config applies cleanly")
 	testing.expect(t, !fake_ssh_key_seen, "no SSH key option on https transfers")
+}
+
+// oauth2-bearer forwards the token as CURLOPT_XOAUTH2_BEARER
+// (10220) with the Bearer bit in the HTTPAUTH mask, through the
+// shared apply both transfer paths use; a libcurl rejecting it
+// refuses the transfer. max-time parses to TIMEOUT_MS (155)
+// milliseconds and applies only when the caller timeout is zero:
+// an explicit caller timeout wins, and the low-speed fallback
+// remains when neither supplies a deadline.
+@(test)
+test_apply_curlrc_oauth2_bearer_and_max_time :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	testing.expect_value(t, int(option.XOAUTH2_BEARER), 10220)
+	testing.expect_value(t, int(option.TIMEOUT_MS), 155)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("oauth2-bearer = tok123\nmax-time = 2.5\n", &cfg)
+	testing.expect(t, cfg.has_oauth2_bearer && cfg.oauth2_bearer == "tok123", "oauth2-bearer parsed")
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_BEARER, "Bearer bit only, no Basic")
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 2500, "max-time 2.5 parsed to 2500ms")
+	fake_reject_enabled = false
+	fake_bearer_seen = false
+	fake_http_auth_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "oauth2-bearer applies cleanly")
+	testing.expect(t, fake_bearer_seen, "XOAUTH2_BEARER forwarded")
+	testing.expect_value(t, string(fake_bearer_value[:fake_bearer_value_len]), "tok123")
+	testing.expect(t, fake_http_auth_seen && fake_http_auth & CURLAUTH_BEARER != 0, "Bearer mask forwarded")
+	testing.expect(t, fake_http_auth & CURLAUTH_BASIC == 0, "no Basic mask beside bearer")
+	fake_reject_enabled = true
+	fake_rejected_option = .XOAUTH2_BEARER
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected XOAUTH2_BEARER must refuse")
+	fake_reject_enabled = false
+	// Deadline precedence, shared by single and parallel paths.
+	fake_timeout_seen = false
+	fake_timeout_ms_seen = false
+	fake_low_speed_seen = false
+	apply_transfer_timeout(&api, nil, 0, cfg.max_time_ms, cfg.has_max_time)
+	testing.expect(t, fake_timeout_ms_seen && fake_timeout_ms == 2500, "configured max-time applies at caller timeout 0")
+	testing.expect(t, !fake_timeout_seen && !fake_low_speed_seen, "no caller timeout or low-speed beside max-time")
+	fake_timeout_ms_seen = false
+	apply_transfer_timeout(&api, nil, 30, cfg.max_time_ms, cfg.has_max_time)
+	testing.expect(t, fake_timeout_seen && fake_timeout == 30, "explicit caller timeout wins over max-time")
+	testing.expect(t, !fake_timeout_ms_seen && !fake_low_speed_seen, "max-time not applied beside caller timeout")
+	fake_timeout_seen = false
+	apply_transfer_timeout(&api, nil, 0, 0, false)
+	testing.expect(t, fake_low_speed_seen, "low-speed fallback when neither supplies a deadline")
+	testing.expect(t, !fake_timeout_seen && !fake_timeout_ms_seen, "no deadline option in fallback")
+	// max-time = 0 clears an earlier value, as in the tool.
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = 2\nmax-time = 0\n", &cfg)
+	testing.expect(t, !cfg.has_max_time && !cfg.invalid_max_time, "max-time 0 clears the deadline")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "cleared max-time applies cleanly")
+	// Unparseable or negative max-time refuses; a later valid
+	// value replaces it.
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = abc\n", &cfg)
+	testing.expect(t, cfg.invalid_max_time, "unparseable max-time flagged")
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "unparseable max-time must refuse")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = -1\n", &cfg)
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "negative max-time must refuse")
+	cfg = {}
+	parse_curlrc_proxy_into("max-time = abc\nmax-time = 3\n", &cfg)
+	testing.expect(t, cfg.has_max_time && cfg.max_time_ms == 3000, "later valid max-time replaces invalid")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "replaced max-time applies cleanly")
 }

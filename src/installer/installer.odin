@@ -1819,17 +1819,17 @@ claim_sequence_mu: sync.Mutex
 // longest existing ancestor, with the absent tail appended
 // lexically, so an absent destination keeps a defined identity
 // (and the same one its alias spellings produce) and still
-// takes the recovery path it took before. Temp-allocated.
+// takes the recovery path it took before. The ancestor walk
+// runs on the original spelling, never a lexically cleaned
+// one: cleaning first collapses `..` after a symlinked
+// component to the wrong directory (`/p/alias/..` with alias ->
+// real/sub is /p/real, not /p), splitting the lock and
+// registry identities of two spellings of one directory.
+// Temp-allocated.
 @(private)
 claim_dir_identity :: proc(dir: string) -> string {
-	cleaned, _ := filepath.clean(dir, context.temp_allocator)
-	if !filepath.is_abs(cleaned) {
-		if absolute, aerr := filepath.abs(cleaned, context.temp_allocator); aerr == nil {
-			cleaned = absolute
-		}
-	}
 	suffix := ""
-	cur := cleaned
+	cur := dir
 	for {
 		if canon_c := canonical_realpath(cur); canon_c != nil {
 			joined := fmt.tprintf("%s%s", string(canon_c), suffix)
@@ -1839,11 +1839,18 @@ claim_dir_identity :: proc(dir: string) -> string {
 		}
 		parent, base := claim_destination_dir(cur)
 		if len(base) == 0 || parent == cur {
-			return cleaned
+			break
 		}
 		suffix = fmt.tprintf("/%s%s", base, suffix)
 		cur = parent
 	}
+	cleaned, _ := filepath.clean(dir, context.temp_allocator)
+	if !filepath.is_abs(cleaned) {
+		if absolute, aerr := filepath.abs(cleaned, context.temp_allocator); aerr == nil {
+			cleaned = absolute
+		}
+	}
+	return cleaned
 }
 
 @(private)
@@ -5368,19 +5375,28 @@ Cask_Artifact_Record :: struct {
 // (UBREW_BIN=/tmp/ubrew-bin/ records /tmp/ubrew-bin//tool), and
 // the manifest reader must be able to trust what the producer
 // wrote: persisting the unclean join made every uninstall
-// reject its own receipt as malformed.
+// reject its own receipt as malformed. The parent directory
+// resolves physically (claim_dir_identity) before the leaf is
+// appended: with UBREW_BIN=/p/alias/../bin and alias ->
+// real/sub, the install wrote /p/real/bin/tool, and a lexically
+// collapsed /p/bin/tool record would make uninstall delete an
+// unrelated file there and leave the installed one behind. The
+// leaf itself never resolves, so a symlink artifact records
+// the link's own path and ownership checks still judge it.
 @(private)
 normalize_cask_artifact_path :: proc(path: string) -> string {
-	cleaned, _ := filepath.clean(path, context.temp_allocator)
-	if !filepath.is_abs(cleaned) {
-		absolute, aerr := filepath.abs(cleaned, context.temp_allocator)
-		if aerr != nil {
-			return ""
-		}
-		cleaned = absolute
-	}
-	if len(cleaned) <= 1 {
+	trimmed := strings.trim_right(path, "/")
+	if len(trimmed) == 0 {
 		return "" // never record the filesystem root
+	}
+	parent, leaf := claim_destination_dir(trimmed)
+	if len(leaf) == 0 {
+		return ""
+	}
+	joined := fmt.tprintf("%s/%s", claim_dir_identity(parent), leaf)
+	cleaned, _ := filepath.clean(joined, context.temp_allocator)
+	if len(cleaned) <= 1 || !filepath.is_abs(cleaned) {
+		return ""
 	}
 	return cleaned
 }
@@ -5507,8 +5523,13 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 // ownership of it, and another cask's replacement link at that
 // destination must survive. Copied artifacts keep the plain
 // removal path. index is the caller's per-pass stranded-claim
-// index, shared with the owned-link sweep.
-remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: string, index: ^Stranded_Claim_Index = nil) -> (ok: bool, removed_desktop: bool) {
+// index, shared with the owned-link sweep. A .desktop record's
+// MIME defaults clear only once its entry is confirmed gone:
+// when the ownership check preserves another cask's replacement
+// link at that destination, its associations are that cask's to
+// keep. mime_dirs injects the MIME directories for tests (see
+// clear_desktop_mime_defaults).
+remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: string, index: ^Stranded_Claim_Index = nil, mime_dirs: []string = nil) -> (ok: bool, removed_desktop: bool) {
 	own_index: Stranded_Claim_Index
 	idx := index
 	if idx == nil {
@@ -5520,9 +5541,24 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 	}
 	ok = true
 	for record in records {
-		if strings.has_suffix(record.path, ".desktop") {
-			removed_desktop = true
-			clear_desktop_mime_defaults(os.base(record.path))
+		is_desktop := strings.has_suffix(record.path, ".desktop")
+		// clear_desktop_if_gone clears the record's MIME
+		// defaults once no entry remains at its path (removed
+		// here, or already absent). A preserved foreign link
+		// or a failed removal leaves both the entry and its
+		// associations in place.
+		clear_desktop_if_gone :: proc(record_path: string, is_desktop: bool, mime_dirs: []string, removed_desktop: ^bool) {
+			if !is_desktop {
+				return
+			}
+			if fi, ferr := os.lstat(record_path, context.temp_allocator); ferr == nil {
+				os.file_info_delete(fi, context.temp_allocator)
+				return
+			} else if ferr != .Not_Exist && !artifact_path_confirmed_absent(record_path) {
+				return
+			}
+			removed_desktop^ = true
+			clear_desktop_mime_defaults(os.base(record_path), mime_dirs)
 		}
 		// A confirmed non-directory ancestor (e.g. BIN_DIR
 		// replaced by a regular file) proves no recorded
@@ -5537,6 +5573,7 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 		// the general owned-link path keeps its stricter
 		// uninspectable-is-incomplete policy.
 		if artifact_path_confirmed_absent(record.path) {
+			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 			continue
 		}
 		is_symlink := record.symlink
@@ -5549,6 +5586,7 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 		if is_symlink {
 			complete, _ := remove_owned_link_matching(record.path, cask_dir, "", true, idx)
 			ok = complete && ok
+			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 			continue
 		}
 		if record.tree && os.is_dir(record.path) && !is_safe_to_remove_dir(record.path) {
@@ -5557,6 +5595,7 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 			continue
 		}
 		ok = remove_cask_artifact(record.path, record.tree) && ok
+		clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 	}
 	return ok, removed_desktop
 }
@@ -6737,40 +6776,52 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 	return true
 }
 
-clear_desktop_mime_defaults :: proc(desktop_filename: string) {
+// clear_desktop_mime_defaults removes desktop_filename from
+// the mimeapps.list files under the user's XDG config/data
+// directories. mime_dirs, when non-nil, replaces those
+// environment-derived directories outright: tests inject
+// disposable roots instead of rebinding HOME/XDG process-wide
+// (which races parallel test workers and could rewrite the
+// developer's real associations).
+clear_desktop_mime_defaults :: proc(desktop_filename: string, mime_dirs: []string = nil) {
 	if len(desktop_filename) == 0 {
 		return
 	}
 
-	home_dir := os.get_env("HOME", context.temp_allocator)
-	xdg_config := os.get_env("XDG_CONFIG_HOME", context.temp_allocator)
-	xdg_data := os.get_env("XDG_DATA_HOME", context.temp_allocator)
-
 	dirs := make([dynamic]string, context.temp_allocator)
-
-	add_dir :: proc(dirs: ^[dynamic]string, dir: string) {
-		if len(dir) == 0 {
-			return
+	if mime_dirs != nil {
+		for dir in mime_dirs {
+			append(&dirs, dir)
 		}
-		for d in dirs {
-			if d == dir {
+	} else {
+		home_dir := os.get_env("HOME", context.temp_allocator)
+		xdg_config := os.get_env("XDG_CONFIG_HOME", context.temp_allocator)
+		xdg_data := os.get_env("XDG_DATA_HOME", context.temp_allocator)
+
+		add_dir :: proc(dirs: ^[dynamic]string, dir: string) {
+			if len(dir) == 0 {
 				return
 			}
+			for d in dirs {
+				if d == dir {
+					return
+				}
+			}
+			append(dirs, dir)
 		}
-		append(dirs, dir)
-	}
 
-	if len(xdg_config) > 0 {
-		add_dir(&dirs, xdg_config)
-	} else if len(home_dir) > 0 {
-		add_dir(&dirs, fmt.tprintf("%s/.config", home_dir))
-	}
+		if len(xdg_config) > 0 {
+			add_dir(&dirs, xdg_config)
+		} else if len(home_dir) > 0 {
+			add_dir(&dirs, fmt.tprintf("%s/.config", home_dir))
+		}
 
-	if len(xdg_data) > 0 {
-		add_dir(&dirs, fmt.tprintf("%s/applications", xdg_data))
-		add_dir(&dirs, xdg_data)
-	} else if len(home_dir) > 0 {
-		add_dir(&dirs, fmt.tprintf("%s/.local/share/applications", home_dir))
+		if len(xdg_data) > 0 {
+			add_dir(&dirs, fmt.tprintf("%s/applications", xdg_data))
+			add_dir(&dirs, xdg_data)
+		} else if len(home_dir) > 0 {
+			add_dir(&dirs, fmt.tprintf("%s/.local/share/applications", home_dir))
+		}
 	}
 
 	if len(dirs) == 0 {

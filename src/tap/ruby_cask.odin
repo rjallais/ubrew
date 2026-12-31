@@ -1100,12 +1100,17 @@ selected_cask_source :: proc(src: string) -> string {
 			// supply directives, and judge it by the scopes
 			// its own line's earlier segments establish.
 			if !was_pending && !strings.has_suffix(masked, "\\") {
-				if token, seg_start, _, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token == selected {
+				if token, seg_start, cumulative_before, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token == selected {
 					strings.write_string(&builder, strings.trim_left(code[seg_start:], " \t\r"))
 					strings.write_byte(&builder, '\n')
 					write_outer_local_bindings(&builder, noncode.line_locals)
 					depth += delta
-					if delta <= 0 {
+					// Judge openness from the header segment
+					// onward, not the whole line: a preceding
+					// segment closing a helper (`end; cask
+					// "app" do`) nets the line to zero while
+					// the cask block it opens is still open.
+					if delta - cumulative_before <= 0 {
 						break // one-line cask block
 					}
 					in_selected = true

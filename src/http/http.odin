@@ -65,6 +65,7 @@ option :: enum c.int {
 	URL             = OPTTYPE_OBJECTPOINT   + 2,
 	WRITEFUNCTION   = OPTTYPE_FUNCTIONPOINT + 11,
 	TIMEOUT         = OPTTYPE_LONG          + 13,
+	TIMEOUT_MS      = OPTTYPE_LONG          + 155,
 	USERAGENT        = OPTTYPE_OBJECTPOINT   + 18,
 	LOW_SPEED_LIMIT  = OPTTYPE_LONG          + 19,
 	LOW_SPEED_TIME   = OPTTYPE_LONG          + 20,
@@ -160,6 +161,7 @@ option :: enum c.int {
 	// forwarded credentials before checksum verification.
 	// Numbers from curl.h.
 	AWS_SIGV4                  = OPTTYPE_OBJECTPOINT + 305,
+	XOAUTH2_BEARER             = OPTTYPE_OBJECTPOINT + 220,
 	SSH_PRIVATE_KEYFILE        = OPTTYPE_OBJECTPOINT + 153,
 	SSH_KNOWNHOSTS             = OPTTYPE_OBJECTPOINT + 183,
 	SSH_HOST_PUBLIC_KEY_MD5    = OPTTYPE_OBJECTPOINT + 162,
@@ -438,6 +440,14 @@ Curlrc_Proxy :: struct {
 	aws_sigv4:         string,
 	has_aws_sigv4:     bool,
 	invalid_aws_sigv4: bool,
+	// OAuth 2.0 bearer token (`oauth2-bearer`), forwarded as
+	// CURLOPT_XOAUTH2_BEARER with the CURLAUTH_BEARER bit added
+	// to the HTTPAUTH mask, as in the curl tool. Without
+	// forwarding, an endpoint requiring the configured token
+	// rejects the download unauthenticated. The token forwards
+	// verbatim, empty included, as the tool emits it.
+	oauth2_bearer:     string,
+	has_oauth2_bearer: bool,
 	// Protocol restrictions (`proto`/`proto-redir`), expanded to
 	// the explicit comma-separated list CURLOPT_PROTOCOLS_STR /
 	// CURLOPT_REDIR_PROTOCOLS_STR accept (libcurl rejects the
@@ -531,6 +541,19 @@ Curlrc_Proxy :: struct {
 	max_redirs:         c.long,
 	has_max_redirs:     bool,
 	invalid_max_redirs: bool,
+	// Overall transfer deadline (`max-time`, seconds, fractional
+	// allowed), forwarded as CURLOPT_TIMEOUT_MS when the caller
+	// leaves its own timeout at zero: an explicit caller timeout
+	// wins, and the low-speed stall fallback applies only when
+	// neither supplies a deadline (see apply_transfer_timeout).
+	// `max-time = 0` clears an earlier value, as in the curl
+	// tool; an unparseable or negative value sets
+	// invalid_max_time and apply refuses the transfer rather
+	// than run past a deadline the operator tried to configure.
+	// A later valid value clears the flag.
+	max_time_ms:      c.long,
+	has_max_time:     bool,
+	invalid_max_time: bool,
 	preproxy:        string,
 	has_preproxy:    bool,
 	proxytunnel:     bool,
@@ -1068,6 +1091,55 @@ append_curlrc_header :: proc(cfg: ^Curlrc_Proxy, headers: ^[dynamic]string, valu
 	}
 }
 
+// curlrc_max_time_ms parses a `max-time` value (seconds, as the
+// curl tool accepts it: fractional and exponent forms included)
+// into whole milliseconds, truncating sub-millisecond residue
+// exactly as the tool's TIMEOUT_MS emission does. ok=false for
+// empty, negative, non-finite, or trailing-garbage values; a
+// zero result is the tool's cleared deadline.
+@(private)
+curlrc_max_time_ms :: proc(value: string) -> (c.long, bool) {
+	i := 0
+	if i < len(value) && value[i] == '+' {
+		i += 1
+	}
+	digits := 0
+	dots := 0
+	for i < len(value) && ((value[i] >= '0' && value[i] <= '9') || value[i] == '.') {
+		if value[i] == '.' {
+			dots += 1
+		} else {
+			digits += 1
+		}
+		i += 1
+	}
+	if digits == 0 || dots > 1 {
+		return 0, false
+	}
+	if i < len(value) && (value[i] == 'e' || value[i] == 'E') {
+		i += 1
+		if i < len(value) && (value[i] == '+' || value[i] == '-') {
+			i += 1
+		}
+		exp_digits := 0
+		for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+			exp_digits += 1
+			i += 1
+		}
+		if exp_digits == 0 {
+			return 0, false
+		}
+	}
+	if i != len(value) {
+		return 0, false
+	}
+	seconds, parse_ok := strconv.parse_f64(value)
+	if !parse_ok || seconds < 0 || seconds != seconds || seconds > 9.0e15 {
+		return 0, false
+	}
+	return c.long(seconds * 1000), true
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -1150,6 +1222,12 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.has_aws_sigv4 = true
 			cfg.invalid_aws_sigv4 = len(value) == 0 || value[0] == ':'
 			set_http_auth(cfg, CURLAUTH_AWS_SIGV4, true)
+		case "oauth2-bearer":
+			// As aws-sigv4 above: the value is the token, and
+			// the Bearer bit accumulates into the auth mask.
+			cfg.oauth2_bearer = value
+			cfg.has_oauth2_bearer = true
+			set_http_auth(cfg, CURLAUTH_BEARER, true)
 		case "proto":
 			cfg.proto = curlrc_expand_protocols(value, false)
 			cfg.has_proto = true
@@ -1260,6 +1338,14 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 				cfg.invalid_max_redirs = false
 			} else {
 				cfg.invalid_max_redirs = true
+			}
+		case "max-time":
+			if ms, parse_ok := curlrc_max_time_ms(value); parse_ok {
+				cfg.max_time_ms = ms
+				cfg.has_max_time = ms > 0
+				cfg.invalid_max_time = false
+			} else {
+				cfg.invalid_max_time = true
 			}
 		case "preproxy":
 			cfg.preproxy = value
@@ -1937,10 +2023,29 @@ ssh_known_hosts_is_file :: proc(path: string) -> bool {
 // merged there rather than set here, where the caller's own
 // HTTPHEADER would overwrite them.
 @(private)
-apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL, url: string) -> (bool, [dynamic]string, ^slist) {
+apply_curlrc_proxy :: proc(api: ^Curl_API, h: ^CURL, url: string) -> (bool, [dynamic]string, ^slist, c.long, bool) {
 	cfg := load_curlrc()
 	applied := apply_curlrc_config(api, h, &cfg, url)
-	return applied, cfg.headers, cfg.borrowed_proxy_list
+	return applied, cfg.headers, cfg.borrowed_proxy_list, cfg.max_time_ms, cfg.has_max_time
+}
+
+// apply_transfer_timeout sets the overall deadline on a handle:
+// an explicit caller timeout (seconds) wins, else the configured
+// .curlrc max-time (milliseconds) applies, else the low-speed
+// stall fallback (1 byte/s for 60s) bounds a hung transfer
+// without capping a slow-but-progressing one. Shared by the
+// single and parallel paths so neither drops the configured
+// deadline the curl tool honored.
+@(private)
+apply_transfer_timeout :: proc(api: ^Curl_API, h: ^CURL, timeout: c.long, max_time_ms: c.long, has_max_time: bool) {
+	if timeout > 0 {
+		api.easy_setopt(h, .TIMEOUT, timeout)
+	} else if has_max_time {
+		api.easy_setopt(h, .TIMEOUT_MS, max_time_ms)
+	} else {
+		api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
+		api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
+	}
 }
 
 // apply_curlrc_config forwards one parsed .curlrc configuration to a
@@ -1955,7 +2060,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
 	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status ||
-	   cfg.invalid_header_file || cfg.invalid_aws_sigv4 {
+	   cfg.invalid_header_file || cfg.invalid_aws_sigv4 || cfg.invalid_max_time {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to
@@ -2014,6 +2119,20 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		aws_rc := api.easy_setopt(h, .AWS_SIGV4, aws_c)
 		delete(aws_c, context.allocator)
 		if aws_rc != .E_OK {
+			return false
+		}
+	}
+	if cfg.has_oauth2_bearer {
+		// Fail closed like AWS_SIGV4: a libcurl that rejects
+		// XOAUTH2_BEARER would otherwise send the transfer
+		// without the configured token.
+		bearer_c, bearer_err := strings.clone_to_cstring(cfg.oauth2_bearer, context.allocator)
+		if bearer_err != nil {
+			return false
+		}
+		bearer_rc := api.easy_setopt(h, .XOAUTH2_BEARER, bearer_c)
+		delete(bearer_c, context.allocator)
+		if bearer_rc != .E_OK {
 			return false
 		}
 	}
@@ -2395,7 +2514,9 @@ configure_common :: proc(
 	apply_ca_bundle(api, h)
 	curlrc_applied: bool
 	curlrc_headers: [dynamic]string
-	curlrc_applied, curlrc_headers, proxy_list = apply_curlrc_proxy(api, h, url)
+	curlrc_max_time_ms: c.long
+	curlrc_has_max_time: bool
+	curlrc_applied, curlrc_headers, proxy_list, curlrc_max_time_ms, curlrc_has_max_time = apply_curlrc_proxy(api, h, url)
 	if !curlrc_applied {
 		proxy_header_release(api, proxy_list)
 		return nil, nil, false
@@ -2410,12 +2531,7 @@ configure_common :: proc(
 	api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
 	api.easy_setopt(h, .NOSIGNAL, c.long(1))
 	api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
-	if timeout > 0 {
-		api.easy_setopt(h, .TIMEOUT, timeout)
-	} else {
-		api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
-		api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
-	}
+	apply_transfer_timeout(api, h, timeout, curlrc_max_time_ms, curlrc_has_max_time)
 
 	hdr_ok: bool
 	// The returned slist carries the merged .curlrc + caller
@@ -2933,12 +3049,7 @@ fetch_parallel_outcomes :: proc(
 		api.easy_setopt(h, .HTTP_VERSION, c.long(HTTP_VERSION_2TLS))
 		api.easy_setopt(h, .NOSIGNAL, c.long(1))
 		api.easy_setopt(h, .CONNECTTIMEOUT, connect_timeout)
-		if timeout > 0 {
-			api.easy_setopt(h, .TIMEOUT, timeout)
-		} else {
-			api.easy_setopt(h, .LOW_SPEED_LIMIT, c.long(1))
-			api.easy_setopt(h, .LOW_SPEED_TIME, c.long(60))
-		}
+		apply_transfer_timeout(api, h, timeout, curlrc_cfg.max_time_ms, curlrc_cfg.has_max_time)
 		if shared_headers != nil {
 			api.easy_setopt(h, .HTTPHEADER, shared_headers)
 		}

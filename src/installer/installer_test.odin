@@ -619,15 +619,11 @@ test_clear_desktop_mime_defaults_custom_xdg :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(custom_config, os.perm(0o755))
 	_ = os.make_directory_all(custom_apps, os.perm(0o755))
 
-	old_config := os.get_env("XDG_CONFIG_HOME", context.temp_allocator)
-	old_data := os.get_env("XDG_DATA_HOME", context.temp_allocator)
-	defer {
-		_ = os.set_env("XDG_CONFIG_HOME", old_config)
-		_ = os.set_env("XDG_DATA_HOME", old_data)
-	}
-
-	_ = os.set_env("XDG_CONFIG_HOME", custom_config)
-	_ = os.set_env("XDG_DATA_HOME", custom_data)
+	// Inject the MIME directories instead of rebinding
+	// XDG_CONFIG_HOME/XDG_DATA_HOME process-wide, which races
+	// parallel test workers and could rewrite the developer's
+	// real associations.
+	mime_dirs := []string{custom_config, custom_apps, custom_data}
 
 	// 1. $XDG_CONFIG_HOME/mimeapps.list
 	cfg_mime := fmt.tprintf("%s/mimeapps.list", custom_config)
@@ -658,7 +654,7 @@ test_clear_desktop_mime_defaults_custom_xdg :: proc(t: ^testing.T) {
 	)
 
 	// Remove app-handler.desktop
-	clear_desktop_mime_defaults("app-handler.desktop")
+	clear_desktop_mime_defaults("app-handler.desktop", mime_dirs)
 
 	d1, err1 := os.read_entire_file(cfg_mime, context.temp_allocator)
 	testing.expect(t, err1 == nil, "read cfg_mime")
@@ -682,7 +678,7 @@ test_clear_desktop_mime_defaults_custom_xdg :: proc(t: ^testing.T) {
 	delete(d3, context.temp_allocator)
 
 	// Remove app.desktop and ensure other-app.desktop substring is NOT removed
-	clear_desktop_mime_defaults("app.desktop")
+	clear_desktop_mime_defaults("app.desktop", mime_dirs)
 
 	d1b, err1b := os.read_entire_file(cfg_mime, context.temp_allocator)
 	testing.expect(t, err1b == nil, "read cfg_mime after second clear")
@@ -1349,6 +1345,18 @@ test_active_claim_blocks_owned_cleanup :: proc(t: ^testing.T) {
 	testing.expect_value(t, claim_registry_dir(alias_dir), claim_registry_dir(real_dir))
 	testing.expect_value(t, claim_dir_identity(fmt.tprintf("%s/absent/sub", alias_dir)),
 		claim_dir_identity(fmt.tprintf("%s/absent/sub", real_dir)))
+	// `..` after a symlinked component resolves physically,
+	// not lexically: alias-sub -> real-bin/sub, so
+	// alias-sub/.. is real-bin, not base.
+	mkdir_p(t, fmt.tprintf("%s/sub", real_dir))
+	alias_sub := fmt.tprintf("%s/alias-sub", base)
+	_ = os.symlink(fmt.tprintf("%s/sub", real_dir), alias_sub)
+	testing.expect_value(t, claim_dir_identity(fmt.tprintf("%s/..", alias_sub)),
+		claim_dir_identity(real_dir))
+	testing.expect_value(t, claim_registry_dir(fmt.tprintf("%s/..", alias_sub)),
+		claim_registry_dir(real_dir))
+	testing.expect_value(t, claim_dir_identity(fmt.tprintf("%s/../absent", alias_sub)),
+		claim_dir_identity(fmt.tprintf("%s/absent", real_dir)))
 	testing.expect(t, register_claim_publication(alias_dir, ".ubrew-remove-1-1-tool", "tool"),
 		"alias claim registered")
 	defer unregister_claim_publication(fmt.tprintf("%s/.ubrew-remove-1-1-tool", alias_dir))
@@ -2381,10 +2389,23 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 	records, state2 := read_cask_artifact_manifest(cask_dir)
 	testing.expect_value(t, state2, Cask_Artifact_Manifest_State.Present)
 	testing.expect_value(t, len(records), 2)
-	ok, removed_desktop := remove_cask_artifact_records(records, cask_dir)
+	// Disposable MIME root: removing the .desktop record must
+	// never read or rewrite the developer's real HOME/XDG
+	// mimeapps.list.
+	mime_dir := fmt.tprintf("%s/mime-config", base)
+	mkdir_p(t, mime_dir)
+	mimeapps := fmt.tprintf("%s/mimeapps.list", mime_dir)
+	write_test_file(t, mimeapps, "[Default Applications]\ntext/plain=tool-old.desktop;other.desktop;\n")
+	ok, removed_desktop := remove_cask_artifact_records(records, cask_dir, nil, []string{mime_dir})
 	testing.expect(t, ok && removed_desktop, "manifest records removed")
 	testing.expect(t, !os.exists(stale_copy), "stale copy removed")
 	testing.expect(t, !os.exists(stale_tree), "stale tree removed")
+	mime_data, mime_err := os.read_entire_file(mimeapps, context.temp_allocator)
+	testing.expect(t, mime_err == nil, "read seeded mimeapps.list")
+	if mime_err == nil {
+		testing.expect(t, !strings.contains(string(mime_data), "tool-old.desktop"), "removed desktop association cleared")
+		testing.expect(t, strings.contains(string(mime_data), "other.desktop"), "unrelated association preserved")
+	}
 
 	// Malformed manifests are refused, not guessed at.
 	bad_manifests := []string{
@@ -2440,18 +2461,57 @@ test_cask_artifact_manifest_unclean_and_symlink_records :: proc(t: ^testing.T) {
 	testing.expect(t, owned_err != nil, "owned symlink record removed")
 	testing.expect(t, os.exists(foreign_link), "another cask's replacement link preserved")
 
+	// A stale .desktop record whose destination another cask
+	// has replaced keeps both the foreign link and its MIME
+	// associations: clearing is deferred until cleanup proves
+	// this installation's desktop artifact was removed.
+	foreign_desktop := fmt.tprintf("%s/share/tool-old.desktop", base)
+	mkdir_p(t, fmt.tprintf("%s/share", base))
+	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/tool-old.desktop", base), "[Desktop Entry]\n")
+	_ = os.symlink(fmt.tprintf("%s/Caskroom/other/1.0/tool-old.desktop", base), foreign_desktop)
+	mime_dir := fmt.tprintf("%s/mime-config", base)
+	mkdir_p(t, mime_dir)
+	mimeapps := fmt.tprintf("%s/mimeapps.list", mime_dir)
+	write_test_file(t, mimeapps, "[Default Applications]\ntext/plain=tool-old.desktop;\n")
+	desktop_records := []Cask_Artifact_Record{{path = foreign_desktop, symlink = true}}
+	desktop_ok, desktop_removed := remove_cask_artifact_records(desktop_records, cask_dir, nil, []string{mime_dir})
+	testing.expect(t, desktop_ok, "foreign desktop record cleanup succeeds")
+	testing.expect(t, !desktop_removed, "preserved foreign desktop not reported removed")
+	testing.expect(t, os.exists(foreign_desktop), "foreign desktop link preserved")
+	mime_data, mime_err := os.read_entire_file(mimeapps, context.temp_allocator)
+	testing.expect(t, mime_err == nil, "read seeded mimeapps.list")
+	if mime_err == nil {
+		testing.expect(t, strings.contains(string(mime_data), "tool-old.desktop"), "foreign desktop association preserved")
+	}
+
 	// Traversal stays malformed however it cleans.
 	_ = os.write_entire_file_from_string(receipt, fmt.tprintf(`{{"ubrew_artifacts":[{{"path":%q}}]}}`, fmt.tprintf("%s/bin/../etc/tool", base)))
 	_, bad_state := read_cask_artifact_manifest(cask_dir)
 	testing.expect_value(t, bad_state, Cask_Artifact_Manifest_State.Malformed)
 
-	// The producer records clean absolute paths.
+	// The producer records clean absolute paths, with the
+	// parent directory resolved physically (the leaf link
+	// itself never resolves).
 	new_records := make([dynamic]Cask_Artifact_Record, 0, 2, context.temp_allocator)
 	record_cask_artifact(&new_records, fmt.tprintf("%s/bin//tool", base), symlink = true)
 	testing.expect_value(t, len(new_records), 1)
 	if len(new_records) == 1 {
-		testing.expect_value(t, new_records[0].path, owned_link)
+		testing.expect_value(t, new_records[0].path,
+			fmt.tprintf("%s/tool", claim_dir_identity(fmt.tprintf("%s/bin", base))))
 		testing.expect(t, new_records[0].symlink, "producer marks symlink records")
+	}
+	// `..` after a symlinked parent component records the file
+	// the install actually wrote (real/bin/tool), not the
+	// lexically collapsed bin/tool under base.
+	mkdir_p(t, fmt.tprintf("%s/real/sub", base))
+	mkdir_p(t, fmt.tprintf("%s/real/bin", base))
+	_ = os.symlink(fmt.tprintf("%s/real/sub", base), fmt.tprintf("%s/alias", base))
+	fallback_records := make([dynamic]Cask_Artifact_Record, 0, 1, context.temp_allocator)
+	record_cask_artifact(&fallback_records, fmt.tprintf("%s/alias/../bin/tool", base))
+	testing.expect_value(t, len(fallback_records), 1)
+	if len(fallback_records) == 1 {
+		testing.expect_value(t, fallback_records[0].path,
+			fmt.tprintf("%s/tool", claim_dir_identity(fmt.tprintf("%s/real/bin", base))))
 	}
 }
 

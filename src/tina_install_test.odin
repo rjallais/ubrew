@@ -1122,6 +1122,35 @@ test_consume_persists_in_process_removal_before_report_retention :: proc(t: ^tes
 		testing.expect(t, loaded.target_committed, "commitment persisted")
 		testing.expect_value(t, loaded.history_event_id, "deferred:foo:in-process-test")
 	}
+	// A foreign keg's removal merges and persists too: no
+	// Uninstall is owed for it, but dropping the fact made
+	// settlement record an Upgrade from the deleted foreign
+	// keg instead of an Install.
+	bar_keg := fmt.tprintf("%s/Cellar/bar/1.0", base)
+	_ = os.make_directory_all(bar_keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", bar_keg), "{}")
+	bar_payload := Deferred_Recovery_Payload{
+		pid = i64(os.get_pid()),
+		name = "bar",
+		version = "1.0",
+		old_version = "0.9",
+		snapshot_name = "bar",
+		snapshot_failed_version = "1.0",
+		result_file = fmt.tprintf("%s/report", blocker),
+		history_install_pending = true,
+		history_event_id = "deferred:bar:in-process-test",
+	}
+	testing.expect(t, persist_deferred_recovery(base, bar_payload), "persist bar payload without removal facts")
+	testing.expect(t, !consume_deferred_recovery("bar", "1.0", "deferred:bar:in-process-test", "", "0.9", false),
+		"unreadable report retains bar consume")
+	bar_loaded, bar_ok, _ := load_deferred_recovery(deferred_recovery_path(base, "bar", posix.pid_t(os.get_pid())), "bar")
+	testing.expect(t, bar_ok, "retained bar payload reloads")
+	if bar_ok {
+		defer destroy_deferred_recovery_payload(&bar_loaded)
+		testing.expect_value(t, bar_loaded.removed_version, "0.9")
+		testing.expect(t, !bar_loaded.removed_ubrew_owned, "foreign removal ownership persisted as foreign")
+		testing.expect(t, !bar_loaded.history_uninstall_pending, "no Uninstall pending for a foreign keg")
+	}
 }
 
 @(test)

@@ -1183,6 +1183,12 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	// setting is a config filename, not a setting.
 	testing.expect_value(t, tap_ssh_command_transform(`env -S '-i ssh -oBatchMode=no'`, "ssh"), `env -S '-i ssh -oBatchMode=yes'`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'FOO=bar ssh -o BatchMode=no'`, "ssh"), `env -S 'FOO=bar ssh -o BatchMode=yes'`)
+	// Assignments after the body's `--` are still env's, not
+	// the program: selecting FOO=bar inserted the enforced
+	// option before BAR, which env then tried to execute.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S '-- FOO=bar BAR=${VALUE} ssh'`, "ssh"), `env -S '-- FOO=bar BAR=${VALUE} ssh' -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S '-- FOO=bar ssh -o BatchMode=no'`, "ssh"), `env -S '-- FOO=bar ssh -o BatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S '-- FOO=bar env ssh -o BatchMode=no'`, "ssh"), `env -S '-- FOO=bar env ssh -o BatchMode=yes'`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -F -oBatchMode=no'`, "ssh"), `env -S 'ssh -F -oBatchMode=no' -o BatchMode=yes`)
 	// A terminator in the body bounds the option list: the
 	// enforced option goes inside, before it, and a setting after

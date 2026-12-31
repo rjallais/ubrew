@@ -1756,10 +1756,16 @@ apply_in_process_commitment :: proc(payload: ^Deferred_Recovery_Payload, committ
 // unsettled instead of plain success. Facts already durable on
 // the payload win: they were written by the attempt itself and
 // may name the prior version a later in-memory summary does
-// not. An already-settled Uninstall is never re-pended.
+// not. An already-settled Uninstall is never re-pended. A
+// foreign keg's removal merges too: no Uninstall row is owed
+// for it (submit_pending_deferred_history keeps that ownership
+// check, and history_uninstall_pending is set only for owned
+// removals), but dropping the fact made settlement record an
+// Upgrade from the deleted foreign keg instead of the Install
+// the direct path records.
 @(private)
 apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_version: string, removed_owned: bool, committed_event_id, committed_result_file: string) {
-	if len(removed_version) == 0 || !removed_owned {
+	if len(removed_version) == 0 {
 		return
 	}
 	if payload.pid != i64(os.get_pid()) {
@@ -1776,9 +1782,9 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 	if merged_version != payload.removed_version {
 		delete(payload.removed_version, context.allocator)
 		payload.removed_version = strings.clone(merged_version, context.allocator)
-		payload.removed_ubrew_owned = merged_owned
 	}
-	if !payload.history_uninstall_settled {
+	payload.removed_ubrew_owned = merged_owned
+	if merged_owned && !payload.history_uninstall_settled {
 		payload.history_uninstall_pending = true
 	}
 }

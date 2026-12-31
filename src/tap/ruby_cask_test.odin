@@ -3289,6 +3289,20 @@ test_cask_header_after_semicolon :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	nested := "def helper; cask \"app\" do\n  url \"https://example.com/app.tar.gz\"\nend\nend\n"
 	testing.expect(t, !has_cask_header(nested), "header inside helper on same line rejected")
+	// A header after a segment closing a helper: the line nets
+	// to zero, but the cask block is open, so source selection
+	// must keep its body.
+	after_helper := "def helper\n  1\nend; cask \"app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	testing.expect(t, has_cask_header(after_helper), "header after helper closure recognized")
+	testing.expect(t, cask_ruby_valid(after_helper, "app"), "cask after helper closure validates")
+	c2, ok2 := parse_ruby_cask(after_helper, "app")
+	defer destroy_ruby_cask(c2)
+	testing.expect(t, ok2, "parse after helper closure succeeds")
+	testing.expect_value(t, c2.url, "https://example.com/app.tar.gz")
+	testing.expect_value(t, c2.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 
 // An excluded endless helper whose multiline literal closes
@@ -3307,12 +3321,11 @@ test_excluded_literal_postfix_suffix :: proc(t: ^testing.T) {
 	c, ok := parse_ruby_cask(fixture, "app")
 	defer destroy_ruby_cask(c)
 	testing.expect(t, ok, "parse succeeds")
-	// The host platform block wins, not whichever came last.
-	when ODIN_OS == .Darwin {
-		testing.expect_value(t, c.url, "https://example.com/mac.zip")
-	} else {
-		testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
-	}
+	// The Linux block wins, not whichever came last: the parser
+	// is Linux-only on every build platform (current_cask_host
+	// reports linux even on Darwin, and on_macos directives are
+	// excluded from download-field selection).
+	testing.expect_value(t, c.url, "https://example.com/linux.tar.gz")
 	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 

@@ -2731,7 +2731,26 @@ tap_ssh_split_body_batch_mode_edits :: proc(
 		tok := tokens[i]
 		value := tok.value
 		if value == "--" && !tok.expandable {
+			// `--` ends env's options, but assignments after
+			// it are still env's, not the program
+			// (`env -S '-- FOO=bar BAR=${VALUE} ssh'`):
+			// selecting FOO=bar inserted the enforced
+			// option before BAR, which env then tried to
+			// execute. Consume assignments (same expandable
+			// rule as below), then select the program.
 			i += 1
+			for i < len(tokens) {
+				tok = tokens[i]
+				value = tok.value
+				if tap_shell_assignment_shaped(value) {
+					eq := strings.index_byte(value, '=')
+					if tok.first_expandable < 0 || tok.first_expandable > eq {
+						i += 1
+						continue
+					}
+				}
+				break
+			}
 			if i >= len(tokens) {
 				break prefix_loop
 			}
