@@ -201,6 +201,10 @@ test_forward_cancellation_prunes_auto_reaped_child :: proc(t: ^testing.T) {
 	if pid == 0 {
 		reset_active_child_registry_after_fork()
 		posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN)
+		// An inherited SIGTERM=SIG_IGN is preserved into the
+		// sleeper by exec_cmd_async, so the forwarded SIGTERM
+		// would never terminate it.
+		posix.signal(.SIGTERM, auto_cast posix.SIG_DFL)
 		short, fork_ok := exec_cmd_async("sleep", []string{"sleep", "0"})
 		if !fork_ok {
 			posix._exit(2)

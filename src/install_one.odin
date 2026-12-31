@@ -201,7 +201,7 @@ history_failed_after_ack :: proc(prior_failed, handled, settled, removal_owed, r
 
 // removal_history_persisted reports whether persisted history
 // already carries this attempt's Uninstall event
-// (`<history_event_id>:uninstall`, matching version). A competing
+// (`<history_event_id>:uninstall:<version>`, matching version). A competing
 // lock holder can consume the retained payload, record both owed
 // events, and delete the payload before this attempt's
 // pre-acknowledgement durability check runs; that check then
@@ -218,7 +218,7 @@ removal_history_persisted :: proc(name: string, rep: ^Install_Kernel_Report) -> 
 	if len(event_id_base) == 0 {
 		return false
 	}
-	want := fmt.tprintf("%s:uninstall", event_id_base)
+	want := uninstall_event_id(event_id_base, rep.removed_version)
 	names, entries, load_ok := history.load_checked(context.allocator)
 	defer history.destroy(&names, &entries)
 	if !load_ok {
@@ -768,7 +768,7 @@ install_formula_one :: proc(
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
 				writer: History_Writer
-				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = uninstall_event_id(rep.history_event_id, uninstall_ver) if len(rep.history_event_id) > 0 else ""})
 			}
 		}
 		return .Failed
@@ -789,7 +789,7 @@ install_formula_one :: proc(
 		if force && rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
 			uninstall_ver := rep.removed_version
 			if len(uninstall_ver) > 0 {
-				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", rep.history_event_id) if len(rep.history_event_id) > 0 else ""})
+				submit_standalone_history(rep, &writer, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = uninstall_event_id(rep.history_event_id, uninstall_ver) if len(rep.history_event_id) > 0 else ""})
 			}
 		}
 		if is_upgrade && old_version != "" && old_version != f.version && !(force && report_removed_prior(rep^, old_version)) {

@@ -9991,6 +9991,43 @@ cask_upgrade_replacement_matches :: proc(recorded_tap, recorded_token, replaceme
 	return cask_removal_metadata_matches(recorded_tap, recorded_token, replacement_tap, replacement_token, basename, installed_name)
 }
 
+// cask_upgrade_fetch_is_registry reports whether the recorded
+// receipt provenance names the registry as the installed
+// cask's source: an explicit registry: prefix, or the legacy
+// shape (qualified recorded token whose prefix is the recorded
+// tap). fetch_cask prefers a trusted Ruby tap defining the
+// same qualified name, so a registry install upgraded through
+// it fetched the tap cask and the provenance check then
+// refused the replacement although registry metadata exists.
+@(private)
+cask_upgrade_fetch_is_registry :: proc(recorded_tap, recorded_token: string) -> bool {
+	if _, is_registry := cask_registry_provenance(recorded_tap); is_registry {
+		return true
+	}
+	if idx := strings.last_index_byte(recorded_token, '/'); idx > 0 {
+		return strings.equal_fold(recorded_token[:idx], recorded_tap)
+	}
+	return false
+}
+
+// fetch_cask_for_upgrade resolves replacement metadata from
+// the installed cask's recorded source (see
+// cask_upgrade_fetch_is_registry): registry installs fetch
+// from the registry directly, everything else through the
+// general fetch. The provenance check at the call site still
+// judges the result against the receipt.
+@(private)
+fetch_cask_for_upgrade :: proc(lookup_name, installed_name: string) -> (cask.Cask, json.Error) {
+	if len(installed_name) > 0 {
+		recorded_tap, recorded_token, _ := cask_receipt_source(
+			fmt.tprintf("%s/%s", installer.CASKROOM_DIR, installed_name))
+		if cask_upgrade_fetch_is_registry(recorded_tap, recorded_token) {
+			return api.fetch_cask_registry(lookup_name)
+		}
+	}
+	return api.fetch_cask(lookup_name)
+}
+
 // upgrade_one_cask replaces the selected installed cask with its
 // replacement, holding the per-cask lock(s) across both removal
 // and installation: releasing the removal lock before installing
@@ -10021,7 +10058,7 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 	// vacant by construction. (Casks record no history event,
 	// so there is no history step to replicate either; the
 	// receipt is written by install_cask_locked itself.)
-	replacement, rerr := api.fetch_cask(pkg.lookup_name)
+	replacement, rerr := fetch_cask_for_upgrade(pkg.lookup_name, pkg.cask_installed_name)
 	if rerr != nil {
 		fmt.printf("Error: could not resolve replacement metadata for %s; leaving installed cask in place\n", pkg.name)
 		return false
@@ -10473,7 +10510,7 @@ run_upgrade_internal :: proc(args: []string, typed_requests: []Upgrade_Request) 
 	metadata_unresolved := false
 	for t in filtered_targets {
 		if t.is_cask {
-			c, err := api.fetch_cask(t.lookup_name)
+			c, err := fetch_cask_for_upgrade(t.lookup_name, t.cask_installed_name)
 			if err != nil {
 				fmt.printf("Error: could not resolve metadata for %s; cannot tell whether it is up to date\n", t.name)
 				metadata_unresolved = true

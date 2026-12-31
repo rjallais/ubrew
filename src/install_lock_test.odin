@@ -4,6 +4,7 @@ import "core:c"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -74,6 +75,12 @@ test_formula_lock_path_distinct_for_ambiguous_names :: proc(t: ^testing.T) {
 	// `/` -> `_` flattening gave both org_repo_a_b.lock, so legacy
 	// workers in one process shared a per-process fcntl lock and
 	// either closing its descriptor dropped the other's protection.
+	// formula_lock_path reads installer.UBREW_ROOT, which other
+	// fixtures replace: hold both globals mutexes (established
+	// order) for the whole test so the root cannot change
+	// between the compared calls.
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
 	a := formula_lock_path("org/repo_a/b")
 	b := formula_lock_path("org/repo/a_b")
 	testing.expect(t, a != b, "ambiguous formula names must not share a lock file")

@@ -3577,6 +3577,27 @@ tap_ssh_rewrite_embedded_batch_mode_mapped :: proc(
 				changed, len(inner[changed]), inner_copy[changed])
 			return tap_shell_apply_raw_edits(raw_script, edits), true
 		}
+		// A nested shell -c wrapper (`exec sh -c "$SSH_SCRIPT"
+		// -- "$@"`): the inner shell is not SSH, so its option
+		// grammar must not be scanned as SSH's — that inserted
+		// -o before -c, which the inner shell rejects. Rewrite
+		// a literal nested script in place; otherwise enforce
+		// BatchMode in the arguments forwarded after the nested
+		// $0 placeholder, ahead of the outer forwarded words.
+		if _, boundary, placeholder, nested_script, found := tap_shell_c_wrapper_after_setup(inner); found {
+			if tap_ssh_rewrite_embedded_batch_mode(&inner_copy, nested_script) {
+				tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx,
+					nested_script, len(inner[nested_script]), inner_copy[nested_script])
+				return tap_shell_apply_raw_edits(raw_script, edits), true
+			}
+			text := " -o BatchMode=yes"
+			if placeholder {
+				text = " -- -o BatchMode=yes"
+			}
+			tap_shell_append_insertion_edit(&edits, script, inner, inner_offsets,
+				raw_starts, raw_ends, raw_ctx, boundary, text)
+			return tap_shell_apply_raw_edits(raw_script, edits), true
+		}
 	}
 	// A split-string body at the invocation (`exec env -S
 	// 'ssh -oBatchMode=no' "$@"`) carries its setting ahead of
@@ -3841,6 +3862,26 @@ tap_plink_rewrite_embedded_batch_flag_mapped :: proc(
 		if handled, changed := tap_ssh_rewrite_wrapper_command_string(&inner_copy, true); handled {
 			tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx,
 				changed, len(inner[changed]), inner_copy[changed])
+			return tap_shell_apply_raw_edits(raw_script, edits), true
+		}
+		// Nested shell -c wrapper, as in the SSH rewrite: never
+		// scan the inner shell as plink; rewrite a literal
+		// nested script or forward -batch after its placeholder.
+		if _, boundary, placeholder, nested_script, found := tap_shell_c_wrapper_after_setup(inner); found {
+			nested_raw := inner[nested_script]
+			nested_decoded, nested_starts, nested_ends, nested_ctx := tap_shell_decode_mapped(nested_raw)
+			if new_raw, handled := tap_plink_rewrite_embedded_batch_flag_mapped(
+				nested_raw, nested_decoded, nested_starts, nested_ends, nested_ctx, false); handled {
+				tap_shell_append_word_edit(&edits, inner, inner_offsets, raw_starts, raw_ends, raw_ctx,
+					nested_script, len(inner[nested_script]), new_raw)
+				return tap_shell_apply_raw_edits(raw_script, edits), true
+			}
+			text := " -batch"
+			if placeholder {
+				text = " -- -batch"
+			}
+			tap_shell_append_insertion_edit(&edits, script, inner, inner_offsets,
+				raw_starts, raw_ends, raw_ctx, boundary, text)
 			return tap_shell_apply_raw_edits(raw_script, edits), true
 		}
 	}

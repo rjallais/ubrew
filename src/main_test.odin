@@ -1434,4 +1434,13 @@ test_cask_upgrade_replacement_matches :: proc(t: ^testing.T) {
 		"registry replacement matches registry install")
 	testing.expect(t, !cask_upgrade_replacement_matches("ublue-os/tap", "app", "registry:ublue-os/tap", "ublue-os/tap/app", "app"),
 		"registry replacement over ruby tap install refused")
+	// Upgrade lookup preserves the recorded source: registry
+	// receipts (explicit or legacy shape) fetch from the
+	// registry, tap and homebrew receipts do not.
+	testing.expect(t, cask_upgrade_fetch_is_registry("registry:alice/tools", "alice/tools/app"), "explicit registry receipt")
+	testing.expect(t, cask_upgrade_fetch_is_registry("alice", "alice/app"), "legacy registry receipt")
+	testing.expect(t, cask_upgrade_fetch_is_registry("ublue-os/tap", "ublue-os/tap/app"), "legacy three-part registry receipt")
+	testing.expect(t, !cask_upgrade_fetch_is_registry("alice/tools", "app"), "ruby tap receipt")
+	testing.expect(t, !cask_upgrade_fetch_is_registry("homebrew/cask", "app"), "homebrew receipt")
+	testing.expect(t, !cask_upgrade_fetch_is_registry("", ""), "unknown provenance")
 }

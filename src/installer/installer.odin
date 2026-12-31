@@ -5108,7 +5108,7 @@ download_cask_archive :: proc(c: cask.Cask, dl_path: string) -> bool {
 		fmt.printf("Error: cask %s declares a sha256 checksum that could not be resolved for this host; refusing to download without verification.\n", c.token)
 		return false
 	}
-	return download_cask_archive(c, dl_path)
+	return download_or_cache(c.url, c.sha256, dl_path)
 }
 
 download_or_cache :: proc(url: string, sha256: string, dl_path: string) -> bool {
@@ -5754,7 +5754,8 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 
 
 // recover_copied_artifact_claims settles copied-artifact claims
-// stranded beside record.path before its absence is accepted: a
+// stranded beside record.path before the destination is judged
+// (present or absent): a
 // process that exited while digesting a claimed tree leaves the
 // original path absent and the tree hidden under .ubrew-remove-*,
 // possibly outside BIN_DIR where the owned-link sweep never looks,
@@ -5913,11 +5914,17 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 		// judging below. Symlink records recover claims through
 		// the owned-link path instead.
 		if !record.symlink {
-			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist {
-				if !recover_copied_artifact_claims(idx, record) {
-					ok = false
-					continue
-				}
+			// Recovery runs even when the destination exists:
+			// a replacement recreated after the claim was
+			// stranded must not hide the hidden claim. A
+			// matching claim is deleted, the replacement is
+			// preserved by the judging below, and a claim
+			// that cannot be settled (e.g. a foreign claim
+			// whose restore the replacement blocks) keeps
+			// removal incomplete so the receipt is retained.
+			if !recover_copied_artifact_claims(idx, record) {
+				ok = false
+				continue
 			}
 		}
 		if artifact_path_confirmed_absent(record.path) {
@@ -7167,11 +7174,10 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 	}
 	ver_flat, _ := strings.replace_all(ver, "/", "-", context.temp_allocator)
 
-	appimage_url := c.url
 	dl_path := cask_download_path(c)
 	fmt.printf("==> Downloading AppImage cask: %s\n", c.token)
 
-	if !download_or_cache(appimage_url, c.sha256, dl_path) {
+	if !download_cask_archive(c, dl_path) {
 		return false
 	}
 

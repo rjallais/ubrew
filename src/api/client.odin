@@ -1308,7 +1308,14 @@ fetch_cask_homebrew :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
 }
 
 fetch_cask_registry :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
-	json_val, parse_err := registry_mmap_parse(get_registry_path())
+	return fetch_cask_registry_from(get_registry_path(), token)
+}
+
+// fetch_cask_registry_from reads the registry at an explicit
+// path, so tests do not depend on get_registry_path selecting
+// an installed registry over the checked-in one.
+fetch_cask_registry_from :: proc(registry_path, token: string) -> (c: cask.Cask, err: json.Error) {
+	json_val, parse_err := registry_mmap_parse(registry_path)
 	if parse_err != nil {
 		return c, parse_err
 	}

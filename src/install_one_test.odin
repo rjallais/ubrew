@@ -347,7 +347,7 @@ test_reconcile_history_failed_after_ack_persisted :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, true, true, false), "no persisted Uninstall keeps failure")
 	writer: History_Writer
-	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "foo", version = "1.0", event_id = "deferred:foo:4242:attempt-1:uninstall"}), "competing consumer records Uninstall")
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "foo", version = "1.0", event_id = "deferred:foo:4242:attempt-1:uninstall:1.0"}), "competing consumer records Uninstall")
 	testing.expect(t, !reconcile_history_failed_after_ack("foo", &rep, true, true, true, false), "persisted Uninstall clears failure after settled ack")
 	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep, true, false, true, false), "unsettled ack still fails despite persisted Uninstall")
 }
@@ -392,6 +392,6 @@ test_reconcile_commitment_unpersisted_verifies_install :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Install, name = "foo", version = "2.0", event_id = "deferred:foo:4242:attempt-2:install"}), "consumer records Install")
 	testing.expect(t, reconcile_history_failed_after_ack("foo", &rep2, true, true, true, false), "settled ack without persisted Uninstall fails")
-	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "foo", version = "1.0", event_id = "deferred:foo:4242:attempt-2:uninstall"}), "ack records Uninstall")
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "foo", version = "1.0", event_id = "deferred:foo:4242:attempt-2:uninstall:1.0"}), "ack records Uninstall")
 	testing.expect(t, !reconcile_history_failed_after_ack("foo", &rep2, true, true, true, false), "persisted Uninstall clears after settled ack")
 }

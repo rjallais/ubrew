@@ -2608,6 +2608,41 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	defer destroy_ruby_cask(cn)
 	testing.expect(t, okn, "no_check cask parses")
 	testing.expect(t, cn.sha256_declared, "no_check sha256 declared")
+	testing.expect_value(t, cn.sha256, "no_check")
+
+	// A sha256 mention after a semicolon inside a caveats
+	// string or a comment is not a declaration: masking must
+	// precede statement splitting, or the empty checksum is
+	// rejected as declared-but-unresolved.
+	false_decl := "cask \"false-decl-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  caveats \"For integrity; sha256 is optional\"\n" +
+		"  # Instructions; sha256 optional\n" +
+		"end\n"
+	cf, okf := parse_ruby_cask(false_decl, "false-decl-app")
+	defer destroy_ruby_cask(cf)
+	testing.expect(t, okf, "false declaration cask parses")
+	testing.expect(t, !cf.sha256_declared, "string/comment sha256 mention not declared")
+	testing.expect_value(t, cf.sha256, "")
+
+	// A local bound inside an interpolation, then used before
+	// a letter-form % on the same line inside a helper: the
+	// masked-prefix lookup must keep the binding, or %q opens
+	// an unterminated literal hiding the helper's end and the
+	// checksum after it.
+	helper_interp := "cask \"helper-interp-app\" do\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper(q = 2)\n" +
+		"    note = \"#{total = 10}\"; unused = total %q+1; end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	ch, okh := parse_ruby_cask(helper_interp, "helper-interp-app")
+	defer destroy_ruby_cask(ch)
+	testing.expect(t, okh, "helper interpolation cask parses")
+	testing.expect_value(t, ch.sha256, sha)
+	testing.expect(t, ch.sha256_declared, "helper interpolation sha256 declared")
 }
 
 @(test)

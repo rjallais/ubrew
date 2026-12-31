@@ -224,7 +224,7 @@ dag_formula_task :: proc(t: thread.Task) {
 		// an older keg while the prior version was retained.
 		uninstall_ver := kernel_report.removed_version
 		if len(uninstall_ver) > 0 {
-			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = fmt.tprintf("%s:uninstall", kernel_report.history_event_id) if len(kernel_report.history_event_id) > 0 else ""})
+			dag_submit_history(ctx, History_Op{kind = .Uninstall, name = f.name, version = uninstall_ver, event_id = uninstall_event_id(kernel_report.history_event_id, uninstall_ver) if len(kernel_report.history_event_id) > 0 else ""})
 		}
 	}
 	if !history_handled && did_install {

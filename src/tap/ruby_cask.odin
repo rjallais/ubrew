@@ -1579,11 +1579,102 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	return strings.to_string(builder)
 }
 
+// ruby_masked_code_line strips a code line's comment and
+// masks its literal contents, so statement splitting and
+// directive-token checks see only code: a semicolon inside a
+// caveats string or comment must not expose a false sha256
+// directive (`caveats "For integrity; sha256 is optional"`).
+@(private)
+ruby_masked_code_line :: proc(code_line: string, locals: []string) -> string {
+	masked := code_line
+	if comment_idx := find_unquoted_comment_index(masked, locals); comment_idx >= 0 {
+		masked = masked[:comment_idx]
+	}
+	return strip_quoted_literals(masked, context.temp_allocator, locals)
+}
+
+// ruby_sha256_no_check reports whether a sha256 directive in
+// src explicitly opts out with :no_check, bare or under one
+// of the host candidate keys. Judged on masked code, so a
+// :no_check spelled inside a string or comment cannot bypass
+// verification, and a quoted checksum for another arch does
+// not mask this host's opt-out.
+@(private)
+ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
+	no_check_at :: proc(s: string) -> bool {
+		trimmed := strings.trim_space(s)
+		if !strings.has_prefix(trimmed, ":no_check") {
+			return false
+		}
+		rest := trimmed[len(":no_check"):]
+		return len(rest) == 0 || !is_ident_cont(rest[0])
+	}
+	stmt_is_no_check :: proc(stmt: string, candidates: []string) -> bool {
+		trimmed := strings.trim_space(stmt)
+		if !strings.has_prefix(trimmed, "sha256") {
+			return false
+		}
+		rest := trimmed[len("sha256"):]
+		if no_check_at(rest) {
+			return true
+		}
+		for cand in candidates {
+			start := 0
+			for {
+				idx := strings.index(rest[start:], cand)
+				if idx < 0 {
+					break
+				}
+				at := start + idx
+				if (at == 0 || !is_ident_cont(rest[at - 1])) &&
+				   no_check_at(rest[at + len(cand):]) {
+					return true
+				}
+				start = at + len(cand)
+			}
+		}
+		return false
+	}
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
+	stmt := ""
+	in_stmt := false
+	for line in strings.split(src, "\n", context.temp_allocator) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		masked := ruby_masked_code_line(code_line, noncode.line_locals)
+		for segment in strings.split(masked, ";", context.temp_allocator) {
+			trimmed := strings.trim_space(segment)
+			if !in_stmt {
+				if trimmed == "sha256" || strings.has_prefix(trimmed, "sha256 ") ||
+				   strings.has_prefix(trimmed, "sha256\t") || strings.has_prefix(trimmed, "sha256(") {
+					stmt = trimmed
+					in_stmt = true
+				} else {
+					continue
+				}
+			} else {
+				stmt = fmt.tprintf("%s %s", stmt, trimmed)
+			}
+			if strings.has_suffix(strings.trim_space(segment), ",") {
+				continue // statement continues on the next line
+			}
+			if stmt_is_no_check(stmt, candidates) {
+				return true
+			}
+			in_stmt = false
+			stmt = ""
+		}
+	}
+	return in_stmt && stmt_is_no_check(stmt, candidates)
+}
+
 // ruby_source_declares_sha256 reports whether any code line
-// segment of src is a sha256 directive (literal and heredoc
-// content does not count). It only matters when no checksum
-// resolved, where failing closed is the safe outcome; a
-// resolved value is unaffected.
+// segment of src is a sha256 directive (literal, comment, and
+// heredoc content does not count). It only matters when no
+// checksum resolved, where failing closed is the safe
+// outcome; a resolved value is unaffected.
 @(private)
 ruby_source_declares_sha256 :: proc(src: string) -> bool {
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
@@ -1592,7 +1683,8 @@ ruby_source_declares_sha256 :: proc(src: string) -> bool {
 		if !is_code {
 			continue
 		}
-		for segment in strings.split(code_line, ";", context.temp_allocator) {
+		masked := ruby_masked_code_line(code_line, noncode.line_locals)
+		for segment in strings.split(masked, ";", context.temp_allocator) {
 			trimmed := strings.trim_space(segment)
 			if trimmed == "sha256" || strings.has_prefix(trimmed, "sha256 ") ||
 			   strings.has_prefix(trimmed, "sha256\t") || strings.has_prefix(trimmed, "sha256(") {
@@ -4539,6 +4631,15 @@ pick_sha256_for_host :: proc(src, arch_key, os_key: string, host: Cask_Host) -> 
 		host.arch == "arm64" ? fmt.tprintf("arm64_%s:", host.os) : fmt.tprintf("%s_%s:", host.arch, host.os),
 	}
 
+	// An explicit :no_check (bare, or for this host's key) is
+	// the checksum value, not an unresolved declaration:
+	// returning "" with sha256_declared set made the installer
+	// reject the opt-out as unverifiable. Checked before the
+	// quoted fallbacks so another arch's quoted value cannot
+	// stand in for this host's :no_check.
+	if ruby_sha256_no_check(src, candidates) {
+		return strings.clone("no_check", context.allocator)
+	}
 	for cand in candidates {
 		if v := find_sha256_value_for_key(src, cand); len(v) > 0 {
 			return v
@@ -6300,10 +6401,19 @@ ruby_masked_prefix_has_local :: proc(masked, name: string, locals: []string) -> 
 // recognizer falls back to its own prefix check), else 0/1.
 // masked must hold the masked form of s[:i].
 @(private)
-ruby_operand_local_override :: proc(s: string, i: int, masked: string, locals: []string) -> int {
+ruby_operand_local_override :: proc(s: string, i: int, masked: string, locals: []string, interp: ^Ruby_Local_Set = nil) -> int {
 	name, start, ok := ruby_local_operand_before(s, i)
 	if !ok {
 		return -1
+	}
+	// Bindings established inside interpolations of literals
+	// the scanner already masked (`note = "#{total = 10}";
+	// unused = total %q+1`): masking blanks the interpolation
+	// body, so the masked-prefix scan cannot see them. The
+	// scanner carries them alongside (interp, recorded as each
+	// literal is masked) instead of remasking the prefix.
+	if interp != nil && ruby_local_set_contains(interp, name) {
+		return 1
 	}
 	if start > len(masked) {
 		start = len(masked)
@@ -6771,6 +6881,8 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 	// remasking the prefix (exponential with many such
 	// literals; see ruby_masked_prefix_has_local).
 	masked := make([]byte, len(s), context.temp_allocator)
+	interp: Ruby_Local_Set
+	ruby_local_set_seed(&interp, locals)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if c == '$' {
@@ -6811,6 +6923,9 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					return comment_at
 				}
 			}
+			if c != '\'' {
+				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
+			}
 			for k := i; k < end; k += 1 {
 				masked[k] = ' '
 			}
@@ -6818,7 +6933,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 			last_literal_end = end
 			i = end - 1
 		} else if c == '%' && !ruby_after_completed_literal(s, i, last_literal_end) {
-			override := ruby_operand_local_override(s, i, string(masked[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(masked[:i]), locals, &interp)
 			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
 				letter, open, close, body_start := ruby_percent_opener(s, i)
 				if ruby_percent_interpolating(letter) {
@@ -6826,6 +6941,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					if comment_at := ruby_literal_interp_comment_index(&candidate, s, body_start); comment_at >= 0 {
 						return comment_at
 					}
+					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				}
 				for k := i; k < end; k += 1 {
 					masked[k] = ' '
@@ -6842,12 +6958,13 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 			// regexp_literal_end remasking it recursed
 			// exponentially in the number of earlier
 			// command-argument regexps (`(note /x/)` repeated).
-			override := ruby_operand_local_override(s, i, string(masked[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(masked[:i]), locals, &interp)
 			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
 				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
 				if comment_at := ruby_literal_interp_comment_index(&candidate, s, i + 1); comment_at >= 0 {
 					return comment_at
 				}
+				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				for k := i; k < end; k += 1 {
 					masked[k] = ' '
 				}
@@ -6889,6 +7006,8 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, locals: []string = nil) -> string {
 	bytes := make([]byte, len(s), allocator)
 	last_literal_end := -1
+	interp: Ruby_Local_Set
+	ruby_local_set_seed(&interp, locals)
 
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -6931,6 +7050,9 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			// An unterminated literal masks to the end of the
 			// line, its placeholder on the final byte.
 			end, _ := ruby_quoted_literal_end(s, i, locals)
+			if c != '\'' {
+				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
+			}
 			for k := i; k < end; k += 1 {
 				bytes[k] = ' '
 			}
@@ -6942,8 +7064,15 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			// already built: percent_literal_end remasking
 			// it recursed exponentially in the number of
 			// earlier percent literals.
-			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals, &interp)
 			if end := percent_literal_end_depth(s, i, 0, locals, override); end > i {
+				letter := byte(0)
+				if i + 1 < len(s) && is_ident_start(s[i + 1]) {
+					letter = s[i + 1]
+				}
+				if ruby_percent_interpolating(letter) {
+					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
+				}
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -6960,8 +7089,9 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			// exponentially in the number of earlier
 			// command-argument regexps (`values = [(note
 			// /x/), ...]` with note not a local).
-			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals)
+			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals, &interp)
 			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
+				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}

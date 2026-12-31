@@ -559,6 +559,20 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved(`sh -c 'exec ssh $SSH_OPTS "$@"' --`, "", "ssh"),
 		`core.sshCommand=sh -c 'exec ssh -o BatchMode=yes $SSH_OPTS "$@"' --`,
 	)
+	// A nested shell -c wrapper is not SSH: scanning it with
+	// SSH's grammar inserted -o before the inner -c, which the
+	// inner shell rejects. The enforced option rides in the
+	// arguments forwarded after the nested placeholder.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec sh -c "$SSH_SCRIPT" -- "$@"' --`, "", "ssh"),
+		`core.sshCommand=sh -c 'exec sh -c "$SSH_SCRIPT" -- -o BatchMode=yes "$@"' --`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved(`sh -c 'exec sh -c "$SSH_SCRIPT" -- "$@"' --`, "", "plink"),
+		`core.sshCommand=sh -c 'exec sh -c "$SSH_SCRIPT" -- -batch "$@"' --`,
+	)
 	// The script word's own quoting decides which expansions the
 	// outer shell performs: in a double-quoted script $KEY expands
 	// in the outer shell (before env's KEY=/inner applies to the

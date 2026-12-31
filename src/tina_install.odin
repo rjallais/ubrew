@@ -170,6 +170,11 @@ Deferred_Install_Reap :: struct {
 	// file) is gone. Owned clone.
 	removed_version:     string,
 	removed_ubrew_owned: bool,
+	// removed_prior mirrors the payload's prior-removal fact:
+	// the prior keg was removed even when removed_version
+	// names a different (owned) keg, so deferred history
+	// records Install, not Upgrade from the deleted prior.
+	removed_prior: bool,
 	// history_event_id mirrors the payload's per-attempt identity
 	// (see Deferred_Recovery_Payload.history_event_id). Owned clone.
 	history_event_id: string,
@@ -1365,26 +1370,43 @@ deferred_supplement_standalone_obligation :: proc(payload: Deferred_Recovery_Pay
 }
 
 // merge_removed_facts folds a candidate completed-removal pair
-// into the current one with the prior-version preference
-// mark_removed_version applies: an early report can name an
-// older keg removed first (foreign version 1) while a durable
-// payload records the prior version 2 removed afterwards, its
-// later report writes having failed. Keeping the early pair
-// would record no Uninstall for the prior version and turn the
-// replacement into an Upgrade from the deleted keg, and
-// rewriting it over the payload would destroy the newer facts.
-// The candidate wins when the current pair is empty, or when
-// the candidate names the prior version and the current pair
-// does not. Version and ownership stay paired from whichever
-// source wins.
+// into the current one with mark_removed_version's rules: an
+// owned removal keeps the removed_version slot (it owes the
+// Uninstall record) against a foreign removal of any version,
+// within one ownership class the prior version wins, and a
+// prior-version removal that loses the slot is preserved as
+// removed_prior for the Install/Upgrade decision. An early
+// report naming foreign prior version 2 must not overwrite
+// the child's durable owned removal of version 1 (its
+// Uninstall would be lost), nor an owned older removal hide
+// the prior's removal. Version and ownership stay paired from
+// whichever source wins; removed_prior ORs both sources and
+// either pair naming the prior version.
 @(private)
-merge_removed_facts :: proc(current_version: string, current_owned: bool, candidate_version: string, candidate_owned: bool, prior_version: string) -> (string, bool) {
-	if len(candidate_version) > 0 &&
-	   (len(current_version) == 0 ||
-	    (len(prior_version) > 0 && candidate_version == prior_version && current_version != prior_version)) {
-		return candidate_version, candidate_owned
+merge_removed_facts :: proc(current_version: string, current_owned, current_removed_prior: bool, candidate_version: string, candidate_owned, candidate_removed_prior: bool, prior_version: string) -> (string, bool, bool) {
+	removed_prior := current_removed_prior || candidate_removed_prior ||
+		(len(prior_version) > 0 &&
+			(current_version == prior_version || candidate_version == prior_version))
+	if len(candidate_version) == 0 {
+		return current_version, current_owned, removed_prior
 	}
-	return current_version, current_owned
+	if len(current_version) == 0 {
+		return candidate_version, candidate_owned, removed_prior
+	}
+	if current_version == candidate_version {
+		return current_version, current_owned || candidate_owned, removed_prior
+	}
+	if current_owned != candidate_owned {
+		if candidate_owned {
+			return candidate_version, candidate_owned, removed_prior
+		}
+		return current_version, current_owned, removed_prior
+	}
+	if len(prior_version) > 0 && candidate_version == prior_version &&
+	   current_version != prior_version {
+		return candidate_version, candidate_owned, removed_prior
+	}
+	return current_version, current_owned, removed_prior
 }
 
 // merge_deferred_supplement folds a supplement's evidence into dst
@@ -1464,21 +1486,15 @@ merge_deferred_supplement :: proc(dst: ^Deferred_Recovery_Payload, src: Deferred
 	}
 	{
 		prior := dst.old_version if len(dst.old_version) > 0 else src.old_version
-		merged_version, merged_owned := merge_removed_facts(
-			dst.removed_version, dst.removed_ubrew_owned,
-			src.removed_version, src.removed_ubrew_owned, prior)
-		if dst.removed_ubrew_owned && len(dst.removed_version) > 0 &&
-		   !merged_owned && merged_version != dst.removed_version {
-			// A foreign prior removal must not overwrite the
-			// durable owned fact (its Uninstall would be
-			// lost); record the prior removal separately.
-			dst.removed_prior = true
-		} else if merged_version != dst.removed_version {
+		merged_version, merged_owned, merged_prior := merge_removed_facts(
+			dst.removed_version, dst.removed_ubrew_owned, dst.removed_prior,
+			src.removed_version, src.removed_ubrew_owned, src.removed_prior, prior)
+		if merged_version != dst.removed_version {
 			delete(dst.removed_version, context.allocator)
 			dst.removed_version = strings.clone(merged_version, context.allocator)
-			dst.removed_ubrew_owned = merged_owned
 		}
-		dst.removed_prior = dst.removed_prior || src.removed_prior
+		dst.removed_ubrew_owned = merged_owned
+		dst.removed_prior = merged_prior
 	}
 	// old_version is deliberately not filled from the supplement:
 	// dst is the child's payload, whose lock-time prior version is
@@ -1592,6 +1608,19 @@ new_history_event_id :: proc(name: string) -> string {
 // deferred history settles under: its persisted per-attempt
 // identity when present, else the result-report derivation
 // (supervised and legacy payloads).
+// uninstall_event_id is the stable identity of one removal
+// event: version-scoped, so the same removal keeps its ID
+// whether it settles through the merged slot, the
+// owned-obligation branch, batch submission, or a direct
+// standalone/DAG submission, while different removals of one
+// attempt stay distinct. An unscoped ID let a retry whose
+// evidence source changed (early report gone, payload facts
+// only) record the same Uninstall twice.
+@(private)
+uninstall_event_id :: proc(event_id_base, version: string) -> string {
+	return fmt.tprintf("%s:uninstall:%s", event_id_base, version)
+}
+
 @(private)
 payload_history_event_id :: proc(payload: Deferred_Recovery_Payload) -> string {
 	if len(payload.history_event_id) > 0 {
@@ -1676,9 +1705,11 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// Uninstall for the prior version and turn the replacement
 	// into an Upgrade from the deleted keg. Version and
 	// ownership stay paired from whichever source wins.
-	merged_version, merged_owned := merge_removed_facts(
+	merged_version, merged_owned, merged_removed_prior := merge_removed_facts(
 		removed_version, removed_owned,
-		payload_removed_version, payload_removed_owned, prior_version)
+		present && report.removed_existing && report.removed_prior,
+		payload_removed_version, payload_removed_owned, payload_removed_prior,
+		prior_version)
 	if len(merged_version) > 0 {
 		removed_existing = true
 		removed_version = merged_version
@@ -1704,12 +1735,12 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 		uninstall_settled = true
 		if len(owned_obligation) > 0 &&
 		   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, owned_obligation) {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = owned_obligation, event_id = fmt.tprintf("%s:uninstall:%s", event_id_base, owned_obligation)})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = owned_obligation, event_id = uninstall_event_id(event_id_base, owned_obligation)})
 		}
 		if uninstall_settled && removed_existing && removed_owned &&
 		   len(removed_version) > 0 &&
 		   !preservation_suppresses_uninstall(rec.restored_old_version, rec.old_keg_preserved, rec.preserved_version, removed_version) {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base)})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = name, version = removed_version, event_id = uninstall_event_id(event_id_base, removed_version)})
 		}
 	}
 	// Gate on the Uninstall settling first: history_writer_submit
@@ -1725,8 +1756,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	// deleted keg submits once the Uninstall succeeds.
 	if install_pending && (rec.removed_target || uninstall_settled) {
 		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
-			removed_prior := payload_removed_prior ||
-				(present && report.removed_existing && report.removed_prior) ||
+			removed_prior := merged_removed_prior ||
 				(removed_existing && len(prior_version) > 0 &&
 					removed_version == prior_version)
 			if len(prior_version) > 0 && prior_version != version && !removed_prior {
@@ -1842,27 +1872,15 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 	if len(removed_version) == 0 {
 		return
 	}
-	merged_version, merged_owned := merge_removed_facts(
-		payload.removed_version, payload.removed_ubrew_owned,
-		removed_version, removed_owned, payload.old_version)
-	if payload.removed_ubrew_owned && len(payload.removed_version) > 0 &&
-	   !merged_owned && merged_version != payload.removed_version {
-		// The foreign prior removal would overwrite the
-		// durable owned fact and lose its Uninstall (the
-		// pending flag would settle as not owed). Keep the
-		// owned fact and its pending Uninstall; record the
-		// prior removal separately for classification.
-		payload.removed_prior = true
-		if !payload.history_uninstall_settled {
-			payload.history_uninstall_pending = true
-		}
-		return
-	}
+	merged_version, merged_owned, merged_prior := merge_removed_facts(
+		payload.removed_version, payload.removed_ubrew_owned, payload.removed_prior,
+		removed_version, removed_owned, removed_prior, payload.old_version)
 	if merged_version != payload.removed_version {
 		delete(payload.removed_version, context.allocator)
 		payload.removed_version = strings.clone(merged_version, context.allocator)
 	}
 	payload.removed_ubrew_owned = merged_owned
+	payload.removed_prior = merged_prior
 	if merged_owned && !payload.history_uninstall_settled {
 		payload.history_uninstall_pending = true
 	}
@@ -2720,6 +2738,7 @@ queue_deferred_recovery :: proc(
 	// facts for pending history when the report does not survive.
 	removed_version := "",
 	removed_ubrew_owned := false,
+	removed_prior := false,
 	// attempt_result_file: this attempt's result report path,
 	// whether or not the report itself is retained. When the
 	// payload already on disk provably belongs to a different
@@ -2780,6 +2799,7 @@ queue_deferred_recovery :: proc(
 	effective_history_uninstall_settled := false
 	effective_removed_version := removed_version
 	effective_removed_owned := removed_ubrew_owned
+	effective_removed_prior := removed_prior
 	effective_history_event_id := ""
 	existing: Deferred_Recovery_Payload
 	existing_ok := false
@@ -2854,9 +2874,9 @@ queue_deferred_recovery :: proc(
 				if len(prior) == 0 {
 					prior = old_version
 				}
-				effective_removed_version, effective_removed_owned = merge_removed_facts(
-					effective_removed_version, effective_removed_owned,
-					src.removed_version, src.removed_ubrew_owned, prior)
+				effective_removed_version, effective_removed_owned, effective_removed_prior = merge_removed_facts(
+					effective_removed_version, effective_removed_owned, effective_removed_prior,
+					src.removed_version, src.removed_ubrew_owned, src.removed_prior, prior)
 			}
 			if len(effective_result_file) == 0 {
 				effective_result_file = src.result_file
@@ -2883,7 +2903,7 @@ queue_deferred_recovery :: proc(
 					install_settled, uninstall_settled := submit_pending_deferred_history(name, version, old_version,
 						effective_history_install_pending, effective_history_uninstall_pending,
 						report, present, Marker_Recovery{},
-						effective_history_event_id if len(effective_history_event_id) > 0 else deferred_history_event_id(name, pid, effective_result_file if len(effective_result_file) > 0 else expected_attempt_file), effective_committed, effective_removed_version, effective_removed_owned)
+						effective_history_event_id if len(effective_history_event_id) > 0 else deferred_history_event_id(name, pid, effective_result_file if len(effective_result_file) > 0 else expected_attempt_file), effective_committed, effective_removed_version, effective_removed_owned, effective_removed_prior)
 					destroy_retained_report(&report)
 					if install_settled && uninstall_settled {
 						if len(effective_result_file) > 0 {
@@ -2938,9 +2958,9 @@ queue_deferred_recovery :: proc(
 		effective_history_uninstall_pending, effective_history_uninstall_settled = merge_history_flags(
 			effective_history_uninstall_pending, effective_history_uninstall_settled,
 			existing.history_uninstall_pending, existing.history_uninstall_settled)
-		effective_removed_version, effective_removed_owned = merge_removed_facts(
-			effective_removed_version, effective_removed_owned,
-			existing.removed_version, existing.removed_ubrew_owned,
+		effective_removed_version, effective_removed_owned, effective_removed_prior = merge_removed_facts(
+			effective_removed_version, effective_removed_owned, effective_removed_prior,
+			existing.removed_version, existing.removed_ubrew_owned, existing.removed_prior,
 			existing.old_version if len(existing.old_version) > 0 else old_version)
 		if len(effective_result_file) == 0 {
 			effective_result_file = existing.result_file
@@ -3007,6 +3027,7 @@ queue_deferred_recovery :: proc(
 		history_uninstall_settled = effective_history_uninstall_settled,
 		removed_version = effective_removed_version,
 		removed_ubrew_owned = effective_removed_owned,
+		removed_prior = effective_removed_prior,
 		history_event_id = effective_history_event_id,
 	}
 	persisted := false
@@ -3142,10 +3163,17 @@ queue_deferred_recovery :: proc(
 				delete(entry.history_event_id, context.allocator)
 				entry.history_event_id = strings.clone(effective_history_event_id, context.allocator)
 			}
-			if len(effective_removed_version) > 0 && entry.removed_version != effective_removed_version {
-				delete(entry.removed_version, context.allocator)
-				entry.removed_version = strings.clone(effective_removed_version, context.allocator)
-				entry.removed_ubrew_owned = effective_removed_owned
+			{
+				merged_version, merged_owned, merged_prior := merge_removed_facts(
+					entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior,
+					effective_removed_version, effective_removed_owned, effective_removed_prior,
+					effective_old_version)
+				if merged_version != entry.removed_version {
+					delete(entry.removed_version, context.allocator)
+					entry.removed_version = strings.clone(merged_version, context.allocator)
+				}
+				entry.removed_ubrew_owned = merged_owned
+				entry.removed_prior = merged_prior
 			}
 			entry.snapshot = clone_keg_repair_snapshots(effective_snapshot)
 			if existing_ok {
@@ -3175,6 +3203,7 @@ queue_deferred_recovery :: proc(
 		history_uninstall_settled = effective_history_uninstall_settled,
 		removed_version = strings.clone(effective_removed_version, context.allocator),
 		removed_ubrew_owned = effective_removed_owned,
+		removed_prior = effective_removed_prior,
 		history_event_id = strings.clone(effective_history_event_id, context.allocator),
 		snapshot = clone_keg_repair_snapshots(effective_snapshot),
 	})
@@ -3250,6 +3279,7 @@ deferred_entry_payload :: proc(entry: Deferred_Install_Reap) -> Deferred_Recover
 		history_uninstall_settled = entry.history_uninstall_settled,
 		removed_version = entry.removed_version,
 		removed_ubrew_owned = entry.removed_ubrew_owned,
+		removed_prior = entry.removed_prior,
 		history_event_id = entry.history_event_id,
 	}
 }
@@ -4238,15 +4268,16 @@ drain_deferred_install_reaps :: proc() {
 						entry.history_event_id = strings.clone(existing.history_event_id, context.allocator)
 					}
 					{
-						merged_version, merged_owned := merge_removed_facts(
-							entry.removed_version, entry.removed_ubrew_owned,
-							existing.removed_version, existing.removed_ubrew_owned,
+						merged_version, merged_owned, merged_prior := merge_removed_facts(
+							entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior,
+							existing.removed_version, existing.removed_ubrew_owned, existing.removed_prior,
 							existing.old_version)
 						if merged_version != entry.removed_version {
 							delete(entry.removed_version, context.allocator)
 							entry.removed_version = strings.clone(merged_version, context.allocator)
-							entry.removed_ubrew_owned = merged_owned
 						}
+						entry.removed_ubrew_owned = merged_owned
+						entry.removed_prior = merged_prior
 					}
 					if prefer_existing_snapshot(entry.snapshot.inspection_failed, entry.snapshot.selection_generation,
 					   existing.snapshot_inspection_failed, existing.snapshot_selection_generation) {
@@ -4339,14 +4370,15 @@ drain_deferred_install_reaps :: proc() {
 				}
 				{
 					prior := entry.old_version if len(entry.old_version) > 0 else src.old_version
-					merged_version, merged_owned := merge_removed_facts(
-						entry.removed_version, entry.removed_ubrew_owned,
-						src.removed_version, src.removed_ubrew_owned, prior)
+					merged_version, merged_owned, merged_prior := merge_removed_facts(
+						entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior,
+						src.removed_version, src.removed_ubrew_owned, src.removed_prior, prior)
 					if merged_version != entry.removed_version {
 						delete(entry.removed_version, context.allocator)
 						entry.removed_version = strings.clone(merged_version, context.allocator)
-						entry.removed_ubrew_owned = merged_owned
 					}
+					entry.removed_ubrew_owned = merged_owned
+					entry.removed_prior = merged_prior
 				}
 				if !child_payload_merged && len(entry.old_version) == 0 && len(src.old_version) > 0 {
 					delete(entry.old_version, context.allocator)
@@ -4412,7 +4444,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{},
-						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior)
 					if entry.history_install_pending && install_settled {
 						entry.history_install_settled = true
 					}
@@ -4503,7 +4535,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, Marker_Recovery{},
-						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior)
 					if !install_settled || !uninstall_settled {
 						if entry.history_install_pending && install_settled {
 							entry.history_install_settled = true
@@ -4614,7 +4646,7 @@ drain_deferred_install_reaps :: proc() {
 					install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 						entry.history_install_pending, entry.history_uninstall_pending,
 						report, report_present, rec,
-						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+						entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior)
 					if entry.history_install_pending && install_settled {
 						entry.history_install_settled = true
 					}
@@ -4702,7 +4734,7 @@ drain_deferred_install_reaps :: proc() {
 				install_settled, uninstall_settled := submit_pending_deferred_history(entry.name, entry.version, entry.old_version,
 					entry.history_install_pending, entry.history_uninstall_pending,
 					report, report_present, rec,
-					entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned)
+					entry.history_event_id if len(entry.history_event_id) > 0 else deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry)), entry.target_committed, entry.removed_version, entry.removed_ubrew_owned, entry.removed_prior)
 				if entry.history_install_pending && install_settled {
 					entry.history_install_settled = true
 				}
@@ -5635,6 +5667,12 @@ run_parallel_install_tina :: proc(
 		// the child payload's durable facts when queueing merges.
 		queue_removed_version := child_report.removed_version if child_report.removed_existing else ""
 		queue_removed_owned := child_report.removed_ubrew_owned
+		// The prior-removal fact rides with the pair: a forced
+		// replacement can remove owned foo/1 and foreign prior
+		// foo/2, and dropping removed_prior turned the deferred
+		// Install into an Upgrade from the deleted prior. An
+		// early report's flag is uncorroborated, like its pair.
+		queue_removed_prior := !protocol_failed && child_report.removed_existing && child_report.removed_prior
 		// The child payload's durable removal pair, filled in
 		// when the payload is inspected under the lock below:
 		// it can name a newer removal than the early report
@@ -5643,6 +5681,7 @@ run_parallel_install_tina :: proc(
 		// pair, never the stale early one alone.
 		payload_removed_version := ""
 		payload_removed_owned := false
+		payload_removed_prior := false
 		payload_prior_version := ""
 		if protocol_failed {
 			queue_removed_version = validated_early_removed_version(
@@ -5754,6 +5793,7 @@ run_parallel_install_tina :: proc(
 					history_uninstall_pending = history_uninstall_pending,
 					removed_version = queue_removed_version,
 					removed_ubrew_owned = queue_removed_owned,
+					removed_prior = queue_removed_prior,
 					attempt_result_file = jobs[i].result_file,
 				)
 				recovery_queued = true
@@ -5789,10 +5829,11 @@ run_parallel_install_tina :: proc(
 				if existing_ok && !identity_mismatch {
 					payload_removed_version = strings.clone(existing.removed_version, context.temp_allocator)
 					payload_removed_owned = existing.removed_ubrew_owned
+					payload_removed_prior = existing.removed_prior
 					payload_prior_version = strings.clone(existing.old_version, context.temp_allocator)
-					queue_removed_version, queue_removed_owned = merge_removed_facts(
-						queue_removed_version, queue_removed_owned,
-						payload_removed_version, payload_removed_owned,
+					queue_removed_version, queue_removed_owned, queue_removed_prior = merge_removed_facts(
+						queue_removed_version, queue_removed_owned, queue_removed_prior,
+						payload_removed_version, payload_removed_owned, payload_removed_prior,
 						payload_prior_version if len(payload_prior_version) > 0 else jobs[i].old_version)
 					child_target_retained = existing.target_retained
 					child_removal_in_progress = existing.removal_in_progress
@@ -5895,10 +5936,11 @@ run_parallel_install_tina :: proc(
 					// naming when the report does not survive.
 					evidence_removed_version := queue_removed_version
 					evidence_removed_owned := queue_removed_owned
+					evidence_removed_prior := queue_removed_prior
 					if existing_ok && !identity_mismatch {
-						evidence_removed_version, evidence_removed_owned = merge_removed_facts(
-							evidence_removed_version, evidence_removed_owned,
-							existing.removed_version, existing.removed_ubrew_owned,
+						evidence_removed_version, evidence_removed_owned, evidence_removed_prior = merge_removed_facts(
+							evidence_removed_version, evidence_removed_owned, evidence_removed_prior,
+							existing.removed_version, existing.removed_ubrew_owned, existing.removed_prior,
 							existing.old_version if len(existing.old_version) > 0 else jobs[i].old_version)
 					}
 					evidence_attempt_mutated := (child_report.removed_existing || child_report.rollback) && !child_report.repair_complete
@@ -5954,6 +5996,7 @@ run_parallel_install_tina :: proc(
 						history_uninstall_settled = history_uninstall_settled,
 						removed_version = evidence_removed_version,
 						removed_ubrew_owned = evidence_removed_owned,
+						removed_prior = evidence_removed_prior,
 						history_event_id = existing.history_event_id if existing_ok && !identity_mismatch else "",
 					}
 					rec = recover_marker_owned_kegs(
@@ -6043,6 +6086,7 @@ run_parallel_install_tina :: proc(
 						history_uninstall_pending = history_uninstall_pending,
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
+						removed_prior = queue_removed_prior,
 						attempt_result_file = jobs[i].result_file,
 						removal_in_progress = child_removal_in_progress,
 					)
@@ -6073,6 +6117,7 @@ run_parallel_install_tina :: proc(
 						history_uninstall_pending = history_uninstall_pending,
 						removed_version = queue_removed_version,
 						removed_ubrew_owned = queue_removed_owned,
+						removed_prior = queue_removed_prior,
 						attempt_result_file = jobs[i].result_file,
 						removal_in_progress = child_removal_in_progress,
 					)
@@ -6121,6 +6166,7 @@ run_parallel_install_tina :: proc(
 				history_uninstall_pending = true,
 				removed_version = queue_removed_version,
 				removed_ubrew_owned = queue_removed_owned,
+				removed_prior = queue_removed_prior,
 				attempt_result_file = jobs[i].result_file,
 			)
 			recovery_queued = true
@@ -6261,22 +6307,28 @@ run_parallel_install_tina :: proc(
 			removed_version = validated_early_removed_version(child_report, report_present, removed_completed, removed_owned)
 		}
 		// Merge the payload's durable pair before classifying:
-		// an early report naming foreign version 1 must not
-		// suppress the Uninstall for prior version 2 the
-		// payload proves, nor turn the replacement into an
-		// Upgrade from the deleted keg.
+		// an early report naming foreign prior version 2 must
+		// not overwrite the payload's owned removal of version
+		// 1, nor turn the replacement into an Upgrade from the
+		// deleted prior (removed_prior tracks that separately).
+		merged_removed_prior := false
 		{
 			merge_prior := payload_prior_version if len(payload_prior_version) > 0 else prior_version
-			merged_version, merged_owned := merge_removed_facts(
-				removed_version, removed_owned,
-				payload_removed_version, payload_removed_owned, merge_prior)
-			if merged_version != removed_version {
+			report_removed_prior := report_present && !protocol_failed &&
+				child_report.removed_existing && child_report.removed_prior
+			merged_version, merged_owned, merged_prior := merge_removed_facts(
+				removed_version, removed_owned, report_removed_prior,
+				payload_removed_version, payload_removed_owned, payload_removed_prior, merge_prior)
+			merged_removed_prior = merged_prior
+			if merged_version != removed_version || merged_owned != removed_owned {
 				removed_version = merged_version
 				removed_owned = merged_owned
 				removed_completed = true
 			}
 		}
-		removed_prior := removed_completed && len(prior_version) > 0 && removed_version == prior_version
+		removed_prior := merged_removed_prior ||
+			(report_present && !protocol_failed && report_removed_prior(child_report, prior_version)) ||
+			(removed_completed && len(prior_version) > 0 && removed_version == prior_version)
 		ops := install_history_ops(outcomes[i], removed_completed, is_upgrade, prior_known, removed_prior)
 		// A committed replacement preserved by recovery is recorded even
 		// though the killed child counts as a batch failure.
@@ -6314,6 +6366,7 @@ run_parallel_install_tina :: proc(
 				history_uninstall_pending = true,
 				removed_version = queue_removed_version,
 				removed_ubrew_owned = queue_removed_owned,
+				removed_prior = queue_removed_prior,
 				attempt_result_file = jobs[i].result_file,
 			)
 			recovery_queued = true
@@ -6358,9 +6411,32 @@ run_parallel_install_tina :: proc(
 		// never spawned, and an empty ID cannot deduplicate a
 		// replay after a crash before acknowledgement.
 		event_id_base := deferred_history_event_id(jobs[i].name, jobs[i].child_pid, jobs[i].result_file)
-		uninstall_settled := !ops.uninstall || !removed_owned || removed_version_preserved
-		if ops.uninstall && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = fmt.tprintf("%s:uninstall", event_id_base)})
+		// A durable owned removal the merge superseded (a
+		// foreign prior removal or another owned version won
+		// the slot) still owes its Uninstall, under its
+		// version-scoped ID, as in submit_pending_deferred_history.
+		owned_obligation := ""
+		if payload_removed_owned && len(payload_removed_version) > 0 &&
+		   payload_removed_version != removed_version {
+			owned_obligation = payload_removed_version
+		} else if report_present && !protocol_failed && child_report.removed_existing &&
+		   child_report.removed_ubrew_owned && len(child_report.removed_version) > 0 &&
+		   child_report.removed_version != removed_version {
+			owned_obligation = child_report.removed_version
+		}
+		uninstall_settled := !ops.uninstall ||
+			((!removed_owned || removed_version_preserved) &&
+				(len(owned_obligation) == 0 ||
+					preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation)))
+		if ops.uninstall && len(owned_obligation) > 0 &&
+		   !preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation) {
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = owned_obligation, event_id = uninstall_event_id(event_id_base, owned_obligation)})
+			if !uninstall_settled {
+				failed = true
+			}
+		}
+		if ops.uninstall && uninstall_settled && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = uninstall_event_id(event_id_base, removed_version)})
 			if !uninstall_settled {
 				failed = true
 			}

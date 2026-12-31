@@ -225,8 +225,20 @@ test_parse_tap_token_three_parts :: proc(t: ^testing.T) {
 test_fetch_cask_registry_provenance_distinct_from_tap :: proc(t: ^testing.T) {
     // A three-part registry token's owner prefix spells a tap
     // name; the recorded provenance must still distinguish the
-    // registry source from that Ruby tap.
-    c, err := fetch_cask_registry("ublue-os/tap/bluefin-wallpapers")
+    // registry source from that Ruby tap. Explicit fixture:
+    // get_registry_path prefers an installed registry, whose
+    // contents must not decide this unit test.
+    fixture, ferr := os.create_temp_file("", "ubrew-registry-*.json")
+    testing.expect(t, ferr == nil, "create registry fixture")
+    if ferr != nil {
+        return
+    }
+    fixture_path := strings.clone(os.name(fixture))
+    defer delete(fixture_path)
+    defer os.remove(fixture_path)
+    _, _ = os.write_string(fixture, `{"records":[{"kind":"cask","token":"ublue-os/tap/bluefin-wallpapers","name":"Bluefin Wallpapers"}]}`)
+    _ = os.close(fixture)
+    c, err := fetch_cask_registry_from(fixture_path, "ublue-os/tap/bluefin-wallpapers")
     testing.expect(t, err == nil, "registry cask resolves")
     if err != nil {
         return

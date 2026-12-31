@@ -1275,7 +1275,7 @@ test_clean_success_history_obligation_replays_and_acks :: proc(t: ^testing.T) {
 	seed(base, "bar", 4243)
 	writer: History_Writer
 	event_base := deferred_history_event_id("bar", 4243, fmt.tprintf("%s/gone-report-bar", base))
-	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "bar", version = "0.9", event_id = fmt.tprintf("%s:uninstall", event_base)}), "parent Uninstall submits")
+	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Uninstall, name = "bar", version = "0.9", event_id = uninstall_event_id(event_base, "0.9")}), "parent Uninstall submits")
 	testing.expect(t, history_writer_submit(&writer, History_Op{kind = .Install, name = "bar", version = "1.0", event_id = fmt.tprintf("%s:install", event_base)}), "parent Install submits")
 	ack_deferred_history_payload("bar", 4243, fmt.tprintf("%s/gone-report-bar", base))
 	testing.expect(t, !os.exists(deferred_recovery_path(base, "bar", 4243)), "ack retires obligation payload")
@@ -1953,7 +1953,7 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 	defer history.destroy(&names, &entries)
 	testing.expect_value(t, len(entries["foo"]), 2)
 	if len(entries["foo"]) == 2 {
-		testing.expect_value(t, entries["foo"][0].event_id, "deferred:foo:4242:report:uninstall")
+		testing.expect_value(t, entries["foo"][0].event_id, "deferred:foo:4242:report:uninstall:0.9")
 		testing.expect_value(t, entries["foo"][1].event_id, "deferred:foo:4242:report:install")
 	}
 	// A genuinely new attempt (different identity) records again.
@@ -1961,6 +1961,34 @@ test_submit_pending_deferred_history_idempotent_across_ack_failure :: proc(t: ^t
 	names2, entries2 := history.load(context.allocator)
 	defer history.destroy(&names2, &entries2)
 	testing.expect_value(t, len(entries2["foo"]), 4)
+
+	// Early foreign prior report + durable owned payload: the
+	// owned removal keeps its Uninstall, the foreign prior
+	// removal makes the replacement an Install, and a retry
+	// after the report disappears (payload facts only) reuses
+	// the same version-scoped event IDs instead of duplicating.
+	foreign_report := Install_Kernel_Report{
+		removed_existing = true,
+		removed_ubrew_owned = false,
+		removed_version = "2",
+		prior_version = "2",
+		committed_version = "3",
+	}
+	submit_pending_deferred_history("mergefoo", "3", "2", true, true, foreign_report, true, Marker_Recovery{}, "deferred:mergefoo:7:report", true, "1", true, true)
+	submit_pending_deferred_history("mergefoo", "3", "2", true, true, Install_Kernel_Report{}, false, Marker_Recovery{}, "deferred:mergefoo:7:report", true, "1", true, true)
+	names3, entries3 := history.load(context.allocator)
+	defer history.destroy(&names3, &entries3)
+	mergefoo := entries3["mergefoo"]
+	testing.expect_value(t, len(mergefoo), 2)
+	if len(mergefoo) == 2 {
+		testing.expect(t, mergefoo[0].action == "uninstall" && mergefoo[0].version == "1", "owned removal Uninstall preserved over foreign prior report")
+		testing.expect(t, mergefoo[1].action == "install" && mergefoo[1].version == "3", "removed foreign prior records Install, not Upgrade")
+	}
+	// Merge rules and reap-entry serialization carry the fact.
+	merged_version, merged_owned, merged_prior := merge_removed_facts("2", false, false, "1", true, false, "2")
+	testing.expect(t, merged_version == "1" && merged_owned && merged_prior, "owned pair wins, prior removal preserved")
+	entry_payload := deferred_entry_payload(Deferred_Install_Reap{removed_version = "1", removed_ubrew_owned = true, removed_prior = true})
+	testing.expect(t, entry_payload.removed_prior, "removed_prior survives entry serialization")
 }
 
 @(test)
@@ -4636,16 +4664,16 @@ test_deferred_recovery_foreign_record_not_replaced :: proc(t: ^testing.T) {
 // Uninstall 2 before Install 3.
 @(test)
 test_merge_removed_facts_prior_preference :: proc(t: ^testing.T) {
-	version, owned := merge_removed_facts("1", false, "2", true, "2")
+	version, owned, removed_prior := merge_removed_facts("1", false, false, "2", true, false, "2")
 	testing.expect_value(t, version, "2")
-	testing.expect(t, owned, "ownership stays paired with the winning version")
-	version, owned = merge_removed_facts("2", true, "1", false, "2")
+	testing.expect(t, owned && removed_prior, "ownership stays paired with the winning version")
+	version, owned, removed_prior = merge_removed_facts("2", true, false, "1", false, false, "2")
 	testing.expect_value(t, version, "2")
 	testing.expect(t, owned, "prior pair already current stands")
-	version, owned = merge_removed_facts("", false, "1", false, "2")
+	version, owned, removed_prior = merge_removed_facts("", false, false, "1", false, false, "2")
 	testing.expect_value(t, version, "1")
 	testing.expect(t, !owned, "empty current takes candidate pair")
-	version, owned = merge_removed_facts("1", false, "", false, "2")
+	version, owned, removed_prior = merge_removed_facts("1", false, false, "", false, false, "2")
 	testing.expect_value(t, version, "1")
 	// Supplement merge applies the same preference.
 	dst := Deferred_Recovery_Payload{

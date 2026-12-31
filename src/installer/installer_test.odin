@@ -2505,6 +2505,39 @@ test_cask_artifact_manifest_recovers_stranded_copied_claim :: proc(t: ^testing.T
 	testing.expect(t, ok, "foreign_path stranded claim removal completes")
 	testing.expect(t, os.is_file(foreign_path), "foreign_path claimed entry restored")
 	testing.expect(t, !os.exists(foreign_claim), "foreign_path claim consumed")
+
+	// Destination recreated after the claim was stranded: the
+	// matching hidden claim is still settled and the
+	// replacement preserved, instead of the recreated path
+	// skipping recovery and stranding the claim.
+	recreated := fmt.tprintf("%s/share/recreated", base)
+	write_test_file(t, recreated, "app-a")
+	recreated_digest, _ := cask_artifact_digest(recreated, false)
+	recreated_claim := fmt.tprintf("%s/share/.ubrew-remove-%d-3-recreated", base, dead_pid)
+	testing.expect(t, os.rename(recreated, recreated_claim) == nil, "strand recreated claim")
+	write_test_file(t, recreated, "user replacement")
+	records = []Cask_Artifact_Record{{path = recreated, digest = recreated_digest}}
+	ok, _ = remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "recreated destination claim recovery completes")
+	testing.expect(t, !os.exists(recreated_claim), "matching claim beside replacement deleted")
+	recreated_data, recreated_err := os.read_entire_file(recreated, context.temp_allocator)
+	testing.expect(t, recreated_err == nil && string(recreated_data) == "user replacement", "replacement preserved")
+
+	// A foreign claim blocked by the replacement cannot be
+	// settled: removal stays incomplete (receipt retained)
+	// and both entries survive.
+	blocked := fmt.tprintf("%s/share/blocked", base)
+	write_test_file(t, blocked, "app-a")
+	blocked_digest, _ := cask_artifact_digest(blocked, false)
+	blocked_claim := fmt.tprintf("%s/share/.ubrew-remove-%d-4-blocked", base, dead_pid)
+	write_test_file(t, blocked_claim, "someone else")
+	write_test_file(t, blocked, "user replacement")
+	records = []Cask_Artifact_Record{{path = blocked, digest = blocked_digest}}
+	ok, _ = remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, !ok, "foreign claim blocked by replacement stays incomplete")
+	testing.expect(t, os.is_file(blocked_claim), "blocked foreign claim retained")
+	blocked_data, blocked_err := os.read_entire_file(blocked, context.temp_allocator)
+	testing.expect(t, blocked_err == nil && string(blocked_data) == "user replacement", "blocking replacement preserved")
 }
 
 // A recorded copied file replaced by a directory (and a
@@ -2839,4 +2872,12 @@ test_cask_sha256_unresolved_fails_closed :: proc(t: ^testing.T) {
 	testing.expect(t, !cask_sha256_unresolved(cask.Cask{sha256_declared = true, sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), "valid sha resolves")
 	testing.expect(t, !cask_sha256_unresolved(cask.Cask{}), "undeclared sha not gated")
 	testing.expect(t, !download_cask_archive(cask.Cask{token = "app", url = "https://example.com/app.tar.gz", sha256_declared = true}, "/nonexistent-dir/app.tar.gz"), "unresolved declared sha stops download")
+	// Gate-passing path: a pre-seeded archive whose checksum
+	// matches is accepted through download_or_cache (the
+	// self-recursive call this replaced never returned).
+	base := test_cellar(t, "cask-archive-gate")
+	defer os.remove_all(base)
+	dl_path := fmt.tprintf("%s/app.tar.gz", base)
+	write_test_file(t, dl_path, "abc")
+	testing.expect(t, download_cask_archive(cask.Cask{token = "app", url = "https://example.com/app.tar.gz", sha256_declared = true, sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}, dl_path), "matching pre-seeded archive passes the gate")
 }
