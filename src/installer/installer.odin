@@ -14,6 +14,7 @@ import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:time"
+import "core:slice"
 import "core:sync"
 import "../cask"
 import "../formula"
@@ -5367,6 +5368,89 @@ Cask_Artifact_Record :: struct {
 	// older receipts; removal then judges the current entry
 	// type instead (see remove_cask_artifact_records).
 	symlink: bool `json:"symlink,omitempty"`,
+	// digest: SHA-256 identity of a copied (non-symlink)
+	// artifact's content at install time (for a tree, of its
+	// sorted entry list and contents). Removal deletes the
+	// destination only while it still matches: another cask
+	// may have copied its own file over the recorded path
+	// since, and that replacement must survive. Absent in
+	// older receipts; removal then preserves the destination
+	// (the safe fallback: without an identity, ownership of
+	// the current entry cannot be proven).
+	digest: string `json:"digest,omitempty"`,
+}
+
+// cask_artifact_digest computes the content identity recorded
+// for a copied artifact: a regular file's SHA-256, or for a
+// tree the SHA-256 of its sorted entries (relative path, type,
+// and per-file digest or link target). Temp-allocated.
+@(private)
+cask_artifact_digest :: proc(path: string, tree: bool) -> (string, bool) {
+	fi, ferr := os.lstat(path, context.temp_allocator)
+	if ferr != nil {
+		return "", false
+	}
+	type := fi.type
+	os.file_info_delete(fi, context.temp_allocator)
+	if !tree {
+		if type != .Regular {
+			return "", false
+		}
+		data, rerr := os.read_entire_file(path, context.temp_allocator)
+		if rerr != nil {
+			return "", false
+		}
+		digest := hash.hash_bytes(hash.Algorithm.SHA256, data, context.temp_allocator)
+		encoded, enc_err := hex.encode(digest, context.temp_allocator)
+		if enc_err != nil {
+			return "", false
+		}
+		return strings.to_lower(string(encoded), context.temp_allocator), true
+	}
+	if type != .Directory {
+		return "", false
+	}
+	entries := make([dynamic]string, context.temp_allocator)
+	w := os.walker_create(path)
+	defer os.walker_destroy(&w)
+	for info in os.walker_walk(&w) {
+		rel := strings.trim_prefix(info.fullpath, path)
+		rel = strings.trim_prefix(rel, "/")
+		if rel == "" {
+			continue
+		}
+		#partial switch info.type {
+		case .Regular:
+			data, rerr := os.read_entire_file(info.fullpath, context.temp_allocator)
+			if rerr != nil {
+				return "", false
+			}
+			digest := hash.hash_bytes(hash.Algorithm.SHA256, data, context.temp_allocator)
+			encoded, enc_err := hex.encode(digest, context.temp_allocator)
+			if enc_err != nil {
+				return "", false
+			}
+			append(&entries, fmt.tprintf("%s\x00file\x00%s", rel, string(encoded)))
+		case .Symlink:
+			target, lerr := os.read_link(info.fullpath, context.temp_allocator)
+			if lerr != nil {
+				return "", false
+			}
+			append(&entries, fmt.tprintf("%s\x00link\x00%s", rel, target))
+		case .Directory:
+			append(&entries, fmt.tprintf("%s\x00dir", rel))
+		case:
+			append(&entries, fmt.tprintf("%s\x00other", rel))
+		}
+	}
+	slice.sort(entries[:])
+	joined := strings.join(entries[:], "\n", context.temp_allocator)
+	digest := hash.hash_bytes(hash.Algorithm.SHA256, transmute([]u8)joined, context.temp_allocator)
+	encoded, enc_err := hex.encode(digest, context.temp_allocator)
+	if enc_err != nil {
+		return "", false
+	}
+	return strings.to_lower(string(encoded), context.temp_allocator), true
 }
 
 // normalize_cask_artifact_path returns path as a clean absolute
@@ -5410,8 +5494,17 @@ record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: stri
 	if len(normalized) == 0 {
 		return
 	}
-	for existing in records {
+	digest := ""
+	if !symlink {
+		if computed, digest_ok := cask_artifact_digest(normalized, tree); digest_ok {
+			digest = computed
+		}
+	}
+	for &existing in records {
 		if existing.path == normalized && existing.tree == tree && existing.symlink == symlink {
+			if digest != "" {
+				existing.digest = digest
+			}
 			return
 		}
 	}
@@ -5419,6 +5512,7 @@ record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: stri
 		path = normalized,
 		tree = tree,
 		symlink = symlink,
+		digest = digest,
 	})
 }
 
@@ -5500,6 +5594,14 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 			}
 			symlink = bool(symlink_bool)
 		}
+		digest := ""
+		if digest_val, has_digest := obj["digest"]; has_digest {
+			digest_str, digest_ok := digest_val.(json.String)
+			if !digest_ok || !store.is_valid_sha256(string(digest_str)) {
+				return nil, .Malformed
+			}
+			digest = strings.to_lower(string(digest_str), context.temp_allocator)
+		}
 		clean_cask_dir, _ := filepath.clean(cask_dir, context.temp_allocator)
 		if cleaned == clean_cask_dir || strings.has_prefix(clean_cask_dir, fmt.tprintf("%s/", cleaned)) {
 			return nil, .Malformed
@@ -5507,7 +5609,7 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 		if tree && !is_safe_to_remove_dir(cleaned) {
 			return nil, .Malformed
 		}
-		append(&records, Cask_Artifact_Record{path = cleaned, tree = tree, symlink = symlink})
+		append(&records, Cask_Artifact_Record{path = cleaned, tree = tree, symlink = symlink, digest = digest})
 	}
 	return records[:], .Present
 }
@@ -5594,6 +5696,36 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 			ok = false
 			continue
 		}
+		// Copied-artifact ownership: delete only the exact
+		// content this installation recorded. A changed
+		// destination is another cask's replacement and is
+		// preserved (complete: it is no longer ours to
+		// remove); a legacy record without a digest cannot
+		// prove ownership either, so it is preserved too
+		// rather than deleting on a guess. An uninspectable
+		// destination stays incomplete for retry.
+		if record.digest == "" {
+			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == nil {
+				fmt.printf("ubrew: preserving %s: no recorded identity to prove ownership\n", record.path)
+			}
+			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+			continue
+		}
+		current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
+		if !digest_ok {
+			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist {
+				clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+				continue
+			}
+			fmt.printf("ubrew: could not verify copied artifact %s; leaving it in place\n", record.path)
+			ok = false
+			continue
+		}
+		if current_digest != record.digest {
+			fmt.printf("ubrew: preserving %s: content changed since install\n", record.path)
+			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+			continue
+		}
 		ok = remove_cask_artifact(record.path, record.tree) && ok
 		clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 	}
@@ -5636,8 +5768,79 @@ remove_owned_cask_links :: proc(bin_dir, cask_dir: string, index: ^Stranded_Clai
 		stranded_claim_index_destroy(&own_index)
 	}
 	ok := true
+	// Resolve claim entries to their original destinations
+	// first: an interrupted sweep can leave a competitor's
+	// link hidden under a claim name with the original
+	// destination absent, so sweeping only the entries present
+	// judged the claim name itself (foreign, preserved) and
+	// reported success with the destination still missing.
+	// Recovering through the original destination restores a
+	// foreign claim, removes an owned one, and keeps active
+	// or unattributable claims incomplete.
+	claim_destinations := make([dynamic]string, context.temp_allocator)
+	for info in infos {
+		original := ""
+		unattributable := false
+		claim_prefixes := []string{".ubrew-remove-", ".ubrew-repair-"}
+		for prefix in claim_prefixes {
+			if _, base, parsed := parse_claim_entry_name(prefix, info.name); parsed {
+				original = base
+				break
+			}
+			if _, is_stem := parse_claim_stem_name(prefix, info.name); is_stem {
+				meta_path := fmt.tprintf("%s/%s%s", bin_dir, info.name, CLAIM_METADATA_SUFFIX)
+				if base, meta_ok := read_claim_metadata(meta_path); meta_ok {
+					original = base
+				} else {
+					unattributable = true
+				}
+				break
+			}
+		}
+		if unattributable {
+			ok = false
+			continue
+		}
+		if original == "" {
+			continue
+		}
+		destination := fmt.tprintf("%s/%s", bin_dir, original)
+		seen := false
+		for existing in claim_destinations {
+			if existing == destination {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			append(&claim_destinations, destination)
+		}
+	}
+	for destination in claim_destinations {
+		cleaned, _ := filepath.clean(destination, context.temp_allocator)
+		complete, _ := remove_owned_link_matching(cleaned, cask_dir, "", true, idx)
+		ok = complete && ok
+	}
 	for info in infos {
 		if info.type != .Symlink {
+			continue
+		}
+		// Claim entries were settled through their original
+		// destinations above; judging the claim name itself
+		// would only re-preserve a foreign entry.
+		is_claim := false
+		claim_prefixes := []string{".ubrew-remove-", ".ubrew-repair-"}
+		for prefix in claim_prefixes {
+			if _, _, parsed := parse_claim_entry_name(prefix, info.name); parsed {
+				is_claim = true
+				break
+			}
+			if _, is_stem := parse_claim_stem_name(prefix, info.name); is_stem {
+				is_claim = true
+				break
+			}
+		}
+		if is_claim {
 			continue
 		}
 		cleaned, _ := filepath.clean(info.fullpath, context.temp_allocator)

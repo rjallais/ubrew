@@ -6298,6 +6298,10 @@ percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, op
 			if ruby_sigil_operand_before(s, i) {
 				return -1 // @total %q+1 is modulo
 			}
+			if name, _, ok := ruby_local_operand_before(s, i); ok &&
+			   name[0] >= '0' && name[0] <= '9' {
+				return -1 // numeric literal (0xff) is an operand: modulo
+			}
 			if operand_local_override >= 0 {
 				// Caller scanning left-to-right already
 				// judged the operand from its masked
@@ -7493,6 +7497,7 @@ Ruby_Noncode_Tracker :: struct {
 	// the tracker must not outlive the temp arena.
 	heredoc_terms:    [dynamic]string,
 	heredoc_indented: [dynamic]bool, // <<~/<<- terminators may be indented
+	heredoc_interpolating: [dynamic]bool, // false only for <<'EOS': body #{ } is literal
 	heredoc_head:     int,
 	heredoc_count:    int,
 	in_block_comment: bool,
@@ -7803,6 +7808,30 @@ is_ruby_end_marker :: proc(line: string) -> bool {
 	return strings.trim_suffix(line, "\r") == "__END__"
 }
 
+// ruby_tracker_record_heredoc_body records locals bound by
+// interpolation inside an interpolating heredoc body line
+// (`#{total = 10}`): the body text itself is never directive
+// code, but the binding is real, and dropping it made a later
+// `total %q+1` read as a percent literal hiding the sha256.
+// Single-quoted heredocs do not interpolate; callers pass only
+// interpolating bodies.
+@(private)
+ruby_tracker_record_heredoc_body :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) {
+	if !strings.contains(line, "#{") {
+		return
+	}
+	ruby_tracker_begin_line(tracker)
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
+	ruby_record_interpolation_bodies(line, ruby_tracker_visible_locals(tracker), &set)
+	for entry in set.entries {
+		if entry.pos < 0 {
+			continue
+		}
+		ruby_tracker_frame_add(&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+	}
+}
+
 // ruby_effective_code_line returns the code portion of line, or
 // ("", false) when the line is heredoc body/terminator, block-comment
 // text, multiline percent-literal content, or the __END__ marker /
@@ -7834,6 +7863,9 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 		if heredoc_line_terminates(line, term, tracker.heredoc_indented[tracker.heredoc_head]) {
 			tracker.heredoc_head += 1
 			tracker.heredoc_count -= 1
+		} else if tracker.heredoc_head < len(tracker.heredoc_interpolating) &&
+		   tracker.heredoc_interpolating[tracker.heredoc_head] {
+			ruby_tracker_record_heredoc_body(tracker, line)
 		}
 		return "", false
 	}
@@ -7943,6 +7975,13 @@ ruby_bare_shift_context :: proc(code: string, pos: int, locals: []string = nil) 
 	if ruby_sigil_operand_before(code, pos) {
 		return true
 	}
+	// Numeric literal operand ending in a-f: `0xff <<BITS` is
+	// shift, not a heredoc (the trailing-letter check above
+	// only sees the final hex digit).
+	if name, _, ok := ruby_local_operand_before(code, pos); ok &&
+	   name[0] >= '0' && name[0] <= '9' {
+		return true
+	}
 	// Spaced local-variable operand: `args << "--flag"`.
 	if name, start, ok := ruby_local_operand_before(code, pos); ok &&
 	   ruby_prefix_has_local(code[:start], name, locals) {
@@ -8016,9 +8055,11 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 		if tracker.heredoc_terms == nil {
 			tracker.heredoc_terms = make([dynamic]string, 0, 8, context.temp_allocator)
 			tracker.heredoc_indented = make([dynamic]bool, 0, 8, context.temp_allocator)
+			tracker.heredoc_interpolating = make([dynamic]bool, 0, 8, context.temp_allocator)
 		}
 		append(&tracker.heredoc_terms, code[start:term_end])
 		append(&tracker.heredoc_indented, indented)
+		append(&tracker.heredoc_interpolating, quote != '\'')
 		tracker.heredoc_count += 1
 		search_from = i
 	}
@@ -8262,6 +8303,8 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 			for noncode.heredoc_count > 0 {
 				term := noncode.heredoc_terms[noncode.heredoc_head]
 				term_indented := noncode.heredoc_indented[noncode.heredoc_head]
+				term_interpolating := noncode.heredoc_head < len(noncode.heredoc_interpolating) &&
+					noncode.heredoc_interpolating[noncode.heredoc_head]
 				noncode.heredoc_head += 1
 				noncode.heredoc_count -= 1
 				for i < len(lines) {
@@ -8275,6 +8318,9 @@ extract_preflight_file_writes :: proc(src: string, files: ^[dynamic]cask.Preflig
 					// as a block comment.
 					if heredoc_line_terminates(cur_line, term, term_indented) {
 						break
+					}
+					if term_interpolating {
+						ruby_tracker_record_heredoc_body(&noncode, cur_line)
 					}
 					if first_body {
 						append(&raw_lines, cur_line)

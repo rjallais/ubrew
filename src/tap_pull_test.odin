@@ -385,6 +385,18 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 		tap_ssh_command_resolved("", "/opt/NAME=value", "simple"),
 		"core.sshCommand=/opt/NAME=value",
 	)
+	// A shell-keyword GIT_SSH program name must be quoted, or
+	// the shell parses it as syntax instead of running it.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "if", "ssh"),
+		"core.sshCommand='if' -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "while", "simple"),
+		"core.sshCommand='while'",
+	)
 	// git config exit codes: 0 present, 1 absent, anything else
 	// (128 malformed config, -1 unknown) is a failed read.
 	testing.expect(t, tap_git_config_exit_ok(0), "present key ok")
@@ -1190,6 +1202,14 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env -S '-- FOO=bar ssh -o BatchMode=no'`, "ssh"), `env -S '-- FOO=bar ssh -o BatchMode=yes'`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S '-- FOO=bar env ssh -o BatchMode=no'`, "ssh"), `env -S '-- FOO=bar env ssh -o BatchMode=yes'`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -F -oBatchMode=no'`, "ssh"), `env -S 'ssh -F -oBatchMode=no' -o BatchMode=yes`)
+	// Known wrappers inside the split body resolve before the
+	// SSH option scan: timeout keeps its (expandable) duration
+	// and the enforced option lands after ssh, not before the
+	// duration timeout would reject.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'timeout ${SSH_TIMEOUT} ssh'`, "ssh"), `env -S 'timeout ${SSH_TIMEOUT} ssh' -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'timeout 5 ssh -oBatchMode=no'`, "ssh"), `env -S 'timeout 5 ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'sudo -u root ssh -oBatchMode=no'`, "ssh"), `env -S 'sudo -u root ssh -oBatchMode=yes'`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'timeout 5 env FOO=bar ssh -oBatchMode=no'`, "ssh"), `env -S 'timeout 5 env FOO=bar ssh -oBatchMode=yes'`)
 	// A terminator in the body bounds the option list: the
 	// enforced option goes inside, before it, and a setting after
 	// it is the destination, not a setting to rewrite.

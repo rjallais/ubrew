@@ -202,6 +202,14 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_proxy_cert && cfg.proxy_cert == "pkcs11:object=Proxy;type=cert", "pkcs11 proxy-cert URI preserved whole")
 	testing.expect(t, !cfg.has_proxy_key_passwd, "pkcs11 proxy URI remainder is not a password")
 	testing.expect(t, cfg.has_proxy_cert_type && cfg.proxy_cert_type == "ENG", "pkcs11 proxy-cert selects ENG type")
+	// An escaped colon in a cert filename stays in the
+	// filename (unescaped); only the first unescaped colon
+	// separates the password. Same for proxy-cert.
+	cfg = {}
+	parse_curlrc_proxy_into("cert = \"/tmp/cert\\\\:name.pem:pw\"\nproxy-cert = /tmp/p\\:x.pem\n", &cfg)
+	testing.expect(t, cfg.cert == "/tmp/cert:name.pem", "escaped colon preserved in cert filename")
+	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "pw", "unescaped colon separates cert password")
+	testing.expect(t, cfg.proxy_cert == "/tmp/p:x.pem" && !cfg.has_proxy_key_passwd, "escaped colon preserved in proxy-cert filename")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cert && !cfg.has_key && !cfg.has_key_passwd, "no client-cert options means nothing forwarded")
@@ -507,6 +515,18 @@ fake_sslkey_seen: bool
 @(private)
 fake_bearer_seen: bool
 @(private)
+fake_cookie_seen: bool
+@(private)
+fake_cookie_value: [256]u8
+@(private)
+fake_cookie_value_len: int
+@(private)
+fake_cookiefile_seen: int
+@(private)
+fake_cookiefile_value: [256]u8
+@(private)
+fake_cookiefile_value_len: int
+@(private)
 fake_bearer_value: [256]u8
 @(private)
 fake_bearer_value_len: int
@@ -639,7 +659,7 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			fake_low_speed_time_seen = true
 			fake_low_speed_time = value
 		}
-	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER {
+	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER || opt == .COOKIE || opt == .COOKIEFILE {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
 		value := intrinsics.c_va_arg(&ap, cstring)
@@ -654,6 +674,14 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			fake_bearer_seen = true
 			buf = &fake_bearer_value
 			buf_len = &fake_bearer_value_len
+		} else if opt == .COOKIE {
+			fake_cookie_seen = true
+			buf = &fake_cookie_value
+			buf_len = &fake_cookie_value_len
+		} else if opt == .COOKIEFILE {
+			fake_cookiefile_seen += 1
+			buf = &fake_cookiefile_value
+			buf_len = &fake_cookiefile_value_len
 		} else {
 			fake_ssh_key_seen = true
 			buf = &fake_ssh_key_value
@@ -1517,6 +1545,13 @@ test_curlrc_candidates_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(candidates), 2)
 	testing.expect_value(t, candidates[0], "/home/.curlrc")
 	testing.expect_value(t, candidates[1], "/home/.config/curlrc")
+	// With CURL_HOME set and XDG unset, the default-XDG
+	// fallback derives from CURL_HOME, after $HOME/.curlrc.
+	candidates = curlrc_candidates("/curlhome", "", "/home")
+	testing.expect_value(t, len(candidates), 3)
+	testing.expect_value(t, candidates[0], "/curlhome/.curlrc")
+	testing.expect_value(t, candidates[1], "/home/.curlrc")
+	testing.expect_value(t, candidates[2], "/curlhome/.config/curlrc")
 }
 
 @(test)
@@ -2178,6 +2213,38 @@ test_apply_curlrc_aws_sigv4_and_ssh_key :: proc(t: ^testing.T) {
 	fake_ssh_key_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "https config applies cleanly")
 	testing.expect(t, !fake_ssh_key_seen, "no SSH key option on https transfers")
+}
+
+// cookie/-b forwards literal cookies as CURLOPT_COOKIE
+// (10022, repeated literals joined with ';') and cookie
+// files as CURLOPT_COOKIEFILE (10031, each in order, empty
+// included), through the shared apply both transfer paths
+// use; a libcurl rejecting either refuses the transfer.
+@(test)
+test_apply_curlrc_cookie :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	testing.expect_value(t, int(option.COOKIE), 10022)
+	testing.expect_value(t, int(option.COOKIEFILE), 10031)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("cookie = \"session=abc\"\n-b theme=dark\ncookie = /tmp/cookies.txt\ncookie = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_cookie && cfg.cookie == "session=abc;theme=dark", "literal cookies joined")
+	testing.expect_value(t, len(cfg.cookie_files), 2)
+	fake_reject_enabled = false
+	fake_cookie_seen = false
+	fake_cookiefile_seen = 0
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "cookie config applies cleanly")
+	testing.expect(t, fake_cookie_seen, "COOKIE forwarded")
+	testing.expect_value(t, string(fake_cookie_value[:fake_cookie_value_len]), "session=abc;theme=dark")
+	testing.expect_value(t, fake_cookiefile_seen, 2)
+	testing.expect_value(t, string(fake_cookiefile_value[:fake_cookiefile_value_len]), "")
+	fake_reject_enabled = true
+	fake_rejected_option = .COOKIE
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected COOKIE must refuse")
+	fake_rejected_option = .COOKIEFILE
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected COOKIEFILE must refuse")
+	fake_reject_enabled = false
 }
 
 // oauth2-bearer forwards the token as CURLOPT_XOAUTH2_BEARER

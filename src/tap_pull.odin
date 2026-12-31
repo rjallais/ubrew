@@ -2821,6 +2821,152 @@ tap_ssh_split_body_batch_mode_edits :: proc(
 		return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
 	}
 
+	// Resolve known wrappers inside the body before scanning
+	// SSH options: `env -S 'timeout ${SSH_TIMEOUT} ssh'` unwraps
+	// only env above, so timeout was selected as the transport
+	// and the expansion scan inserted SSH options before its
+	// duration, which timeout rejects. Walk each wrapper with
+	// its option grammar (operand options, leading operands,
+	// assignments) to its command word; a nested env restarts
+	// env skipping. The scan below then starts after the real
+	// program, keeping wrapper operands ahead of the enforced
+	// option.
+	wrapper_loop: for {
+		prog_tok := tokens[program_idx]
+		if prog_tok.expandable {
+			break wrapper_loop
+		}
+		prog := strings.to_lower(prog_tok.value, context.temp_allocator)
+		if idx := strings.last_index_byte(prog, '/'); idx >= 0 {
+			prog = prog[idx + 1:]
+		}
+		if idx := strings.last_index_byte(prog, '\\'); idx >= 0 {
+			prog = prog[idx + 1:]
+		}
+		if tap_env_split_is_env(prog_tok.value) {
+			// Nested env behind a wrapper: skip its
+			// assignments and options to its program.
+			advanced := false
+			for i < len(tokens) {
+				tok := tokens[i]
+				value := tok.value
+				if value == "--split-string" || strings.has_prefix(value, "--split-string=") {
+					return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+				}
+				if tap_shell_assignment_shaped(value) {
+					eq := strings.index_byte(value, '=')
+					if tok.first_expandable < 0 || tok.first_expandable > eq {
+						i += 1
+						continue
+					}
+				}
+				switch value {
+				case "-i", "--ignore-environment", "-0", "--null", "-", "-v", "--debug", "--":
+					i += 1
+					continue
+				case "-u", "--unset", "-C", "--chdir":
+					i += 2
+					continue
+				}
+				if strings.has_prefix(value, "--unset=") || strings.has_prefix(value, "--chdir=") {
+					i += 1
+					continue
+				}
+				if len(value) > 1 && value[0] == '-' && value[1] != '-' && !tok.expandable {
+					consumed_next := false
+					valid_cluster := true
+					for j := 1; j < len(value); j += 1 {
+						switch value[j] {
+						case 'i', '0', 'v':
+						case 'u', 'C':
+							consumed_next = j == len(value) - 1
+							j = len(value)
+						case 'S':
+							return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+						case:
+							valid_cluster = false
+							j = len(value)
+						}
+					}
+					if valid_cluster {
+						i += 2 if consumed_next else 1
+						continue
+					}
+				}
+				program_idx = i
+				i += 1
+				advanced = true
+				break
+			}
+			if !advanced {
+				return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+			}
+			continue wrapper_loop
+		}
+		spec, known := tap_wrapper_spec(prog)
+		if !known {
+			break wrapper_loop
+		}
+		leading := spec.leading
+		options_done := false
+		advanced := false
+		for i < len(tokens) {
+			value := tokens[i].value
+			if !options_done && value == "--" && !tokens[i].expandable {
+				options_done = true
+				i += 1
+				continue
+			}
+			if !options_done && len(value) > 2 && value[0] == '-' && value[1] == '-' {
+				name := value[2:]
+				consumed_next := false
+				if !strings.contains(name, "=") {
+					for operand_name in spec.operand_long {
+						if name == operand_name {
+							if spec.list_clears && name == "cpu-list" {
+								leading = 0
+							}
+							consumed_next = true
+							break
+						}
+					}
+				}
+				i += 2 if consumed_next else 1
+				continue
+			}
+			if !options_done && len(value) >= 2 && value[0] == '-' && value != "-" {
+				consumed_next := false
+				for j := 1; j < len(value); j += 1 {
+					if strings.index_byte(spec.operand_short, value[j]) >= 0 {
+						if spec.list_clears && value[j] == 'c' {
+							leading = 0
+						}
+						consumed_next = j == len(value) - 1
+						break
+					}
+				}
+				i += 2 if consumed_next else 1
+				continue
+			}
+			if spec.assignments && tap_shell_assignment_shaped(value) {
+				i += 1
+				continue
+			}
+			if leading > 0 {
+				leading -= 1
+				i += 1
+				continue
+			}
+			program_idx = i
+			i += 1
+			advanced = true
+			break
+		}
+		if !advanced {
+			return edits, prefix_len, operand_starts, operand_ends, operand_ctx, false
+		}
+	}
+
 	ssh_operand_opts :: "BbcDEeFIiJLlmOPpQRSWw"
 	found_at := -1
 	expandable_at := -1
@@ -4561,7 +4707,22 @@ tap_shell_assignment_shaped :: proc(s: string) -> bool {
 // and stays plain.
 @(private)
 tap_shell_quote :: proc(s: string) -> string {
-	plain := len(s) > 0 && !tap_shell_assignment_shaped(s)
+	// A shell keyword in command position is syntax, not a
+	// program name: GIT_SSH=if must quote to 'if' or the shell
+	// parses core.sshCommand=if -o ... as a conditional.
+	keywords := []string{
+		"if", "then", "else", "elif", "fi", "case", "esac",
+		"for", "while", "until", "do", "done", "in", "!",
+		"{", "}", "time", "function", "select", "[[", "]]",
+	}
+	is_keyword := false
+	for keyword in keywords {
+		if s == keyword {
+			is_keyword = true
+			break
+		}
+	}
+	plain := len(s) > 0 && !tap_shell_assignment_shaped(s) && !is_keyword
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||

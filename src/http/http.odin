@@ -106,6 +106,8 @@ option :: enum c.int {
 	HTTPAUTH         = OPTTYPE_LONG          + 107,
 	NETRC            = OPTTYPE_LONG          + 51,
 	NETRC_FILE       = OPTTYPE_OBJECTPOINT   + 118,
+	COOKIE           = OPTTYPE_OBJECTPOINT   + 22,
+	COOKIEFILE       = OPTTYPE_OBJECTPOINT   + 31,
 	PINNEDPUBLICKEY  = OPTTYPE_OBJECTPOINT   + 230,
 	PROXY_PINNEDPUBLICKEY = OPTTYPE_OBJECTPOINT + 263,
 	PROTOCOLS_STR    = OPTTYPE_OBJECTPOINT   + 318,
@@ -448,6 +450,17 @@ Curlrc_Proxy :: struct {
 	// verbatim, empty included, as the tool emits it.
 	oauth2_bearer:     string,
 	has_oauth2_bearer: bool,
+	// Cookie authentication (`cookie`/`-b`): a value containing
+	// '=' is a literal cookie string forwarded as
+	// CURLOPT_COOKIE (repeated literals join with ';', as in
+	// the curl tool); any other value names a cookie file
+	// forwarded as CURLOPT_COOKIEFILE, each file in order
+	// (an empty value enables the cookie engine). Without
+	// forwarding, an archive endpoint requiring the configured
+	// session cookie receives an unauthenticated request.
+	cookie:       string,
+	has_cookie:   bool,
+	cookie_files: [dynamic]string,
 	// Protocol restrictions (`proto`/`proto-redir`), expanded to
 	// the explicit comma-separated list CURLOPT_PROTOCOLS_STR /
 	// CURLOPT_REDIR_PROTOCOLS_STR accept (libcurl rejects the
@@ -802,6 +815,8 @@ curlrc_option :: proc(line: string) -> (name, value: string, ok: bool) {
 			name = "config"
 		case 'E':
 			name = "cert"
+		case 'b':
+			name = "cookie"
 		case 'H':
 			name = "header"
 		case 'm':
@@ -1142,6 +1157,42 @@ curlrc_max_time_ms :: proc(value: string) -> (c.long, bool) {
 	return c.long(seconds * 1000), true
 }
 
+// curlrc_split_cert splits a `cert file:password` value at the
+// first unescaped colon: an escaped colon (\:) stays in the
+// filename, forwarded without its escape, so a certificate
+// file whose name contains a colon is not truncated into a
+// wrong filename plus a bogus password. A colon preceded by an
+// even number of backslashes is the separator, as in the curl
+// tool. The password forwards verbatim.
+@(private)
+curlrc_split_cert :: proc(value: string) -> (file, passwd: string, has_passwd: bool) {
+	sep := -1
+	for i in 0 ..< len(value) {
+		if value[i] != ':' {
+			continue
+		}
+		backslashes := 0
+		for j := i - 1; j >= 0 && value[j] == '\\'; j -= 1 {
+			backslashes += 1
+		}
+		if backslashes % 2 == 0 {
+			sep = i
+			break
+		}
+	}
+	raw_file := value if sep < 0 else value[:sep]
+	if strings.contains(raw_file, "\\:") {
+		unescaped, _ := strings.replace_all(raw_file, "\\:", ":", context.temp_allocator)
+		file = unescaped
+	} else {
+		file = raw_file
+	}
+	if sep >= 0 {
+		return file, value[sep + 1:], true
+	}
+	return file, "", false
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -1190,6 +1241,20 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "user":
 			cfg.user = value
 			cfg.has_user = true
+		case "cookie":
+			if strings.contains(value, "=") {
+				if cfg.has_cookie {
+					cfg.cookie = fmt.tprintf("%s;%s", cfg.cookie, value)
+				} else {
+					cfg.cookie = value
+					cfg.has_cookie = true
+				}
+			} else {
+				if cfg.cookie_files == nil {
+					cfg.cookie_files = make([dynamic]string, context.temp_allocator)
+				}
+				append(&cfg.cookie_files, value)
+			}
 		// Auth methods accumulate into the mask, as in the
 		// curl tool: `digest` then `basic` enables both,
 		// rather than the later option replacing the earlier.
@@ -1429,12 +1494,11 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 				// at the first colon and uses the password
 				// as KEYPASSWD; a later cert without a
 				// password keeps an earlier one.
-				if idx := strings.index_byte(value, ':'); idx >= 0 {
-					cfg.cert = value[:idx]
-					cfg.key_passwd = value[idx + 1:]
+				cert_file, cert_passwd, cert_has_passwd := curlrc_split_cert(value)
+				cfg.cert = cert_file
+				if cert_has_passwd {
+					cfg.key_passwd = cert_passwd
 					cfg.has_key_passwd = true
-				} else {
-					cfg.cert = value
 				}
 				if cfg.cert_type_implicit {
 					cfg.cert_type = ""
@@ -1470,12 +1534,11 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 					cfg.proxy_cert_type_implicit = true
 				}
 			} else {
-				if idx := strings.index_byte(value, ':'); idx >= 0 {
-					cfg.proxy_cert = value[:idx]
-					cfg.proxy_key_passwd = value[idx + 1:]
+				proxy_cert_file, proxy_cert_passwd, proxy_cert_has_passwd := curlrc_split_cert(value)
+				cfg.proxy_cert = proxy_cert_file
+				if proxy_cert_has_passwd {
+					cfg.proxy_key_passwd = proxy_cert_passwd
 					cfg.has_proxy_key_passwd = true
-				} else {
-					cfg.proxy_cert = value
 				}
 				if cfg.proxy_cert_type_implicit {
 					cfg.proxy_cert_type = ""
@@ -1596,11 +1659,18 @@ curlrc_candidates :: proc(curl_home, xdg, home: string, passwd_home := "") -> [d
 	}
 	if len(home) > 0 {
 		append(&candidates, fmt.tprintf("%s/.curlrc", home))
-		if len(xdg) == 0 {
-			append(&candidates, fmt.tprintf("%s/.config/curlrc", home))
-		}
 	} else if len(passwd_home) > 0 {
 		append(&candidates, fmt.tprintf("%s/.curlrc", passwd_home))
+	}
+	if len(xdg) == 0 {
+		// Default-XDG fallback derives from CURL_HOME when
+		// set, otherwise HOME (never the passwd home): with
+		// CURL_HOME set and no .curlrc anywhere, curl checks
+		// $CURL_HOME/.config/curlrc, after $HOME/.curlrc.
+		fallback_home := curl_home if len(curl_home) > 0 else home
+		if len(fallback_home) > 0 {
+			append(&candidates, fmt.tprintf("%s/.config/curlrc", fallback_home))
+		}
 	}
 	return candidates
 }
@@ -2135,6 +2205,27 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 		bearer_rc := api.easy_setopt(h, .XOAUTH2_BEARER, bearer_c)
 		delete(bearer_c, context.allocator)
 		if bearer_rc != .E_OK {
+			return false
+		}
+	}
+	// Cookie authentication fails closed like the bearer token:
+	// a libcurl that rejects COOKIE/COOKIEFILE must not send
+	// the transfer unauthenticated. An empty cookie file is
+	// forwarded verbatim (it enables the cookie engine).
+	apply_cookie_option :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) -> bool {
+		value_c, value_err := strings.clone_to_cstring(value, context.allocator)
+		if value_err != nil {
+			return false
+		}
+		value_rc := api.easy_setopt(h, opt, value_c)
+		delete(value_c, context.allocator)
+		return value_rc == .E_OK
+	}
+	if cfg.has_cookie && !apply_cookie_option(api, h, .COOKIE, cfg.cookie) {
+		return false
+	}
+	for cookie_file in cfg.cookie_files {
+		if !apply_cookie_option(api, h, .COOKIEFILE, cookie_file) {
 			return false
 		}
 	}

@@ -4561,8 +4561,13 @@ test_deferred_recovery_foreign_record_not_replaced :: proc(t: ^testing.T) {
 		snapshot_name = "org_2frepo_2ffoo",
 		history_install_pending = true,
 	}
-	testing.expect(t, persist_deferred_recovery(base, foreign_payload), "persist foreign formula payload")
-	foreign_path := deferred_recovery_path(base, "org_2frepo_2ffoo", 4242)
+	// Seed the foreign record directly at the colliding
+	// legacy/current-key path: persisting it through
+	// persist_deferred_recovery would encode its underscores
+	// (org_5f2frepo_5f2ffoo) and never collide.
+	foreign_path := fmt.tprintf("%s/org_2frepo_2ffoo-4242.json", deferred_recovery_dir(base))
+	_ = os.make_directory_all(deferred_recovery_dir(base), os.perm(0o755))
+	testing.expect(t, persist_payload_to_path(foreign_path, foreign_payload), "seed foreign record at colliding path")
 
 	own := Deferred_Recovery_Payload{
 		pid = 4242,
@@ -4579,7 +4584,7 @@ test_deferred_recovery_foreign_record_not_replaced :: proc(t: ^testing.T) {
 		testing.expect_value(t, kept.version, "1.0")
 	}
 	own_path := deferred_recovery_path(base, "org/repo/foo", 4242)
-	testing.expect(t, own_path != foreign_path, "own record in alternate namespace")
+	testing.expect_value(t, own_path, fmt.tprintf("%s/~v2~org_2frepo_2ffoo-4242.json", deferred_recovery_dir(base)))
 	loaded, loaded_ok, _ := load_deferred_recovery(own_path, "org/repo/foo")
 	testing.expect(t, loaded_ok, "own record loads from alternate namespace")
 	if loaded_ok {

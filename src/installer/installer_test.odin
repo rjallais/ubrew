@@ -2381,9 +2381,12 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 	stale_tree := fmt.tprintf("%s/share/app-data", base)
 	mkdir_p(t, stale_tree)
 	write_test_file(t, fmt.tprintf("%s/data", stale_tree), "x")
+	copy_digest, copy_digest_ok := cask_artifact_digest(stale_copy, false)
+	tree_digest, tree_digest_ok := cask_artifact_digest(stale_tree, true)
+	testing.expect(t, copy_digest_ok && tree_digest_ok, "artifact digests computed")
 	manifest := fmt.tprintf(
-		`{{"ubrew_artifacts":[{{"path":%q}},{{"path":%q,"tree":true}}]}}`,
-		stale_copy, stale_tree,
+		`{{"ubrew_artifacts":[{{"path":%q,"digest":%q}},{{"path":%q,"tree":true,"digest":%q}}]}}`,
+		stale_copy, copy_digest, stale_tree, tree_digest,
 	)
 	_ = os.write_entire_file_from_string(receipt, manifest)
 	records, state2 := read_cask_artifact_manifest(cask_dir)
@@ -2419,6 +2422,78 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 		_, bad_state := read_cask_artifact_manifest(cask_dir)
 		testing.expect_value(t, bad_state, Cask_Artifact_Manifest_State.Malformed)
 	}
+}
+
+// A copied artifact another cask replaced (same path, new
+// content) survives manifest removal; the unchanged recorded
+// copy is removed; a legacy record without a digest preserves
+// its destination instead of deleting unproven ownership.
+@(test)
+test_cask_artifact_manifest_copied_identity :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-manifest-identity")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/.metadata", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/share", base))
+
+	replaced := fmt.tprintf("%s/share/helper.desktop", base)
+	write_test_file(t, replaced, "app-a")
+	replaced_digest, digest_ok := cask_artifact_digest(replaced, false)
+	testing.expect(t, digest_ok, "digest of recorded copy")
+	write_test_file(t, replaced, "app-b-replacement")
+
+	unchanged := fmt.tprintf("%s/share/unchanged.desktop", base)
+	write_test_file(t, unchanged, "app-a")
+	unchanged_digest, _ := cask_artifact_digest(unchanged, false)
+
+	legacy := fmt.tprintf("%s/share/legacy.desktop", base)
+	write_test_file(t, legacy, "legacy")
+
+	records := []Cask_Artifact_Record{
+		{path = replaced, digest = replaced_digest},
+		{path = unchanged, digest = unchanged_digest},
+		{path = legacy},
+	}
+	ok, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "manifest identity removal completes")
+	testing.expect(t, os.is_file(replaced), "another cask's replacement copy preserved")
+	testing.expect(t, !os.exists(unchanged), "unchanged recorded copy removed")
+	testing.expect(t, os.is_file(legacy), "legacy record without identity preserved")
+}
+
+// An interrupted sweep's stranded claim hiding a competitor's
+// link (original destination absent) is recovered through its
+// original destination by the next sweep, encoded and
+// metadata-backed alike, instead of reporting success with
+// the link still hidden under its claim name.
+@(test)
+test_remove_owned_cask_links_recovers_stranded_claims :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-claim-sweep")
+	defer os.remove_all(base)
+	bin_dir := fmt.tprintf("%s/bin", base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, bin_dir)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/Caskroom/other/1.0", base))
+	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/tool-old", base), "other")
+	// Encoded claim, dead claimer PID, foreign target.
+	_ = os.symlink(
+		fmt.tprintf("%s/Caskroom/other/1.0/tool-old", base),
+		fmt.tprintf("%s/.ubrew-remove-999999-1-tool-old", bin_dir),
+	)
+	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "sweep recovers encoded claim")
+	testing.expect(t, os.exists(fmt.tprintf("%s/tool-old", bin_dir)), "competitor link restored to original destination")
+	// Metadata-backed claim for a long basename.
+	long_base := "tool-with-a-very-long-name-that-needs-metadata"
+	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/%s", base, long_base), "other")
+	stem := ".ubrew-remove-999999-2"
+	_ = os.symlink(
+		fmt.tprintf("%s/Caskroom/other/1.0/%s", base, long_base),
+		fmt.tprintf("%s/%s", bin_dir, stem),
+	)
+	testing.expect(t, write_claim_metadata(fmt.tprintf("%s/%s%s", bin_dir, stem, CLAIM_METADATA_SUFFIX), bin_dir, long_base) == nil, "seed claim metadata")
+	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "sweep recovers metadata claim")
+	testing.expect(t, os.exists(fmt.tprintf("%s/%s", bin_dir, long_base)), "metadata claim restored to original destination")
 }
 
 @(test)

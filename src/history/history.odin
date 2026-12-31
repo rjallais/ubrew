@@ -82,7 +82,18 @@ json_escape :: proc(b: ^strings.Builder, s: string) {
 		case '\n': strings.write_string(b, "\\n")
 		case '\r': strings.write_string(b, "\\r")
 		case '\t': strings.write_string(b, "\\t")
-		case:      strings.write_rune(b, c)
+		case '\b': strings.write_string(b, "\\b")
+		case '\f': strings.write_string(b, "\\f")
+		case:
+			// Remaining C0 controls (U+0000-U+001F) have no
+			// short escape; JSON forbids them raw, so emit
+			// \u00XX or the saved document is unparseable
+			// and load_checked refuses the whole history.
+			if c < 0x20 {
+				fmt.sbprintf(b, "\\u%04x", int(c))
+			} else {
+				strings.write_rune(b, c)
+			}
 		}
 	}
 }

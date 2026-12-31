@@ -1305,7 +1305,7 @@ test_remove_cask_uses_installed_artifact_manifest :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(fmt.tprintf("%s/share", base), os.perm(0o755))
 	_ = os.write_entire_file_from_string(stale_copy, "stale")
 	receipt := fmt.tprintf(
-		`{{"source":{{"tap":"alice/tools","token":"app","version":"1.0"}},"ubrew_artifacts":[{{"path":%q}},{{"path":%q}}]}}`,
+		`{{"source":{{"tap":"alice/tools","token":"app","version":"1.0"}},"ubrew_artifacts":[{{"path":%q}},{{"path":%q,"digest":"a03f2386ae06b21109577020844df367857b72c2fcce384c1896fed98a89c82b"}}]}}`,
 		fmt.tprintf("%s/tool-old", installer.BIN_DIR), stale_copy,
 	)
 	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir), receipt)

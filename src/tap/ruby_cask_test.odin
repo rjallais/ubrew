@@ -2465,6 +2465,43 @@ end
 	line := "q = 2; total = 10; unused = total %q+1"
 	testing.expect_value(t, percent_literal_end(line, strings.index(line, "%")), -1)
 	testing.expect(t, percent_literal_end("caveats %q{text}", 8) > 8, "caveats %q stays a literal")
+	// A numeric literal ending in a-f is still an operand:
+	// `0xff %q+1` is modulo, not a %q+...+ literal hiding the
+	// helper's end and the sha256 after it.
+	testing.expect_value(t, percent_literal_end("unused = 0xff %q+1", 14), -1)
+	hex_fixture := `cask "hex-modulo-app" do
+  version "1.0.0"
+  url "https://example.com/app.tar.gz"
+  binary "app"
+  def helper(q = 2)
+    unused = 0xff %q+1
+  end
+  sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+end
+`
+	hc, hok := parse_ruby_cask(hex_fixture, "hex-modulo-app")
+	defer destroy_ruby_cask(hc)
+	testing.expect(t, hok, "hex modulo cask parses")
+	testing.expect_value(t, hc.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	// A local bound by interpolation in an interpolating
+	// heredoc body is in scope after it: `total %q+1` is
+	// modulo, not a literal hiding the sha256.
+	heredoc_fixture := "cask \"heredoc-local-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  def helper(q = 2)\n" +
+		"    text = <<~EOS\n" +
+		"      value #{total = 10}\n" +
+		"    EOS\n" +
+		"    unused = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n" +
+		"end\n"
+	dc, dok := parse_ruby_cask(heredoc_fixture, "heredoc-local-app")
+	defer destroy_ruby_cask(dc)
+	testing.expect(t, dok, "heredoc local cask parses")
+	testing.expect_value(t, dc.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
 	// A local assigned inside a helper method is not in scope in
 	// the cask body: `caveats %q{...}` there is still the DSL

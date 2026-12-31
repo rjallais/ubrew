@@ -155,6 +155,17 @@ test_json_escape_mixed :: proc(t: ^testing.T) {
     testing.expect_value(t, result, "tab\\there\\r\\nquote\\\"and\\\\back")
 }
 
+@(test)
+test_json_escape_control_characters :: proc(t: ^testing.T) {
+    b: strings.Builder
+    strings.builder_init(&b)
+    defer strings.builder_destroy(&b)
+
+    json_escape(&b, "a\x01b\x08c\x0cd\x1fe")
+    result := strings.to_string(b)
+    testing.expect_value(t, result, "a\\u0001b\\bc\\fd\\u001fe")
+}
+
 // ---------------------------------------------------------------------------
 // save — atomic replace via unique sibling temp file
 // ---------------------------------------------------------------------------

@@ -1965,7 +1965,11 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		// payload writes may have failed, leaving the
 		// pre-mutation payload uncommitted with no report.
 		committed_before := payload.target_committed
-		removed_before := payload.removed_version
+		// Own the snapshot: apply_in_process_removal may free
+		// payload.removed_version, and comparing against the
+		// alias afterwards reads freed storage.
+		removed_before := strings.clone(payload.removed_version, context.allocator)
+		defer delete(removed_before, context.allocator)
 		removed_owned_before := payload.removed_ubrew_owned
 		removed_prior_before := payload.removed_prior
 		uninstall_pending_before := payload.history_uninstall_pending
@@ -2324,7 +2328,11 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			payload.target_committed = true
 		}
 		committed_before := payload.target_committed
-		removed_before := payload.removed_version
+		// Own the snapshot: apply_in_process_removal may free
+		// payload.removed_version, and comparing against the
+		// alias afterwards reads freed storage.
+		removed_before := strings.clone(payload.removed_version, context.allocator)
+		defer delete(removed_before, context.allocator)
 		removed_owned_before := payload.removed_ubrew_owned
 		removed_prior_before := payload.removed_prior
 		uninstall_pending_before := payload.history_uninstall_pending

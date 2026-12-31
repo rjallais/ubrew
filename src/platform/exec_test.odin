@@ -341,8 +341,8 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 		testing.expect(t, time.tick_since(start) < 5 * time.Second, "timeout returns promptly")
 		leader_pid, descendant_pid := capture_test_read_pids(pid_file)
 		testing.expectf(t, leader_pid > 0 && descendant_pid > 0 && leader_pid != descendant_pid, "leader/descendant pids recorded, got %d/%d", leader_pid, descendant_pid)
-		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
-		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		leader_terminated, descendant_terminated, leader_pid_identity, descendant_pid_identity := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true, leader_terminated = leader_terminated, descendant_terminated = descendant_terminated, leader_identity = leader_pid_identity, descendant_identity = descendant_pid_identity)
 		testing.expect(t, leader_terminated, "timeout must kill the live leader")
 		testing.expect(t, descendant_terminated, "timeout must kill the leader's descendant")
 		_ = os.remove_all(dir)
@@ -367,8 +367,8 @@ test_exec_cmd_capture_bounded_times_out_and_completes :: proc(t: ^testing.T) {
 		testing.expect(t, time.tick_since(start2) < 5 * time.Second, "orphan timeout returns promptly")
 		leader2, helper2 := capture_test_read_pids(pid_file2)
 		testing.expectf(t, leader2 > 0 && helper2 > 0 && leader2 != helper2, "leader/helper pids recorded, got %d/%d", leader2, helper2)
-		leader_term2, helper_term2 := capture_test_wait_terminated(leader2, helper2)
-		capture_test_cleanup_pids(leader2, helper2, reap_leader = true)
+		leader_term2, helper_term2, leader2_identity, helper2_identity := capture_test_wait_terminated(leader2, helper2)
+		capture_test_cleanup_pids(leader2, helper2, reap_leader = true, leader_terminated = leader_term2, descendant_terminated = helper_term2, leader_identity = leader2_identity, descendant_identity = helper2_identity)
 		testing.expect(t, leader_term2, "exited leader is reaped after cleanup")
 		testing.expect(t, helper_term2, "deadline must kill stdout-holding helper")
 		_ = os.remove_all(dir2)
@@ -492,8 +492,8 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 		if failure == 0 && (leader_pid <= 0 || descendant_pid <= 0 || leader_pid == descendant_pid) {
 			failure = 6
 		}
-		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
-		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		leader_terminated, descendant_terminated, leader_pid_identity, descendant_pid_identity := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true, leader_terminated = leader_terminated, descendant_terminated = descendant_terminated, leader_identity = leader_pid_identity, descendant_identity = descendant_pid_identity)
 		if failure == 0 && !leader_terminated {
 			failure = 7
 		}
@@ -506,7 +506,8 @@ test_exec_cmd_capture_bounded_cancellation :: proc(t: ^testing.T) {
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	leader_pid, descendant_pid := capture_test_read_pids(pid_file)
-	capture_test_cleanup_pids(leader_pid, descendant_pid)
+	parent_leader_term, parent_desc_term, parent_leader_id, parent_desc_id := capture_test_wait_terminated(leader_pid, descendant_pid)
+	capture_test_cleanup_pids(leader_pid, descendant_pid, leader_terminated = parent_leader_term, descendant_terminated = parent_desc_term, leader_identity = parent_leader_id, descendant_identity = parent_desc_id)
 	_ = os.remove_all(dir)
 	delete(dir)
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "bounded capture aborted on cancellation and killed leader group (status %d)", status)
@@ -574,8 +575,8 @@ test_exec_cmd_capture_bounded_sigchld_ignored :: proc(t: ^testing.T) {
 		if failure == 0 && (leader_pid <= 0 || descendant_pid <= 0 || leader_pid == descendant_pid) {
 			failure = 7
 		}
-		leader_terminated, descendant_terminated := capture_test_wait_terminated(leader_pid, descendant_pid)
-		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true)
+		leader_terminated, descendant_terminated, leader_pid_identity, descendant_pid_identity := capture_test_wait_terminated(leader_pid, descendant_pid)
+		capture_test_cleanup_pids(leader_pid, descendant_pid, reap_leader = true, leader_terminated = leader_terminated, descendant_terminated = descendant_terminated, leader_identity = leader_pid_identity, descendant_identity = descendant_pid_identity)
 		if failure == 0 && !leader_terminated {
 			failure = 8
 		}
@@ -587,7 +588,8 @@ test_exec_cmd_capture_bounded_sigchld_ignored :: proc(t: ^testing.T) {
 	status: c.int
 	testing.expect(t, posix.waitpid(pid, &status, {}) == pid, "waitpid")
 	leader_pid, descendant_pid := capture_test_read_pids(pid_file)
-	capture_test_cleanup_pids(leader_pid, descendant_pid)
+	parent_leader_term, parent_desc_term, parent_leader_id, parent_desc_id := capture_test_wait_terminated(leader_pid, descendant_pid)
+	capture_test_cleanup_pids(leader_pid, descendant_pid, leader_terminated = parent_leader_term, descendant_terminated = parent_desc_term, leader_identity = parent_leader_id, descendant_identity = parent_desc_id)
 	_ = os.remove_all(dir)
 	delete(dir)
 	testing.expectf(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "SIG_IGN bounded capture retired lost leader and killed running leader group (status %d)", status)
@@ -682,48 +684,111 @@ capture_test_read_pids :: proc(path: string) -> (int, int) {
 	return pids[0], pids[1]
 }
 
+// capture_test_pid_identity returns a start-time identity for
+// pid (Linux /proc stat field 22), or "" where unavailable. A
+// PID confirmed terminated must never be signalled again: it
+// may already have been reused. A PID not confirmed terminated
+// is signalled only when its identity still matches the one
+// captured while the fixture was known to own it, so a death
+// plus reuse between the wait and cleanup cannot turn cleanup
+// into SIGKILL against an unrelated process.
+@(private)
+capture_test_pid_identity :: proc(pid: int) -> string {
+	if pid <= 0 {
+		return ""
+	}
+	when ODIN_OS == .Linux {
+		data, err := os.read_entire_file(fmt.tprintf("/proc/%d/stat", pid), context.allocator)
+		if err != nil {
+			return ""
+		}
+		defer delete(data, context.allocator)
+		text := string(data)
+		idx := strings.last_index(text, ")")
+		if idx < 0 || idx + 2 >= len(text) {
+			return ""
+		}
+		// Tokens after ") " start at field 3 (state);
+		// starttime is field 22, token index 19.
+		fields := strings.split(text[idx + 2:], " ", context.temp_allocator)
+		if len(fields) <= 19 {
+			return ""
+		}
+		return strings.clone(fields[19], context.temp_allocator)
+	}
+	return ""
+}
+
 // capture_test_wait_terminated polls until both PIDs have
 // terminated (a 0 PID counts as terminated), up to ~2s so an
 // orphaned descendant's reparenting reap can land. Each result
 // is reported separately so a live leader and a surviving
-// descendant fail distinctly.
+// descendant fail distinctly. The identities captured before
+// polling accompany the results for capture_test_cleanup_pids.
 @(private)
-capture_test_wait_terminated :: proc(leader_pid, descendant_pid: int) -> (bool, bool) {
+capture_test_wait_terminated :: proc(leader_pid, descendant_pid: int) -> (bool, bool, string, string) {
+	leader_identity := capture_test_pid_identity(leader_pid)
+	descendant_identity := capture_test_pid_identity(descendant_pid)
 	for _ in 0 ..< 2000 {
 		leader_done := !capture_test_pid_running(leader_pid)
 		descendant_done := !capture_test_pid_running(descendant_pid)
 		if leader_done && descendant_done {
-			return true, true
+			return true, true, leader_identity, descendant_identity
 		}
 		time.sleep(1 * time.Millisecond)
 	}
-	return !capture_test_pid_running(leader_pid), !capture_test_pid_running(descendant_pid)
+	return !capture_test_pid_running(leader_pid), !capture_test_pid_running(descendant_pid),
+		leader_identity, descendant_identity
 }
 
 // capture_test_cleanup_pids kills any of the recorded PIDs
 // still running, so a failed termination assertion cannot leak
-// sleepers into the parallel tests. With reap_leader the leader
-// is this process's child and is reaped here (on macOS a zombie
-// still answers kill(pid, 0), so reaping is also what lets the
-// termination poll observe it gone); without it the leader is
-// a grandchild and only direct kills are safe.
+// sleepers into the parallel tests. PIDs the wait confirmed
+// terminated are never signalled (the PID may have been
+// reused); the rest are signalled only on a confirmed-live
+// process whose identity still matches. With reap_leader the
+// leader is this process's child and is reaped here (on macOS
+// a zombie still answers kill(pid, 0), so reaping is also what
+// lets the termination poll observe it gone); without it the
+// leader is a grandchild and only direct kills are safe.
 @(private)
-capture_test_cleanup_pids :: proc(leader_pid, descendant_pid: int, reap_leader := false) {
-	// Signal only a confirmed live process: an unknown PID state
-	// (stat read failure after the process was reaped) must not
-	// turn into SIGKILL against a possibly reused PID.
-	if capture_test_pid_confirmed_running(descendant_pid) {
-		_ = posix.kill(posix.pid_t(descendant_pid), .SIGKILL)
+capture_test_cleanup_pids :: proc(
+	leader_pid, descendant_pid: int,
+	reap_leader := false,
+	leader_terminated := false,
+	descendant_terminated := false,
+	leader_identity := "",
+	descendant_identity := "",
+) {
+	signal_if_ours :: proc(pid: int, terminated: bool, identity: string) {
+		if terminated {
+			return
+		}
+		if identity != "" && capture_test_pid_identity(pid) != identity {
+			return // died and the PID was reused: not ours
+		}
+		if capture_test_pid_confirmed_running(pid) {
+			_ = posix.kill(posix.pid_t(pid), .SIGKILL)
+		}
 	}
-	if capture_test_pid_confirmed_running(leader_pid) {
-		_ = posix.kill(posix.pid_t(leader_pid), .SIGKILL)
+	signal_if_ours(descendant_pid, descendant_terminated, descendant_identity)
+	signal_if_ours(leader_pid, leader_terminated, leader_identity)
+	done :: proc(pid: int, terminated: bool, identity: string) -> bool {
+		if terminated {
+			return true
+		}
+		if identity != "" && capture_test_pid_identity(pid) != identity {
+			return true // reused PID is not the fixture
+		}
+		return !capture_test_pid_running(pid)
 	}
 	for _ in 0 ..< 2000 {
-		if reap_leader && leader_pid > 0 {
+		if reap_leader && leader_pid > 0 && !leader_terminated {
 			status: c.int
 			_ = posix.waitpid(posix.pid_t(leader_pid), &status, {.NOHANG})
 		}
-		if !capture_test_pid_running(leader_pid) && !capture_test_pid_running(descendant_pid) {
+		if done(leader_pid, leader_terminated, leader_identity) &&
+		   done(descendant_pid, descendant_terminated, descendant_identity) {
 			return
 		}
 		time.sleep(1 * time.Millisecond)
@@ -775,8 +840,8 @@ test_exec_cmd_capture_bounded_deadline_kills_orphaned_helper :: proc(t: ^testing
 	helper_pid, _ := capture_test_read_pids(pid_file)
 	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
 	if helper_pid <= 0 do return
-	terminated, _ := capture_test_wait_terminated(helper_pid, 0)
-	capture_test_cleanup_pids(helper_pid, 0)
+	terminated, _, helper_pid_identity, _ := capture_test_wait_terminated(helper_pid, 0)
+	capture_test_cleanup_pids(helper_pid, 0, leader_terminated = terminated, leader_identity = helper_pid_identity)
 	testing.expect(t, terminated, "orphaned helper must be killed at the deadline")
 }
 
@@ -807,8 +872,8 @@ test_exec_cmd_capture_bounded_deadline_bounds_continuous_helper :: proc(t: ^test
 	helper_pid, _ := capture_test_read_pids(pid_file)
 	testing.expectf(t, helper_pid > 0, "helper pid recorded, got %d", helper_pid)
 	if helper_pid <= 0 do return
-	terminated, _ := capture_test_wait_terminated(helper_pid, 0)
-	capture_test_cleanup_pids(helper_pid, 0)
+	terminated, _, helper_pid_identity, _ := capture_test_wait_terminated(helper_pid, 0)
+	capture_test_cleanup_pids(helper_pid, 0, leader_terminated = terminated, leader_identity = helper_pid_identity)
 	testing.expect(t, terminated, "continuous helper must be killed at the deadline")
 }
 

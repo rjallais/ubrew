@@ -3358,7 +3358,11 @@ run_remove :: proc(args: []string) {
 		}
 
 		if is_cask {
-			if !remove_cask_by_token(resolved_token, force) {
+			// Pass the original request, not the fetched
+			// cask's bare token: a qualified request must
+			// only remove a cask whose receipt matches it,
+			// never a same-named cask from another tap.
+			if !remove_cask_by_token(t, force) {
 				failed = true
 			}
 		} else {
@@ -3726,6 +3730,14 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		}
 	}
 
+	// Fingerprint baseline before the receipt capture below:
+	// a replacement landing between the receipt read and a
+	// later baseline would supply both, passing every
+	// under-lock check against itself. Captured first, the
+	// receipt read then either matches the baseline's
+	// directory or the recheck after the capture refuses.
+	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+
 	// Qualified plain uninstall: selection checked the
 	// directory's provenance against the requested token, but
 	// returned only a path. A successor from another source
@@ -3753,7 +3765,10 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		}
 	}
 
-	installed_fingerprint := cask_installed_fingerprint(caskroom_cask_dir)
+	if cask_installed_fingerprint(caskroom_cask_dir) != installed_fingerprint {
+		fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
+		return false
+	}
 	if expected_fingerprint != "" && installed_fingerprint != expected_fingerprint {
 		fmt.printf("ubrew: installed cask %s changed since it was selected; leaving it in place\n", cask_token)
 		return false
