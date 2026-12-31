@@ -929,6 +929,7 @@ ruby_to_cask :: proc(rc: tap.Ruby_Cask) -> (c: cask.Cask, ok: bool) {
 	c.version = strings.clone(rc.version, context.allocator)
 	c.url = strings.clone(rc.url, context.allocator)
 	c.sha256 = strings.clone(rc.sha256, context.allocator)
+	c.sha256_declared = rc.sha256_declared
 	c.homepage = strings.clone(rc.homepage, context.allocator)
 	c.auto_updates = false
 
@@ -1345,10 +1346,15 @@ fetch_cask_registry :: proc(token: string) -> (c: cask.Cask, err: json.Error) {
         }
 
         c.token = strings.clone(rec_token)
-        // Registry tokens are qualified ("user/name"); the owner
-        // prefix is the provenance recorded in the install receipt.
+        // Registry tokens are qualified ("user/name", or
+        // "user/tap/name"); the provenance recorded in the
+        // install receipt carries a registry: prefix so it can
+        // never collide with Ruby tap provenance: a three-part
+        // registry token's owner prefix ("ublue-os/tap") is
+        // exactly the tap name a Ruby cask from that tap would
+        // record, and source checks must tell the two apart.
         if idx := strings.last_index_byte(rec_token, '/'); idx > 0 {
-            c.tap = strings.clone(rec_token[:idx])
+            c.tap = strings.concatenate({"registry:", rec_token[:idx]}, context.allocator)
         }
 
         name := json_string_or_empty(rec_obj, "name")

@@ -20,6 +20,11 @@ Ruby_Cask :: struct {
 	version:         string,
 	url:             string, // url with #{version} interpolation already applied
 	sha256:          string, // sha256 picked for current arch+os
+	// sha256_declared: the cask body declares a sha256 directive,
+	// whether or not a value resolved for this host. Declared but
+	// unresolved must fail closed at download, never silently
+	// skip verification like an explicit :no_check.
+	sha256_declared: bool,
 	binaries:        [dynamic]string, // bare names from `binary "..."` (target = source)
 	artifact_sources: [dynamic]string, // source paths from `artifact "..."` directives
 	artifact_targets: [dynamic]string, // target paths (same length as sources)
@@ -222,6 +227,7 @@ parse_ruby_cask :: proc(src: string, cask_name: string) -> (c: Ruby_Cask, ok: bo
 		sha256_picked = pick_sha256_for_host(download_src, local_arch_key, local_os_key, host)
 	}
 	c.sha256 = sha256_picked
+	c.sha256_declared = len(sha256_line) > 0 || ruby_source_declares_sha256(download_src)
 
 	url_raw := ""
 	if len(url_line) > 0 {
@@ -857,10 +863,10 @@ ruby_masked_segments :: proc(masked: string) -> []Ruby_Masked_Segment {
 // the token, the header segment's start offset in code, and
 // the depth cumulative before it.
 @(private)
-ruby_header_segment :: proc(code, stripped: string, guard_before: []Ruby_Cask_Guard_Scope) -> (token: string, seg_start, cumulative_before: int, ok: bool) {
+ruby_header_segment :: proc(code, stripped: string, guard_before: []Ruby_Cask_Guard_Scope, line_locals: []string = nil) -> (token: string, seg_start, cumulative_before: int, header_locals: []string, ok: bool) {
 	masked := strings.trim_space(stripped)
 	if !strings.contains(masked, ";") {
-		return "", 0, 0, false
+		return "", 0, 0, nil, false
 	}
 	offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
 	scopes: Ruby_Cask_Guard_Scopes
@@ -868,16 +874,48 @@ ruby_header_segment :: proc(code, stripped: string, guard_before: []Ruby_Cask_Gu
 	for scope in guard_before {
 		append(&scopes.stack, scope)
 	}
+	// Bindings established by earlier segments on the same
+	// physical line (`total = 10; cask "app" do`) are in scope
+	// inside the cask, but the selected source drops those
+	// segments and line_locals is the snapshot from before the
+	// line: collect them so the synthetic bindings preserve
+	// them (a later `total %q+1` is modulo, not a percent
+	// literal hiding the checksum). Bindings inside a scope
+	// the segment closes are truncated by the scan itself.
+	locals := make([dynamic]string, 0, len(line_locals) + 4, context.temp_allocator)
+	for name in line_locals {
+		append(&locals, name)
+	}
 	for seg in ruby_masked_segments(masked) {
 		seg_text := strings.trim_space(code[offset + seg.start:offset + seg.end])
 		if ruby_guard_scopes_allow_cask(&scopes) {
 			if tok, is_header := parse_cask_header_line(seg_text); is_header {
-				return tok, offset + seg.start, seg.cumulative - seg.delta, true
+				return tok, offset + seg.start, seg.cumulative - seg.delta, locals[:], true
+			}
+		}
+		set: Ruby_Local_Set
+		ruby_local_set_seed(&set, locals[:])
+		_ = ruby_scan_local_assignments(strings.trim_space(masked[seg.start:seg.end]), &set)
+		for entry in set.entries {
+			if entry.pos >= 0 && !ruby_locals_contains(locals[:], entry.name) {
+				append(&locals, entry.name)
+			}
+		}
+		// Interpolation assignments in the segment bind too
+		// (masking blanks them).
+		if strings.contains(seg_text, "#{") {
+			iset: Ruby_Local_Set
+			ruby_local_set_seed(&iset, locals[:])
+			ruby_record_interpolation_locals(seg_text, locals[:], &iset)
+			for entry in iset.entries {
+				if entry.pos >= 0 && !ruby_locals_contains(locals[:], entry.name) {
+					append(&locals, entry.name)
+				}
 			}
 		}
 		ruby_guard_scopes_apply(&scopes, strings.trim_space(masked[seg.start:seg.end]))
 	}
-	return "", 0, 0, false
+	return "", 0, 0, nil, false
 }
 
 // ruby_write_live_segments processes a masked line's segments in
@@ -1100,10 +1138,10 @@ selected_cask_source :: proc(src: string) -> string {
 			// supply directives, and judge it by the scopes
 			// its own line's earlier segments establish.
 			if !was_pending && !strings.has_suffix(masked, "\\") {
-				if token, seg_start, cumulative_before, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token == selected {
+				if token, seg_start, cumulative_before, header_locals, seg_ok := ruby_header_segment(code, stripped, guard_before[:], noncode.line_locals); seg_ok && token == selected {
 					strings.write_string(&builder, strings.trim_left(code[seg_start:], " \t\r"))
 					strings.write_byte(&builder, '\n')
-					write_outer_local_bindings(&builder, noncode.line_locals)
+					write_outer_local_bindings(&builder, header_locals)
 					depth += delta
 					// Judge openness from the header segment
 					// onward, not the whole line: a preceding
@@ -1443,7 +1481,7 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		// top-level statement, drop the header segment on, and
 		// exclude the body while its block remains open.
 		if !was_pending && !strings.has_suffix(masked, "\\") {
-			if token, seg_start, cumulative_before, seg_ok := ruby_header_segment(code, stripped, guard_before[:]); seg_ok && token != selected {
+			if token, seg_start, cumulative_before, _, seg_ok := ruby_header_segment(code, stripped, guard_before[:], noncode.line_locals); seg_ok && token != selected {
 				if preceding := strings.trim_space(code[:seg_start]); len(preceding) > 0 {
 					strings.write_string(&builder, preceding)
 					strings.write_byte(&builder, '\n')
@@ -1539,6 +1577,30 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 		}
 	}
 	return strings.to_string(builder)
+}
+
+// ruby_source_declares_sha256 reports whether any code line
+// segment of src is a sha256 directive (literal and heredoc
+// content does not count). It only matters when no checksum
+// resolved, where failing closed is the safe outcome; a
+// resolved value is unaffected.
+@(private)
+ruby_source_declares_sha256 :: proc(src: string) -> bool {
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
+	for line in strings.split(src, "\n", context.temp_allocator) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		for segment in strings.split(code_line, ";", context.temp_allocator) {
+			trimmed := strings.trim_space(segment)
+			if trimmed == "sha256" || strings.has_prefix(trimmed, "sha256 ") ||
+			   strings.has_prefix(trimmed, "sha256\t") || strings.has_prefix(trimmed, "sha256(") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
@@ -5095,6 +5157,12 @@ Ruby_Local_Scan_Result :: struct {
 	// each do |b|`) each keep their own frame so the inner
 	// bindings expire at the inner `end`. Temp-allocated.
 	openers: []Ruby_Local_Opener,
+	// pending_param_depth: unclosed def/lambda parameter-list
+	// parens at the end of the text (`def helper(` with the
+	// parameters on following lines). The tracker carries the
+	// list across physical lines so multiline declarations bind
+	// the same names as single-line ones.
+	pending_param_depth: int,
 }
 
 // ruby_record_pattern_captures records the local variables a
@@ -5475,6 +5543,15 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 			if j < len(s) && s[j] == '(' {
 				end := ruby_masked_matching_paren(s, j)
 				ruby_record_param_list(s[j + 1:end], j + 1, set)
+				if end >= len(s) {
+					for k := j; k < len(s); k += 1 {
+						if s[k] == '(' {
+							result.pending_param_depth += 1
+						} else if s[k] == ')' {
+							result.pending_param_depth -= 1
+						}
+					}
+				}
 				i = end + 1 if end < len(s) else len(s)
 			} else if j < len(s) && is_ident_start(s[j]) {
 				end := j
@@ -5607,6 +5684,15 @@ ruby_scan_local_assignments :: proc(s: string, set: ^Ruby_Local_Set) -> Ruby_Loc
 				if j < len(s) && s[j] == '(' {
 					end := ruby_masked_matching_paren(s, j)
 					ruby_record_param_list(s[j + 1:end], j + 1, set)
+					if end >= len(s) {
+						for k := j; k < len(s); k += 1 {
+							if s[k] == '(' {
+								result.pending_param_depth += 1
+							} else if s[k] == ')' {
+								result.pending_param_depth -= 1
+							}
+						}
+					}
 					i = end + 1 if end < len(s) else len(s)
 				} else if j < len(s) && s[j] != ';' && s[j] != '=' {
 					// Bare parameters run to the segment end;
@@ -7260,16 +7346,19 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 	return i + 1
 }
 
-// ruby_literal_continuation scans s as the continuation of the
-// literal in state, updating state. It returns (rest, true) with
-// rest just past the closing delimiter when the literal closes in
-// s, or (len(s), false) when it is still open at end of line.
-ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
-	i := 0
-	for i < len(s) {
+// ruby_literal_continuation_step scans one step of s (starting
+// at i) as the continuation of the literal in state, updating
+// state. It returns the next index and whether the literal
+// closed within the step (next just past the closing
+// delimiter). Stepping byte by byte lets callers judge each
+// span by the interpolation state at that byte: a `#{` opening
+// mid-line makes the following bytes code, which a single
+// whole-line scan judged by the line-start state missed.
+@(private)
+ruby_literal_continuation_step :: proc(state: ^Ruby_Literal_State, s: string, i: int) -> (int, bool) {
+	{
 		if state.stack_count > 0 {
-			i = ruby_literal_stack_scan(state, s, i)
-			continue
+			return ruby_literal_stack_scan(state, s, i), false
 		}
 		c := s[i]
 		if state.regexp {
@@ -7277,9 +7366,8 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 			// its character-class / interpolation state in
 			// the state struct so it survives the line break.
 			if c == '\\' {
-				i += 2 // escaped byte cannot delimit
 				state.class_first = false
-				continue
+				return i + 2, false // escaped byte cannot delimit
 			}
 			if c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
 				_ = ruby_interp_stack_push(
@@ -7287,9 +7375,8 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 					&state.stack_count,
 					Ruby_Interp_Frame{kind = 'i', depth = 1},
 				)
-				i += 2
 				state.class_first = false
-				continue
+				return i + 2, false
 			}
 			if state.in_class {
 				if c == ']' && !state.class_first {
@@ -7297,14 +7384,12 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				} else if !(state.class_first && c == '^') {
 					state.class_first = false
 				}
-				i += 1
-				continue
+				return i + 1, false
 			}
 			if c == '[' {
 				state.in_class = true
 				state.class_first = true
-				i += 1
-				continue
+				return i + 1, false
 			}
 			if c == '/' {
 				end := i + 1
@@ -7319,12 +7404,10 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				}
 				return end, true
 			}
-			i += 1
-			continue
+			return i + 1, false
 		}
 		if c == '\\' {
-			i += 2 // escaped byte cannot delimit
-			continue
+			return i + 2, false // escaped byte cannot delimit
 		}
 		if state.interpolating && c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
 			_ = ruby_interp_stack_push(
@@ -7332,8 +7415,7 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				&state.stack_count,
 				Ruby_Interp_Frame{kind = 'i', depth = 1},
 			)
-			i += 2
-			continue
+			return i + 2, false
 		}
 		if !state.quoted && state.close != state.open && c == state.open {
 			state.depth += 1
@@ -7343,7 +7425,22 @@ ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int
 				return i + 1, true
 			}
 		}
-		i += 1
+		return i + 1, false
+	}
+}
+
+// ruby_literal_continuation scans s as the continuation of the
+// literal in state, updating state. It returns (rest, true) with
+// rest just past the closing delimiter when the literal closes in
+// s, or (len(s), false) when it is still open at end of line.
+ruby_literal_continuation :: proc(state: ^Ruby_Literal_State, s: string) -> (int, bool) {
+	i := 0
+	for i < len(s) {
+		next, closed := ruby_literal_continuation_step(state, s, i)
+		if closed {
+			return next, true
+		}
+		i = next if next > i else i + 1
 	}
 	// A backslash or '#' at the end of the line does not carry
 	// into the next: backslash-newline is consumed, and a '{' on
@@ -7545,6 +7642,10 @@ Ruby_Noncode_Tracker :: struct {
 	local_frames: [dynamic]Ruby_Local_Frame,
 	local_depth:  int,
 	line_locals:  []string,
+	// pending_param_depth: unclosed def/lambda parameter-list
+	// parens carried across physical lines (see
+	// Ruby_Local_Scan_Result.pending_param_depth).
+	pending_param_depth: int,
 	// Backslash-continued statement state: the masked prefix
 	// joined so far and the depth delta its last segment
 	// contributed when judged alone, so the continuation line
@@ -7642,6 +7743,38 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 		if len(strings.trim_space(seg)) == 0 {
 			continue
 		}
+		if tracker.pending_param_depth > 0 && this_start >= prefix_boundary {
+			// Continuation of a multiline parameter list: record
+			// its parameters into the innermost frame (the def
+			// scope) until the matching close, so they bind
+			// exactly as a single-line declaration's would. The
+			// segment still processes normally below (defaults
+			// bind, the closing paren is inert).
+			depth := tracker.pending_param_depth
+			param_end := len(seg)
+			for k := 0; k < len(seg); k += 1 {
+				if seg[k] == '(' {
+					depth += 1
+				} else if seg[k] == ')' {
+					depth -= 1
+					if depth <= 0 {
+						param_end = k
+						break
+					}
+				}
+			}
+			pset: Ruby_Local_Set
+			ruby_local_set_seed(&pset, ruby_tracker_visible_locals(tracker))
+			ruby_record_param_list(seg[:param_end], 0, &pset)
+			for entry in pset.entries {
+				if entry.pos < 0 {
+					continue
+				}
+				ruby_tracker_frame_add(
+					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+			}
+			tracker.pending_param_depth = depth if depth > 0 else 0
+		}
 		delta := ruby_block_depth_delta(strings.trim_space(seg))
 		merged := this_start < prefix_boundary
 		if merged {
@@ -7650,6 +7783,9 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 		set: Ruby_Local_Set
 		ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
 		result := ruby_scan_local_assignments(seg, &set)
+		if result.pending_param_depth > 0 {
+			tracker.pending_param_depth = result.pending_param_depth
+		}
 		opener_in_prefix := merged && result.opener_pos >= 0 &&
 			this_start + result.opener_pos < prefix_boundary
 		// An opener already in the prefix pushed its frame with
@@ -7882,10 +8018,15 @@ ruby_tracker_record_literal_continuation :: proc(tracker: ^Ruby_Noncode_Tracker,
 	}
 	i := 0
 	for i < len(line) {
+		// Judge each span by the interpolation state at that
+		// byte, not at line start: a `#{` opening later on a
+		// continuation line that began as literal text makes
+		// its assignment code (`note = "` / `text #{total =
+		// 10}`), and missing it let a later `total %q+1` hide
+		// the sha256.
 		in_interp := state.stack_count > 0 &&
 			state.stack[state.stack_count - 1].kind == 'i'
-		rest, closed := ruby_literal_continuation(&state, line[i:])
-		next := i + rest
+		next, closed := ruby_literal_continuation_step(&state, line, i)
 		if next <= i {
 			next = i + 1
 		}

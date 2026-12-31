@@ -5085,6 +5085,32 @@ find_file_by_basename :: proc(root_dir, base: string) -> (path: string, ok: bool
     return "", false
 }
 
+// cask_sha256_unresolved reports a declared-but-unresolved cask
+// checksum: the cask body declared sha256 but no valid value
+// (and no explicit no_check) resolved for this host. Such a
+// download must stop before it starts; sha256_matches treating
+// an empty value as a silent skip is only for casks that never
+// declared a checksum and for formulae.
+@(private)
+cask_sha256_unresolved :: proc(c: cask.Cask) -> bool {
+	if !c.sha256_declared {
+		return false
+	}
+	expected := strings.to_lower(strings.trim_space(c.sha256), context.temp_allocator)
+	return expected != "no_check" && !store.is_valid_sha256(expected)
+}
+
+// download_cask_archive is download_or_cache with the
+// declared-checksum gate applied before any download.
+@(private)
+download_cask_archive :: proc(c: cask.Cask, dl_path: string) -> bool {
+	if cask_sha256_unresolved(c) {
+		fmt.printf("Error: cask %s declares a sha256 checksum that could not be resolved for this host; refusing to download without verification.\n", c.token)
+		return false
+	}
+	return download_cask_archive(c, dl_path)
+}
+
 download_or_cache :: proc(url: string, sha256: string, dl_path: string) -> bool {
 	if store.is_valid_sha256(sha256) && store.blob_has(sha256) {
 		buf: [512]u8
@@ -5325,7 +5351,7 @@ prefetch_cask_archive :: proc(c: cask.Cask) -> bool {
 		return false
 	}
 	_ = os.make_directory_all(CACHE_DIR, os.perm(0o755))
-	return download_or_cache(c.url, c.sha256, cask_download_path(c))
+	return download_cask_archive(c, cask_download_path(c))
 }
 
 // install_cask serializes same-cask installs/removals on the
@@ -5726,6 +5752,99 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 	return false
 }
 
+
+// recover_copied_artifact_claims settles copied-artifact claims
+// stranded beside record.path before its absence is accepted: a
+// process that exited while digesting a claimed tree leaves the
+// original path absent and the tree hidden under .ubrew-remove-*,
+// possibly outside BIN_DIR where the owned-link sweep never looks,
+// so accepting absence would delete the receipt and report
+// success with the hidden tree remaining permanently. A claim
+// whose digest matches the record is the recorded artifact and
+// is deleted; a proven-different claim is restored to the
+// destination (a foreign replacement to preserve); an active
+// claim, an unattributable claim in the directory, or an
+// uninspectable claim keeps removal incomplete for retry. A
+// legacy record without a digest cannot prove ownership, so its
+// claim is restored and preserved like the destination itself.
+@(private)
+recover_copied_artifact_claims :: proc(index: ^Stranded_Claim_Index, record: Cask_Artifact_Record) -> bool {
+	lock_fd, lock_ok := claim_dir_lock_guard(record.path)
+	if !lock_ok {
+		fmt.printf("ubrew: could not acquire claim lock for %s; leaving it in place\n", record.path)
+		return false
+	}
+	defer release_claim_dir_lock(lock_fd)
+	dir, base := claim_destination_dir(record.path)
+	fresh_if_changed := false
+	force_rescan := false
+	if unknown, conclusive := registry_unknown_claim_for(index, dir, base); unknown {
+		force_rescan = true
+	} else if !conclusive {
+		fresh_if_changed = true
+	}
+	if !ensure_stranded_claims_scanned(index, dir, fresh_if_changed, force_rescan) {
+		return false
+	}
+	complete := fmt.tprintf("%s\x00%s", dir, ".ubrew-remove-") not_in index.unattributable_claims
+	indices := index.claims_by_destination[fmt.tprintf("%s\x00%s%s", dir, ".ubrew-remove-", base)]
+	for claim_index in indices {
+		claim := &index.claims[claim_index]
+		if claim.settled {
+			continue
+		}
+		if claim.active {
+			// A live claimer may still delete or restore the
+			// entry it holds; absence is not proven settled.
+			if _, ferr := os.lstat(claim.claim_path, context.temp_allocator); ferr == nil {
+				complete = false
+			}
+			continue
+		}
+		if _, ferr := os.lstat(claim.claim_path, context.temp_allocator); ferr == .Not_Exist {
+			// Orphan metadata: the claimed entry already
+			// settled (or never landed); removing the record
+			// settles the claim.
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
+			continue
+		}
+		claimed_digest, digest_ok := cask_artifact_digest(claim.claim_path, record.tree)
+		if digest_ok && len(record.digest) > 0 && claimed_digest == record.digest {
+			if !remove_cask_artifact(claim.claim_path, record.tree) {
+				complete = false
+				continue
+			}
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
+			continue
+		}
+		proven_foreign := len(record.digest) == 0 ||
+			(digest_ok && claimed_digest != record.digest) ||
+			cask_artifact_type_mismatch(claim.claim_path, record.tree)
+		if !proven_foreign {
+			fmt.printf("ubrew: could not verify claimed copied artifact %s; leaving it in place\n", claim.claim_path)
+			complete = false
+			continue
+		}
+		if restore_claim(index, claim.claim_path, record.path) {
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
+		} else if _, ferr := os.lstat(claim.claim_path, context.temp_allocator); ferr == .Not_Exist {
+			if !settle_stranded_claim(claim) {
+				complete = false
+			}
+		} else {
+			fmt.printf("ubrew: claimed copied artifact retained at %s\n", claim.claim_path)
+			complete = false
+		}
+	}
+	return complete
+}
+
 // remove_cask_artifact_records removes every manifest record,
 // reporting whether all removals succeeded and whether a
 // .desktop record was among them (mime defaults cleared here,
@@ -5786,6 +5905,21 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 		// (artifact_path_confirmed_absent rejects them), and
 		// the general owned-link path keeps its stricter
 		// uninspectable-is-incomplete policy.
+		// Absence is accepted only after stranded copied-artifact
+		// claims beside the destination are settled (see
+		// recover_copied_artifact_claims): the claimed entry may
+		// be the recorded artifact hidden under its claim name.
+		// A restored foreign entry falls through to the ordinary
+		// judging below. Symlink records recover claims through
+		// the owned-link path instead.
+		if !record.symlink {
+			if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist {
+				if !recover_copied_artifact_claims(idx, record) {
+					ok = false
+					continue
+				}
+			}
+		}
 		if artifact_path_confirmed_absent(record.path) {
 			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
 			continue
@@ -6354,7 +6488,7 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 	dl_path := cask_download_path(c)
 	fmt.printf("==> Downloading binary cask: %s\n", c.token)
 
-	if !download_or_cache(c.url, c.sha256, dl_path) {
+	if !download_cask_archive(c, dl_path) {
 		return false
 	}
 
@@ -6676,7 +6810,7 @@ install_font_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Record 
 	dl_path := cask_download_path(c)
 	fmt.printf("==> Downloading cask: %s\n", c.token)
 
-	if !download_or_cache(c.url, c.sha256, dl_path) {
+	if !download_cask_archive(c, dl_path) {
 		return false
 	}
 
@@ -6858,7 +6992,7 @@ install_wallpaper_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Re
 	dl_path := cask_download_path(c)
 	fmt.printf("==> Downloading wallpaper cask: %s\n", c.token)
 
-	if !download_or_cache(c.url, c.sha256, dl_path) {
+	if !download_cask_archive(c, dl_path) {
 		return false
 	}
     extract_root := CASKROOM_DIR

@@ -2523,6 +2523,94 @@ end
 }
 
 @(test)
+test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^testing.T) {
+	sha :: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	// Binding established before the header on the same physical
+	// line (`total = 10; cask ...`): the synthetic bindings must
+	// preserve it, or `total %q+1` hides the sha256.
+	same_line := "q = 2\n" +
+		"total = 10; cask \"same-line-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  unused = total %q+1\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(same_line, "same-line-app")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, ok, "same-line binding cask parses")
+	testing.expect_value(t, c.sha256, sha)
+	testing.expect(t, c.sha256_declared, "sha256 declared")
+
+	// Multiline method parameters bind like single-line ones.
+	single := "cask \"params-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper(total, q = 2)\n" +
+		"    total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	multi := "cask \"params-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper(\n" +
+		"    total,\n" +
+		"    q = 2\n" +
+		"  )\n" +
+		"    total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	cs, oks := parse_ruby_cask(single, "params-app")
+	defer destroy_ruby_cask(cs)
+	cm, okm := parse_ruby_cask(multi, "params-app")
+	defer destroy_ruby_cask(cm)
+	testing.expect(t, oks && okm, "param casks parse")
+	testing.expect_value(t, cs.sha256, sha)
+	testing.expect_value(t, cm.sha256, sha)
+
+	// Interpolation assignment opening mid-line on a multiline
+	// literal's continuation line binds the local.
+	interp := "cask \"interp-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  q = 2\n" +
+		"  note = \"first\n" +
+		"  text #{total = 10} more\n" +
+		"  last\"\n" +
+		"  unused = total %q+1\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	ci, oki := parse_ruby_cask(interp, "interp-app")
+	defer destroy_ruby_cask(ci)
+	testing.expect(t, oki, "interpolation local cask parses")
+	testing.expect_value(t, ci.sha256, sha)
+
+	// Declared but unresolved sha256 is recorded as declared
+	// (download fails closed); explicit no_check and absent
+	// declarations are distinguishable.
+	unresolved := "cask \"unresolved-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 some_checksum_variable\n" +
+		"end\n"
+	cu, oku := parse_ruby_cask(unresolved, "unresolved-app")
+	defer destroy_ruby_cask(cu)
+	testing.expect(t, oku, "unresolved sha cask parses")
+	testing.expect(t, cu.sha256_declared, "unresolved sha256 still declared")
+	testing.expect_value(t, cu.sha256, "")
+	no_check := "cask \"no-check-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 :no_check\n" +
+		"end\n"
+	cn, okn := parse_ruby_cask(no_check, "no-check-app")
+	defer destroy_ruby_cask(cn)
+	testing.expect(t, okn, "no_check cask parses")
+	testing.expect(t, cn.sha256_declared, "no_check sha256 declared")
+}
+
+@(test)
 test_quote_adjacent_do_opens_block :: proc(t: ^testing.T) {
 	// `cask "app"do` is valid Ruby: masking the token leaves a `0`
 	// placeholder glued to `do`, which must still read as the

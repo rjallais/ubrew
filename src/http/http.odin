@@ -763,6 +763,8 @@ curlrc_unquote :: proc(value: string) -> string {
 					strings.write_byte(&builder, '\t')
 				case 'r':
 					strings.write_byte(&builder, '\r')
+				case 'v':
+					strings.write_byte(&builder, 0x0b)
 				case:
 					strings.write_byte(&builder, v[i])
 				}

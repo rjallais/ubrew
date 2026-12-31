@@ -899,6 +899,33 @@ tap_shell_split_glued_redirection :: proc(word: string) -> (prefix, suffix: stri
 	return word, ""
 }
 
+// tap_glued_redirection_needs_target reports whether a glued
+// redirection suffix is a bare operator whose target is the
+// following shell word (`-v> "$LOG"`, `-o>& 1`): discarding the
+// suffix without marking that word let insertion land between
+// operator and target (`ssh -v> -o BatchMode=yes "$LOG"`
+// redirects to a file named -o). An attached target
+// (`-v>log`, `-v>&1`) needs no marking.
+@(private)
+tap_glued_redirection_needs_target :: proc(suffix: string) -> bool {
+	i := 0
+	if i + 1 < len(suffix) && suffix[i] == '&' && suffix[i + 1] == '>' {
+		i += 1
+	}
+	if i >= len(suffix) || (suffix[i] != '>' && suffix[i] != '<') {
+		return false
+	}
+	op := suffix[i]
+	i += 1
+	if i < len(suffix) && suffix[i] == op {
+		i += 1
+	}
+	if i < len(suffix) && (suffix[i] == '&' || suffix[i] == '|') {
+		i += 1
+	}
+	return i >= len(suffix)
+}
+
 // tap_ssh_split_pending_option reports whether words[idx] is an
 // env split-string operand (`env -S 'ssh -i'`, attached
 // `-S'ssh -i'` / `--split-string='ssh -i'`) whose split body ends
@@ -1071,6 +1098,17 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		// argument (`ssh -i --` names -- as the identity).
 		is_operand[i] = true
 		operand_owner[i] = owner
+		// The operand word may itself carry a glued bare
+		// redirection (`-i "$KEY"> "$LOG"`): its target is the
+		// redirection's operand, not a free argument insertion
+		// may precede.
+		if _, suffix := tap_shell_split_glued_redirection(words[i]);
+		   tap_glued_redirection_needs_target(suffix) &&
+		   i + 1 < len(words) && !tap_shell_is_separator(words[i + 1]) {
+			is_operand[i + 1] = true
+			operand_owner[i + 1] = i
+			return i + 2
+		}
 		return i + 1
 	}
 	i := program_idx + 1
@@ -1101,37 +1139,48 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		// BatchMode=no`) is not part of the option: judge the
 		// prefix, whose last letter may still consume the
 		// following operand word.
-		option_raw, _ := tap_shell_split_glued_redirection(words[i])
+		option_raw, suffix := tap_shell_split_glued_redirection(words[i])
 		word := tap_shell_decode(option_raw)
 		if word == "--" {
 			insert_at = i
 			break
 		}
+		// A glued bare redirection (`-v> "$LOG"`) makes the next
+		// word its target: mark it before judging the option, so
+		// insertion never lands between operator and target and
+		// a consuming option's operand is the word after it.
+		operand_start := i + 1
+		if tap_glued_redirection_needs_target(suffix) &&
+		   i + 1 < len(words) && !tap_shell_is_separator(words[i + 1]) {
+			is_operand[i + 1] = true
+			operand_owner[i + 1] = i
+			operand_start = i + 2
+		}
 		if len(word) < 2 || word[0] != '-' {
-			i += 1
+			i = operand_start
 			continue
 		}
 		if plink {
 			switch strings.to_lower(word, context.temp_allocator) {
 			case "-p", "-l", "-pw", "-i", "-m", "-load", "-proxycmd", "-nc", "-d", "-l2", "-r", "-log", "-sshlog", "-sessionlog":
-				if next := mark_operand(words, is_operand, operand_owner, i, i + 1); next > i + 1 {
+				if next := mark_operand(words, is_operand, operand_owner, i, operand_start); next > operand_start {
 					i = next
 					continue
 				}
 			}
-			i += 1
+			i = operand_start
 			continue
 		}
 		// Combined short options: walk letters; an operand-taking
 		// letter consumes the rest of the word, or the next word
 		// when it is last.
-		next_i := i + 1
+		next_i := operand_start
 		for j := 1; j < len(word); j += 1 {
 			if strings.index_byte(ssh_operand_opts, word[j]) < 0 {
 				continue
 			}
 			if j == len(word) - 1 {
-				if next := mark_operand(words, is_operand, operand_owner, i, i + 1); next > i + 1 {
+				if next := mark_operand(words, is_operand, operand_owner, i, operand_start); next > operand_start {
 					next_i = next
 				}
 			}
@@ -1157,6 +1206,15 @@ tap_operand_index :: proc(words: [dynamic]string, operand_owner: []int, owner: i
 		// first owned word that is not such an operator.
 		if is_redirection, _ := tap_shell_redirection(words[idx]); is_redirection {
 			continue
+		}
+		// A glued bare redirection's target is owned by the
+		// option word too (`-o> "$LOG" BatchMode=no`); it is not
+		// the option's operand.
+		if idx > 0 {
+			if _, suffix := tap_shell_split_glued_redirection(words[idx - 1]);
+			   tap_glued_redirection_needs_target(suffix) {
+				continue
+			}
 		}
 		return idx
 	}
@@ -1571,6 +1629,41 @@ tap_ssh_invocation_index :: proc(words: []string, names: []string) -> int {
 		}
 	}
 	return split_candidate
+}
+
+// tap_shell_c_wrapper_after_setup locates a shell `-c` wrapper
+// in command position after setup commands (`cd "$HOME" && sh
+// -c 'exec ssh "$@"' --`): the boundary check on the first
+// program (cd) finds no wrapper and the invocation search finds
+// no named SSH inside the quoted script, so insertion landed on
+// the setup command (`cd -o BatchMode=yes "$HOME"`). Scanning
+// command positions for a wrapper and returning its boundary
+// keeps the setup command and wrapper structure intact, with
+// enforced options forwarded after the $0 placeholder.
+@(private)
+tap_shell_c_wrapper_after_setup :: proc(words: [dynamic]string) -> (program_idx, boundary_idx: int, needs_placeholder: bool, script_idx: int, found: bool) {
+	command_start := true
+	for i in 0 ..< len(words) {
+		if command_start {
+			if idx, via_split := tap_ssh_program_index_detailed(words[i:], true); idx >= 0 && !via_split {
+				candidate := i + idx
+				boundary, placeholder, _, script := tap_shell_c_boundary(words, candidate)
+				if script >= 0 {
+					return candidate, boundary, placeholder, script, true
+				}
+			}
+			command_start = false
+		}
+		if tap_shell_is_separator(words[i]) {
+			command_start = true
+			continue
+		}
+		switch words[i] {
+		case "then", "do", "else":
+			command_start = true
+		}
+	}
+	return 0, 0, false, -1, false
 }
 
 // Tap_Wrapper_Spec is the option grammar of a known wrapper
@@ -4195,8 +4288,10 @@ tap_ssh_transform_after_heredoc :: proc(command: string, names: []string, transf
 		suffix := command[prefix_end:]
 		words := tap_shell_words(suffix)
 		wrapper_operand, _ := tap_ssh_wrapper_command_operand(words[:])
+		_, _, _, _, wrapper_after_setup := tap_shell_c_wrapper_after_setup(words)
 		if tap_ssh_invocation_index(words[:], names) >= 0 ||
 		   tap_ssh_wrapped_invocation_index(words[:], names) >= 0 ||
+		   wrapper_after_setup ||
 		   wrapper_operand >= 0 {
 			return strings.concatenate(
 				{command[:prefix_end], transform(suffix)}, context.temp_allocator), true
@@ -4246,6 +4341,15 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 		} else if wrapped := tap_ssh_wrapped_invocation_index(words[:], []string{"ssh", "ssh.exe"}); wrapped >= 0 {
 			program_idx = wrapped
 			scan_idx = wrapped
+			boundary_found = true
+		} else if wrapper_program, wrapper_boundary, wrapper_placeholder, wrapper_script, wrapper_found := tap_shell_c_wrapper_after_setup(words); wrapper_found {
+			// Shell wrapper after setup (`cd "$HOME" && sh -c
+			// 'exec ssh "$@"' --`): scan and insert at the
+			// wrapper's forwarded arguments.
+			program_idx = wrapper_program
+			scan_idx = wrapper_boundary
+			needs_placeholder = wrapper_placeholder
+			script_idx = wrapper_script
 			boundary_found = true
 		}
 		if !boundary_found {
@@ -4459,6 +4563,15 @@ tap_ssh_ensure_batch_flag :: proc(command: string) -> string {
 			// (at its `--`) instead of on plink.
 			program_idx = wrapped
 			scan_idx = wrapped
+			boundary_found = true
+		} else if wrapper_program, wrapper_boundary, wrapper_placeholder, wrapper_script, wrapper_found := tap_shell_c_wrapper_after_setup(words); wrapper_found {
+			// Shell wrapper after setup, as in
+			// tap_ssh_ensure_batch_mode: -batch belongs in the
+			// forwarded arguments, not on the setup command.
+			program_idx = wrapper_program
+			scan_idx = wrapper_boundary
+			needs_placeholder = wrapper_placeholder
+			script_idx = wrapper_script
 			boundary_found = true
 		}
 		if !boundary_found {

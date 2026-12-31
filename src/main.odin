@@ -1000,10 +1000,22 @@ cask_entry_token_matches :: proc(entry_name, recorded_token: string) -> bool {
 // user/name is itself a tap whose cask is named name). Anything else
 // — another tap, homebrew/cask — is a different cask that happens to
 // share the basename.
+// cask_registry_provenance splits registry provenance
+// ("registry:user/tap", recorded for registry casks so it cannot
+// collide with Ruby tap provenance) into its owner prefix.
+@(private)
+cask_registry_provenance :: proc(tap: string) -> (prefix: string, is_registry: bool) {
+	if len(tap) > len("registry:") && strings.equal_fold(tap[:len("registry:")], "registry:") {
+		return tap[len("registry:"):], true
+	}
+	return tap, false
+}
+
 cask_entry_tap_matches :: proc(entry_name, recorded_tap: string) -> bool {
 	if recorded_tap == "" {
 		return true
 	}
+	recorded_tap, _ := cask_registry_provenance(recorded_tap)
 	first := strings.index_byte(entry_name, '/')
 	if first < 0 {
 		return true // bare entry: exact-name match needs no provenance
@@ -1074,7 +1086,8 @@ cask_installed_form_provenance_matches :: proc(entry_name, installed_name, dir: 
 	if first >= 0 && first < last {
 		user_name := fmt.tprintf("%s/%s", entry_name[:first], entry_name[last + 1:])
 		if installed_name == installer.flatten_token(user_name) {
-			return strings.equal_fold(recorded_tap, entry_name[:first])
+			owner, _ := cask_registry_provenance(recorded_tap)
+			return strings.equal_fold(owner, entry_name[:first])
 		}
 	}
 	return false
@@ -1414,6 +1427,25 @@ upgrade_request_kinds :: proc(req: Upgrade_Request, formula_only, cask_only: boo
 	return !cask_only, !formula_only
 }
 
+// bundle_formula_usable reports whether name has a usable
+// installed keg bundle may skip: a rack holding only parked
+// recovery state (.ubrew_bak_* from a forced switch that stopped
+// mid-way) is not installed, and pending deferred recovery must
+// route through the install kernel (as the batch path does)
+// instead of reporting "Using" over an unusable rack and writing
+// the Brewfile lock while bundle check reports it missing.
+@(private)
+bundle_formula_usable :: proc(name: string) -> bool {
+	versions := get_all_versions(name, installer.CELLAR_DIR)
+	defer {
+		for v in versions {
+			delete(v, context.allocator)
+		}
+		delete(versions)
+	}
+	return len(versions) > 0 && !has_pending_deferred_recovery(name)
+}
+
 // bundle_install_entries installs Brewfile entries, reporting
 // whether every tap/formula/cask installation succeeded: a
 // failure (e.g. the per-cask lock directory uncreatable) must
@@ -1448,8 +1480,7 @@ bundle_install_entries :: proc(entries: []Brewfile_Entry, upgrade_active: bool) 
 				tap.tap_trust(e.name)
 			}
 		} else if e.kind == "brew" {
-			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, e.name)
-			if !os.is_dir(cellar_dir) {
+			if !bundle_formula_usable(e.name) {
 				fmt.printf("Installing %s...\n", e.name)
 				if !install_formula_by_name(e.name, false) {
 					fmt.printf("Error: Failed to install formula %s\n", e.name)
@@ -3401,7 +3432,8 @@ cask_removal_metadata_token :: proc(recorded_tap, basename: string) -> string {
 	if recorded_tap == "" || strings.equal_fold(recorded_tap, "homebrew/cask") {
 		return basename
 	}
-	return fmt.tprintf("%s/%s", recorded_tap, basename)
+	owner, _ := cask_registry_provenance(recorded_tap)
+	return fmt.tprintf("%s/%s", owner, basename)
 }
 
 // cask_removal_metadata_matches reports whether fetched metadata is
@@ -3411,9 +3443,46 @@ cask_removal_metadata_token :: proc(recorded_tap, basename: string) -> string {
 // bare-token fetch can otherwise resolve to a different tap's or the
 // registry's same-named cask, whose artifacts are not the installed
 // ones.
-cask_removal_metadata_matches :: proc(recorded_tap, fetched_tap, fetched_token, basename, installed_name: string) -> bool {
-	if recorded_tap == "" || !strings.equal_fold(fetched_tap, recorded_tap) {
+cask_removal_metadata_matches :: proc(recorded_tap, recorded_token, fetched_tap, fetched_token, basename, installed_name: string) -> bool {
+	if recorded_tap == "" {
 		return false
+	}
+	// Registry provenance is distinct from Ruby tap provenance
+	// (registry:user/tap vs user/tap): metadata from one never
+	// establishes cleanup for an install from the other. A
+	// legacy registry receipt recorded the bare owner prefix as
+	// its tap with the qualified token; only that shape (a
+	// qualified recorded token whose prefix is the recorded
+	// tap) may match new registry metadata, and Ruby metadata
+	// (bare token, same tap name) never matches it.
+	recorded_owner, recorded_registry := cask_registry_provenance(recorded_tap)
+	fetched_owner, fetched_registry := cask_registry_provenance(fetched_tap)
+	legacy_registry := false
+	if !recorded_registry {
+		if idx := strings.last_index_byte(recorded_token, '/'); idx > 0 &&
+		   strings.equal_fold(recorded_token[:idx], recorded_tap) {
+			legacy_registry = true
+		}
+	}
+	switch {
+	case recorded_registry || fetched_registry:
+		if !fetched_registry || !strings.equal_fold(fetched_owner, recorded_owner) {
+			return false
+		}
+		if !recorded_registry && !legacy_registry {
+			return false
+		}
+	case legacy_registry:
+		// Bare-token fetched metadata is a Ruby tap cask, not
+		// the registry record this receipt came from.
+		if !strings.contains(fetched_token, "/") ||
+		   !strings.equal_fold(fetched_tap, recorded_tap) {
+			return false
+		}
+	case:
+		if !strings.equal_fold(fetched_tap, recorded_tap) {
+			return false
+		}
 	}
 	fetched_basename := fetched_token
 	if idx := strings.last_index_byte(fetched_basename, '/'); idx >= 0 {
@@ -3713,6 +3782,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	// cleanup; parameters are immutable, so shadow them.
 	installed_name := installed_name
 	recorded_tap := recorded_tap
+	recorded_token := expected_recorded_token
 	require_artifact_cleanup := require_artifact_cleanup
 	expected_recorded_tap := expected_recorded_tap
 	expected_recorded_token := expected_recorded_token
@@ -3844,6 +3914,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 		removal_basename = planned_basename
 		if known {
 			recorded_tap = receipt_tap
+			recorded_token = receipt_token
 			require_artifact_cleanup = true
 			if installed_name == "" {
 				installed_name = caskroom_cask_dir
@@ -3867,7 +3938,24 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	}
 
 	fmt.printf("==> Resolving cask metadata for: %s\n", metadata_token)
-	c, err := api.fetch_cask(metadata_token)
+	// Registry provenance resolves from the registry directly:
+	// fetch_cask prefers a trusted Ruby tap for a three-part
+	// token, whose artifact list is not the installed cask's.
+	_, recorded_registry := cask_registry_provenance(recorded_tap)
+	legacy_registry := false
+	if !recorded_registry {
+		if idx := strings.last_index_byte(recorded_token, '/'); idx > 0 &&
+		   strings.equal_fold(recorded_token[:idx], recorded_tap) {
+			legacy_registry = true
+		}
+	}
+	c: cask.Cask
+	err: json.Error
+	if recorded_registry || legacy_registry {
+		c, err = api.fetch_cask_registry(metadata_token)
+	} else {
+		c, err = api.fetch_cask(metadata_token)
+	}
 	if err != nil {
 		if cask_metadata_unavailable_action(require_artifact_cleanup, allow_unavailable_metadata_recovery) == .Refuse {
 			fmt.printf("ubrew: could not resolve metadata for installed cask %s from %s; leaving it in place\n", installed_name, recorded_tap)
@@ -3890,7 +3978,7 @@ remove_cask_installed :: proc(cask_token, installed_name, recorded_tap: string, 
 	}
 	defer api.destroy_cask(c)
 	if require_artifact_cleanup &&
-	   !cask_removal_metadata_matches(recorded_tap, c.tap, c.token, removal_basename, installed_name) {
+	   !cask_removal_metadata_matches(recorded_tap, recorded_token, c.tap, c.token, removal_basename, installed_name) {
 		fmt.printf("ubrew: metadata for %s resolved to %s from %s, not the installed cask from %s; leaving it in place\n", metadata_token, c.token, c.tap, recorded_tap)
 		return false
 	}
@@ -4360,7 +4448,7 @@ kernel_marker_ownership :: proc(marker_path, expected_pid: string) -> Kernel_Mar
 // is set only by the successful-commit update below; pre-mutation
 // and failed-attempt payloads keep it false.
 @(private)
-persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false, history_event_id := "", removal_in_progress := false) -> bool {
+persist_standalone_recovery :: proc(name, version, old_version: string, force: bool, snap: Keg_Repair_Snapshots, target_committed := false, result_file := "", target_retained := false, history_install_pending := false, history_uninstall_pending := false, attempt_mutated := true, removed_version := "", removed_ubrew_owned := false, history_event_id := "", removal_in_progress := false, removed_prior := false) -> bool {
     return persist_deferred_recovery(installer.UBREW_ROOT, Deferred_Recovery_Payload{
         pid = i64(os.get_pid()),
         name = name,
@@ -4384,6 +4472,7 @@ persist_standalone_recovery :: proc(name, version, old_version: string, force: b
         history_uninstall_pending = history_uninstall_pending,
         removed_version = removed_version,
         removed_ubrew_owned = removed_ubrew_owned,
+        removed_prior = removed_prior,
         history_event_id = history_event_id,
         // The report temp file belongs to the supervising parent,
         // which has not read it yet when this payload is written:
@@ -4438,7 +4527,7 @@ retire_standalone_recovery :: proc(name, version, old_version: string, force: bo
         target_committed = target_committed, result_file = rep.result_file, history_event_id = rep.history_event_id,
         history_install_pending = install_pending, history_uninstall_pending = retain_obligation,
         attempt_mutated = false, removed_version = removed_version,
-        removed_ubrew_owned = rep.removed_ubrew_owned) {
+        removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
         rep.history_obligation_retained = true
         return true
     }
@@ -4474,7 +4563,7 @@ ack_kernel_history_obligation :: proc(name: string, rep: ^Install_Kernel_Report)
     }
     defer posix.close(lock_fd)
     removed_version := rep.removed_version if rep.removed_existing else ""
-    return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned)
+    return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned, rep.removed_prior)
 }
 
 // cleanup_kernel_failed_attempt removes a failed attempt's target keg.
@@ -4849,7 +4938,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // recovery must repair its links instead of reading
                 // that unchanged selection as a superseding
                 // replacement and discarding the payload.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removal_in_progress = true) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removal_in_progress = true, removed_prior = rep.removed_prior) {
                     fmt.eprintf("Error: could not persist recovery evidence before removing %s; aborting before removal\n", f.name)
                     return .Failed
                 }
@@ -4891,7 +4980,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     // update leaves that payload in place; surface
                     // the possible lost event to an in-process
                     // recorder instead of letting it vanish.
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version, removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version, removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                         fmt.eprintf("Warning: could not persist removal history obligation for %s; retaining recovery payload for replay\n", f.name)
                         if record_history {
                             rep.history_failed = true
@@ -5040,7 +5129,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             }
             if !recovery_persisted_before_mutation {
                 if parkable {
-                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                         fmt.eprintf("Error: could not persist recovery evidence before parking old kegs of %s; aborting before parking\n", f.name)
                         return .Failed
                     }
@@ -5079,7 +5168,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                     if restored {
                         rep.rollback = true
                     }
-                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                    if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                         fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                     }
                     return .Failed
@@ -5146,7 +5235,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 }
                 return .Failed
@@ -5165,7 +5254,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 // this child already observed superseded under the
                 // lock. Abort before mutating if it cannot persist.
                 // Removed again on success / clean rollback below.
-                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                     fmt.eprintf("Error: could not persist recovery evidence before installing %s; aborting before mutation\n", f.name)
                     restored, incomplete := restore_old_kegs(old_backups[:], owner_pid)
                     if restored {
@@ -5188,7 +5277,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 if restored {
                     rep.rollback = true
                 }
-                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+                if incomplete && !persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
                     fmt.eprintf("Warning: could not persist deferred recovery for %s; parked keg retained for manual recovery\n", f.name)
                 } else if incomplete {
                     if history_obligation {
@@ -5251,7 +5340,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // the surviving payload retry cleanup on the next install.
         retained_evidence_persisted := false
         if target_retained {
-            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = true, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
+            retained_evidence_persisted = persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = true, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior)
             if !retained_evidence_persisted {
                 fmt.eprintf("Warning: could not persist retained-target evidence for %s; leaving link selection unrestored for recovery\n", f.name)
                 cleanup_complete = false
@@ -5280,7 +5369,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // not land.
             retain_target_marker = target_retained && len(target_marker) > 0
             persisted := retained_evidence_persisted ||
-                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = target_retained, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned)
+                persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, result_file = rep.result_file, history_event_id = rep.history_event_id, target_retained = target_retained, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior)
             if !persisted {
                 fmt.eprintf("Warning: could not persist deferred recovery for %s; retaining recovery marker for retry\n", f.name)
                 retain_target_marker = len(target_marker) > 0
@@ -5410,7 +5499,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // removal, recovery's signal-based committed branch
         // (receipt + linked record + opt links at the target, no
         // old_version required) still preserves the completed keg.
-        if persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned) {
+        if persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
             commitment_persisted = true
         } else {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
@@ -9899,7 +9988,7 @@ cask_upgrade_replacement_matches :: proc(recorded_tap, recorded_token, replaceme
 	if idx := strings.last_index_byte(basename, '/'); idx >= 0 {
 		basename = basename[idx + 1:]
 	}
-	return cask_removal_metadata_matches(recorded_tap, replacement_tap, replacement_token, basename, installed_name)
+	return cask_removal_metadata_matches(recorded_tap, recorded_token, replacement_tap, replacement_token, basename, installed_name)
 }
 
 // upgrade_one_cask replaces the selected installed cask with its

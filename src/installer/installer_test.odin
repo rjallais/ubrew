@@ -2454,11 +2454,57 @@ test_cask_artifact_manifest_copied_identity :: proc(t: ^testing.T) {
 		{path = unchanged, digest = unchanged_digest},
 		{path = legacy},
 	}
-	ok, _ := remove_cask_artifact_records(records, cask_dir)
+	// Disposable MIME root: removing unchanged.desktop must
+	// never clear associations from the developer's real
+	// HOME/XDG mimeapps.list.
+	mime_dir := fmt.tprintf("%s/mime-config", base)
+	mkdir_p(t, mime_dir)
+	ok, _ := remove_cask_artifact_records(records, cask_dir, nil, []string{mime_dir})
 	testing.expect(t, ok, "manifest identity removal completes")
 	testing.expect(t, os.is_file(replaced), "another cask's replacement copy preserved")
 	testing.expect(t, !os.exists(unchanged), "unchanged recorded copy removed")
 	testing.expect(t, os.is_file(legacy), "legacy record without identity preserved")
+}
+
+// A copied artifact claimed for removal by a process that died
+// while digesting it: the destination is absent and the tree is
+// hidden under its claim name beside a generic artifact (outside
+// BIN_DIR). Retry must recover the claim by digest instead of
+// accepting absence and stranding the hidden tree; a claim with
+// different content is restored and preserved.
+@(test)
+test_cask_artifact_manifest_recovers_stranded_copied_claim :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-manifest-stranded-claim")
+	defer os.remove_all(base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/.metadata", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/share", base))
+	dead_pid := dead_claim_pid()
+
+	tree := fmt.tprintf("%s/share/app-data", base)
+	mkdir_p(t, tree)
+	write_test_file(t, fmt.tprintf("%s/data", tree), "x")
+	tree_digest, digest_ok := cask_artifact_digest(tree, true)
+	testing.expect(t, digest_ok, "digest of recorded tree")
+	claim := fmt.tprintf("%s/share/.ubrew-remove-%d-1-app-data", base, dead_pid)
+	testing.expect(t, os.rename(tree, claim) == nil, "strand claimed tree")
+	records := []Cask_Artifact_Record{{path = tree, tree = true, digest = tree_digest}}
+	ok, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "stranded copied claim removal completes")
+	testing.expect(t, !os.exists(claim), "matching stranded claim deleted")
+	testing.expect(t, !os.exists(tree), "destination stays absent")
+
+	foreign_path := fmt.tprintf("%s/share/helper", base)
+	write_test_file(t, foreign_path, "app-a")
+	foreign_digest, _ := cask_artifact_digest(foreign_path, false)
+	foreign_claim := fmt.tprintf("%s/share/.ubrew-remove-%d-2-helper", base, dead_pid)
+	write_test_file(t, foreign_claim, "someone else")
+	_ = os.remove(foreign_path)
+	records = []Cask_Artifact_Record{{path = foreign_path, digest = foreign_digest}}
+	ok, _ = remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, ok, "foreign_path stranded claim removal completes")
+	testing.expect(t, os.is_file(foreign_path), "foreign_path claimed entry restored")
+	testing.expect(t, !os.exists(foreign_claim), "foreign_path claim consumed")
 }
 
 // A recorded copied file replaced by a directory (and a
@@ -2780,4 +2826,17 @@ test_recovery_marker_names_bounded :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file_from_string(
 		fmt.tprintf("%s/%s", base, backup_marker_name(long_installed)), text) == nil,
 		"bounded backup marker created")
+}
+
+// A declared-but-unresolved cask checksum fails closed before
+// download; only an explicit no_check (or no declaration at
+// all) skips verification.
+@(test)
+test_cask_sha256_unresolved_fails_closed :: proc(t: ^testing.T) {
+	testing.expect(t, cask_sha256_unresolved(cask.Cask{sha256_declared = true}), "declared empty sha unresolved")
+	testing.expect(t, cask_sha256_unresolved(cask.Cask{sha256_declared = true, sha256 = "not-a-checksum"}), "declared invalid sha unresolved")
+	testing.expect(t, !cask_sha256_unresolved(cask.Cask{sha256_declared = true, sha256 = "no_check"}), "explicit no_check skips")
+	testing.expect(t, !cask_sha256_unresolved(cask.Cask{sha256_declared = true, sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), "valid sha resolves")
+	testing.expect(t, !cask_sha256_unresolved(cask.Cask{}), "undeclared sha not gated")
+	testing.expect(t, !download_cask_archive(cask.Cask{token = "app", url = "https://example.com/app.tar.gz", sha256_declared = true}, "/nonexistent-dir/app.tar.gz"), "unresolved declared sha stops download")
 }

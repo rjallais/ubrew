@@ -1113,6 +1113,16 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -oBatchMode=no&>ssh.log`, "ssh"), `ssh -oBatchMode=yes&>ssh.log`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -o>ssh.log BatchMode=no`, "ssh"), `ssh -o>ssh.log BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -o'BatchMode=no>&' host`, "ssh"), `ssh -oBatchMode=yes host`)
+	// A glued bare redirection keeps its separate target: the
+	// target is marked before insertion is chosen, so the
+	// enforced option never lands between operator and target
+	// (`ssh -v> -o BatchMode=yes "$LOG"` would redirect to a
+	// file named -o), and a consuming option's operand is the
+	// word after the target.
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -v> "$LOG"`, "ssh"), `ssh -o BatchMode=yes -v> "$LOG"`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -o> "$LOG" BatchMode=no`, "ssh"), `ssh -o> "$LOG" BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh -i> "$LOG" "$KEY" host`, "ssh"), `ssh -o BatchMode=yes -i> "$LOG" "$KEY" host`)
+	testing.expect_value(t, tap_ssh_command_transform(`plink -v> "$LOG"`, "plink"), `plink -v> "$LOG" -batch`)
 	// Leading redirections are not the program: options belong
 	// after ssh, with the operator and its quoted target kept
 	// in place (inserting after `2>` would redirect stderr to
@@ -1159,6 +1169,19 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		t,
 		tap_ssh_command_transform(`cd "$HOME"; ssh`, "ssh"),
 		`cd "$HOME" ; ssh -o BatchMode=yes`,
+	)
+	// Shell wrapper after a setup command: the wrapper is found
+	// past the setup segment, so options forward after $0
+	// instead of landing on cd (`cd -o BatchMode=yes "$HOME"`).
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && sh -c 'exec ssh "$@"' --`, "ssh"),
+		`cd "$HOME" && sh -c 'exec ssh "$@"' -- -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`cd "$HOME" && sh -c 'exec plink "$@"' --`, "plink"),
+		`cd "$HOME" && sh -c 'exec plink "$@"' -- -batch`,
 	)
 	// env's split-string option is a boundary, not an unrecognized
 	// option falling back to env as the program: with an explicit

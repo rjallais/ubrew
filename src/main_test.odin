@@ -336,25 +336,38 @@ test_cask_installed_removal_metadata :: proc(t: ^testing.T) {
 @(test)
 test_cask_removal_metadata_matches :: proc(t: ^testing.T) {
 	// The recorded tap's own metadata establishes artifact cleanup.
-	testing.expect(t, cask_removal_metadata_matches("bob/tools", "bob/tools", "app", "app", "app"), "own tap")
-	testing.expect(t, cask_removal_metadata_matches("bob/tools", "Bob/Tools", "app", "app", "app"), "tap case-insensitive")
-	testing.expect(t, cask_removal_metadata_matches("homebrew/cask", "homebrew/cask", "app", "app", "app"), "homebrew")
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "app", "bob/tools", "app", "app", "app"), "own tap")
+	testing.expect(t, cask_removal_metadata_matches("bob/tools", "app", "Bob/Tools", "app", "app", "app"), "tap case-insensitive")
+	testing.expect(t, cask_removal_metadata_matches("homebrew/cask", "app", "homebrew/cask", "app", "app", "app"), "homebrew")
 	// Registry metadata for a basename directory: token is
-	// qualified, directory retained as selected.
-	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "app"), "registry owner")
-	testing.expect(t, cask_removal_metadata_matches("bob", "bob", "bob/app", "app", "bob-app"), "registry flattened dir")
+	// qualified, directory retained as selected. New receipts
+	// record registry: provenance; legacy receipts recorded the
+	// bare owner prefix with the qualified token.
+	testing.expect(t, cask_removal_metadata_matches("registry:bob", "bob/app", "registry:bob", "bob/app", "app", "app"), "registry owner")
+	testing.expect(t, cask_removal_metadata_matches("registry:bob", "bob/app", "registry:bob", "bob/app", "app", "bob-app"), "registry flattened dir")
+	testing.expect(t, cask_removal_metadata_matches("bob", "bob/app", "registry:bob", "bob/app", "app", "app"), "legacy registry receipt matches registry metadata")
+	// Registry provenance is distinct from Ruby tap provenance:
+	// a three-part registry token's owner prefix spells the tap
+	// name, but neither source establishes the other's cleanup.
+	testing.expect(t, cask_removal_metadata_matches("registry:ublue-os/tap", "ublue-os/tap/app", "registry:ublue-os/tap", "ublue-os/tap/app", "app", "app"), "three-part registry matches itself")
+	testing.expect(t, !cask_removal_metadata_matches("registry:ublue-os/tap", "ublue-os/tap/app", "ublue-os/tap", "app", "app", "app"), "ruby tap metadata rejected for registry install")
+	testing.expect(t, !cask_removal_metadata_matches("ublue-os/tap", "app", "registry:ublue-os/tap", "ublue-os/tap/app", "app", "app"), "registry metadata rejected for ruby tap install")
+	testing.expect(t, !cask_removal_metadata_matches("ublue-os/tap", "ublue-os/tap/app", "ublue-os/tap", "app", "app", "app"), "ruby tap metadata rejected for legacy registry install")
+	testing.expect(t, cask_removal_metadata_matches("ublue-os/tap", "ublue-os/tap/app", "registry:ublue-os/tap", "ublue-os/tap/app", "app", "app"), "registry metadata matches legacy registry install")
 	// A same-named cask from another source does not: neither the
 	// requesting tap, nor a registry suffix match for a homebrew
 	// install, nor a tap that happens to share the registry token.
-	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "alice/tools", "app", "app", "app"), "other tap rejected")
-	testing.expect(t, !cask_removal_metadata_matches("homebrew/cask", "someone", "someone/app", "app", "app"), "registry suffix rejected")
-	testing.expect(t, !cask_removal_metadata_matches("bob", "bob/app", "app", "app", "app"), "tap sharing registry token rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "app", "alice/tools", "app", "app", "app"), "other tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("homebrew/cask", "app", "someone", "someone/app", "app", "app"), "registry suffix rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob", "bob/app", "bob/app", "app", "app", "app"), "tap sharing registry token rejected")
 	// Unknown provenance on either side establishes nothing.
-	testing.expect(t, !cask_removal_metadata_matches("", "bob/tools", "app", "app", "app"), "unknown recorded tap rejected")
-	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "", "app", "app", "app"), "unknown fetched tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("", "", "bob/tools", "app", "app", "app"), "unknown recorded tap rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "app", "", "app", "app", "app"), "unknown fetched tap rejected")
 	// Same tap, different cask (renamed/aliased upstream): the
 	// installed artifacts are not established.
-	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "bob/tools", "other", "app", "app"), "different token rejected")
+	testing.expect(t, !cask_removal_metadata_matches("bob/tools", "app", "bob/tools", "other", "app", "app"), "different token rejected")
+	// Removal metadata token strips the registry prefix.
+	testing.expect_value(t, cask_removal_metadata_token("registry:ublue-os/tap", "app"), "ublue-os/tap/app")
 }
 
 // When artifact cleanup cannot be established, conflicting-cask
@@ -1364,6 +1377,37 @@ test_bundle_install_entries_reports_outcome :: proc(t: ^testing.T) {
 	testing.expect(t, bundle_install_entries(skipped, false), "unsupported entries are skipped, not failures")
 }
 
+// A rack holding only parked recovery state is not a usable
+// install bundle may skip with "Using": the formula must route
+// through the install kernel to recover.
+@(test)
+test_bundle_formula_usable_requires_usable_keg :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-bundle-usable-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+	}
+	rack := fmt.tprintf("%s/foo", installer.CELLAR_DIR)
+	_ = os.make_directory_all(fmt.tprintf("%s/.ubrew_bak_1.0", rack), os.perm(0o755))
+	testing.expect(t, !bundle_formula_usable("foo"), "parked-only rack is not usable")
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", rack), os.perm(0o755))
+	testing.expect(t, bundle_formula_usable("foo"), "usable keg with no pending recovery")
+	testing.expect(t, !bundle_formula_usable("missing"), "absent formula is not usable")
+}
+
 // An upgrade replacement must provably come from the installed
 // cask's recorded source: a tap replacement over a registry
 // install (owner-only recorded tap) is refused even though
@@ -1382,4 +1426,12 @@ test_cask_upgrade_replacement_matches :: proc(t: ^testing.T) {
 		"unknown recorded provenance allows")
 	testing.expect(t, cask_upgrade_replacement_matches("homebrew/cask", "app", "homebrew/cask", "app", "app"),
 		"homebrew replacement matches")
+	// Three-part registry install vs Ruby tap replacement (and
+	// the reverse): identical owner spelling, different source.
+	testing.expect(t, !cask_upgrade_replacement_matches("registry:ublue-os/tap", "ublue-os/tap/app", "ublue-os/tap", "app", "app"),
+		"ruby tap replacement over registry install refused")
+	testing.expect(t, cask_upgrade_replacement_matches("registry:ublue-os/tap", "ublue-os/tap/app", "registry:ublue-os/tap", "ublue-os/tap/app", "app"),
+		"registry replacement matches registry install")
+	testing.expect(t, !cask_upgrade_replacement_matches("ublue-os/tap", "app", "registry:ublue-os/tap", "ublue-os/tap/app", "app"),
+		"registry replacement over ruby tap install refused")
 }

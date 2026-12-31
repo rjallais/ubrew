@@ -176,12 +176,23 @@ test_mark_removed_version_specific_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, mark_removed_version(&rep, "1.0", true), "mark older removal")
 	testing.expect_value(t, rep.removed_version, "1.0")
 	testing.expect(t, !report_removed_prior(rep, "2.0"), "prior retained: not prior removal")
-	// A later prior removal replaces the evidence (it decides
-	// Install vs Upgrade), with its own ownership.
+	// A later foreign prior removal does not overwrite the
+	// owned older removal (its Uninstall would be lost); the
+	// prior removal is recorded separately and still decides
+	// Install vs Upgrade.
 	testing.expect(t, mark_removed_version(&rep, "2.0", false), "mark prior removal")
-	testing.expect_value(t, rep.removed_version, "2.0")
-	testing.expect(t, !rep.removed_ubrew_owned, "ownership follows the named keg")
+	testing.expect_value(t, rep.removed_version, "1.0")
+	testing.expect(t, rep.removed_ubrew_owned, "owned removal keeps the slot")
+	testing.expect(t, rep.removed_prior, "prior removal recorded separately")
 	testing.expect(t, report_removed_prior(rep, "2.0"), "prior removal proven")
+	// Reverse order: foreign prior first, owned older second
+	// reaches the same evidence.
+	rep_rev := Install_Kernel_Report{prior_version = "2.0"}
+	testing.expect(t, mark_removed_version(&rep_rev, "2.0", false), "mark foreign prior first")
+	testing.expect(t, mark_removed_version(&rep_rev, "1.0", true), "mark owned older second")
+	testing.expect_value(t, rep_rev.removed_version, "1.0")
+	testing.expect(t, rep_rev.removed_ubrew_owned && rep_rev.removed_prior, "owned slot plus prior fact")
+	testing.expect(t, report_removed_prior(rep_rev, "2.0"), "prior removal proven in reverse order")
 	// removed_version round-trips through the result file.
 	tmp, tmp_err := os.create_temp_file("", "ubrew-result-*")
 	testing.expect(t, tmp_err == nil, "create temp file")
@@ -194,7 +205,8 @@ test_mark_removed_version_specific_evidence :: proc(t: ^testing.T) {
 	testing.expect(t, write_install_result_file(path, rep), "report writes")
 	parsed, present, _ := parse_install_result_file(path)
 	testing.expect(t, present, "report present")
-	testing.expect_value(t, parsed.removed_version, "2.0")
+	testing.expect_value(t, parsed.removed_version, "1.0")
+	testing.expect(t, parsed.removed_prior, "removed_prior round-trips through the result file")
 }
 
 @(test)

@@ -83,6 +83,11 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	// curl subprocess sent them. Later options win.
 	testing.expect_value(t, int(option.USERPWD), 10005)
 	cfg = {}
+	// curl decodes \v in a quoted value as a vertical tab (0x0b),
+	// not as the letter v: forwarding the letter changes the
+	// configured credential.
+	parse_curlrc_proxy_into("user = \"sample:p\\vss\"\n", &cfg)
+	testing.expect(t, cfg.has_user && cfg.user == "sample:p\vss", "curlrc \\v escape decodes to vertical tab")
 	parse_curlrc_proxy_into("user = bob:first\nproxy-user = alice:secret\n-u carol:second\n", &cfg)
 	testing.expect(t, cfg.has_user && cfg.user == "carol:second", "curlrc user/-u parsed, later wins")
 	testing.expect(t, cfg.has_proxy_user && cfg.proxy_user == "alice:secret", "proxy-user stays separate from user")

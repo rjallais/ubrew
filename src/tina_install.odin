@@ -1695,6 +1695,11 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 		if payload_removed_owned && len(payload_removed_version) > 0 &&
 		   payload_removed_version != removed_version {
 			owned_obligation = payload_removed_version
+		} else if present && report.removed_existing && report.removed_ubrew_owned &&
+		   len(report.removed_version) > 0 && report.removed_version != removed_version {
+			// The report's owned removal likewise survives a
+			// foreign prior removal winning the merged slot.
+			owned_obligation = report.removed_version
 		}
 		uninstall_settled = true
 		if len(owned_obligation) > 0 &&
@@ -1721,6 +1726,7 @@ submit_pending_deferred_history :: proc(name, version, old_version: string, inst
 	if install_pending && (rec.removed_target || uninstall_settled) {
 		if len(version) > 0 && (report.committed_version == version || target_committed || rec.committed_target) && !rec.removed_target {
 			removed_prior := payload_removed_prior ||
+				(present && report.removed_existing && report.removed_prior) ||
 				(removed_existing && len(prior_version) > 0 &&
 					removed_version == prior_version)
 			if len(prior_version) > 0 && prior_version != version && !removed_prior {
@@ -1816,8 +1822,8 @@ apply_in_process_commitment :: proc(payload: ^Deferred_Recovery_Payload, committ
 // Upgrade from the deleted foreign keg instead of the Install
 // the direct path records.
 @(private)
-apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_version: string, removed_owned: bool, committed_event_id, committed_result_file: string) {
-	if len(removed_version) == 0 {
+apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_version: string, removed_owned: bool, committed_event_id, committed_result_file: string, removed_prior := false) {
+	if len(removed_version) == 0 && !removed_prior {
 		return
 	}
 	if payload.pid != i64(os.get_pid()) {
@@ -1826,6 +1832,14 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 	identity_matches := (len(committed_event_id) > 0 && payload.history_event_id == committed_event_id) ||
 		(len(committed_event_id) == 0 && len(committed_result_file) > 0 && payload.result_file == committed_result_file)
 	if !identity_matches {
+		return
+	}
+	if removed_prior {
+		// The prior removal is its own fact: it must survive
+		// whichever version keeps the removed_version slot.
+		payload.removed_prior = true
+	}
+	if len(removed_version) == 0 {
 		return
 	}
 	merged_version, merged_owned := merge_removed_facts(
@@ -1870,7 +1884,7 @@ apply_in_process_removal :: proc(payload: ^Deferred_Recovery_Payload, removed_ve
 // removed_version/removed_owned its completed-removal facts
 // (see apply_in_process_removal); other callers leave them
 // empty and settlement relies on persisted evidence.
-consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "", removed_version := "", removed_owned := false) -> bool {
+consume_deferred_recovery :: proc(name: string, committed_version := "", committed_event_id := "", committed_result_file := "", removed_version := "", removed_owned := false, removed_prior := false) -> bool {
 	if len(name) == 0 {
 		return true
 	}
@@ -1997,7 +2011,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		removed_prior_before := payload.removed_prior
 		uninstall_pending_before := payload.history_uninstall_pending
 		apply_in_process_commitment(&payload, committed_version, committed_event_id, committed_result_file)
-		apply_in_process_removal(&payload, removed_version, removed_owned, committed_event_id, committed_result_file)
+		apply_in_process_removal(&payload, removed_version, removed_owned, committed_event_id, committed_result_file, removed_prior)
 		if payload.target_committed != committed_before ||
 		   payload.removed_version != removed_before ||
 		   payload.removed_ubrew_owned != removed_owned_before ||
@@ -2360,7 +2374,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		removed_prior_before := payload.removed_prior
 		uninstall_pending_before := payload.history_uninstall_pending
 		apply_in_process_commitment(payload, committed_version, committed_event_id, committed_result_file)
-		apply_in_process_removal(payload, removed_version, removed_owned, committed_event_id, committed_result_file)
+		apply_in_process_removal(payload, removed_version, removed_owned, committed_event_id, committed_result_file, removed_prior)
 		if payload.target_committed != committed_before ||
 		   payload.removed_version != removed_before ||
 		   payload.removed_ubrew_owned != removed_owned_before ||
@@ -2451,7 +2465,7 @@ ack_kernel_history_obligation_committed :: proc(name: string, rep: ^Install_Kern
 	}
 	defer posix.close(lock_fd)
 	removed_version := rep.removed_version if rep.removed_existing else ""
-	return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned)
+	return true, consume_deferred_recovery(name, rep.committed_version, rep.history_event_id, rep.result_file, removed_version, rep.removed_ubrew_owned, rep.removed_prior)
 }
 
 // prefer_existing_snapshot reports whether the child's persisted

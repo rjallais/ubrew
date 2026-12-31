@@ -60,14 +60,22 @@ Install_Kernel_Report :: struct {
 	// Uninstall only then.
 	removed_ubrew_owned: bool,
 	// removed_version: the specific keg version whose removal
-	// completed (the prior version when it was among those removed,
-	// else another old keg). removed_existing alone does not prove
+	// completed, preferring a ubrew-owned removal (it owes an
+	// Uninstall) and otherwise the prior version. removed_existing alone does not prove
 	// the prior version is gone — a forced source install can remove
 	// an older keg while retaining the prior one — so history must
 	// name this version for Uninstall and use it (not the broad flag)
 	// for the Install/Upgrade decision. "" when unknown (legacy
 	// report, or removal evidence carried only by an exit status).
 	removed_version: string,
+	// removed_prior: the prior keg's removal completed, tracked
+	// separately from removed_version: a foreign prior removal
+	// must not overwrite an owned older removal in the single
+	// removed_version slot (its Uninstall would be lost), and an
+	// owned older removal must not hide that the prior is gone
+	// (the Install/Upgrade decision). Mirrors the deferred
+	// payload's removed_prior.
+	removed_prior: bool,
 	// prior_version: version installed when the child started (after
 	// dependency wait), authoritative for parent history decisions.
 	prior_version: string,
@@ -307,7 +315,8 @@ removal_facts_durable_for_ack :: proc(name: string, rep: ^Install_Kernel_Report)
 	if len(rep.result_file) > 0 {
 		report, present, _ := parse_install_result_file(rep.result_file)
 		durable := present && report.removed_existing && report.removed_ubrew_owned &&
-			report.removed_version == rep.removed_version
+			report.removed_version == rep.removed_version &&
+			(!rep.removed_prior || report.removed_prior)
 		delete(report.removed_version, context.allocator)
 		delete(report.prior_version, context.allocator)
 		delete(report.committed_version, context.allocator)
@@ -330,6 +339,7 @@ removal_facts_durable_for_ack :: proc(name: string, rep: ^Install_Kernel_Report)
 					payload.result_file == rep.result_file))
 		durable := identity_matches && payload.removed_ubrew_owned &&
 			payload.removed_version == rep.removed_version &&
+			(!rep.removed_prior || payload.removed_prior) &&
 			(payload.history_uninstall_pending || payload.history_uninstall_settled)
 		destroy_deferred_recovery_payload(&payload)
 		if durable {
@@ -373,7 +383,8 @@ write_install_result_file :: proc(path: string, report: Install_Kernel_Report) -
 	rollback_val := "1" if report.rollback else "0"
 	owned_val := "1" if report.removed_ubrew_owned else "0"
 	repair_val := "1" if report.repair_complete else "0"
-	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nremoved_version=%s\nprior_version=%s\ncommitted_version=%s\nrepair_complete=%s\n", removed_val, rollback_val, owned_val, report.removed_version, report.prior_version, report.committed_version, repair_val)
+	prior_removed_val := "1" if report.removed_prior else "0"
+	content := fmt.tprintf("removed_existing=%s\nrollback=%s\nremoved_ubrew_owned=%s\nremoved_version=%s\nremoved_prior=%s\nprior_version=%s\ncommitted_version=%s\nrepair_complete=%s\n", removed_val, rollback_val, owned_val, report.removed_version, prior_removed_val, report.prior_version, report.committed_version, repair_val)
 	// Atomic replace via a sibling temp file: an in-place O_TRUNC rewrite
 	// killed mid-write (deadline SIGKILL) would destroy the early
 	// removed_existing evidence this report exists to preserve. The result
@@ -430,14 +441,26 @@ mark_removed_existing :: proc(rep: ^Install_Kernel_Report) -> bool {
 
 // mark_removed_version is mark_removed_existing with version-specific
 // evidence: version is the keg actually removed and owned its
-// pre-deletion ownership. When several old kegs are removed, the
-// prior version's evidence wins (it decides Install vs Upgrade);
-// otherwise the first removed version stands for the Uninstall record.
+// pre-deletion ownership. When several old kegs are removed, an
+// owned removal keeps the removed_version slot (it owes the
+// Uninstall record): a foreign prior removal must not overwrite
+// it, nor an owned older removal hide the prior's removal, which
+// removed_prior records separately for the Install/Upgrade
+// decision. Within one ownership class the prior version wins
+// the slot.
 mark_removed_version :: proc(rep: ^Install_Kernel_Report, version: string, owned: bool) -> bool {
-	if len(version) > 0 && (len(rep.removed_version) == 0 ||
-	   (version == rep.prior_version && rep.removed_version != rep.prior_version)) {
-		rep.removed_version = strings.clone(version, context.temp_allocator)
-		rep.removed_ubrew_owned = owned
+	if len(version) > 0 {
+		if len(rep.prior_version) > 0 && version == rep.prior_version {
+			rep.removed_prior = true
+		}
+		wins_slot := len(rep.removed_version) == 0 ||
+			(owned && !rep.removed_ubrew_owned) ||
+			(version == rep.prior_version && rep.removed_version != rep.prior_version &&
+				owned == rep.removed_ubrew_owned)
+		if wins_slot {
+			rep.removed_version = strings.clone(version, context.temp_allocator)
+			rep.removed_ubrew_owned = owned
+		}
 	}
 	return mark_removed_existing(rep)
 }
@@ -445,7 +468,9 @@ mark_removed_version :: proc(rep: ^Install_Kernel_Report, version: string, owned
 // report_removed_prior reports whether the report proves the specific
 // prior version was removed, as opposed to some other old keg.
 report_removed_prior :: proc(rep: Install_Kernel_Report, prior_version: string) -> bool {
-	return rep.removed_existing && len(prior_version) > 0 && rep.removed_version == prior_version
+	return rep.removed_existing && len(prior_version) > 0 &&
+		(rep.removed_version == prior_version ||
+			(rep.removed_prior && rep.prior_version == prior_version))
 }
 
 // write_version_report persists version to the version report file,
@@ -605,6 +630,8 @@ parse_install_result_file :: proc(path: string) -> (report: Install_Kernel_Repor
 			report.removed_ubrew_owned = line[len("removed_ubrew_owned="):] == "1"
 		} else if strings.has_prefix(line, "removed_version=") {
 			report.removed_version = strings.clone(line[len("removed_version="):], context.allocator)
+		} else if strings.has_prefix(line, "removed_prior=") {
+			report.removed_prior = line[len("removed_prior="):] == "1"
 		} else if strings.has_prefix(line, "prior_version=") {
 			report.prior_version = strings.clone(line[len("prior_version="):], context.allocator)
 		} else if strings.has_prefix(line, "committed_version=") {

@@ -222,6 +222,21 @@ test_parse_tap_token_three_parts :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_fetch_cask_registry_provenance_distinct_from_tap :: proc(t: ^testing.T) {
+    // A three-part registry token's owner prefix spells a tap
+    // name; the recorded provenance must still distinguish the
+    // registry source from that Ruby tap.
+    c, err := fetch_cask_registry("ublue-os/tap/bluefin-wallpapers")
+    testing.expect(t, err == nil, "registry cask resolves")
+    if err != nil {
+        return
+    }
+    defer destroy_cask(c)
+    testing.expect_value(t, c.token, "ublue-os/tap/bluefin-wallpapers")
+    testing.expect_value(t, c.tap, "registry:ublue-os/tap")
+}
+
+@(test)
 test_parse_tap_token_two_parts :: proc(t: ^testing.T) {
     tap_name, formula_name := parse_tap_token("homebrew/core")
     defer delete(tap_name)
