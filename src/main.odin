@@ -5752,6 +5752,18 @@ install_fetched_cask :: proc(c: cask.Cask, requested_token: string, force: bool)
             fmt.printf("Error: %s conflicts with installed cask %s from %s; refusing to remove it without --force (replacement is not atomic: if the install then fails, the removed cask is not restored). Re-run with --force to replace it\n", requested_token, flat, recorded_tap)
             return false
         }
+        if (conflict == .Replace || force) && !installer.prefetch_cask_archive(c) {
+            // Fetch and checksum-verify the replacement under
+            // the held lock before either removal branch: a
+            // declared-but-unresolved checksum (or a failed
+            // download) otherwise surfaced only in
+            // install_cask_locked, after the working
+            // installation was already removed with no
+            // rollback. The upgrade path orders it the same
+            // way.
+            fmt.printf("Error: Failed to download replacement for cask %s; leaving installed cask %s in place\n", requested_token, flat)
+            return false
+        }
         if conflict == .Replace {
             fmt.printf("==> %s conflicts with installed cask %s from %s; replacing it (--force)\n", requested_token, flat, recorded_tap)
             // Remove the old cask by its recorded provenance, not

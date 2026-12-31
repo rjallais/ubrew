@@ -1262,9 +1262,12 @@ curlrc_split_cert :: proc(value: string) -> (file, passwd: string, has_passwd: b
 	} else {
 		file = raw_file
 	}
-	if sep >= 0 {
+	if sep >= 0 && sep + 1 < len(value) {
 		return file, value[sep + 1:], true
 	}
+	// A trailing colon with an empty suffix carries no
+	// password: the curl tool keeps any password configured
+	// earlier (pass/proxy-pass) instead of clearing it.
 	return file, "", false
 }
 

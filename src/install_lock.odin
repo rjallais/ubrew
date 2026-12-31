@@ -33,8 +33,14 @@ formula_lock_path :: proc(name: string) -> string {
 	// share a lock file — fcntl locks are per-process, so two legacy
 	// workers on one shared file would each believe they held it,
 	// and either closing its descriptor would drop the other's
-	// protection. 250 = 255 (NAME_MAX) - len(".lock").
-	return fmt.tprintf("%s/db/locks/%s.lock", installer.UBREW_ROOT, installer.lock_key_encode(name, 250))
+	// protection. The "formula-" prefix keeps this namespace
+	// disjoint from the claim locks ("claim-<dir key>.lock") and
+	// cask locks ("cask-<key>.lock") sharing db/locks: a formula
+	// literally named claim-/opt/ubrew/bin otherwise mapped to the
+	// claim lock for that bin directory, and releasing the claim
+	// lock mid-install dropped the formula lock with it.
+	// 242 = 255 (NAME_MAX) - len("formula-") - len(".lock").
+	return fmt.tprintf("%s/db/locks/formula-%s.lock", installer.UBREW_ROOT, installer.lock_key_encode(name, 242))
 }
 
 @(private)

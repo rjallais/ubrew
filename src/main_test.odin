@@ -806,11 +806,14 @@ test_install_fetched_cask_provenance_replacement :: proc(t: ^testing.T) {
 
 	old_root := installer.UBREW_ROOT
 	old_caskroom := installer.CASKROOM_DIR
+	old_cache := installer.CACHE_DIR
 	installer.UBREW_ROOT = base
 	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	installer.CACHE_DIR = fmt.tprintf("%s/cache", base)
 	defer {
 		installer.UBREW_ROOT = old_root
 		installer.CASKROOM_DIR = old_caskroom
+		installer.CACHE_DIR = old_cache
 	}
 
 	app_dir := fmt.tprintf("%s/Caskroom/app", base)
@@ -867,6 +870,22 @@ test_install_fetched_cask_provenance_replacement :: proc(t: ^testing.T) {
 	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", false), "unreadable occupant refused")
 	testing.expect(t, !install_fetched_cask(requested, "alice/tools/app", true), "unreadable occupant refused even forced")
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "unidentifiable install left in place")
+
+	// A replacement whose declared checksum did not resolve
+	// is rejected by prefetch before either removal branch
+	// (forced same-source reinstall and cross-tap replace
+	// alike): the working installation stays in place instead
+	// of being removed before install_cask_locked's checksum
+	// gate refuses the replacement.
+	unresolved := requested
+	unresolved.sha256_declared = true
+	unresolved.sha256 = ""
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
+	testing.expect(t, !install_fetched_cask(unresolved, "alice/tools/app", true), "unresolved-checksum forced reinstall refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "working install left in place on unresolved checksum")
+	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"bob/tools","token":"app"}}`)
+	testing.expect(t, !install_fetched_cask(unresolved, "alice/tools/app", true), "unresolved-checksum cross-tap replacement refused")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/1.0", app_dir)), "conflicting install left in place on unresolved checksum")
 
 	_ = os.write_entire_file_from_string(receipt, `{"source":{"tap":"alice/tools","token":"app"}}`)
 	when ODIN_OS == .Linux {

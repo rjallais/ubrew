@@ -2816,12 +2816,96 @@ test_bin_dir_replaced_by_file_cleanup_completes :: proc(t: ^testing.T) {
 	records := []Cask_Artifact_Record{{path = fmt.tprintf("%s/tool", bin_dir), symlink = true}}
 	complete, _ := remove_cask_artifact_records(records, cask_dir)
 	testing.expect(t, complete, "manifest link under non-directory bin counts as absent")
+	// A copied (non-symlink) record under the same
+	// non-directory ancestor likewise completes: recovery
+	// cannot enumerate the ancestor, so confirmed absence
+	// must be judged before copied-claim recovery.
+	copied_records := []Cask_Artifact_Record{{
+		path = fmt.tprintf("%s/tool", bin_dir),
+		digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}}
+	copied_complete, _ := remove_cask_artifact_records(copied_records, cask_dir)
+	testing.expect(t, copied_complete, "copied artifact under non-directory bin counts as absent")
 	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "bin sweep over non-directory bin completes")
 	testing.expect(t, os.is_file(bin_dir), "replacement bin file preserved")
 	// A dangling symlink bin dir likewise holds no links.
 	dangling := fmt.tprintf("%s/dangling-bin", base)
 	_ = os.symlink(fmt.tprintf("%s/gone", base), dangling)
 	testing.expect(t, remove_owned_cask_links(dangling, cask_dir), "bin sweep over dangling symlink bin completes")
+}
+
+// A claimed tree removal that fails partway keeps its cleanup
+// obligation: the record stays incomplete (receipt retained)
+// and a later pass removes the remainder, instead of judging
+// the remainder's changed digest a foreign replacement and
+// completing over owned files left behind. Root bypasses the
+// read-only subdirectory, so there the first pass simply
+// completes.
+@(test)
+test_copied_tree_partial_removal_retries :: proc(t: ^testing.T) {
+	base := test_cellar(t, "copied-tree-partial")
+	defer os.remove_all(base)
+	parent := fmt.tprintf("%s/fonts", base)
+	tree := fmt.tprintf("%s/app-fonts", parent)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	mkdir_p(t, fmt.tprintf("%s/sub", tree))
+	write_test_file(t, fmt.tprintf("%s/removable.ttf", tree), "font")
+	write_test_file(t, fmt.tprintf("%s/sub/kept.ttf", tree), "font")
+	digest, digest_ok := cask_artifact_digest(tree, true)
+	testing.expect(t, digest_ok, "tree digest computed")
+	records := []Cask_Artifact_Record{{path = tree, tree = true, digest = digest}}
+	if posix.getuid() != 0 {
+		testing.expect(t, os.chmod(fmt.tprintf("%s/sub", tree), os.perm(0o555)) == nil, "subdirectory made read-only")
+	}
+	complete, _ := remove_cask_artifact_records(records, cask_dir)
+	if posix.getuid() == 0 {
+		testing.expect(t, complete, "root removal completes")
+		testing.expect(t, !os.exists(tree), "tree removed")
+		return
+	}
+	testing.expect(t, !complete, "partial tree removal stays incomplete")
+	// Restore write permission wherever the remainder sits
+	// (retained claim beside the destination) and retry: the
+	// obligation must remove the remaining owned files.
+	infos, err := os.read_directory_by_path(parent, -1, context.allocator)
+	testing.expect(t, err == nil, "parent enumerable after partial removal")
+	if err == nil {
+		defer os.file_info_slice_delete(infos, context.allocator)
+		for info in infos {
+			_ = os.chmod(fmt.tprintf("%s/%s/sub", parent, info.name), os.perm(0o755))
+			_ = os.chmod(fmt.tprintf("%s/%s", parent, info.name), os.perm(0o755))
+		}
+	}
+	complete, _ = remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, complete, "retry completes partial tree removal")
+	remaining, rerr := os.read_directory_by_path(parent, -1, context.allocator)
+	testing.expect(t, rerr == nil, "parent enumerable after retry")
+	if rerr == nil {
+		defer os.file_info_slice_delete(remaining, context.allocator)
+		testing.expect_value(t, len(remaining), 0)
+	}
+}
+
+// The unsupported-claim partial-removal marker round-trips and
+// never overwrites a foreign file at the marker name.
+@(test)
+test_partial_remove_marker_round_trip :: proc(t: ^testing.T) {
+	base := test_cellar(t, "partial-marker")
+	defer os.remove_all(base)
+	path := fmt.tprintf("%s/app-fonts", base)
+	record_digest := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	remaining_digest := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testing.expect(t, write_partial_remove_marker(path, record_digest, remaining_digest), "marker written")
+	got_record, got_remaining, marker_ok := read_partial_remove_marker(path)
+	testing.expect(t, marker_ok, "marker readable")
+	testing.expect_value(t, got_record, record_digest)
+	testing.expect_value(t, got_remaining, remaining_digest)
+	testing.expect(t, remove_partial_remove_marker(path), "marker removed")
+	_, _, marker_ok = read_partial_remove_marker(path)
+	testing.expect(t, !marker_ok, "marker gone")
+	write_test_file(t, partial_remove_marker_path(path), "foreign")
+	testing.expect(t, !write_partial_remove_marker(path, record_digest, remaining_digest), "foreign marker name not overwritten")
 }
 
 // Recovery filenames stay within NAME_MAX for versions that

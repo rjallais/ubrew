@@ -1711,6 +1711,27 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 		tap_ssh_command_transform("cat <<EOF\nsetup\nexec ssh", "ssh"),
 		"cat <<EOF\nsetup\nexec ssh",
 	)
+	// A heredoc inside a quoted sh -c script is data too: the
+	// body spelling `ssh -oBatchMode=no` must not be selected
+	// as the invocation or rewritten, while the real transport
+	// after the delimiter still gets BatchMode enforced.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("sh -c 'read -r line <<EOF\nssh -oBatchMode=no\nEOF\n[ \"$line\" = \"ssh -oBatchMode=no\" ] && exec ssh \"$@\"' --", "ssh"),
+		"sh -c 'read -r line <<EOF\nssh -oBatchMode=no\nEOF\n[ \"$line\" = \"ssh -oBatchMode=no\" ] && exec ssh \"$@\"' -- -o BatchMode=yes",
+	)
+	// An explicit BatchMode=no on the real transport after the
+	// delimiter is rewritten inside the script, body intact.
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("sh -c 'read -r line <<EOF\nssh -oBatchMode=no\nEOF\nexec ssh -oBatchMode=no \"$@\"' --", "ssh"),
+		"sh -c 'read -r line <<EOF\nssh -oBatchMode=no\nEOF\nexec ssh -oBatchMode=yes \"$@\"' --",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform("flock /tmp/lock -c 'cat <<EOF\nplink -batch\nEOF\nexec plink host'", "plink"),
+		"flock /tmp/lock -c 'cat <<EOF\nplink -batch\nEOF\nexec plink -batch host'",
+	)
 	// `<<` that is not a heredoc operator keeps the normal
 	// rewriting: quoted, inside a substitution, in a comment, or
 	// a <<< herestring with no delimiter line to break.

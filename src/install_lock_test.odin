@@ -94,4 +94,14 @@ test_formula_lock_path_distinct_for_ambiguous_names :: proc(t: ^testing.T) {
 	testing.expect(t, pa != pb, "distinct overlong names must not share a lock file")
 	base := pa[strings.last_index_byte(pa, '/') + 1:]
 	testing.expect(t, len(base) <= 255, "lock basename within NAME_MAX")
+	// Formula lock names are disjoint from claim and cask lock
+	// names in the same directory: a formula named
+	// claim-/opt/ubrew/bin must not map to that directory's
+	// claim lock (claim-_2fopt_2fubrew_2fbin.lock), whose
+	// release would drop the formula lock mid-install, and
+	// cask-foo must not map to cask foo's lock.
+	claim_named := formula_lock_path("claim-/opt/ubrew/bin")
+	testing.expect(t, !strings.has_suffix(claim_named, "/claim-_2fopt_2fubrew_2fbin.lock"), "formula lock disjoint from claim lock")
+	testing.expect(t, strings.has_suffix(claim_named, "/formula-claim-_2fopt_2fubrew_2fbin.lock"), "formula lock carries formula- prefix")
+	testing.expect(t, !strings.has_suffix(formula_lock_path("cask-foo"), "/cask-foo.lock"), "formula lock disjoint from cask lock")
 }

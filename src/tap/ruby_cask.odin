@@ -1615,6 +1615,12 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 			return false
 		}
 		rest := trimmed[len("sha256"):]
+		// Parenthesized call form: sha256(:no_check).
+		if bare := strings.trim_space(rest); strings.has_prefix(bare, "(") {
+			if no_check_at(bare[1:]) {
+				return true
+			}
+		}
 		if no_check_at(rest) {
 			return true
 		}
@@ -4435,6 +4441,14 @@ extract_cask_string_field :: proc(src, key: string) -> string {
 			val, _ := read_quoted_string(rest, 0)
 			return val
 		}
+		if rest[0] == '(' {
+			// Parenthesized call form: key("value").
+			inner := strings.trim_space(rest[1:])
+			if len(inner) > 0 && (inner[0] == '"' || inner[0] == '\'') {
+				val, _ := read_quoted_string(inner, 0)
+				return val
+			}
+		}
 		// Skip hash-style: `key foo: "value"`, `key foo: "value", bar: "..."`.
 		// We treat this as a keyed hash and let the dedicated pickers
 		// handle it. For `version` and other scalar fields, this means
@@ -4611,36 +4625,49 @@ resolved_os_value :: proc(keys, values: []string, host_os: string) -> string {
 
 // pick_sha256_for_host returns the sha256 value appropriate for the local
 // arch+os. The search order is:
-//   1. `<arch_key>_<os_key>:`         (e.g. `intel_linux:`)
-//   2. `<arch_key>:`                 (e.g. `intel:`)
-//   3. `<os_key>:`                   (e.g. `linux:`)
-//   4. `<host_arch>_<host_os>:`      (e.g. `x64_linux:`)
-//   5. The first quoted string in any `sha256` directive.
+//   1. The host OS-and-arch key      (e.g. `x86_64_linux:`)
+//   2. `<arch_key>_<os_key>:`         (e.g. `intel_linux:`)
+//   3. `<host_arch>_<host_os>:`      (e.g. `x64_linux:`)
+//   4. `<os_key>:`                   (e.g. `linux:`)
+//   5. `<arch_key>:`                 (e.g. `intel:`)
+//   6. The first quoted string in any `sha256` directive.
+// At each keyed step a :no_check for that key is the value.
 // If nothing is found, returns "".
 pick_sha256_for_host :: proc(src, arch_key, os_key: string, host: Cask_Host) -> string {
 	// candidates is a slice literal whose elements are fmt.tprintf strings
 	// from the temp allocator; we must NOT call `delete` on the slice
 	// itself (it's not a heap allocation) and the strings are managed by
 	// the temp allocator so they don't need explicit cleanup.
+	// Host OS-and-arch key first: on Linux that is
+	// x86_64_linux:/arm64_linux:, ahead of the bare arch key
+	// (intel:/arm:), which in Homebrew's cask DSL names the
+	// macOS value. Judging :no_check against any candidate
+	// before reading quoted values let a macOS
+	// `intel: :no_check` silently override the declared
+	// Linux checksum in a mixed declaration.
 	candidates := []string{
-		fmt.tprintf("%s_%s:", arch_key, os_key),
-		fmt.tprintf("%s:", arch_key),
-		fmt.tprintf("%s:", os_key),
-		fmt.tprintf("%s_%s:", host.arch, host.os),
 		host.arch == "x64" ? fmt.tprintf("x86_64_%s:", host.os) : fmt.tprintf("%s_%s:", host.arch, host.os),
 		host.arch == "arm64" ? fmt.tprintf("arm64_%s:", host.os) : fmt.tprintf("%s_%s:", host.arch, host.os),
+		fmt.tprintf("%s_%s:", arch_key, os_key),
+		fmt.tprintf("%s_%s:", host.arch, host.os),
+		fmt.tprintf("%s:", os_key),
+		fmt.tprintf("%s:", arch_key),
 	}
 
-	// An explicit :no_check (bare, or for this host's key) is
-	// the checksum value, not an unresolved declaration:
-	// returning "" with sha256_declared set made the installer
-	// reject the opt-out as unverifiable. Checked before the
-	// quoted fallbacks so another arch's quoted value cannot
-	// stand in for this host's :no_check.
-	if ruby_sha256_no_check(src, candidates) {
+	// An explicit :no_check (bare, or for the selected host
+	// key) is the checksum value, not an unresolved
+	// declaration: returning "" with sha256_declared set made
+	// the installer reject the opt-out as unverifiable. The
+	// first candidate key present decides, quoted or
+	// :no_check, so another platform's entry cannot stand in
+	// for this host's.
+	if ruby_sha256_no_check(src, nil) {
 		return strings.clone("no_check", context.allocator)
 	}
 	for cand in candidates {
+		if ruby_sha256_no_check(src, []string{cand}) {
+			return strings.clone("no_check", context.allocator)
+		}
 		if v := find_sha256_value_for_key(src, cand); len(v) > 0 {
 			return v
 		}
@@ -4705,7 +4732,7 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 			}
 			continue
 		}
-		if strings.has_prefix(trimmed, "sha256 ") || trimmed == "sha256" {
+		if strings.has_prefix(trimmed, "sha256 ") || strings.has_prefix(trimmed, "sha256(") || trimmed == "sha256" {
 			strings.builder_reset(&stmt)
 			strings.write_string(&stmt, trimmed)
 			if !strings.has_suffix(trimmed, ",") {
@@ -4735,7 +4762,12 @@ extract_binary_and_artifact_directives :: proc(
 ) {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
-	noncode: Ruby_Noncode_Tracker
+	// track_quotes: a directive-like line inside a multiline
+	// quoted string (caveats text spelling `binary "..."`)
+	// is string content, not a directive; extracting it made
+	// uninstall delete an unrelated BIN_DIR entry of that
+	// name without an ownership check.
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	for line, idx in lines {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {

@@ -215,6 +215,13 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.cert == "/tmp/cert:name.pem", "escaped colon preserved in cert filename")
 	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "pw", "unescaped colon separates cert password")
 	testing.expect(t, cfg.proxy_cert == "/tmp/p:x.pem" && !cfg.has_proxy_key_passwd, "escaped colon preserved in proxy-cert filename")
+	// A trailing colon with an empty password suffix keeps the
+	// password configured earlier, for cert and proxy-cert
+	// alike (curl tool behavior); it does not clear it.
+	cfg = {}
+	parse_curlrc_proxy_into("pass = previous\ncert = /tmp/client.pem:\nproxy-pass = proxy-previous\nproxy-cert = /tmp/proxy.pem:\n", &cfg)
+	testing.expect(t, cfg.cert == "/tmp/client.pem" && cfg.has_key_passwd && cfg.key_passwd == "previous", "empty cert password suffix keeps earlier pass")
+	testing.expect(t, cfg.proxy_cert == "/tmp/proxy.pem" && cfg.has_proxy_key_passwd && cfg.proxy_key_passwd == "proxy-previous", "empty proxy-cert password suffix keeps earlier proxy-pass")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_cert && !cfg.has_key && !cfg.has_key_passwd, "no client-cert options means nothing forwarded")

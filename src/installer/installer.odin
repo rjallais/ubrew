@@ -1424,6 +1424,19 @@ parse_claim_stem_name :: proc(prefix, name: string) -> (pid: int, ok: bool) {
 // newlines, so everything after the header is the basename).
 CLAIM_METADATA_SUFFIX :: ".meta"
 CLAIM_METADATA_HEADER :: "ubrew-claim-meta-v1\n"
+// Partial-removal claim metadata (v2): header, decimal basename
+// length, basename, then the manifest record digest and the
+// digest of what a failed removal left behind, newline
+// separated. Written when deleting a claimed copied tree fails
+// partway: restoring the remainder and retiring the claim made
+// the next pass judge the changed digest as a foreign
+// replacement, completing the record (and deleting the
+// receipt) with owned files still on disk. The v2 record keeps
+// the cleanup obligation attached to the retained claim until
+// the remainder is gone; a remainder whose digest no longer
+// matches either recorded digest was changed by someone else
+// and is preserved as foreign.
+CLAIM_METADATA_V2_HEADER :: "ubrew-claim-meta-v2\n"
 
 // claim_destination_dir splits path into its directory ("." for a
 // bare basename, "/" for a root entry) and basename.
@@ -1538,15 +1551,220 @@ read_claim_metadata :: proc(meta_path: string) -> (base: string, ok: bool) {
 	}
 	defer delete(data, context.temp_allocator)
 	content := string(data)
-	if !strings.has_prefix(content, CLAIM_METADATA_HEADER) {
+	if strings.has_prefix(content, CLAIM_METADATA_V2_HEADER) {
+		partial_base, _, _, partial_ok := parse_partial_claim_metadata(content)
+		if !partial_ok {
+			return "", false
+		}
+		base = partial_base
+	} else if strings.has_prefix(content, CLAIM_METADATA_HEADER) {
+		base = content[len(CLAIM_METADATA_HEADER):]
+	} else {
 		return "", false
 	}
-	base = content[len(CLAIM_METADATA_HEADER):]
 	if len(base) == 0 || len(base) > 4096 || base == "." || base == ".." ||
 	   strings.contains(base, "/") || strings.contains(base, "\x00") {
 		return "", false
 	}
 	return strings.clone(base, context.temp_allocator), true
+}
+
+// parse_partial_claim_metadata parses v2 claim metadata content
+// (see CLAIM_METADATA_V2_HEADER), returning the basename and the
+// record/remainder digests. The remainder digest may be empty
+// when the remainder could not be digested after the failed
+// removal; the record digest must be a valid SHA-256.
+@(private)
+parse_partial_claim_metadata :: proc(content: string) -> (base, record_digest, remaining_digest: string, ok: bool) {
+	if !strings.has_prefix(content, CLAIM_METADATA_V2_HEADER) {
+		return "", "", "", false
+	}
+	rest := content[len(CLAIM_METADATA_V2_HEADER):]
+	nl := strings.index_byte(rest, '\n')
+	if nl <= 0 {
+		return "", "", "", false
+	}
+	base_len := 0
+	for i in 0 ..< nl {
+		if rest[i] < '0' || rest[i] > '9' {
+			return "", "", "", false
+		}
+		base_len = base_len * 10 + int(rest[i] - '0')
+		if base_len > 4096 {
+			return "", "", "", false
+		}
+	}
+	rest = rest[nl + 1:]
+	if base_len == 0 || len(rest) < base_len + 1 {
+		return "", "", "", false
+	}
+	base = rest[:base_len]
+	rest = rest[base_len:]
+	if len(rest) == 0 || rest[0] != '\n' {
+		return "", "", "", false
+	}
+	rest = rest[1:]
+	nl = strings.index_byte(rest, '\n')
+	if nl < 0 {
+		return "", "", "", false
+	}
+	record_digest = rest[:nl]
+	remaining_digest = strings.trim_right(rest[nl + 1:], "\n")
+	if !store.is_valid_sha256(record_digest) ||
+	   (len(remaining_digest) > 0 && !store.is_valid_sha256(remaining_digest)) {
+		return "", "", "", false
+	}
+	return base, record_digest, remaining_digest, true
+}
+
+// read_partial_claim_metadata reads a claim's v2 metadata, if
+// any: ok=false for v1/absent/unreadable metadata.
+@(private)
+read_partial_claim_metadata :: proc(meta_path: string) -> (base, record_digest, remaining_digest: string, ok: bool) {
+	if len(meta_path) == 0 {
+		return "", "", "", false
+	}
+	if fi, ferr := os.lstat(meta_path, context.temp_allocator); ferr == nil {
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return "", "", "", false
+		}
+	} else {
+		return "", "", "", false
+	}
+	data, rerr := os.read_entire_file(meta_path, context.temp_allocator)
+	if rerr != nil {
+		return "", "", "", false
+	}
+	defer delete(data, context.temp_allocator)
+	parsed_base, parsed_record, parsed_remaining, parsed_ok := parse_partial_claim_metadata(string(data))
+	if !parsed_ok {
+		return "", "", "", false
+	}
+	return strings.clone(parsed_base, context.temp_allocator),
+		strings.clone(parsed_record, context.temp_allocator),
+		strings.clone(parsed_remaining, context.temp_allocator), true
+}
+
+// write_partial_claim_metadata records the partial-removal
+// obligation for the retained claim at claim_path, replacing
+// any v1 metadata. It refuses to overwrite an existing entry
+// at the metadata path that is not claim metadata for this
+// basename (an encoded claim for a basename ending in ".meta"
+// can occupy that name): the caller then falls back to
+// restoring the remainder. Returns the metadata path.
+@(private)
+write_partial_claim_metadata :: proc(claim_path, base, record_digest, remaining_digest: string) -> (string, bool) {
+	meta_path := fmt.tprintf("%s%s", claim_path, CLAIM_METADATA_SUFFIX)
+	if fi, ferr := os.lstat(meta_path, context.temp_allocator); ferr == nil {
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return "", false
+		}
+		if existing_base, existing_ok := read_claim_metadata(meta_path); !existing_ok || existing_base != base {
+			return "", false
+		}
+	} else if ferr != .Not_Exist {
+		return "", false
+	}
+	content := fmt.tprintf("%s%d\n%s\n%s\n%s\n", CLAIM_METADATA_V2_HEADER, len(base), base, record_digest, remaining_digest)
+	if os.write_entire_file_from_string(meta_path, content) != nil {
+		return "", false
+	}
+	dir, _ := claim_destination_dir(claim_path)
+	_ = sync_claim_dir(dir)
+	return meta_path, true
+}
+
+// Partial-removal marker for filesystems without atomic claim:
+// the remainder stays at its destination, so the obligation is
+// a validated sibling marker instead of claim metadata. The
+// name is keyed by the encoded basename (bounded, unambiguous);
+// content is the v2 header form without a basename (the marker
+// name already keys it): record digest, remainder digest.
+PARTIAL_REMOVE_MARKER_PREFIX :: ".ubrew-partial-remove-"
+
+@(private)
+partial_remove_marker_path :: proc(path: string) -> string {
+	dir, base := claim_destination_dir(path)
+	name := fmt.tprintf("%s%s", PARTIAL_REMOVE_MARKER_PREFIX, lock_key_encode(base, 200))
+	switch dir {
+	case ".":
+		return name
+	case "/":
+		return fmt.tprintf("/%s", name)
+	case:
+		return fmt.tprintf("%s/%s", dir, name)
+	}
+}
+
+@(private)
+write_partial_remove_marker :: proc(path, record_digest, remaining_digest: string) -> bool {
+	marker_path := partial_remove_marker_path(path)
+	if fi, ferr := os.lstat(marker_path, context.temp_allocator); ferr == nil {
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return false
+		}
+		if _, _, existing_ok := read_partial_remove_marker(path); !existing_ok {
+			return false // not our marker: never overwrite it
+		}
+	} else if ferr != .Not_Exist {
+		return false
+	}
+	content := fmt.tprintf("%s%s\n%s\n", CLAIM_METADATA_V2_HEADER, record_digest, remaining_digest)
+	if os.write_entire_file_from_string(marker_path, content) != nil {
+		return false
+	}
+	dir, _ := claim_destination_dir(path)
+	_ = sync_claim_dir(dir)
+	return true
+}
+
+@(private)
+read_partial_remove_marker :: proc(path: string) -> (record_digest, remaining_digest: string, ok: bool) {
+	marker_path := partial_remove_marker_path(path)
+	if fi, ferr := os.lstat(marker_path, context.temp_allocator); ferr == nil {
+		is_regular := fi.type == .Regular
+		os.file_info_delete(fi, context.temp_allocator)
+		if !is_regular {
+			return "", "", false
+		}
+	} else {
+		return "", "", false
+	}
+	data, rerr := os.read_entire_file(marker_path, context.temp_allocator)
+	if rerr != nil {
+		return "", "", false
+	}
+	defer delete(data, context.temp_allocator)
+	content := string(data)
+	if !strings.has_prefix(content, CLAIM_METADATA_V2_HEADER) {
+		return "", "", false
+	}
+	rest := content[len(CLAIM_METADATA_V2_HEADER):]
+	nl := strings.index_byte(rest, '\n')
+	if nl < 0 {
+		return "", "", false
+	}
+	record_digest = strings.clone(rest[:nl], context.temp_allocator)
+	remaining_digest = strings.clone(strings.trim_right(rest[nl + 1:], "\n"), context.temp_allocator)
+	if !store.is_valid_sha256(record_digest) ||
+	   (len(remaining_digest) > 0 && !store.is_valid_sha256(remaining_digest)) {
+		return "", "", false
+	}
+	return record_digest, remaining_digest, true
+}
+
+@(private)
+remove_partial_remove_marker :: proc(path: string) -> bool {
+	if rerr := os.remove(partial_remove_marker_path(path)); rerr != nil && rerr != .Not_Exist {
+		return false
+	}
+	return true
 }
 
 // remove_claim_metadata deletes a settled claim's metadata file
@@ -2175,6 +2393,9 @@ index_stranded_claim :: proc(index: ^Stranded_Claim_Index, dir, claim_name, meta
 	for &existing in index.claims {
 		if existing.claim_path == claim_path && !existing.settled {
 			existing.active = active
+			if len(existing.meta_path) == 0 && len(meta_name) > 0 {
+				existing.meta_path = strings.clone(fmt.tprintf("%s/%s", dir, meta_name))
+			}
 			return
 		}
 	}
@@ -2321,9 +2542,25 @@ ensure_stranded_claims_scanned :: proc(index: ^Stranded_Claim_Index, dir: string
 					}
 					continue
 				}
-				// Not a metadata stem: an encoded claim for a
-				// basename ending in the metadata suffix, judged
-				// by the encoded parse below.
+				// An encoded claim's partial-removal metadata
+				// (v2): the stem parses as an encoded claim and
+				// that claim entry is present beside it. Without
+				// the stem entry this name is instead an encoded
+				// claim for a basename ending in the metadata
+				// suffix, judged by the encoded parse below.
+				if pid, claim_base, encoded_ok := parse_claim_entry_name(prefix, stem); encoded_ok {
+					meta_path := fmt.tprintf("%s/%s", dir, info.name)
+					partial_base, _, _, partial_ok := read_partial_claim_metadata(meta_path)
+					if stem in present || (partial_ok && partial_base == claim_base) {
+						active := !claim_recoverable_pid(pid, stem)
+						base := claim_base
+						if meta_base, meta_ok := read_claim_metadata(meta_path); meta_ok {
+							base = meta_base
+						}
+						index_stranded_claim(index, dir, stem, info.name, prefix, base, active)
+						continue
+					}
+				}
 			}
 			if pid, claim_base, ok := parse_claim_entry_name(prefix, info.name); ok {
 				active := !claim_recoverable_pid(pid, info.name)
@@ -5700,7 +5937,19 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 		if current_digest != record.digest {
 			return true // replacement preserved
 		}
-		return remove_cask_artifact(record.path, record.tree)
+		if remove_cask_artifact(record.path, record.tree) {
+			return true
+		}
+		// Partial removal without an atomic claim: the
+		// remainder's changed digest would read as a foreign
+		// replacement next pass, completing the record with
+		// owned files left behind. Persist the obligation
+		// marker so the next pass retries the remainder.
+		remaining_digest, _ := cask_artifact_digest(record.path, record.tree)
+		if !write_partial_remove_marker(record.path, record.digest, remaining_digest) {
+			fmt.printf("ubrew: could not record partial-removal obligation for %s; leaving it in place\n", record.path)
+		}
+		return false
 	case .Failed, .Exhausted:
 		// No atomic claim: a plain remove could delete a
 		// competitor's replacement. Confirmed absence, a
@@ -5725,6 +5974,21 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 	claimed_digest, digest_ok := cask_artifact_digest(claim_path, record.tree)
 	if digest_ok && claimed_digest == record.digest {
 		if !remove_cask_artifact(claim_path, record.tree) {
+			// Partial removal: retain the claim with a
+			// partial-removal obligation (v2 metadata)
+			// instead of restoring the remainder, whose
+			// changed digest the next pass would judge a
+			// foreign replacement and complete the record
+			// over the owned files left behind. Recovery
+			// retries the remainder until it is gone; only
+			// if the obligation cannot be recorded does the
+			// remainder go back to its destination.
+			_, base := claim_destination_dir(record.path)
+			remaining_digest, _ := cask_artifact_digest(claim_path, record.tree)
+			if _, meta_ok := write_partial_claim_metadata(claim_path, base, record.digest, remaining_digest); meta_ok {
+				fmt.printf("ubrew: partial removal of %s retained at %s for retry\n", record.path, claim_path)
+				return false
+			}
 			if restore_claim(index, claim_path, record.path) {
 				_ = remove_claim_metadata(meta_path)
 			} else {
@@ -5811,9 +6075,39 @@ recover_copied_artifact_claims :: proc(index: ^Stranded_Claim_Index, record: Cas
 			}
 			continue
 		}
+		// A partial-removal obligation (v2 metadata) proves
+		// the claim is owned remainder from a failed removal,
+		// whatever its current digest: retry deleting it
+		// until gone, updating the remainder digest on each
+		// failure. A remainder matching neither recorded
+		// digest was changed by someone else since and is
+		// preserved as foreign below.
+		if partial_base, partial_record_digest, partial_remaining, partial_ok := read_partial_claim_metadata(claim.meta_path); partial_ok && partial_base == claim.base {
+			claimed_digest, digest_ok := cask_artifact_digest(claim.claim_path, record.tree)
+			foreign_change := digest_ok && len(partial_remaining) > 0 &&
+				claimed_digest != partial_remaining && claimed_digest != partial_record_digest
+			if !foreign_change {
+				if remove_cask_artifact(claim.claim_path, record.tree) {
+					if !settle_stranded_claim(claim) {
+						complete = false
+					}
+				} else {
+					remaining_digest, _ := cask_artifact_digest(claim.claim_path, record.tree)
+					_, _ = write_partial_claim_metadata(claim.claim_path, claim.base, partial_record_digest, remaining_digest)
+					complete = false
+				}
+				continue
+			}
+		}
 		claimed_digest, digest_ok := cask_artifact_digest(claim.claim_path, record.tree)
 		if digest_ok && len(record.digest) > 0 && claimed_digest == record.digest {
 			if !remove_cask_artifact(claim.claim_path, record.tree) {
+				// Partial removal during recovery: record the
+				// obligation so the next pass retries the
+				// remainder instead of judging its changed
+				// digest foreign and restoring it.
+				remaining_digest, _ := cask_artifact_digest(claim.claim_path, record.tree)
+				_, _ = write_partial_claim_metadata(claim.claim_path, claim.base, record.digest, remaining_digest)
 				complete = false
 				continue
 			}
@@ -5906,13 +6200,24 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 		// (artifact_path_confirmed_absent rejects them), and
 		// the general owned-link path keeps its stricter
 		// uninspectable-is-incomplete policy.
-		// Absence is accepted only after stranded copied-artifact
-		// claims beside the destination are settled (see
-		// recover_copied_artifact_claims): the claimed entry may
-		// be the recorded artifact hidden under its claim name.
-		// A restored foreign entry falls through to the ordinary
-		// judging below. Symlink records recover claims through
-		// the owned-link path instead.
+		// Confirmed ancestor absence is judged before claim
+		// recovery: a non-directory or missing ancestor (e.g.
+		// bin replaced by a regular file) proves neither the
+		// artifact nor any claim sibling under that ancestor
+		// can exist, while recovery cannot even enumerate the
+		// directory and would fail every retry, retaining the
+		// Caskroom entry forever. Only the artifact itself
+		// missing (parent present) is not confirmed absence,
+		// so stranded-claim recovery below still runs then:
+		// the claimed entry may be the recorded artifact
+		// hidden under its claim name. A restored foreign
+		// entry falls through to the ordinary judging below.
+		// Symlink records recover claims through the
+		// owned-link path instead.
+		if artifact_path_confirmed_absent(record.path) {
+			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+			continue
+		}
 		if !record.symlink {
 			// Recovery runs even when the destination exists:
 			// a replacement recreated after the claim was
@@ -5926,10 +6231,55 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 				ok = false
 				continue
 			}
-		}
-		if artifact_path_confirmed_absent(record.path) {
-			clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
-			continue
+			// A partial-removal marker (unsupported-claim
+			// filesystem) keeps the cleanup obligation for a
+			// remainder whose digest no longer matches the
+			// record: retry deleting it until gone instead of
+			// judging it a foreign replacement. A remainder
+			// matching neither recorded digest was changed by
+			// someone else: drop the marker and judge it
+			// ordinarily below.
+			if marker_record_digest, marker_remaining, marker_ok := read_partial_remove_marker(record.path); marker_ok {
+				if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == .Not_Exist {
+					if !remove_partial_remove_marker(record.path) {
+						ok = false
+					}
+					clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+					continue
+				}
+				current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
+				foreign_change := digest_ok && len(marker_remaining) > 0 &&
+					current_digest != marker_remaining && current_digest != marker_record_digest
+				if !foreign_change {
+					if !digest_ok {
+						ok = false
+						continue
+					}
+					effective := record
+					effective.digest = current_digest
+					if remove_copied_cask_artifact_claimed(effective, idx) {
+						if !remove_partial_remove_marker(record.path) {
+							ok = false
+						}
+					} else {
+						// Refresh the obligation with the
+						// original record digest and the new
+						// remainder, unless the remainder was
+						// claimed (its v2 metadata now carries
+						// the obligation and the destination is
+						// absent; the marker is retired by the
+						// absent branch once recovery settles).
+						if _, ferr := os.lstat(record.path, context.temp_allocator); ferr == nil {
+							remaining_digest, _ := cask_artifact_digest(record.path, record.tree)
+							_ = write_partial_remove_marker(record.path, marker_record_digest, remaining_digest)
+						}
+						ok = false
+					}
+					clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+					continue
+				}
+				_ = remove_partial_remove_marker(record.path)
+			}
 		}
 		is_symlink := record.symlink
 		if !is_symlink {

@@ -2610,6 +2610,61 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	testing.expect(t, cn.sha256_declared, "no_check sha256 declared")
 	testing.expect_value(t, cn.sha256, "no_check")
 
+	// Parenthesized call forms resolve like the bare forms:
+	// sha256(:no_check) is the explicit opt-out, not an
+	// unresolved declaration, and sha256("...") is the value.
+	paren_no_check := "cask \"paren-no-check-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256(:no_check)\n" +
+		"end\n"
+	cp, okp := parse_ruby_cask(paren_no_check, "paren-no-check-app")
+	defer destroy_ruby_cask(cp)
+	testing.expect(t, okp, "parenthesized no_check cask parses")
+	testing.expect_value(t, cp.sha256, "no_check")
+	paren_sha := "cask \"paren-sha-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256(\"" + sha + "\")\n" +
+		"end\n"
+	cq, okq := parse_ruby_cask(paren_sha, "paren-sha-app")
+	defer destroy_ruby_cask(cq)
+	testing.expect(t, okq, "parenthesized sha256 cask parses")
+	testing.expect_value(t, cq.sha256, sha)
+
+	// A macOS arch opt-out must not override the declared
+	// Linux checksum: intel: names the macOS value, the
+	// x86_64_linux: key is selected on Linux x64. The
+	// reverse mixed declaration selects the Linux opt-out.
+	mixed := "sha256 intel: :no_check, x86_64_linux: \"" + sha + "\"\n"
+	picked := pick_sha256_for_host(mixed, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked)
+	testing.expect_value(t, picked, sha)
+	mixed_reverse := "sha256 intel: \"" + sha + "\", x86_64_linux: :no_check\n"
+	picked_reverse := pick_sha256_for_host(mixed_reverse, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_reverse)
+	testing.expect_value(t, picked_reverse, "no_check")
+
+	// Directive-like lines inside a multiline quoted string
+	// are caveats text, not binary/artifact directives.
+	quoted_directives := "cask \"quoted-directives-app\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  caveats '\n" +
+		"binary \"documentation-only\"\n" +
+		"artifact \"documentation-only.desktop\"\n" +
+		"'\n" +
+		"end\n"
+	cd, okd := parse_ruby_cask(quoted_directives, "quoted-directives-app")
+	defer destroy_ruby_cask(cd)
+	testing.expect(t, okd, "quoted directives cask parses")
+	testing.expect_value(t, len(cd.binaries), 1)
+	if len(cd.binaries) == 1 {
+		testing.expect_value(t, cd.binaries[0], "app")
+	}
+	testing.expect_value(t, len(cd.artifact_sources), 0)
+
 	// A sha256 mention after a semicolon inside a caveats
 	// string or a comment is not a declaration: masking must
 	// precede statement splitting, or the empty checksum is

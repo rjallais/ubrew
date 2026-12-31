@@ -135,6 +135,12 @@ test_install_history_ops_matrix :: proc(t: ^testing.T) {
 	testing.expect(t, unknown_version_history_failed(true, false), "owed record, unknown version fails batch")
 	testing.expect(t, !unknown_version_history_failed(true, true), "owed record with version ok")
 	testing.expect(t, !unknown_version_history_failed(false, false), "nothing owed, unknown version ok")
+	// The first owed Uninstall (the current removal itself,
+	// no preceding obligation) must reach submission: only a
+	// preceding superseded-removal obligation blocks it.
+	testing.expect(t, batch_preceding_uninstall_settled(true, false), "first owed Uninstall reaches submission")
+	testing.expect(t, !batch_preceding_uninstall_settled(true, true), "preceding obligation blocks until submitted")
+	testing.expect(t, batch_preceding_uninstall_settled(false, false), "no Uninstall owed is settled")
 }
 
 @(test)
@@ -4655,6 +4661,59 @@ test_deferred_recovery_foreign_record_not_replaced :: proc(t: ^testing.T) {
 		defer destroy_deferred_recovery_payload(&kept2)
 		testing.expect_value(t, kept2.version, "1.0")
 	}
+}
+
+// An unreadable record at the legacy or current path is
+// inconclusive, not absent: path derivation returns that
+// record (so readers see read_failed and retain recovery
+// instead of losing its evidence) and a replacing persist
+// refuses rather than overwriting a record that may belong
+// to the colliding formula.
+@(test)
+test_deferred_recovery_unreadable_record_inconclusive :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-deferred-unreadable-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	defer delete(base, context.allocator)
+	defer os.remove_all(base)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	dir := deferred_recovery_dir(base)
+	_ = os.make_directory_all(dir, os.perm(0o755))
+	own := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "org/repo/foo",
+		version = "2.0",
+		snapshot_name = "org/repo/foo",
+		history_install_pending = true,
+	}
+
+	// Unreadable legacy record (symlink loop: ELOOP).
+	legacy_path := fmt.tprintf("%s/org_repo_foo-4242.json", dir)
+	testing.expect(t, os.symlink("org_repo_foo-4242.json", legacy_path) == nil, "seed unreadable legacy record")
+	path, inconclusive := deferred_recovery_path_ex(base, "org/repo/foo", 4242)
+	testing.expect(t, inconclusive, "unreadable legacy record is inconclusive")
+	testing.expect_value(t, path, legacy_path)
+	testing.expect(t, !persist_deferred_recovery(base, own), "persist refuses over unreadable legacy record")
+	_, _, read_failed := load_deferred_recovery(path, "org/repo/foo")
+	testing.expect(t, read_failed, "reader sees the unreadable legacy record")
+	_ = os.remove(legacy_path)
+
+	// Unreadable record at the current-key path, which the
+	// colliding formula org_2frepo_2ffoo may own.
+	current_path := fmt.tprintf("%s/org_2frepo_2ffoo-4242.json", dir)
+	testing.expect(t, os.symlink("org_2frepo_2ffoo-4242.json", current_path) == nil, "seed unreadable current-key record")
+	path, inconclusive = deferred_recovery_path_ex(base, "org/repo/foo", 4242)
+	testing.expect(t, inconclusive, "unreadable current-key record is inconclusive")
+	testing.expect_value(t, path, current_path)
+	testing.expect(t, !persist_deferred_recovery(base, own), "persist refuses over unreadable current-key record")
+	// The no-replace writer cannot overwrite it either: it
+	// reports the occupied path as existed, so evidence goes
+	// to a supplement instead of replacing the record.
+	persisted, existed := persist_deferred_recovery_no_replace_existed(base, own)
+	testing.expect(t, persisted && existed, "no-replace persist reports occupied unreadable path")
 }
 
 // Removal-fact merges prefer the pair naming the prior

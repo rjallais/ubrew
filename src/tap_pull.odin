@@ -3535,6 +3535,22 @@ tap_ssh_rewrite_embedded_batch_mode_mapped :: proc(
 	raw_ctx: []u8,
 	complete: bool,
 ) -> (string, bool) {
+	// A heredoc inside the embedded script: its body is data,
+	// not command text. Tokenizing the whole script selected
+	// an `ssh -oBatchMode=no` spelled in the body as the
+	// invocation and rewrote the data. Preserve the heredoc
+	// prefix byte-exact and rewrite only the command text
+	// after the delimiter line, through the sliced raw
+	// mapping; an unterminated heredoc (or no transport after
+	// it) reports unhandled so the caller's outer insertion
+	// enforces the option in the forwarded arguments instead.
+	if prefix_end, found, heredoc_ok := tap_shell_heredoc_split(script); found {
+		if !heredoc_ok || prefix_end >= len(script) {
+			return raw_script, false
+		}
+		return tap_ssh_rewrite_embedded_batch_mode_mapped(raw_script, script[prefix_end:],
+			raw_starts[prefix_end:], raw_ends[prefix_end:], raw_ctx[prefix_end:], complete)
+	}
 	inner := tap_shell_words(script)
 	if len(inner) == 0 {
 		return raw_script, false
@@ -3835,6 +3851,22 @@ tap_plink_rewrite_embedded_batch_flag_mapped :: proc(
 	raw_ctx: []u8,
 	complete: bool,
 ) -> (string, bool) {
+	// A heredoc inside the embedded script: its body is data,
+	// not command text. Tokenizing the whole script selected
+	// an `ssh -oBatchMode=no` spelled in the body as the
+	// invocation and rewrote the data. Preserve the heredoc
+	// prefix byte-exact and rewrite only the command text
+	// after the delimiter line, through the sliced raw
+	// mapping; an unterminated heredoc (or no transport after
+	// it) reports unhandled so the caller's outer insertion
+	// enforces the option in the forwarded arguments instead.
+	if prefix_end, found, heredoc_ok := tap_shell_heredoc_split(script); found {
+		if !heredoc_ok || prefix_end >= len(script) {
+			return raw_script, false
+		}
+		return tap_plink_rewrite_embedded_batch_flag_mapped(raw_script, script[prefix_end:],
+			raw_starts[prefix_end:], raw_ends[prefix_end:], raw_ctx[prefix_end:], complete)
+	}
 	inner := tap_shell_words(script)
 	if len(inner) == 0 {
 		return raw_script, false

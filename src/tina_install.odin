@@ -475,6 +475,25 @@ deferred_supplement_key :: proc(name: string) -> string {
 // therefore always created under the unambiguous key.
 @(private)
 deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
+	path, _ := deferred_recovery_path_ex(root, name, pid)
+	return path
+}
+
+// deferred_recovery_path_ex is deferred_recovery_path plus the
+// inconclusive verdict: a record at the legacy or current path
+// exists but could not be read, so its ownership is unknown —
+// it may be this formula's own record (whose evidence, e.g.
+// target_retained, readers must not lose by looking at another
+// path) or the colliding other formula's (which a replacing
+// write must never overwrite). The returned path is the
+// unreadable record itself, so readers loading it see
+// read_failed and retain recovery; replacing writers must
+// refuse while inconclusive (persist_deferred_recovery does).
+// A no-replace writer may still publish beside it: the rename
+// cannot overwrite the occupied path and reports existed, so
+// its evidence goes to a supplement instead.
+@(private)
+deferred_recovery_path_ex :: proc(root, name: string, pid: posix.pid_t) -> (path: string, inconclusive: bool) {
 	current := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_main_key(name), pid)
 	alt := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), deferred_recovery_alt_key(name, 239), pid)
 	// An own record already in the alternate namespace stays
@@ -484,36 +503,57 @@ deferred_recovery_path :: proc(root, name: string, pid: posix.pid_t) -> string {
 	// settles first.
 	if payload, ok, read_failed := load_deferred_recovery(alt, name); ok {
 		destroy_deferred_recovery_payload(&payload)
-		return alt
+		return alt, false
 	} else if read_failed {
 		// The alternate record exists but could not be read
 		// (only a confirmed Not_Exist is absence): keep this
 		// attempt on the alternate path rather than splitting
 		// it across alt and current when the read recovers.
-		return alt
+		// The alternate namespace is this formula's alone
+		// (~v2~ cannot start another formula's key), so the
+		// unreadable record is its own torn record, not an
+		// ownership question.
+		return alt, false
 	}
 	legacy_key := deferred_recovery_legacy_key(name, 239)
 	if legacy_key != deferred_recovery_main_key(name) {
 		legacy := fmt.tprintf("%s/%s-%d.json", deferred_recovery_dir(root), legacy_key, pid)
-		if payload, ok, _ := load_deferred_recovery(legacy, name); ok {
+		if payload, ok, read_failed := load_deferred_recovery(legacy, name); ok {
 			destroy_deferred_recovery_payload(&payload)
-			return legacy
+			return legacy, false
+		} else if read_failed {
+			// Unreadable legacy record: ownership unknown
+			// (this formula's earlier-build record, or the
+			// colliding formula's). Returning the current
+			// path hid its evidence from readers' unreadable
+			// guards and let a replacing write proceed as if
+			// no record existed.
+			return legacy, true
 		}
 	}
 	// A valid record belonging to another formula at the
 	// current path (see deferred_recovery_alt_key) is never
 	// replaced: new records go to the alternate namespace,
-	// which every scanner reads. An unreadable or invalid
+	// which every scanner reads. An invalid-but-readable
 	// record keeps the current path — it may be this
 	// formula's own torn record, and the write paths'
-	// existing contracts govern it.
-	if payload, ok, _, foreign_record := load_deferred_recovery_ex(current, name); foreign_record {
+	// existing contracts govern it. An unreadable record is
+	// inconclusive (below): ownership cannot be inspected.
+	if payload, ok, read_failed, foreign_record := load_deferred_recovery_ex(current, name); foreign_record {
 		destroy_deferred_recovery_payload(&payload)
-		return alt
+		return alt, false
 	} else if ok {
 		destroy_deferred_recovery_payload(&payload)
+	} else if read_failed {
+		// Unreadable record at the current path: it may be
+		// the colliding formula's record (org/repo/foo's key
+		// is org_2frepo_2ffoo's plain name), so a replacing
+		// rename here could overwrite that formula's
+		// recovery record. Inconclusive until it can be
+		// inspected.
+		return current, true
 	}
-	return current
+	return current, false
 }
 
 // deferred_recovery_main_at_path reports whether the record at
@@ -663,7 +703,15 @@ persist_deferred_recovery :: proc(root: string, payload: Deferred_Recovery_Paylo
 	if !deferred_recovery_payload_valid(payload, payload.name) {
 		return false
 	}
-	return persist_payload_to_path(deferred_recovery_path(root, payload.name, posix.pid_t(payload.pid)), payload)
+	path, inconclusive := deferred_recovery_path_ex(root, payload.name, posix.pid_t(payload.pid))
+	if inconclusive {
+		// Replacing an unreadable record whose ownership is
+		// unknown could overwrite the colliding formula's
+		// recovery state; refuse and let the caller retain
+		// its obligation for a later retry.
+		return false
+	}
+	return persist_payload_to_path(path, payload)
 }
 
 // deferred_recovery_persist_fail_next is a test seam: when > 0, the
@@ -5381,6 +5429,17 @@ snapshot_old_version :: proc(name: string, allocator := context.allocator) -> st
 	return ""
 }
 
+// batch_preceding_uninstall_settled reports whether the
+// Uninstall obligation preceding this attempt's own removal
+// (a superseded owned removal) still blocks submission: only
+// an owed preceding obligation does. The current removal's
+// own Uninstall is submitted after it and gates the Install
+// on its settlement; it is never itself the blocker.
+@(private)
+batch_preceding_uninstall_settled :: proc(ops_uninstall, preceding_obligation_owed: bool) -> bool {
+	return !ops_uninstall || !preceding_obligation_owed
+}
+
 // run_parallel_install_tina installs a batch (n >= 2; singles stay in-process
 // via the fast path) as supervised __install-one children driven by core:nbio,
 // then applies history in index order through a local History_Writer.
@@ -6424,10 +6483,17 @@ run_parallel_install_tina :: proc(
 		   child_report.removed_version != removed_version {
 			owned_obligation = child_report.removed_version
 		}
-		uninstall_settled := !ops.uninstall ||
-			((!removed_owned || removed_version_preserved) &&
-				(len(owned_obligation) == 0 ||
-					preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation)))
+		// preceding_uninstall_settled tracks only the
+		// obligation owed before this attempt's own Uninstall
+		// (the superseded owned removal above): when the
+		// current removal is itself the owed Uninstall, it
+		// must still reach submission below. Folding it into
+		// this initialization left uninstall_settled=false
+		// with no submission attempted, so a successful
+		// supervised batch recorded neither event.
+		preceding_obligation_owed := len(owned_obligation) > 0 &&
+			!preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation)
+		uninstall_settled := batch_preceding_uninstall_settled(ops.uninstall, preceding_obligation_owed)
 		if ops.uninstall && len(owned_obligation) > 0 &&
 		   !preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation) {
 			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = owned_obligation, event_id = uninstall_event_id(event_id_base, owned_obligation)})
