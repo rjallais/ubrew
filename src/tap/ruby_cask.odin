@@ -1735,6 +1735,100 @@ ruby_masked_code_line :: proc(code_line: string, locals: []string) -> string {
 	return strip_quoted_literals(masked, context.temp_allocator, locals)
 }
 
+@(private)
+is_ruby_ws :: proc(b: u8) -> bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\f' || b == '\v'
+}
+
+@(private)
+ruby_trim_ws :: proc(s: string) -> string {
+	start := 0
+	for start < len(s) && is_ruby_ws(s[start]) {
+		start += 1
+	}
+	end := len(s)
+	for end > start && is_ruby_ws(s[end - 1]) {
+		end -= 1
+	}
+	return s[start:end]
+}
+
+@(private)
+ruby_is_directive :: proc(trimmed, kw: string) -> bool {
+	if !strings.has_prefix(trimmed, kw) {
+		return false
+	}
+	if len(trimmed) == len(kw) {
+		return true
+	}
+	next := trimmed[len(kw)]
+	return is_ruby_ws(next) || next == '('
+}
+
+// ruby_sha256_key_after finds key as a whole word/symbol in a masked
+// sha256 directive statement (after the leading `sha256` keyword) and
+// returns the byte offset immediately after key, or -1 if absent.
+@(private)
+ruby_sha256_key_after :: proc(stmt, key: string) -> int {
+	trimmed := ruby_trim_ws(stmt)
+	if !ruby_is_directive(trimmed, "sha256") {
+		return -1
+	}
+	base := len(stmt) - len(trimmed) + len("sha256")
+	rest := trimmed[len("sha256"):]
+	start := 0
+	for {
+		idx := strings.index(rest[start:], key)
+		if idx < 0 {
+			return -1
+		}
+		at := start + idx
+		if at == 0 || !is_ident_cont(rest[at - 1]) {
+			return base + at + len(key)
+		}
+		start = at + len(key)
+	}
+}
+
+// ruby_sha256_has_key reports whether any sha256 directive in src
+// declares the given candidate key (in masked code, including
+// continuation lines).
+@(private)
+ruby_sha256_has_key :: proc(src, key: string) -> bool {
+	noncode := Ruby_Noncode_Tracker{track_quotes = true}
+	stmt := ""
+	in_stmt := false
+	for line in strings.split(src, "\n", context.temp_allocator) {
+		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if !is_code {
+			continue
+		}
+		masked := ruby_masked_code_line(code_line, noncode.line_locals)
+		for segment in strings.split(masked, ";", context.temp_allocator) {
+			trimmed := ruby_trim_ws(segment)
+			if !in_stmt {
+				if ruby_is_directive(trimmed, "sha256") {
+					stmt = trimmed
+					in_stmt = true
+				} else {
+					continue
+				}
+			} else {
+				stmt = fmt.tprintf("%s %s", stmt, trimmed)
+			}
+			if strings.has_suffix(trimmed, ",") {
+				continue
+			}
+			if ruby_sha256_key_after(stmt, key) >= 0 {
+				return true
+			}
+			in_stmt = false
+			stmt = ""
+		}
+	}
+	return in_stmt && ruby_sha256_key_after(stmt, key) >= 0
+}
+
 // ruby_sha256_no_check reports whether a sha256 directive in
 // src explicitly opts out with :no_check, bare or under one
 // of the host candidate keys. Judged on masked code, so a
@@ -1743,8 +1837,11 @@ ruby_masked_code_line :: proc(code_line: string, locals: []string) -> string {
 // not mask this host's opt-out.
 @(private)
 ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
-	no_check_at :: proc(s: string) -> bool {
-		trimmed := strings.trim_space(s)
+	no_check_at :: proc(s: string, allow_rocket := false) -> bool {
+		trimmed := ruby_trim_ws(s)
+		if allow_rocket && strings.has_prefix(trimmed, "=>") {
+			trimmed = ruby_trim_ws(trimmed[2:])
+		}
 		if !strings.has_prefix(trimmed, ":no_check") {
 			return false
 		}
@@ -1752,13 +1849,13 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 		return len(rest) == 0 || !is_ident_cont(rest[0])
 	}
 	stmt_is_no_check :: proc(stmt: string, candidates: []string) -> bool {
-		trimmed := strings.trim_space(stmt)
-		if !strings.has_prefix(trimmed, "sha256") {
+		trimmed := ruby_trim_ws(stmt)
+		if !ruby_is_directive(trimmed, "sha256") {
 			return false
 		}
 		rest := trimmed[len("sha256"):]
 		// Parenthesized call form: sha256(:no_check).
-		if bare := strings.trim_space(rest); strings.has_prefix(bare, "(") {
+		if bare := ruby_trim_ws(rest); strings.has_prefix(bare, "(") {
 			if no_check_at(bare[1:]) {
 				return true
 			}
@@ -1767,18 +1864,9 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 			return true
 		}
 		for cand in candidates {
-			start := 0
-			for {
-				idx := strings.index(rest[start:], cand)
-				if idx < 0 {
-					break
-				}
-				at := start + idx
-				if (at == 0 || !is_ident_cont(rest[at - 1])) &&
-				   no_check_at(rest[at + len(cand):]) {
-					return true
-				}
-				start = at + len(cand)
+			if after_idx := ruby_sha256_key_after(trimmed, cand); after_idx >= 0 &&
+			   no_check_at(trimmed[after_idx:], true) {
+				return true
 			}
 		}
 		return false
@@ -1793,10 +1881,9 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 		}
 		masked := ruby_masked_code_line(code_line, noncode.line_locals)
 		for segment in strings.split(masked, ";", context.temp_allocator) {
-			trimmed := strings.trim_space(segment)
+			trimmed := ruby_trim_ws(segment)
 			if !in_stmt {
-				if trimmed == "sha256" || strings.has_prefix(trimmed, "sha256 ") ||
-				   strings.has_prefix(trimmed, "sha256\t") || strings.has_prefix(trimmed, "sha256(") {
+				if ruby_is_directive(trimmed, "sha256") {
 					stmt = trimmed
 					in_stmt = true
 				} else {
@@ -1805,7 +1892,7 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 			} else {
 				stmt = fmt.tprintf("%s %s", stmt, trimmed)
 			}
-			if strings.has_suffix(strings.trim_space(segment), ",") {
+			if strings.has_suffix(trimmed, ",") {
 				continue // statement continues on the next line
 			}
 			if stmt_is_no_check(stmt, candidates) {
@@ -1833,14 +1920,26 @@ ruby_source_declares_sha256 :: proc(src: string) -> bool {
 		}
 		masked := ruby_masked_code_line(code_line, noncode.line_locals)
 		for segment in strings.split(masked, ";", context.temp_allocator) {
-			trimmed := strings.trim_space(segment)
-			if trimmed == "sha256" || strings.has_prefix(trimmed, "sha256 ") ||
-			   strings.has_prefix(trimmed, "sha256\t") || strings.has_prefix(trimmed, "sha256(") {
+			trimmed := ruby_trim_ws(segment)
+			if ruby_is_directive(trimmed, "sha256") {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+@(private)
+ruby_paren_delta :: proc(unquoted: string) -> int {
+	delta := 0
+	for i := 0; i < len(unquoted); i += 1 {
+		if unquoted[i] == '(' {
+			delta += 1
+		} else if unquoted[i] == ')' {
+			delta -= 1
+		}
+	}
+	return delta
 }
 
 extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: string) {
@@ -1867,6 +1966,33 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	picked_url := ""
 	picked_sha := ""
 
+	in_sha_cont := false
+	sha_stmt := strings.builder_make(context.temp_allocator)
+	defer strings.builder_destroy(&sha_stmt)
+	sha_paren_depth := 0
+	sha_ignore := false
+	sha_in_linux := false
+	sha_active := false
+
+	flush_sha_stmt :: proc(
+		stmt: string,
+		ignore, in_linux_scope, active: bool,
+		picked_sha, toplevel_sha: ^string,
+	) {
+		if ignore || len(stmt) == 0 {
+			return
+		}
+		if in_linux_scope {
+			if active {
+				if picked_sha^ != "" { delete(picked_sha^) }
+				picked_sha^ = strings.clone(stmt, context.allocator)
+			}
+		} else {
+			if toplevel_sha^ != "" { delete(toplevel_sha^) }
+			toplevel_sha^ = strings.clone(stmt, context.allocator)
+		}
+	}
+
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	// A url/sha256 directive sharing its line with a trailing block
 	// closure (`url "..."; end`) is extracted under the current scope
@@ -1877,7 +2003,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(code_line)
+		trimmed := ruby_trim_ws(code_line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -1903,9 +2029,33 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		// the following platform blocks.
 		masked := trimmed
 		if comment_idx := find_unquoted_comment_index(masked, noncode.line_locals); comment_idx >= 0 {
-			masked = strings.trim_space(masked[:comment_idx])
+			masked = ruby_trim_ws(masked[:comment_idx])
 		}
 		unquoted_masked := strip_quoted_literals(masked, context.temp_allocator, noncode.line_locals)
+		if in_sha_cont {
+			if is_ruby_block_closer(ruby_trim_ws(unquoted_masked)) {
+				if semi := strings.index(unquoted_masked, ";"); semi >= 0 &&
+				   ruby_end_token_count(unquoted_masked[semi + 1:]) > 0 {
+					pending_block_close = ruby_end_token_count(unquoted_masked[semi + 1:])
+					masked = ruby_trim_ws(masked[:semi])
+					unquoted_masked = ruby_trim_ws(unquoted_masked[:semi])
+				}
+			}
+			if len(masked) > 0 {
+				strings.write_byte(&sha_stmt, ' ')
+				strings.write_string(&sha_stmt, masked)
+			}
+			sha_paren_depth += ruby_paren_delta(unquoted_masked)
+			if sha_paren_depth < 0 {
+				sha_paren_depth = 0
+			}
+			if !strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") && sha_paren_depth == 0 {
+				flush_sha_stmt(strings.to_string(sha_stmt), sha_ignore, sha_in_linux, sha_active, &picked_sha, &toplevel_sha)
+				strings.builder_reset(&sha_stmt)
+				in_sha_cont = false
+			}
+			continue
+		}
 		is_block_start := false
 		if ruby_has_do_token(unquoted_masked) {
 			is_block_start = true
@@ -1932,17 +2082,19 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		// `; end` suffix after a multiline literal closes; it is
 		// judged on the masked line above so a quoted " end"
 		// cannot close a block.
-		if is_ruby_block_closer(strings.trim_space(unquoted_masked)) {
+		if is_ruby_block_closer(ruby_trim_ws(unquoted_masked)) {
 			// Directive before the trailing closure: keep the
 			// directive (under the scope the closure ends) and
 			// defer the closure to the next line. The masked line
 			// is length-preserving, so its `; end` index cuts the
 			// original directive text at the same place.
-			if strings.has_prefix(trimmed, "url ") || strings.has_prefix(trimmed, "sha256 ") {
+			if ruby_is_directive(trimmed, "url") || ruby_is_directive(trimmed, "sha256") {
 				if semi := strings.index(unquoted_masked, ";"); semi >= 0 &&
 				   ruby_end_token_count(unquoted_masked[semi + 1:]) > 0 {
 					pending_block_close = ruby_end_token_count(unquoted_masked[semi + 1:])
-					trimmed = strings.trim_space(trimmed[:semi])
+					trimmed = ruby_trim_ws(trimmed[:semi])
+					masked = ruby_trim_ws(masked[:semi])
+					unquoted_masked = ruby_trim_ws(unquoted_masked[:semi])
 				} else {
 					nesting -= max(1, ruby_end_closer_count(unquoted_masked))
 					if nesting < 2 {
@@ -1993,16 +2145,47 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			}
 		}
 
-		is_url := strings.has_prefix(trimmed, "url ") || trimmed == "url"
-		is_sha := strings.has_prefix(trimmed, "sha256 ") || trimmed == "sha256"
+		is_url := ruby_is_directive(trimmed, "url")
+		is_sha := ruby_is_directive(trimmed, "sha256")
 
 		if !is_url && !is_sha {
 			continue
 		}
 
 		key := is_url ? "url" : "sha256"
-		rest := strings.trim_space(trimmed[len(key):])
+		rest := ruby_trim_ws(trimmed[len(key):])
 		if len(rest) == 0 {
+			continue
+		}
+
+		if is_sha {
+			active := false
+			if in_linux {
+				if in_kde_cond && is_kde {
+					active = true
+				} else if in_gnome_cond && is_gnome {
+					active = true
+				} else if in_fallback_cond && !is_kde && !is_gnome {
+					active = true
+				} else if !in_kde_cond && !in_gnome_cond && !in_fallback_cond {
+					active = true
+				}
+			}
+			paren_delta := ruby_paren_delta(unquoted_masked)
+			if paren_delta < 0 {
+				paren_delta = 0
+			}
+			if strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") || paren_delta > 0 {
+				strings.builder_reset(&sha_stmt)
+				strings.write_string(&sha_stmt, masked)
+				sha_paren_depth = paren_delta
+				sha_ignore = in_livecheck || in_macos
+				sha_in_linux = in_linux
+				sha_active = active
+				in_sha_cont = true
+				continue
+			}
+			flush_sha_stmt(masked, in_livecheck || in_macos, in_linux, active, &picked_sha, &toplevel_sha)
 			continue
 		}
 
@@ -2023,23 +2206,16 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 			}
 
 			if active {
-				if is_url {
-					if picked_url != "" { delete(picked_url) }
-					picked_url = strings.clone(trimmed, context.allocator)
-				} else {
-					if picked_sha != "" { delete(picked_sha) }
-					picked_sha = strings.clone(trimmed, context.allocator)
-				}
+				if picked_url != "" { delete(picked_url) }
+				picked_url = strings.clone(trimmed, context.allocator)
 			}
 		} else {
-			if is_url {
-				if toplevel_url != "" { delete(toplevel_url) }
-				toplevel_url = strings.clone(trimmed, context.allocator)
-			} else {
-				if toplevel_sha != "" { delete(toplevel_sha) }
-				toplevel_sha = strings.clone(trimmed, context.allocator)
-			}
+			if toplevel_url != "" { delete(toplevel_url) }
+			toplevel_url = strings.clone(trimmed, context.allocator)
 		}
+	}
+	if in_sha_cont {
+		flush_sha_stmt(strings.to_string(sha_stmt), sha_ignore, sha_in_linux, sha_active, &picked_sha, &toplevel_sha)
 	}
 
 	url_line = picked_url != "" ? picked_url : toplevel_url
@@ -4831,34 +5007,49 @@ pick_sha256_for_host :: proc(src, arch_key, os_key: string, host: Cask_Host) -> 
 		return strings.clone("no_check", context.allocator)
 	}
 	for cand in candidates {
+		if !ruby_sha256_has_key(src, cand) {
+			continue
+		}
 		if ruby_sha256_no_check(src, []string{cand}) {
 			return strings.clone("no_check", context.allocator)
 		}
 		if v := find_sha256_value_for_key(src, cand); len(v) > 0 {
 			return v
 		}
+		// The first declared host key did not resolve to :no_check
+		// or a quoted digest; reject it instead of falling through
+		// to an inactive platform's opt-out or digest.
+		return ""
 	}
 	// Fallback: first quoted string in any `sha256 ...` directive.
 	return extract_cask_string_field(src, "sha256")
 }
 
 eval_sha256_stmt :: proc(body, key: string) -> (val: string, ok: bool) {
+	masked := strip_quoted_literals(body, context.temp_allocator)
 	start_idx := 0
 	for {
-		idx := strings.index(body[start_idx:], key)
+		idx := strings.index(masked[start_idx:], key)
 		if idx < 0 {
 			break
 		}
 		actual_idx := start_idx + idx
 		// Make sure it matches as a whole word/symbol (not a substring of a larger identifier)
-		if actual_idx > 0 && is_ident_cont(body[actual_idx - 1]) {
+		if actual_idx > 0 && is_ident_cont(masked[actual_idx - 1]) {
 			start_idx = actual_idx + 1
 			continue
 		}
-		after := body[actual_idx + len(key):]
-		// Skip whitespace and `=>` (Ruby hash rocket), look for the quoted value.
-		if v, _ := read_first_quoted(after); len(v) > 0 {
-			return v, true
+		after := ruby_trim_ws(body[actual_idx + len(key):])
+		// Skip whitespace and optional `=>` (Ruby hash rocket); only accept a
+		// quoted value directly bound to this key so an unresolved expression
+		// cannot borrow a later key's quoted digest.
+		if strings.has_prefix(after, "=>") {
+			after = ruby_trim_ws(after[2:])
+		}
+		if len(after) > 0 && (after[0] == '"' || after[0] == '\'') {
+			if v, _ := read_quoted_string(after, 0); len(v) > 0 {
+				return v, true
+			}
 		}
 		start_idx = actual_idx + len(key)
 	}
@@ -4882,13 +5073,20 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 		if !is_code {
 			continue
 		}
-		trimmed := strings.trim_space(code_line)
+		trimmed := ruby_trim_ws(code_line)
+		if comment_idx := find_unquoted_comment_index(trimmed, noncode.line_locals); comment_idx >= 0 {
+			trimmed = ruby_trim_ws(trimmed[:comment_idx])
+		}
+		if len(trimmed) == 0 {
+			continue
+		}
+		unquoted := ruby_trim_ws(strip_quoted_literals(trimmed, context.temp_allocator, noncode.line_locals))
 		if in_sha256 {
 			// Continue appending until we hit a line that doesn't end with
 			// a comma (the statement is finished).
 			strings.write_string(&stmt, " ")
 			strings.write_string(&stmt, trimmed)
-			if !strings.has_suffix(trimmed, ",") {
+			if !strings.has_suffix(unquoted, ",") {
 				body := strings.to_string(stmt)
 				if val, ok := eval_sha256_stmt(body, key); ok {
 					return val
@@ -4898,10 +5096,10 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 			}
 			continue
 		}
-		if strings.has_prefix(trimmed, "sha256 ") || strings.has_prefix(trimmed, "sha256(") || trimmed == "sha256" {
+		if ruby_is_directive(trimmed, "sha256") {
 			strings.builder_reset(&stmt)
 			strings.write_string(&stmt, trimmed)
-			if !strings.has_suffix(trimmed, ",") {
+			if !strings.has_suffix(unquoted, ",") {
 				body := strings.to_string(stmt)
 				if val, ok := eval_sha256_stmt(body, key); ok {
 					return val
@@ -4911,6 +5109,11 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 			} else {
 				in_sha256 = true
 			}
+		}
+	}
+	if in_sha256 {
+		if val, ok := eval_sha256_stmt(strings.to_string(stmt), key); ok {
+			return val
 		}
 	}
 	return ""

@@ -3161,3 +3161,36 @@ test_validate_cask_replacement_undeclared_font :: proc(t: ^testing.T) {
 	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
 		"archive containing the declared font validates")
 }
+
+// Generic PNG artifact fallback must actually extract a PNG from
+// app.asar (via find_and_extract_asar_icon) before upgrade removes
+// the working cask.
+@(test)
+test_validate_cask_replacement_asar_icon :: proc(t: ^testing.T) {
+	base := test_cellar(t, "validate-asar-icon")
+	defer os.remove_all(base)
+	payload := fmt.tprintf("%s/payload", base)
+	mkdir_p(t, payload)
+	asar_path := fmt.tprintf("%s/resources/app.asar", payload)
+	testing.expect(t, create_synthetic_asar(asar_path, "README.txt", "no icon"), "create asar without any png")
+	archive := fmt.tprintf("%s/electron.tar.gz", base)
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive created")
+	replacement := cask.Cask{
+		token = "electron-app",
+		url = "https://example.invalid/electron.tar.gz",
+		artifacts = []cask.Artifact{cask.Generic_Artifact{source = "myicon.png", target = "myicon.png"}},
+	}
+	testing.expect(t, !validate_cask_replacement_at(replacement, archive, base),
+		"app.asar without extractable PNG must fail validation")
+	traversal := cask.Cask{
+		token = "electron-app",
+		url = "https://example.invalid/electron.tar.gz",
+		artifacts = []cask.Artifact{cask.Generic_Artifact{source = "../escape.png", target = "myicon.png"}},
+	}
+	testing.expect(t, create_synthetic_asar(asar_path, "myicon.png", "REALPNG"), "create asar with declared icon")
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive recreated")
+	testing.expect(t, !validate_cask_replacement_at(traversal, archive, base),
+		"unsafe PNG traversal path must fail validation")
+	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
+		"app.asar containing declared PNG validates")
+}

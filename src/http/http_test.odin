@@ -9,6 +9,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -550,6 +551,12 @@ fake_cookiefile_value: [256]u8
 @(private)
 fake_cookiefile_value_len: int
 @(private)
+fake_cookiejar_seen: int
+@(private)
+fake_cookiejar_value: [256]u8
+@(private)
+fake_cookiejar_value_len: int
+@(private)
 fake_bearer_value: [256]u8
 @(private)
 fake_bearer_value_len: int
@@ -700,7 +707,7 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			fake_low_speed_time_seen = true
 			fake_low_speed_time = value
 		}
-	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER || opt == .COOKIE || opt == .COOKIEFILE {
+	} else if opt == .AWS_SIGV4 || opt == .SSH_PRIVATE_KEYFILE || opt == .XOAUTH2_BEARER || opt == .COOKIE || opt == .COOKIEFILE || opt == .COOKIEJAR {
 		ap: intrinsics.c_va_list
 		intrinsics.c_va_start(&ap, args)
 		value := intrinsics.c_va_arg(&ap, cstring)
@@ -723,6 +730,10 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 			fake_cookiefile_seen += 1
 			buf = &fake_cookiefile_value
 			buf_len = &fake_cookiefile_value_len
+		} else if opt == .COOKIEJAR {
+			fake_cookiejar_seen += 1
+			buf = &fake_cookiejar_value
+			buf_len = &fake_cookiejar_value_len
 		} else {
 			fake_ssh_key_seen = true
 			buf = &fake_ssh_key_value
@@ -2341,6 +2352,210 @@ test_apply_curlrc_cookie :: proc(t: ^testing.T) {
 	fake_rejected_option = .COOKIEFILE
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected COOKIEFILE must refuse")
 	fake_reject_enabled = false
+}
+
+// cookie-jar/-c forwards CURLOPT_COOKIEJAR (10082) and enables the
+// cookie engine with an empty CURLOPT_COOKIEFILE when no cookie file
+// is configured so Set-Cookie headers during redirects are captured.
+@(test)
+test_apply_curlrc_cookie_jar :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fake_setopt_mutex)
+	defer sync.mutex_unlock(&fake_setopt_mutex)
+	api := Curl_API{easy_setopt = fake_easy_setopt}
+	testing.expect_value(t, int(option.COOKIEJAR), 10082)
+	cfg: Curlrc_Proxy
+	parse_curlrc_proxy_into("-c /tmp/out-jar.txt\n", &cfg)
+	testing.expect(t, cfg.has_cookie_jar && cfg.cookie_jar == "/tmp/out-jar.txt", "-c parsed as cookie-jar")
+	fake_reject_enabled = false
+	fake_cookiefile_seen = 0
+	fake_cookiejar_seen = 0
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "cookie-jar applies cleanly")
+	testing.expect_value(t, fake_cookiefile_seen, 1)
+	testing.expect_value(t, string(fake_cookiefile_value[:fake_cookiefile_value_len]), "")
+	testing.expect_value(t, fake_cookiejar_seen, 1)
+	testing.expect_value(t, string(fake_cookiejar_value[:fake_cookiejar_value_len]), "/tmp/out-jar.txt")
+	fake_reject_enabled = true
+	fake_rejected_option = .COOKIEJAR
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "https://example.com/x"), "rejected COOKIEJAR must refuse")
+	fake_reject_enabled = false
+	fake_cookiefile_seen = 0
+	fake_cookiejar_seen = 0
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "https://example.com/x", true), "deferred cookie-jar applies cleanly")
+	testing.expect_value(t, fake_cookiefile_seen, 1)
+	testing.expect_value(t, fake_cookiejar_seen, 0)
+}
+
+@(test)
+test_write_cookie_jar_atomic_preserves_on_failure :: proc(t: ^testing.T) {
+	testing.expect_value(t, int(INFO.COOKIELIST), 0x400000 + 28)
+	dir, derr := os.make_directory_temp("", "ubrew-cookiejar-atomic-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.chmod(dir, os.perm(0o755))
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	jar_path, _ := filepath.join({dir, "cookies.txt"}, context.allocator)
+	defer delete(jar_path)
+	testing.expect(t, write_cookie_jar_atomic(jar_path, []string{"127.0.0.1\tFALSE\t/\tFALSE\t0\tfirst\t1"}), "initial atomic write succeeds")
+	data1, err1 := os.read_entire_file(jar_path, context.allocator)
+	testing.expect(t, err1 == nil, "read initial jar")
+	if err1 == nil {
+		defer delete(data1, context.allocator)
+		testing.expect(t, strings.contains(string(data1), "first\t1"), "initial cookie present")
+	}
+	if posix.getuid() == 0 {
+		return
+	}
+	testing.expect(t, os.chmod(dir, os.perm(0o555)) == nil, "make dir read-only")
+	testing.expect(t, !write_cookie_jar_atomic(jar_path, []string{"127.0.0.1\tFALSE\t/\tFALSE\t0\tsecond\t2"}), "write in read-only dir must fail")
+	data2, err2 := os.read_entire_file(jar_path, context.allocator)
+	testing.expect(t, err2 == nil, "existing jar preserved after failed atomic write")
+	if err2 == nil {
+		defer delete(data2, context.allocator)
+		testing.expect(t, strings.contains(string(data2), "first\t1"), "existing cookie intact")
+		testing.expect(t, !strings.contains(string(data2), "second\t2"), "failed write did not leak")
+	}
+}
+
+@(test)
+test_cookie_jar_easy_reset_preserves_domainless_and_deletions :: proc(t: ^testing.T) {
+	api, loaded := ensure_curl()
+	if !loaded || api.easy_reset == nil do return
+	dir, derr := os.make_directory_temp("", "ubrew-cookiejar-reset-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp should succeed")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	hdr_path, _ := filepath.join({dir, "headers.txt"}, context.allocator)
+	defer delete(hdr_path)
+	old_path, _ := filepath.join({dir, "old.txt"}, context.allocator)
+	defer delete(old_path)
+	out_path, _ := filepath.join({dir, "out.txt"}, context.allocator)
+	defer delete(out_path)
+	testing.expect(t, os.write_entire_file_from_string(hdr_path, "Set-Cookie: session=abc; Path=/\n") == nil, "seed domainless cookie")
+	testing.expect(t, os.write_entire_file_from_string(old_path, "127.0.0.1\tFALSE\t/\tFALSE\t0\told\tkeep\n") == nil, "seed jar cookie")
+
+	Cookie_Echo_Server :: struct {
+		listener: net.TCP_Socket,
+		port:     int,
+	}
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil, "listen loopback")
+	if lerr != nil do return
+	defer net.close(listener)
+	if berr := net.set_blocking(listener, false); berr != nil {
+		testing.expect(t, false, "listener should switch to non-blocking")
+		return
+	}
+	ep, eerr := net.bound_endpoint(listener)
+	testing.expect(t, eerr == nil, "bound endpoint")
+	if eerr != nil do return
+	echo_state := Cookie_Echo_Server{listener = listener, port = ep.port}
+	server_proc :: proc(data: rawptr) {
+		st := (^Cookie_Echo_Server)(data)
+		for idx in 0 ..< 2 {
+			client, ok := accept_bounded(st.listener, 15 * time.Second)
+			if !ok do return
+			req_buf: [4096]u8
+			n := 0
+			for n < len(req_buf) {
+				got, rerr := net.recv_tcp(client, req_buf[n:])
+				if rerr != nil || got == 0 do break
+				n += got
+				if strings.contains(string(req_buf[:n]), "\r\n\r\n") do break
+			}
+			body := string(req_buf[:n])
+			resp := ""
+			if idx == 0 {
+				resp = fmt.tprintf("HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: c1=v1; Path=/\r\nSet-Cookie: old=; Path=/; Max-Age=0\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			} else {
+				resp = fmt.tprintf("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			}
+			_, _ = net.send_tcp(client, transmute([]u8)resp)
+			net.close(client)
+		}
+	}
+	srv := thread.create_and_start_with_data(&echo_state, server_proc)
+	testing.expect(t, srv != nil, "start echo server")
+	if srv == nil do return
+	defer {
+		thread.join(srv)
+		thread.destroy(srv)
+	}
+
+	h := api.easy_init()
+	testing.expect(t, h != nil, "easy_init succeeds")
+	if h == nil do return
+	defer api.easy_cleanup(h)
+
+	url_c := strings.clone_to_cstring(fmt.tprintf("http://127.0.0.1:%d/step1", echo_state.port), context.allocator)
+	defer delete(url_c, context.allocator)
+	hdr_c := strings.clone_to_cstring(hdr_path, context.allocator)
+	defer delete(hdr_c, context.allocator)
+	old_c := strings.clone_to_cstring(old_path, context.allocator)
+	defer delete(old_c, context.allocator)
+
+	buf1: [4096]u8
+	ss1 := buffer_sink_state{buf = buf1[:]}
+	api.easy_setopt(h, .URL, url_c)
+	api.easy_setopt(h, .COOKIEFILE, hdr_c)
+	api.easy_setopt(h, .COOKIEFILE, old_c)
+	api.easy_setopt(h, .CONNECTTIMEOUT, c.long(5))
+	api.easy_setopt(h, .TIMEOUT, c.long(10))
+	api.easy_setopt(h, .WRITEDATA, &ss1)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_buffer_cb)
+	testing.expect_value(t, api.easy_perform(h), code.E_OK)
+
+	api.easy_reset(h)
+	url2_c := strings.clone_to_cstring(fmt.tprintf("http://127.0.0.1:%d/step2", echo_state.port), context.allocator)
+	defer delete(url2_c, context.allocator)
+	buf2: [4096]u8
+	ss2 := buffer_sink_state{buf = buf2[:]}
+	api.easy_setopt(h, .URL, url2_c)
+	api.easy_setopt(h, .CONNECTTIMEOUT, c.long(5))
+	api.easy_setopt(h, .TIMEOUT, c.long(10))
+	api.easy_setopt(h, .WRITEDATA, &ss2)
+	api.easy_setopt(h, .WRITEFUNCTION, write_to_buffer_cb)
+	testing.expect_value(t, api.easy_perform(h), code.E_OK)
+
+	testing.expect(t, persist_cookie_jar_from_handle(api, h, out_path, true), "atomic persist succeeds")
+	jar_data, jerr := os.read_entire_file(out_path, context.allocator)
+	testing.expect(t, jerr == nil, "read persisted jar")
+	if jerr == nil {
+		defer delete(jar_data, context.allocator)
+		testing.expect(t, strings.contains(string(jar_data), "c1\tv1"), "new cookie persisted")
+		testing.expect(t, !strings.contains(string(jar_data), "old\tkeep"), "expired cookie removed")
+	}
+	req2 := string(buf2[:ss2.n])
+	testing.expect(t, strings.contains(req2, "session=abc"), "domainless cookie preserved across easy_reset")
+	testing.expect(t, strings.contains(req2, "c1=v1"), "response cookie sent on second request")
+	testing.expect(t, !strings.contains(req2, "old=keep"), "expired cookie not sent on second request")
+
+	// Empty cookie store with force_write=false still rewrites a
+	// pre-existing jar (matching curl -c semantics) so stale cookies
+	// do not survive on disk, while leaving a nonexistent target absent.
+	empty_h := api.easy_init()
+	testing.expect(t, empty_h != nil, "empty easy_init succeeds")
+	if empty_h == nil do return
+	defer api.easy_cleanup(empty_h)
+	stale_path, _ := filepath.join({dir, "stale.txt"}, context.allocator)
+	defer delete(stale_path)
+	absent_path, _ := filepath.join({dir, "absent.txt"}, context.allocator)
+	defer delete(absent_path)
+	testing.expect(t, os.write_entire_file_from_string(stale_path, "127.0.0.1\tFALSE\t/\tFALSE\t0\tstale\t1\n") == nil, "seed stale jar")
+	testing.expect(t, persist_cookie_jar_from_handle(api, empty_h, stale_path, false), "rewrite stale jar")
+	stale_after, serr := os.read_entire_file(stale_path, context.allocator)
+	testing.expect(t, serr == nil, "read rewritten stale jar")
+	if serr == nil {
+		defer delete(stale_after, context.allocator)
+		testing.expect(t, !strings.contains(string(stale_after), "stale\t1"), "stale cookie cleared")
+	}
+	testing.expect(t, persist_cookie_jar_from_handle(api, empty_h, absent_path, false), "skip nonexistent jar")
+	testing.expect(t, !os.exists(absent_path), "nonexistent jar not created for empty store")
 }
 
 // oauth2-bearer forwards the token as CURLOPT_XOAUTH2_BEARER

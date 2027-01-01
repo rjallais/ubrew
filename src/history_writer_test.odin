@@ -23,6 +23,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "history"
+import "platform"
 
 @(private)
 hist_test_mutex: sync.Mutex
@@ -488,4 +489,49 @@ test_history_writer_duplicate_resaves :: proc(t: ^testing.T) {
 	testing.expect(t, os.chmod(dir, os.perm(0o555)) == nil, "history dir made read-only")
 	testing.expect(t, !history_writer_submit(&writer, op),
 		"duplicate submit must retry the save and report its failure, not acknowledge an unsynchronized event")
+}
+
+@(test)
+test_history_cancel_deadline_shared_and_skips_wait :: proc(t: ^testing.T) {
+	sync.guard(&hist_test_mutex)
+	root, old_hist := setup_temp_history("shared-cancel-deadline")
+	defer {
+		history.HISTORY_FILE = old_hist
+		os.remove_all(root)
+	}
+
+	deadline: History_Cancel_Deadline
+	t0 := time.tick_now()
+	testing.expect(t, !history_lock_cancel_expired(t0, false, &deadline), "not armed before cancellation")
+	testing.expect(t, !deadline.armed, "deadline stays unarmed while uncancelled")
+	testing.expect(t, !history_lock_cancel_expired(t0, true, &deadline), "arms on first cancellation check")
+	testing.expect(t, deadline.armed, "deadline is armed")
+	t1 := time.tick_add(t0, 600 * time.Millisecond)
+	testing.expect(t, !history_lock_cancel_expired(t1, true, &deadline), "within shared grace")
+	t2 := time.tick_add(t0, 1100 * time.Millisecond)
+	testing.expect(t, history_lock_cancel_expired(t2, true, &deadline), "shared grace expires from initial arm time")
+	testing.expect(t, history_lock_cancel_expired(time.tick_add(t2, 100 * time.Millisecond), true, &deadline),
+		"subsequent call does not reset grace period")
+
+	// Pre-expired shared deadline with cancellation active must refuse
+	// before creating or opening the lock file.
+	guard := platform.install_cancellation_handler()
+	defer {
+		_, _ = platform.restore_cancellation_handler(guard)
+		reset_guard := platform.install_cancellation_handler()
+		_, _ = platform.restore_cancellation_handler(reset_guard)
+	}
+	posix.raise(.SIGINT)
+	_, cancelled := platform.cancellation_requested()
+	testing.expect(t, cancelled, "cancellation captured")
+
+	expired := History_Cancel_Deadline{
+		armed = true,
+		deadline = time.tick_add(time.tick_now(), -10 * time.Millisecond),
+	}
+	writer: History_Writer
+	testing.expect(t, !history_writer_submit(&writer, History_Op{kind = .Install, name = "pkg", version = "1.0"}, &expired),
+		"expired shared deadline rejects submit")
+	lock_path := fmt.tprintf("%s.lock", history.HISTORY_FILE)
+	testing.expect(t, !os.exists(lock_path), "expired shared deadline must not begin a lock wait or create lock file")
 }

@@ -78,6 +78,27 @@ HISTORY_LOCK_TIMEOUT :: 30 * time.Second
 @(private)
 HISTORY_LOCK_CANCEL_GRACE :: 1 * time.Second
 
+// History_Cancel_Deadline holds one shared cancellation grace deadline
+// across a sequence of history submissions (e.g. batch finalization),
+// so capturing cancellation does not restart HISTORY_LOCK_CANCEL_GRACE
+// for every job or event.
+History_Cancel_Deadline :: struct {
+	armed:    bool,
+	deadline: time.Tick,
+}
+
+@(private)
+history_lock_cancel_expired :: proc(now: time.Tick, cancelled: bool, cancel_deadline: ^History_Cancel_Deadline) -> bool {
+	if cancel_deadline == nil || !cancelled {
+		return false
+	}
+	if !cancel_deadline.armed {
+		cancel_deadline.armed = true
+		cancel_deadline.deadline = time.tick_add(now, HISTORY_LOCK_CANCEL_GRACE)
+	}
+	return time.tick_diff(cancel_deadline.deadline, now) >= 0
+}
+
 // history_lock_wait_expired reports whether the bounded lock wait
 // that started at start has run out at now, given whether a
 // cancellation has been captured meanwhile.
@@ -91,7 +112,11 @@ history_lock_wait_expired :: proc(start, now: time.Tick, cancelled: bool, timeou
 }
 
 @(private)
-acquire_history_file_lock :: proc(timeout := HISTORY_LOCK_TIMEOUT) -> (posix.FD, bool) {
+acquire_history_file_lock :: proc(timeout := HISTORY_LOCK_TIMEOUT, cancel_deadline: ^History_Cancel_Deadline = nil) -> (posix.FD, bool) {
+	_, cancelled := platform.cancellation_requested()
+	if history_lock_cancel_expired(time.tick_now(), cancelled, cancel_deadline) {
+		return -1, false
+	}
 	dir := os.dir(history.HISTORY_FILE)
 	_ = os.make_directory_all(dir, os.perm(0o755))
 	lock_path := fmt.tprintf("%s.lock", history.HISTORY_FILE)
@@ -113,8 +138,10 @@ acquire_history_file_lock :: proc(timeout := HISTORY_LOCK_TIMEOUT) -> (posix.FD,
 			posix.close(fd)
 			return -1, false
 		}
-		_, cancelled := platform.cancellation_requested()
-		if history_lock_wait_expired(start, time.tick_now(), cancelled, timeout) {
+		_, cancelled = platform.cancellation_requested()
+		now := time.tick_now()
+		if history_lock_cancel_expired(now, cancelled, cancel_deadline) ||
+		   history_lock_wait_expired(start, now, cancelled && cancel_deadline == nil, timeout) {
 			posix.close(fd)
 			return -1, false
 		}
@@ -130,10 +157,10 @@ acquire_history_file_lock :: proc(timeout := HISTORY_LOCK_TIMEOUT) -> (posix.FD,
 // callers (status queries) are unaffected. Returns false when the
 // event was not persisted (lock or save failure) so callers owing
 // exactly-once evidence (pending-history recovery) can retain it.
-history_writer_submit :: proc(writer: ^History_Writer, op: History_Op) -> bool {
+history_writer_submit :: proc(writer: ^History_Writer, op: History_Op, cancel_deadline: ^History_Cancel_Deadline = nil) -> bool {
 	sync.guard(&writer.mutex)
 	sync.guard(&history_file_mu)
-	lock_fd, lock_ok := acquire_history_file_lock()
+	lock_fd, lock_ok := acquire_history_file_lock(cancel_deadline = cancel_deadline)
 	if !lock_ok {
 		fmt.eprintf("Warning: could not lock history file %s; event not recorded\n", history.HISTORY_FILE)
 		return false

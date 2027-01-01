@@ -2645,6 +2645,60 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	defer delete(picked_reverse)
 	testing.expect_value(t, picked_reverse, "no_check")
 
+	// Multi-line continuation preserves the full sha256 statement and
+	// platform scope so host opt-outs and host digests both reach the
+	// parsed cask (even alongside an inactive intel: :no_check).
+	multiline_optout := "cask \"ml-optout\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 arm:          \"" + sha + "\",\n" +
+		"         x86_64_linux: :no_check\n" +
+		"end\n"
+	cmlo, okmlo := parse_ruby_cask(multiline_optout, "ml-optout")
+	defer destroy_ruby_cask(cmlo)
+	testing.expect(t, okmlo, "multiline opt-out cask parses")
+	testing.expect(t, cmlo.sha256_declared, "multiline opt-out declared")
+	testing.expect_value(t, cmlo.sha256, "no_check")
+
+	multiline_digest := "cask \"ml-digest\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 intel:        :no_check,\n" +
+		"         x86_64_linux: \"" + sha + "\"\n" +
+		"end\n"
+	cmld, okmld := parse_ruby_cask(multiline_digest, "ml-digest")
+	defer destroy_ruby_cask(cmld)
+	testing.expect(t, okmld, "multiline host digest cask parses")
+	testing.expect(t, cmld.sha256_declared, "multiline host digest declared")
+	testing.expect_value(t, cmld.sha256, sha)
+
+	// An unresolved host checksum must not fall back to an inactive
+	// platform's :no_check or borrow a later key's quoted digest.
+	unresolved_optout := "cask \"unresolved-optout\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  sha256 x86_64_linux: ENV[\"APP_SHA\"],\n" +
+		"         intel:        :no_check\n" +
+		"end\n"
+	cuo, okuo := parse_ruby_cask(unresolved_optout, "unresolved-optout")
+	defer destroy_ruby_cask(cuo)
+	testing.expect(t, okuo, "unresolved host checksum cask parses")
+	testing.expect(t, cuo.sha256_declared, "unresolved host checksum stays declared")
+	testing.expect_value(t, cuo.sha256, "")
+
+	unresolved_digest := "sha256 x86_64_linux: some_var, intel: \"" + sha + "\"\n"
+	picked_unresolved := pick_sha256_for_host(unresolved_digest, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_unresolved)
+	testing.expect_value(t, picked_unresolved, "")
+
+	// Valid Ruby whitespace (\f, \v, \r) separates sha256 from its args.
+	ws_optout := "sha256\f:no_check\n"
+	testing.expect(t, ruby_sha256_no_check(ws_optout, nil), "form-feed sha256 :no_check recognized")
+	ws_host := "sha256\vx86_64_linux:\r\"" + sha + "\", intel: :no_check\n"
+	picked_ws := pick_sha256_for_host(ws_host, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ws)
+	testing.expect_value(t, picked_ws, sha)
+
 	// Directive-like lines inside a multiline quoted string
 	// are caveats text, not binary/artifact directives.
 	quoted_directives := "cask \"quoted-directives-app\" do\n" +

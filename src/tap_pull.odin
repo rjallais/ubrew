@@ -545,11 +545,11 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 					after_terminator = true
 				case is_assignment(w):
 					i += 1
-				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-" || w == "-v" || w == "--debug":
+				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-" || w == "-v" || w == "--debug" || w == "--list-signal-handling" || w == "--default-signal" || w == "--ignore-signal" || w == "--block-signal":
 					i += 1
 				case w == "-u" || w == "--unset" || w == "-C" || w == "--chdir":
 					i += 2
-				case strings.has_prefix(w, "--unset=") || strings.has_prefix(w, "--chdir="):
+				case strings.has_prefix(w, "--unset=") || strings.has_prefix(w, "--chdir=") || strings.has_prefix(w, "--default-signal=") || strings.has_prefix(w, "--ignore-signal=") || strings.has_prefix(w, "--block-signal="):
 					i += 1
 				case len(w) > 2 && w[0] == '-' && w[1] != '-':
 					// Short-option cluster: -i/-0 are flags; -u/-C

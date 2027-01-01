@@ -5789,6 +5789,7 @@ run_parallel_install_tina :: proc(
 	}
 
 	writer: History_Writer
+	cancel_deadline: History_Cancel_Deadline
 	failed := false
 	for i in 0 ..< n {
 		// If a forced child was killed while its older keg was parked as
@@ -6647,13 +6648,13 @@ run_parallel_install_tina :: proc(
 		uninstall_settled := batch_preceding_uninstall_settled(ops.uninstall, preceding_obligation_owed)
 		if ops.uninstall && len(owned_obligation) > 0 &&
 		   !preservation_suppresses_uninstall(restored_old_version, old_keg_preserved, preserved_version, owned_obligation) {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = owned_obligation, event_id = uninstall_event_id(event_id_base, owned_obligation)})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = owned_obligation, event_id = uninstall_event_id(event_id_base, owned_obligation)}, &cancel_deadline)
 			if !uninstall_settled {
 				failed = true
 			}
 		}
 		if ops.uninstall && uninstall_settled && removed_owned && len(removed_version) > 0 && !removed_version_preserved {
-			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = uninstall_event_id(event_id_base, removed_version)})
+			uninstall_settled = history_writer_submit(&writer, History_Op{kind = .Uninstall, name = jobs[i].name, version = removed_version, event_id = uninstall_event_id(event_id_base, removed_version)}, &cancel_deadline)
 			if !uninstall_settled {
 				failed = true
 			}
@@ -6665,9 +6666,9 @@ run_parallel_install_tina :: proc(
 		// stays false, retaining payload and report for replay.
 		if ops.record && have_version && uninstall_settled {
 			if ops.upgrade {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base)})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Upgrade, name = jobs[i].name, version = rec_version, old_version = prior_version, event_id = fmt.tprintf("%s:install", event_id_base)}, &cancel_deadline)
 			} else {
-				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version, event_id = fmt.tprintf("%s:install", event_id_base)})
+				install_settled = history_writer_submit(&writer, History_Op{kind = .Install, name = jobs[i].name, version = rec_version, event_id = fmt.tprintf("%s:install", event_id_base)}, &cancel_deadline)
 			}
 			if !install_settled {
 				failed = true

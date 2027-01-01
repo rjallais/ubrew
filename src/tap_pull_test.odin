@@ -1131,6 +1131,16 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env --unset="$NAME" ssh`, "ssh"), `env --unset="$NAME" ssh -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -u"$NAME" ssh`, ""), `env -u"$NAME" ssh -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env --chdir="$DIR" "$MY_SSH"`, "ssh"), `env --chdir="$DIR" "$MY_SSH" -o BatchMode=yes`)
+	// GNU env signal options (bare or =SIG) stay in env's option
+	// prefix so scanning continues to the executable (including
+	// expandable executables and alongside --chdir).
+	testing.expect_value(t, tap_ssh_command_transform(`env --list-signal-handling ssh`, ""), `env --list-signal-handling ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --default-signal ssh`, ""), `env --default-signal ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --default-signal=PIPE ssh`, ""), `env --default-signal=PIPE ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --ignore-signal=HUP "$MY_SSH"`, "ssh"), `env --ignore-signal=HUP "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --block-signal=INT --chdir="$DIR" ssh`, "ssh"), `env --block-signal=INT --chdir="$DIR" ssh -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --block-signal "$MY_SSH"`, "ssh"), `env --block-signal "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env --ignore-signal="$SIG" ssh`, "ssh"), `env --ignore-signal="$SIG" ssh -o BatchMode=yes`)
 	// Shell redirections keep their filename: the enforced option
 	// is inserted before the operator, never between operator and
 	// target, and a redirection target is never rewritten as an

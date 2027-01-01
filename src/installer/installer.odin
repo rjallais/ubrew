@@ -5903,7 +5903,7 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 					if p, found := find_file_by_basename(stage_dir, os.base(src_rel)); found {
 						src_is_dir = os.is_dir(p)
 					} else if strings.has_suffix(strings.to_lower(src_rel, context.temp_allocator), ".png") {
-						if _, asar_ok := find_file_by_basename(stage_dir, "app.asar"); asar_ok {
+						if find_and_extract_asar_icon(stage_dir, src_rel) {
 							continue
 						}
 						fmt.printf("Error: replacement cask %s archive is missing artifact %s\n", c.token, src_rel)
