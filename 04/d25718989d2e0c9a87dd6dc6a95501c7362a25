@@ -1,0 +1,40 @@
+src/history/history.odin
+  h_5f9163df4afaee 406-429,433-434,442-443
+src/history/history_test.odin
+  h_5f9163df4afaee 10,348-371
+src/http/http.odin
+  h_5f9163df4afaee 510-514,607,609-610,1115,1120,1359-1363,1365-1369,1371-1375,1377-1381,1383-1387,1389-1393,1548-1552,1554-1558,1560-1564,1566-1570,1572-1576,1716,1718,1720,1722,1724,1726-1730,1762,2276,2383-2387,2619-2627,2631-2634,2637,2640,2644,2659-2668
+src/http/http_test.odin
+  h_5f9163df4afaee 300-301,312-314,329-330,415-416,419-424,582-585,589-602,995-1003,1571,1575-1591,1595,1599
+src/install_repair.odin
+  h_5f9163df4afaee 548,550-576
+src/installer/installer.odin
+  h_5f9163df4afaee 1217-1275,1277-1278,1283-1292,1294-1295,1721-1760,1777,1821,2267-2268,2272,2289,5818,5837-5850,5852-5865,6158,7181-7189,7191,7194,7199,7203,7208,7211,7215,7228-7244
+src/installer/installer_test.odin
+  h_5f9163df4afaee 885-886,1072,2411,2528-2530,2547-2549,2605-2607,2794
+src/main.odin
+  h_5f9163df4afaee 908-911,916-930,3428-3433,3577,3579-3580,3582,3592-3593,3597
+src/platform/copy.odin
+  h_5f9163df4afaee 259,270-277,969-974,988,991
+src/tap/ruby_cask.odin
+  h_5f9163df4afaee 656-657,945-963,993-1002,1005-1007
+src/tap/ruby_cask_test.odin
+  h_5f9163df4afaee 3154-3155
+src/tap_pull.odin
+  h_5f9163df4afaee 1457-1458
+src/tina_install.odin
+  h_5f9163df4afaee 2435,2437-2492,2569,4175,4177,4725-4733,4948-4956
+src/tina_install_test.odin
+  h_5f9163df4afaee 3940-3942,3946,3962-3964,3966-3970,3978-3979,3992-3993
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "04d25718989d2e0c9a87dd6dc6a95501c7362a25",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
