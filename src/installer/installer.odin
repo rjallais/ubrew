@@ -4597,6 +4597,10 @@ bottle_stage_prefix :: proc(version, pid: string, fallback: bool) -> string {
 
 // Remove extraction stages left by this attempt, including a partially
 // unpacked archive. Match the whole name so other attempts and kegs survive.
+// The name carries only version+PID, so callers must hold the
+// formula lock (or be the attempt itself): an active extractor
+// reusing the PID for the same version holds that lock, and
+// cleaning by name without it could delete its live stage.
 // Returns false when cleanup is incomplete — the rack could not be
 // enumerated (other than confirmed absence, when no stage can
 // remain) or a stage removal failed — so callers retain recovery
@@ -5786,6 +5790,31 @@ record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: stri
 	})
 }
 
+// finalize_cask_artifact_digests recomputes every copied
+// artifact's digest from its final installed contents. A cask
+// can copy a generic directory and then copy another artifact
+// inside it (or a post-install hook can modify a recorded
+// file): the digest recorded at copy time then describes a
+// tree that no longer exists, and manifest cleanup preserves
+// the completed installation as changed foreign content
+// instead of removing it. Called before the receipt is
+// written, after all copies and modifications finish. A
+// digest that cannot be computed clears the record's
+// identity, so removal preserves rather than guesses.
+@(private)
+finalize_cask_artifact_digests :: proc(records: []Cask_Artifact_Record) {
+	for &record in records {
+		if record.symlink {
+			continue
+		}
+		if digest, digest_ok := cask_artifact_digest(record.path, record.tree); digest_ok {
+			record.digest = digest
+		} else {
+			record.digest = ""
+		}
+	}
+}
+
 Cask_Artifact_Manifest_State :: enum {
 	Absent,    // no receipt / no ubrew_artifacts: legacy install
 	Present,
@@ -5940,18 +5969,25 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 		if current_digest != record.digest {
 			return true // replacement preserved
 		}
-		if remove_cask_artifact(record.path, record.tree) {
-			return true
-		}
-		// Partial removal without an atomic claim: the
-		// remainder's changed digest would read as a foreign
-		// replacement next pass, completing the record with
-		// owned files left behind. Persist the obligation
-		// marker so the next pass retries the remainder.
-		remaining_digest, _ := cask_artifact_digest(record.path, record.tree)
-		if !write_partial_remove_marker(record.path, record.digest, remaining_digest) {
+		// Reserve the partial-removal obligation BEFORE the
+		// destructive removal, with an empty remainder digest:
+		// a partial removal whose marker write then fails
+		// otherwise leaves a remainder whose changed digest
+		// reads as a foreign replacement next pass, completing
+		// the record with owned files left behind. If the
+		// reservation cannot be written, delete nothing and
+		// stay retryable. The empty remainder keeps the
+		// obligation binding even if the post-removal update
+		// below fails.
+		if !write_partial_remove_marker(record.path, record.digest, "") {
 			fmt.printf("ubrew: could not record partial-removal obligation for %s; leaving it in place\n", record.path)
+			return false
 		}
+		if remove_cask_artifact(record.path, record.tree) {
+			return remove_partial_remove_marker(record.path)
+		}
+		remaining_digest, _ := cask_artifact_digest(record.path, record.tree)
+		_ = write_partial_remove_marker(record.path, record.digest, remaining_digest)
 		return false
 	case .Failed, .Exhausted:
 		// No atomic claim: a plain remove could delete a
@@ -5976,30 +6012,35 @@ remove_copied_cask_artifact_claimed :: proc(record: Cask_Artifact_Record, index:
 	defer note_claim_operation_complete(claim_path, meta_path)
 	claimed_digest, digest_ok := cask_artifact_digest(claim_path, record.tree)
 	if digest_ok && claimed_digest == record.digest {
-		if !remove_cask_artifact(claim_path, record.tree) {
-			// Partial removal: retain the claim with a
-			// partial-removal obligation (v2 metadata)
-			// instead of restoring the remainder, whose
-			// changed digest the next pass would judge a
-			// foreign replacement and complete the record
-			// over the owned files left behind. Recovery
-			// retries the remainder until it is gone; only
-			// if the obligation cannot be recorded does the
-			// remainder go back to its destination.
-			_, base := claim_destination_dir(record.path)
-			remaining_digest, _ := cask_artifact_digest(claim_path, record.tree)
-			if _, meta_ok := write_partial_claim_metadata(claim_path, base, record.digest, remaining_digest); meta_ok {
-				fmt.printf("ubrew: partial removal of %s retained at %s for retry\n", record.path, claim_path)
-				return false
-			}
+		// Reserve the partial-removal obligation (v2
+		// metadata, empty remainder digest) BEFORE deleting:
+		// a partial removal whose metadata write then fails
+		// otherwise restores a remainder whose changed digest
+		// the next pass judges a foreign replacement,
+		// completing the record over owned files left behind.
+		// If the reservation cannot be written, restore the
+		// untouched claim and stay retryable. The empty
+		// remainder keeps the obligation binding even if the
+		// post-removal update below fails.
+		_, base := claim_destination_dir(record.path)
+		partial_meta_path, meta_ok := write_partial_claim_metadata(claim_path, base, record.digest, "")
+		if !meta_ok {
 			if restore_claim(index, claim_path, record.path) {
-				_ = remove_claim_metadata(meta_path)
+				if len(meta_path) > 0 {
+					_ = remove_claim_metadata(meta_path)
+				}
 			} else {
 				fmt.printf("ubrew: claimed copied artifact retained at %s\n", claim_path)
 			}
 			return false
 		}
-		return remove_claim_metadata(meta_path)
+		if !remove_cask_artifact(claim_path, record.tree) {
+			remaining_digest, _ := cask_artifact_digest(claim_path, record.tree)
+			_, _ = write_partial_claim_metadata(claim_path, base, record.digest, remaining_digest)
+			fmt.printf("ubrew: partial removal of %s retained at %s for retry\n", record.path, claim_path)
+			return false
+		}
+		return remove_claim_metadata(partial_meta_path) && remove_claim_metadata(meta_path)
 	}
 	// The entry actually claimed changed since the check (or
 	// could not be verified): restore it without replacing
@@ -6090,6 +6131,15 @@ recover_copied_artifact_claims :: proc(index: ^Stranded_Claim_Index, record: Cas
 			foreign_change := digest_ok && len(partial_remaining) > 0 &&
 				claimed_digest != partial_remaining && claimed_digest != partial_record_digest
 			if !foreign_change {
+				// Refresh the obligation to an empty
+				// remainder before deleting, so a further
+				// partial removal whose update write fails
+				// stays retryable instead of reading as a
+				// foreign change next pass.
+				if _, meta_ok := write_partial_claim_metadata(claim.claim_path, claim.base, partial_record_digest, ""); !meta_ok {
+					complete = false
+					continue
+				}
 				if remove_cask_artifact(claim.claim_path, record.tree) {
 					if !settle_stranded_claim(claim) {
 						complete = false
@@ -6104,17 +6154,23 @@ recover_copied_artifact_claims :: proc(index: ^Stranded_Claim_Index, record: Cas
 		}
 		claimed_digest, digest_ok := cask_artifact_digest(claim.claim_path, record.tree)
 		if digest_ok && len(record.digest) > 0 && claimed_digest == record.digest {
+			// Reserve the partial-removal obligation before
+			// deleting (empty remainder), as in
+			// remove_copied_cask_artifact_claimed: a partial
+			// removal whose metadata write then fails must
+			// stay retryable, not read as foreign next pass.
+			partial_meta_path, meta_ok := write_partial_claim_metadata(claim.claim_path, claim.base, record.digest, "")
+			if !meta_ok {
+				complete = false
+				continue
+			}
 			if !remove_cask_artifact(claim.claim_path, record.tree) {
-				// Partial removal during recovery: record the
-				// obligation so the next pass retries the
-				// remainder instead of judging its changed
-				// digest foreign and restoring it.
 				remaining_digest, _ := cask_artifact_digest(claim.claim_path, record.tree)
 				_, _ = write_partial_claim_metadata(claim.claim_path, claim.base, record.digest, remaining_digest)
 				complete = false
 				continue
 			}
-			if !settle_stranded_claim(claim) {
+			if !remove_claim_metadata(partial_meta_path) || !settle_stranded_claim(claim) {
 				complete = false
 			}
 			continue
@@ -6643,6 +6699,7 @@ write_cask_metadata :: proc(c: cask.Cask, version_fallback: string, records: []C
 		uninstall_artifacts:      []string            `json:"uninstall_artifacts"`,
 		ubrew_artifacts:          []Cask_Artifact_Record `json:"ubrew_artifacts,omitempty"`,
 	}
+	finalize_cask_artifact_digests(records)
 	receipt := Cask_Receipt{
 		homebrew_version         = UBREW_HOMEBREW_VERSION,
 		loaded_from_api          = true,
@@ -7997,9 +8054,21 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		}
 	}
 
+	// The installed manifest's state, read before any artifact
+	// removal: font-directory deletion below is a legacy
+	// (pre-manifest) cover only. With a manifest present, its
+	// digest-checked cleanup owns the font tree — a modified
+	// directory it preserves (user-added files) must not be
+	// deleted recursively by the fetched definition's font or
+	// non-font fallback — and a malformed manifest must not
+	// guess either.
+	_, early_manifest_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flat))
+
 	if is_font {
 		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
-		artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+		if early_manifest_state == .Absent {
+			artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+		}
 		// Refresh font cache
 		platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 	}
@@ -8140,7 +8209,13 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	if !is_font {
 		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
 		had_fonts := os.is_dir(fonts_dir)
-		artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+		// Legacy cover only (see early_manifest_state): with a
+		// manifest, cleanup above already judged this tree by
+		// digest, and deleting what it preserved or could not
+		// inspect would destroy user-added font files.
+		if manifest_state == .Absent {
+			artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+		}
 		if had_fonts {
 			platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 		}

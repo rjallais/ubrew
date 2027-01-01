@@ -926,18 +926,25 @@ ruby_header_segment :: proc(code, stripped: string, guard_before: []Ruby_Cask_Gu
 // it; a live segment opening a helper scope (or, when
 // exclude_other_cask, another cask's header) re-engages
 // exclusion until its matching close. Returns the exclusion
-// state at line end, whether anything was written, and whether
+// state at line end, whether anything was written, whether
 // the last segment opened an endless helper (whose multiline
-// literal body the caller must then skip). Depth is judged by
-// segment cumulatives against depth_before.
+// literal body the caller must then skip), and the ownership
+// of each heredoc queued by this line (true = the opener's
+// segment was excluded, so its body must be dropped even
+// though a live segment on the same line was kept: emitting
+// the body without its opener would let downstream extraction
+// read inert text as metadata). Depth is judged by segment
+// cumulatives against depth_before.
 @(private)
-ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string, locals: []string, segments: []Ruby_Masked_Segment, depth_before, excluded_from: int, selected: string, exclude_other_cask: bool) -> (excluded_out: int, wrote: bool, endless_helper: bool) {
+ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string, locals: []string, segments: []Ruby_Masked_Segment, depth_before, excluded_from: int, selected: string, exclude_other_cask: bool, tracker: ^Ruby_Noncode_Tracker) -> (excluded_out: int, wrote: bool, endless_helper: bool, heredoc_owners: []bool) {
 	stripped := strip_quoted_literals(code, context.temp_allocator, locals)
 	offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
 	excluded_out = excluded_from
+	segment_excluded := make([]bool, len(segments), context.temp_allocator)
 	for seg, idx in segments {
 		depth_after := depth_before + seg.cumulative
 		if excluded_out >= 0 {
+			segment_excluded[idx] = true
 			if depth_after <= excluded_out {
 				excluded_out = -1
 			}
@@ -955,6 +962,7 @@ ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string
 			}
 		}
 		if opens_helper {
+			segment_excluded[idx] = true
 			if seg.delta > 0 {
 				excluded_out = depth_after - seg.delta
 			} else if idx == len(segments) - 1 {
@@ -966,7 +974,75 @@ ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string
 		strings.write_byte(builder, '\n')
 		wrote = true
 	}
-	return excluded_out, wrote, endless_helper
+	if tracker != nil && tracker.heredoc_count > 0 {
+		heredoc_owners = make([]bool, tracker.heredoc_count, context.temp_allocator)
+		for k in 0 ..< tracker.heredoc_count {
+			pos_idx := tracker.heredoc_head + k
+			if pos_idx >= len(tracker.heredoc_opener_positions) {
+				// No recorded opener position: fail closed
+				// when any segment was excluded.
+				for excluded in segment_excluded {
+					if excluded {
+						heredoc_owners[k] = true
+					}
+				}
+				continue
+			}
+			pos := tracker.heredoc_opener_positions[pos_idx]
+			for seg, idx in segments {
+				if pos >= offset + seg.start && pos < offset + seg.end {
+					heredoc_owners[k] = segment_excluded[idx]
+					break
+				}
+			}
+		}
+	}
+	return excluded_out, wrote, endless_helper, heredoc_owners
+}
+
+// ruby_queue_heredoc_owners appends a line's heredoc ownership
+// to the filter's pending queue when any body is excluded;
+// all-live ownership needs no queue (bodies are written by
+// default). The queue drains in body order as terminators are
+// consumed, before any later code line can queue more.
+@(private)
+ruby_queue_heredoc_owners :: proc(queue: ^[dynamic]bool, owners: []bool) {
+	any_excluded := false
+	for owner in owners {
+		if owner {
+			any_excluded = true
+		}
+	}
+	if !any_excluded {
+		return
+	}
+	if queue^ == nil {
+		queue^ = make([dynamic]bool, 0, len(owners), context.temp_allocator)
+	}
+	for owner in owners {
+		append(queue, owner)
+	}
+}
+
+// ruby_heredoc_owners_at_boundary is the ownership form for a
+// header segment splitting one line at boundary: heredocs
+// opened before it belong to the preceding statement, those
+// at/after it to the header statement onward.
+@(private)
+ruby_heredoc_owners_at_boundary :: proc(tracker: ^Ruby_Noncode_Tracker, boundary: int, excluded_before: bool) -> []bool {
+	if tracker.heredoc_count == 0 {
+		return nil
+	}
+	owners := make([]bool, tracker.heredoc_count, context.temp_allocator)
+	for k in 0 ..< tracker.heredoc_count {
+		pos_idx := tracker.heredoc_head + k
+		if pos_idx >= len(tracker.heredoc_opener_positions) {
+			owners[k] = true // fail closed: drop the body
+			continue
+		}
+		owners[k] = excluded_before if tracker.heredoc_opener_positions[pos_idx] < boundary else !excluded_before
+	}
+	return owners
 }
 
 // selected_cask_source returns the source of the cask selected by
@@ -1003,6 +1079,8 @@ selected_cask_source :: proc(src: string) -> string {
 	// heredoc open: its body lines are helper text, not cask
 	// source, even though excluded_from never engaged.
 	excluded_literal := false
+	excluded_heredoc_owners: [dynamic]bool
+	excluded_heredoc_head := 0
 	// A header split over backslash continuations or inside
 	// unmatched parentheses is buffered until its token proves
 	// it is the selected cask: a split header for another token
@@ -1013,9 +1091,19 @@ selected_cask_source :: proc(src: string) -> string {
 	pending := make([dynamic]string, context.temp_allocator)
 	defer delete(pending)
 	for line in lines {
+		heredoc_before := noncode.heredoc_count
+		heredoc_owner_excluded := heredoc_before > 0 && excluded_heredoc_head < len(excluded_heredoc_owners) &&
+			excluded_heredoc_owners[excluded_heredoc_head]
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if heredoc_before > 0 && noncode.heredoc_count < heredoc_before && excluded_heredoc_head < len(excluded_heredoc_owners) {
+			excluded_heredoc_head += 1
+			if excluded_heredoc_head >= len(excluded_heredoc_owners) {
+				clear(&excluded_heredoc_owners)
+				excluded_heredoc_head = 0
+			}
+		}
 		if !is_code {
-			if in_selected && excluded_from < 0 && !excluded_literal {
+			if in_selected && excluded_from < 0 && !excluded_literal && !heredoc_owner_excluded {
 				strings.write_string(&builder, line)
 				strings.write_byte(&builder, '\n')
 			}
@@ -1142,6 +1230,11 @@ selected_cask_source :: proc(src: string) -> string {
 					strings.write_string(&builder, strings.trim_left(code[seg_start:], " \t\r"))
 					strings.write_byte(&builder, '\n')
 					write_outer_local_bindings(&builder, header_locals)
+					// A heredoc opened by a preceding excluded
+					// segment (`def h = <<~A; cask "app" do`)
+					// keeps its body out of the selected source.
+					ruby_queue_heredoc_owners(&excluded_heredoc_owners,
+						ruby_heredoc_owners_at_boundary(&noncode, seg_start, true))
 					depth += delta
 					// Judge openness from the header segment
 					// onward, not the whole line: a preceding
@@ -1233,10 +1326,11 @@ selected_cask_source :: proc(src: string) -> string {
 				// remainder must be kept, not discarded
 				// with the helper exclusion.
 				segments := ruby_masked_segments(masked)
-				new_excluded, _, endless := ruby_write_live_segments(
-					&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, false)
+				new_excluded, _, endless, heredoc_owners := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, false, &noncode)
 				excluded_from = new_excluded
-				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+				ruby_queue_heredoc_owners(&excluded_heredoc_owners, heredoc_owners)
+				if endless && noncode.literal.active {
 					excluded_literal = true
 				}
 				depth += delta
@@ -1283,10 +1377,11 @@ selected_cask_source :: proc(src: string) -> string {
 				// excludes only its own segments; live
 				// segments after its close are kept.
 				segments := ruby_masked_segments(masked)
-				new_excluded, _, endless := ruby_write_live_segments(
-					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, false)
+				new_excluded, _, endless, heredoc_owners := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, false, &noncode)
 				excluded_from = new_excluded
-				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+				ruby_queue_heredoc_owners(&excluded_heredoc_owners, heredoc_owners)
+				if endless && noncode.literal.active {
 					excluded_literal = true
 				}
 				depth += delta
@@ -1358,13 +1453,25 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 	guard_scopes: Ruby_Cask_Guard_Scopes
 	excluded_from := -1 // depth before an excluded opener, -1 = not excluded
 	excluded_literal := false // endless helper's open literal/heredoc body
+	excluded_heredoc_owners: [dynamic]bool
+	excluded_heredoc_head := 0
 	exclude_pending := false // split other-cask header, block not yet opened
 	exclude_paren_depth := 0
 	exclude_token_known := false
 	for line in lines {
+		heredoc_before := noncode.heredoc_count
+		heredoc_owner_excluded := heredoc_before > 0 && excluded_heredoc_head < len(excluded_heredoc_owners) &&
+			excluded_heredoc_owners[excluded_heredoc_head]
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
+		if heredoc_before > 0 && noncode.heredoc_count < heredoc_before && excluded_heredoc_head < len(excluded_heredoc_owners) {
+			excluded_heredoc_head += 1
+			if excluded_heredoc_head >= len(excluded_heredoc_owners) {
+				clear(&excluded_heredoc_owners)
+				excluded_heredoc_head = 0
+			}
+		}
 		if !is_code {
-			if excluded_from < 0 && !excluded_literal {
+			if excluded_from < 0 && !excluded_literal && !heredoc_owner_excluded {
 				strings.write_string(&builder, line)
 				strings.write_byte(&builder, '\n')
 			}
@@ -1424,10 +1531,11 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			// selected_cask_source: `end; base = "..."` keeps
 			// the assignment after the excluded scope closes.
 			segments := ruby_masked_segments(masked)
-			new_excluded, _, endless := ruby_write_live_segments(
-				&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, header_allowed)
+			new_excluded, _, endless, heredoc_owners := ruby_write_live_segments(
+				&builder, code, masked, noncode.line_locals, segments, depth, excluded_from, selected, header_allowed, &noncode)
 			excluded_from = new_excluded
-			if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+			ruby_queue_heredoc_owners(&excluded_heredoc_owners, heredoc_owners)
+			if endless && noncode.literal.active {
 				excluded_literal = true
 			}
 			depth += delta
@@ -1486,6 +1594,8 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 					strings.write_string(&builder, preceding)
 					strings.write_byte(&builder, '\n')
 				}
+				ruby_queue_heredoc_owners(&excluded_heredoc_owners,
+					ruby_heredoc_owners_at_boundary(&noncode, seg_start, false))
 				if depth + delta > depth + cumulative_before {
 					excluded_from = depth + cumulative_before
 				}
@@ -1546,10 +1656,11 @@ ruby_variable_scope_source :: proc(src: string) -> string {
 			if !was_pending && !strings.has_suffix(masked, "\\") &&
 			   strings.contains(masked, ";") {
 				segments := ruby_masked_segments(masked)
-				new_excluded, _, endless := ruby_write_live_segments(
-					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, header_allowed)
+				new_excluded, _, endless, heredoc_owners := ruby_write_live_segments(
+					&builder, code, masked, noncode.line_locals, segments, depth, -1, selected, header_allowed, &noncode)
 				excluded_from = new_excluded
-				if endless && (noncode.literal.active || noncode.heredoc_count > 0) {
+				ruby_queue_heredoc_owners(&excluded_heredoc_owners, heredoc_owners)
+				if endless && noncode.literal.active {
 					excluded_literal = true
 				}
 				depth += delta
@@ -5322,6 +5433,156 @@ Ruby_Local_Scan_Result :: struct {
 	pending_param_depth: int,
 }
 
+// ruby_regexp_literal_binds_captures reports whether the
+// regexp literal ending at end in s is the left operand of
+// =~, the one form where Ruby binds named captures to local
+// variables (`/(?<total>\d+)/ =~ version` binds total; the
+// reversed form and Regexp#match bind nothing). Modifiers and
+// closing parentheses may intervene (`(%r{(?<x>.)}i) =~ y`).
+@(private)
+ruby_regexp_literal_binds_captures :: proc(s: string, end: int) -> bool {
+	i := end
+	for i < len(s) && (s[i] == 'i' || s[i] == 'm' || s[i] == 'x' || s[i] == 'o' ||
+	    s[i] == 'u' || s[i] == 'n' || s[i] == 's' || s[i] == 'e') {
+		i += 1
+	}
+	for {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i += 1
+		}
+		if i < len(s) && s[i] == ')' {
+			i += 1
+			continue
+		}
+		break
+	}
+	return i + 1 < len(s) && s[i] == '=' && s[i + 1] == '~'
+}
+
+// ruby_record_regexp_capture_names records the named captures
+// in a regexp literal's text (`(?<name>...)`, `(?'name'...)`,
+// `(?P<name>...)`) into set at base_pos. Escaped and
+// character-class text binds nothing; interpolation bodies
+// are code whose own bindings the interpolation scanners own.
+@(private)
+ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, base_pos: int) {
+	in_class := false
+	class_first := false
+	for i := 0; i < len(literal); i += 1 {
+		c := literal[i]
+		if c == '\\' {
+			i += 1
+			class_first = false
+			continue
+		}
+		if c == '#' && i + 1 < len(literal) && literal[i + 1] == '{' {
+			end, _ := ruby_interp_end(literal, i)
+			i = end - 1
+			class_first = false
+			continue
+		}
+		if in_class {
+			if c == ']' && !class_first {
+				in_class = false
+			} else if !(class_first && c == '^') {
+				class_first = false
+			}
+			continue
+		}
+		if c == '[' {
+			in_class = true
+			class_first = true
+			continue
+		}
+		if c != '(' || i + 2 >= len(literal) || literal[i + 1] != '?' {
+			continue
+		}
+		name_start := -1
+		name_end := -1
+		switch {
+		case literal[i + 2] == '<' && i + 3 < len(literal) && literal[i + 3] != '=' && literal[i + 3] != '!':
+			name_start = i + 3
+			if end := strings.index_byte(literal[name_start:], '>'); end > 0 {
+				name_end = name_start + end
+			}
+		case literal[i + 2] == '\'':
+			name_start = i + 3
+			if end := strings.index_byte(literal[name_start:], '\''); end > 0 {
+				name_end = name_start + end
+			}
+		case literal[i + 2] == 'P' && i + 3 < len(literal) && literal[i + 3] == '<':
+			name_start = i + 4
+			if end := strings.index_byte(literal[name_start:], '>'); end > 0 {
+				name_end = name_start + end
+			}
+		}
+		if name_start < 0 || name_end <= name_start {
+			continue
+		}
+		name := literal[name_start:name_end]
+		if !(name[0] == '_' || (name[0] >= 'a' && name[0] <= 'z')) {
+			continue
+		}
+		valid := true
+		for k := 1; k < len(name); k += 1 {
+			if !is_ident_start(name[k]) && !(name[k] >= '0' && name[k] <= '9') {
+				valid = false
+			}
+		}
+		if valid {
+			ruby_local_set_add(set, name, base_pos)
+		}
+		i = name_end
+	}
+}
+
+// ruby_record_regexp_capture_locals scans original (unmasked)
+// code for regexp literals that bind named captures and
+// records them: masking a regexp before collecting its
+// captures lost the binding, so later arithmetic on the local
+// (`total %q+1`) read as a percent literal and swallowed the
+// following checksum. Literals inside strings/comments bind
+// nothing and are skipped whole.
+@(private)
+ruby_record_regexp_capture_locals :: proc(s: string, locals: []string, set: ^Ruby_Local_Set, base_pos := 0) {
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		switch {
+		case c == '#':
+			return
+		case c == '$':
+			if end := ruby_global_var_end(s, i); end > i {
+				i = end - 1
+			}
+		case c == '"' || c == '\'' || (c == '`' && !ruby_backtick_is_method_name(s, i)):
+			end, _ := ruby_quoted_literal_end(s, i, locals)
+			i = end - 1
+		case c == '%':
+			if end := percent_literal_end(s, i, locals); end > i {
+				letter := byte(0)
+				if i + 1 < len(s) && is_ident_start(s[i + 1]) {
+					letter = s[i + 1]
+				}
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], set, base_pos + i)
+				}
+				i = end - 1
+			}
+		case c == '/':
+			if end := regexp_literal_end(s, i, locals); end > i {
+				if ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], set, base_pos + i)
+				}
+				i = end - 1
+			}
+		case c == '?':
+			if end := ruby_char_literal_end(s, i); end > i {
+				i = end - 1
+			}
+		}
+	}
+}
+
 // ruby_record_pattern_captures records the local variables a
 // pattern starting at s[pos] binds (`in total`, `in [a, *rest]`,
 // `in {key: value}`, `in {total:}` shorthand, `10 => total`).
@@ -7030,6 +7291,9 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					}
 					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				}
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], &interp, i)
+				}
 				for k := i; k < end; k += 1 {
 					masked[k] = ' '
 				}
@@ -7052,6 +7316,9 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					return comment_at
 				}
 				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
+				if ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], &interp, i)
+				}
 				for k := i; k < end; k += 1 {
 					masked[k] = ' '
 				}
@@ -7160,6 +7427,9 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 				if ruby_percent_interpolating(letter) {
 					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				}
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], &interp, i)
+				}
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -7179,6 +7449,9 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals, &interp)
 			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
 				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
+				if ruby_regexp_literal_binds_captures(s, end) {
+					ruby_record_regexp_capture_names(s[i:end], &interp, i)
+				}
 				for k := i; k < end; k += 1 {
 					bytes[k] = ' '
 				}
@@ -7687,6 +7960,15 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 	// lookbehind in regexp_literal_end cannot tell from an
 	// opener, and a `%`/`?` there is modulo/ternary likewise.
 	last_literal_end := -1
+	// Names bound earlier on this line by regexp named
+	// captures, so a later `total %q{` reads as modulo, not a
+	// percent-literal opener carrying state to the next line.
+	names := make([dynamic]string, 0, len(locals) + 4, context.temp_allocator)
+	for name in locals {
+		append(&names, name)
+	}
+	capture_set: Ruby_Local_Set
+	ruby_local_set_seed(&capture_set, locals)
 	for i := 0; i < len(code); i += 1 {
 		c := code[i]
 		if c == '#' {
@@ -7772,7 +8054,7 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			if ruby_after_completed_literal(code, i, last_literal_end) {
 				continue // division after a literal operand
 			}
-			if end := regexp_literal_end(code, i, locals); end > i {
+			if end := regexp_literal_end(code, i, names[:]); end > i {
 				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
 				rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 				if !closed {
@@ -7780,12 +8062,19 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 					return
 				}
 				last_literal_end = i + 1 + rest
+				if ruby_regexp_literal_binds_captures(code, end) {
+					before := len(capture_set.entries)
+					ruby_record_regexp_capture_names(code[i:end], &capture_set, i)
+					for entry in capture_set.entries[before:] {
+						append(&names, entry.name)
+					}
+				}
 				i = last_literal_end - 1 // loop adds one more
 			}
 			continue
 		}
 		if c != '%' || ruby_after_completed_literal(code, i, last_literal_end) ||
-		   percent_literal_end(code, i, locals) <= i {
+		   percent_literal_end(code, i, names[:]) <= i {
 			continue
 		}
 		letter, open, close, body_start := ruby_percent_opener(code, i)
@@ -7804,6 +8093,13 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 			return
 		}
 		last_literal_end = j + 1 + rest
+		if letter == 'r' && ruby_regexp_literal_binds_captures(code, last_literal_end) {
+			before := len(capture_set.entries)
+			ruby_record_regexp_capture_names(code[i:last_literal_end], &capture_set, i)
+			for entry in capture_set.entries[before:] {
+				append(&names, entry.name)
+			}
+		}
 		i = last_literal_end - 1 // loop adds one more
 	}
 }
@@ -7825,6 +8121,11 @@ Ruby_Noncode_Tracker :: struct {
 	// =begin) be scanned as code. Temp-allocated on first queue;
 	// the tracker must not outlive the temp arena.
 	heredoc_terms:    [dynamic]string,
+	// heredoc_opener_positions parallels heredoc_terms: byte
+	// offset of each opener in the code line that queued it, so
+	// segment filters can tell which statement owns each body
+	// when an excluded helper and a live statement share a line.
+	heredoc_opener_positions: [dynamic]int,
 	heredoc_indented: [dynamic]bool, // <<~/<<- terminators may be indented
 	heredoc_interpolating: [dynamic]bool, // false only for <<'EOS': body #{ } is literal
 	heredoc_head:     int,
@@ -8082,19 +8383,27 @@ ruby_tracker_record_line :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) {
 					&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
 			}
 		}
-		// Interpolation assignments bind in the enclosing
-		// scope but masking blanks them (`"#{total = 10}"`
+		// Interpolation assignments and regexp named captures
+		// bind in the enclosing scope but masking blanks them
+		// (`"#{total = 10}"`, `/(?<total>\d+)/ =~ version`,
 		// then `total %q+1` on a later line): extract them
 		// from the original segment text (masking preserves
 		// length, so offsets align) and route them like
-		// ordinary entries.
-		if !merged && strings.contains(code, "#{") {
+		// ordinary entries, so a capture inside a helper or
+		// block scope dies with that scope.
+		if !merged && (strings.contains(code, "#{") || strings.contains(code, "(?<") ||
+		   strings.contains(code, "(?'") || strings.contains(code, "(?P<")) {
 			orig_start := this_start - prefix_boundary
 			orig_end := seg_end - prefix_boundary
 			if orig_start >= 0 && orig_end <= len(code) && orig_start < orig_end {
 				iset: Ruby_Local_Set
 				ruby_local_set_seed(&iset, ruby_tracker_visible_locals(tracker))
 				ruby_record_interpolation_locals(
+					code[orig_start:orig_end],
+					ruby_tracker_visible_locals(tracker),
+					&iset,
+				)
+				ruby_record_regexp_capture_locals(
 					code[orig_start:orig_end],
 					ruby_tracker_visible_locals(tracker),
 					&iset,
@@ -8496,10 +8805,12 @@ queue_heredoc_terminators :: proc(tracker: ^Ruby_Noncode_Tracker, code: string) 
 		}
 		if tracker.heredoc_terms == nil {
 			tracker.heredoc_terms = make([dynamic]string, 0, 8, context.temp_allocator)
+			tracker.heredoc_opener_positions = make([dynamic]int, 0, 8, context.temp_allocator)
 			tracker.heredoc_indented = make([dynamic]bool, 0, 8, context.temp_allocator)
 			tracker.heredoc_interpolating = make([dynamic]bool, 0, 8, context.temp_allocator)
 		}
 		append(&tracker.heredoc_terms, code[start:term_end])
+		append(&tracker.heredoc_opener_positions, pos)
 		append(&tracker.heredoc_indented, indented)
 		append(&tracker.heredoc_interpolating, quote != '\'')
 		tracker.heredoc_count += 1

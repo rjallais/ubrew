@@ -1463,3 +1463,91 @@ test_cask_upgrade_replacement_matches :: proc(t: ^testing.T) {
 	testing.expect(t, !cask_upgrade_fetch_is_registry("homebrew/cask", "app"), "homebrew receipt")
 	testing.expect(t, !cask_upgrade_fetch_is_registry("", ""), "unknown provenance")
 }
+
+// Link/unlink identity follows the rack the installer created:
+// a registry-only qualified formula keeps its full name for
+// lock/recovery/generation, a tap formula resolves to its
+// basename rack, and an absent formula keeps the full name.
+@(test)
+test_formula_rack_identity :: proc(t: ^testing.T) {
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	cellar := fmt.tprintf("%s/ubrew-rack-identity-%d/Cellar", tmp_dir, os.get_pid())
+	_ = os.remove_all(fmt.tprintf("%s/ubrew-rack-identity-%d", tmp_dir, os.get_pid()))
+	defer os.remove_all(fmt.tprintf("%s/ubrew-rack-identity-%d", tmp_dir, os.get_pid()))
+	identity, rack := formula_rack_identity(cellar, "alice/tools/foo")
+	testing.expect_value(t, identity, "alice/tools/foo")
+	testing.expect_value(t, rack, fmt.tprintf("%s/alice/tools/foo", cellar))
+	_ = os.make_directory_all(fmt.tprintf("%s/foo/1.0", cellar), os.perm(0o755))
+	identity, rack = formula_rack_identity(cellar, "alice/tools/foo")
+	testing.expect_value(t, identity, "foo")
+	testing.expect_value(t, rack, fmt.tprintf("%s/foo", cellar))
+	_ = os.make_directory_all(fmt.tprintf("%s/alice/tools/foo/1.0", cellar), os.perm(0o755))
+	identity, rack = formula_rack_identity(cellar, "alice/tools/foo")
+	testing.expect_value(t, identity, "alice/tools/foo")
+	testing.expect_value(t, rack, fmt.tprintf("%s/alice/tools/foo", cellar))
+	identity, _ = formula_rack_identity(cellar, "foo")
+	testing.expect_value(t, identity, "foo")
+}
+
+// A font tree the manifest cleanup preserved (digest changed
+// by a user-added file) must survive the non-font fallback
+// when the fetched definition is no longer a font cask; the
+// recursive font deletion is a legacy no-manifest cover only.
+@(test)
+test_remove_cask_preserves_manifest_rejected_font_dir :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	base := fmt.tprintf("%s/ubrew-cask-font-preserve-%d", strings.trim_right(tmp_dir, "/"), os.get_pid())
+	_ = os.remove_all(base)
+	defer os.remove_all(base)
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	old_bin := installer.BIN_DIR
+	old_home := os.get_env("HOME", context.temp_allocator)
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	installer.BIN_DIR = fmt.tprintf("%s/bin", base)
+	_ = os.set_env("HOME", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+		installer.BIN_DIR = old_bin
+		_ = os.set_env("HOME", old_home)
+	}
+	app_dir := fmt.tprintf("%s/Caskroom/app", base)
+	fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/app", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(installer.BIN_DIR, os.perm(0o755))
+	_ = os.make_directory_all(fonts_dir, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/installed.ttf", fonts_dir), "font")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/user-added.ttf", fonts_dir), "mine")
+	receipt := fmt.tprintf(
+		`{{"source":{{"tap":"alice/tools","token":"app","version":"1.0"}},"ubrew_artifacts":[{{"path":%q,"tree":true,"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}`,
+		fonts_dir,
+	)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir), receipt)
+	artifacts := []cask.Artifact{cask.Binary_Artifact{source = "tool", target = "tool"}}
+	fetched := cask.Cask{token = "app", version = "2.0", url = "https://example.invalid/app.tar.gz", artifacts = artifacts}
+	testing.expect(t, installer.remove_cask_locked(fetched, "app"), "removal succeeds")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/user-added.ttf", fonts_dir)), "user-added font preserved")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/installed.ttf", fonts_dir)), "modified font tree preserved whole")
+
+	// Legacy install without a manifest: the font cover still
+	// removes the ubrew-namespaced tree.
+	legacy_dir := fmt.tprintf("%s/Caskroom/legacy", base)
+	legacy_fonts := fmt.tprintf("%s/.local/share/fonts/ubrew/legacy", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", legacy_dir), os.perm(0o755))
+	_ = os.make_directory_all(legacy_fonts, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/old.ttf", legacy_fonts), "font")
+	legacy := cask.Cask{token = "legacy", version = "2.0", url = "https://example.invalid/legacy.tar.gz", artifacts = artifacts}
+	testing.expect(t, installer.remove_cask_locked(legacy, "legacy"), "legacy removal succeeds")
+	testing.expect(t, !os.exists(legacy_fonts), "legacy font tree removed without manifest")
+}

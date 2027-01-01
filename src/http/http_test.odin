@@ -1317,11 +1317,28 @@ test_apply_curlrc_config_proxy_cert_and_hsts :: proc(t: ^testing.T) {
 	fake_rejected_option = .HSTS_CTRL
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "rejected HSTS_CTRL must refuse credential-bearing HTTP")
 	fake_reject_enabled = false
+	// `hsts = ""` is in-memory HSTS, not a clear: enablement
+	// forwards with the empty filename.
+	cfg = {}
+	parse_curlrc_proxy_into("hsts = \"\"\n", &cfg)
+	testing.expect(t, cfg.has_hsts && cfg.hsts == "", "empty hsts enables in-memory HSTS")
+	fake_hsts_seen = false
+	fake_hsts_ctrl_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "in-memory hsts applies")
+	testing.expect(t, fake_hsts_ctrl_seen, "in-memory HSTS_CTRL forwarded")
+	testing.expect(t, fake_hsts_seen, "empty HSTS filename forwarded")
+	testing.expect_value(t, fake_hsts_value_len, 0)
+	fake_reject_enabled = true
+	fake_rejected_option = .HSTS
+	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "rejected empty HSTS must refuse")
+	fake_reject_enabled = false
 	cfg = {}
 	parse_curlrc_proxy_into("hsts = /etc/curl/hsts-cache\nno-hsts\n", &cfg)
+	testing.expect(t, !cfg.has_hsts, "no-hsts disables HSTS")
 	fake_hsts_seen = false
+	fake_hsts_ctrl_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://example.com/app.tar.gz"), "cleared hsts applies cleanly")
-	testing.expect(t, !fake_hsts_seen, "no-hsts forwards no cache")
+	testing.expect(t, !fake_hsts_seen && !fake_hsts_ctrl_seen, "no-hsts forwards neither cache nor control")
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_hsts, "no hsts option means no HSTS forwarding")

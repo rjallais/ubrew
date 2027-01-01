@@ -926,6 +926,15 @@ tap_glued_redirection_needs_target :: proc(suffix: string) -> bool {
 	return i >= len(suffix)
 }
 
+// tap_word_glued_redirection_needs_target reports whether word
+// carries a glued bare redirection whose target is the next
+// shell word (`ssh> "$LOG"`).
+@(private)
+tap_word_glued_redirection_needs_target :: proc(word: string) -> bool {
+	_, suffix := tap_shell_split_glued_redirection(word)
+	return tap_glued_redirection_needs_target(suffix)
+}
+
 // tap_ssh_split_pending_option reports whether words[idx] is an
 // env split-string operand (`env -S 'ssh -i'`, attached
 // `-S'ssh -i'` / `--split-string='ssh -i'`) whose split body ends
@@ -1112,6 +1121,21 @@ tap_ssh_scan :: proc(words: [dynamic]string, plink: bool, program_idx := 0) -> (
 		return i + 1
 	}
 	i := program_idx + 1
+	// A redirection glued to the program word (`ssh> "$LOG"`)
+	// keeps its separate target: mark it before choosing an
+	// insertion point, or the expandable target reads as a
+	// free argument and insertion lands between operator and
+	// target (`ssh> -o BatchMode=yes "$LOG"` redirects stdout
+	// to a file named -o). The spaced form (`ssh > "$LOG"`)
+	// is handled by the redirection branch in the loop below.
+	if program_idx >= 0 && program_idx < len(words) {
+		if tap_word_glued_redirection_needs_target(words[program_idx]) &&
+		   i < len(words) && !tap_shell_is_separator(words[i]) {
+			is_operand[i] = true
+			operand_owner[i] = program_idx
+			i += 1
+		}
+	}
 	// env -S 'ssh -i' "$KEY": the word after the split operand is
 	// the trailing option's operand, not a free argument (across
 	// any intervening redirection, as above).
@@ -3714,7 +3738,13 @@ tap_ssh_rewrite_embedded_batch_mode_mapped :: proc(
 			// the redirection and the operand.
 			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
 			if is_operand[i] && expandable_insert_at == program_idx {
-				if _, _, _, pending := tap_ssh_split_pending_option(inner[:], program_idx, false); pending {
+				if i == program_idx + 1 && tap_word_glued_redirection_needs_target(inner[program_idx]) {
+					// Redirection glued to the program (`ssh>
+					// "$LOG"`): neither before the program nor
+					// between operator and target is a slot SSH
+					// options can occupy; after the target is.
+					expandable_insert_at = i + 1
+				} else if _, _, _, pending := tap_ssh_split_pending_option(inner[:], program_idx, false); pending {
 					// The consuming option lives inside the
 					// split string, so the root owner is the
 					// split operand itself: inserting there
@@ -4491,7 +4521,11 @@ tap_ssh_ensure_batch_mode :: proc(command: string) -> string {
 			// redirections (`ssh -i 2>/dev/null "$KEY"`), never
 			// between a redirection and the operand.
 			expandable_insert_at = tap_operand_root_owner(is_operand, operand_owner, i) if is_operand[i] && operand_owner[i] >= 0 else i
-			if is_operand[i] && expandable_insert_at == scan_idx {
+			if is_operand[i] && i == scan_from + 1 && tap_word_glued_redirection_needs_target(words[scan_from]) {
+				// As in the embedded-script branch: after
+				// the program-glued redirection's target.
+				expandable_insert_at = i + 1
+			} else if is_operand[i] && expandable_insert_at == scan_idx {
 				if _, _, _, pending := tap_ssh_split_pending_option(words[:], scan_idx, false); pending {
 					// The option lives inside the split string;
 					// inserting before the split operand would

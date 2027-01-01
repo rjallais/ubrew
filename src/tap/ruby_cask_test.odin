@@ -3723,3 +3723,83 @@ test_interpolation_binding_block_local_keeps_sha256 :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "interpolation-binding helper cask parses")
 	testing.expect_value(t, c.sha256, sha)
 }
+
+// An excluded endless helper opening a heredoc with a live
+// statement after it on the same line: the helper-owned body
+// must not leak into the selected source without its opener,
+// where downstream extraction would read its inert sha256 as
+// metadata overriding the real one.
+@(test)
+test_ruby_helper_heredoc_body_excluded_with_live_segment :: proc(t: ^testing.T) {
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper = <<~TEXT; sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  sha256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n" +
+		"  TEXT\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	selected := selected_cask_source(fixture)
+	testing.expect(t, strings.contains(selected, "sha256 \"aaaa"), "live sha256 segment kept")
+	testing.expect(t, !strings.contains(selected, "sha256 \"bbbb"), "helper heredoc body dropped")
+	c, ok := parse_ruby_cask(fixture, "app")
+	testing.expect(t, ok, "cask parses")
+	defer destroy_ruby_cask(c)
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	// Both heredocs on one line: helper-owned body dropped,
+	// live-owned body kept with its opener.
+	fixture2 := "cask \"app\" do\n" +
+		"  def helper = <<~HELPER; caveats <<~LIVE\n" +
+		"  helper body\n" +
+		"  HELPER\n" +
+		"  live body\n" +
+		"  LIVE\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	selected2 := selected_cask_source(fixture2)
+	testing.expect(t, !strings.contains(selected2, "helper body"), "helper body dropped when live heredoc follows")
+	testing.expect(t, strings.contains(selected2, "live body"), "live heredoc body kept")
+	testing.expect(t, strings.contains(selected2, "sha256 \"aaaa"), "sha after heredocs kept")
+
+	// Helper heredoc before the cask header on the same line.
+	fixture3 := "def helper = <<~TEXT; cask \"app\" do\n" +
+		"  sha256 \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n" +
+		"  TEXT\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	selected3 := selected_cask_source(fixture3)
+	testing.expect(t, !strings.contains(selected3, "sha256 \"bbbb"), "pre-header helper body dropped")
+	testing.expect(t, strings.contains(selected3, "sha256 \"aaaa"), "real sha kept")
+}
+
+// Regexp named captures on the left of =~ bind locals:
+// arithmetic on the bound local is modulo, not a percent
+// literal swallowing the helper's end and the checksum.
+@(test)
+test_ruby_regexp_capture_binding :: proc(t: ^testing.T) {
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    /(?<total>\\d+)/ =~ \"123\"\n" +
+		"    x = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	testing.expect(t, ok, "cask with regexp capture parses")
+	defer destroy_ruby_cask(c)
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	// Same-line capture then arithmetic, and the %r form.
+	fixture2 := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  %r{(?'total'\\d+)} =~ version; x = total %q+1\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c2, ok2 := parse_ruby_cask(fixture2, "app")
+	testing.expect(t, ok2, "cask with %r capture parses")
+	defer destroy_ruby_cask(c2)
+	testing.expect_value(t, c2.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

@@ -11533,6 +11533,34 @@ keg_selection_candidate :: proc(name: string) -> bool {
     return len(name) > 0 && !strings.has_prefix(name, ".ubrew_")
 }
 
+// formula_rack_identity resolves the identity link/unlink must
+// use for lock, deferred recovery, selection generation, rack,
+// opt links, and the linked-keg record: the identity the
+// installer used for the rack that actually exists. A
+// registry-only qualified formula (alice/tools/foo) installs
+// under its full name, so stripping to the basename locked,
+// consumed recovery, and bumped the generation under an
+// unrelated foo while linking Cellar/alice/tools/foo. A tap
+// formula installs under its basename, so a qualified request
+// with only the basename rack present resolves to that. When
+// neither rack exists the full name stands (the not-installed
+// error follows under its lock). The upgrade path keeps its
+// own basename rack identity and does not use this.
+formula_rack_identity :: proc(cellar_dir, name: string) -> (identity, rack: string) {
+    rack = fmt.tprintf("%s/%s", cellar_dir, name)
+    if os.is_dir(rack) {
+        return name, rack
+    }
+    if idx := strings.last_index_byte(name, '/'); idx >= 0 {
+        short := name[idx + 1:]
+        short_rack := fmt.tprintf("%s/%s", cellar_dir, short)
+        if os.is_dir(short_rack) {
+            return short, short_rack
+        }
+    }
+    return name, rack
+}
+
 run_link :: proc(args: []string) {
     Link_Flags :: struct {
         overwrite: bool,
@@ -11602,10 +11630,7 @@ run_link :: proc(args: []string) {
         // delete a selection this command just made (or vice versa).
         // Dry runs mutate nothing and take no lock.
         lock_fd := posix.FD(-1)
-        lock_name := name
-        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
-            lock_name = name[idx + 1:]
-        }
+        lock_name, rack := formula_rack_identity(installer.CELLAR_DIR, name)
         if !flags.dry_run {
             fd, lock_ok := acquire_formula_lock(lock_name)
             if !lock_ok {
@@ -11630,7 +11655,6 @@ run_link :: proc(args: []string) {
             continue
         }
 
-        rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
@@ -11705,14 +11729,14 @@ run_link :: proc(args: []string) {
             continue
         }
 
-        keg_root := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, name, version_to_link)
+        keg_root := fmt.tprintf("%s/%s/%s", installer.CELLAR_DIR, lock_name, version_to_link)
 
         linked := 0
         deleted := 0
         local_failed := 0
 
         // Link the keg into ubrew's own prefix...
-        formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, name)
+        formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, lock_name)
         installer.link_keg_files(keg_root, installer.PREFIX, formula_marker, flags.overwrite, flags.dry_run, &linked, &deleted, &local_failed)
         // ...and into the shared Homebrew prefix when it differs, so both
         // tools see the same linked files.
@@ -11733,10 +11757,10 @@ run_link :: proc(args: []string) {
 
             // brew-parity: record the linked keg and point opt/<name> at it
             // in both prefixes so brew's state stays consistent.
-            if !installer.write_linked_keg_record(name, version_to_link) {
+            if !installer.write_linked_keg_record(lock_name, version_to_link) {
                 failed = true
             }
-            if !installer.write_opt_links(name, version_to_link) {
+            if !installer.write_opt_links(lock_name, version_to_link) {
                 failed = true
             }
         }
@@ -11789,10 +11813,7 @@ run_unlink :: proc(args: []string) {
 
         // Same formula lock as link/install/repair (see run_link).
         lock_fd := posix.FD(-1)
-        lock_name := name
-        if idx := strings.last_index_byte(name, '/'); idx >= 0 {
-            lock_name = name[idx + 1:]
-        }
+        lock_name, rack := formula_rack_identity(installer.CELLAR_DIR, name)
         if !dry_run {
             fd, lock_ok := acquire_formula_lock(lock_name)
             if !lock_ok {
@@ -11819,7 +11840,6 @@ run_unlink :: proc(args: []string) {
             continue
         }
 
-        rack := fmt.tprintf("%s/%s", installer.CELLAR_DIR, name)
         if !os.is_dir(rack) {
             fmt.printf("ubrew: '%s' is not installed\n", name)
             failed = true
@@ -11841,7 +11861,7 @@ run_unlink :: proc(args: []string) {
 
         // Unlink the keg's files from ubrew's own prefix and from the
         // shared Homebrew prefix, then drop the linked-keg record.
-        formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, name)
+        formula_marker := fmt.tprintf("%s/%s/", installer.CELLAR_DIR, lock_name)
         if v_infos, v_err := os.read_directory_by_path(rack, -1, context.temp_allocator); v_err == nil {
             for v_info in v_infos {
                 if v_info.type == .Directory && is_version_dir(v_info.name) {
@@ -11862,13 +11882,13 @@ run_unlink :: proc(args: []string) {
 
         if dry_run {
             fmt.printf("==> Dry run: Would unlink %s (%d link(s))\n", name, unlinked_count)
-        } else if !unlink_formula_opt_links(name) {
+        } else if !unlink_formula_opt_links(lock_name) {
             // Owned opt link survived: keep the linked record
             // and report failure instead of a clean unlink.
             fmt.eprintf("Error: opt link cleanup for %s incomplete\n", name)
             failed = true
         } else {
-            installer.remove_linked_keg_record(name)
+            installer.remove_linked_keg_record(lock_name)
             fmt.printf("==> Unlinked %s (%d link(s))\n", name, unlinked_count)
         }
         posix.close(lock_fd)

@@ -1106,6 +1106,14 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`ssh -v 2> "$SSH_LOG" -o BatchMode=no`, ""), `ssh -v -o BatchMode=yes 2> "$SSH_LOG" -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh 2> -oBatchMode=no`, ""), `ssh 2> -oBatchMode=no -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`ssh >"$SSH_LOG"`, ""), `ssh -o BatchMode=yes >"$SSH_LOG"`)
+	// Redirection glued to the executable itself: its separate
+	// target is marked, so insertion lands after the target,
+	// never between operator and target or before the program.
+	testing.expect_value(t, tap_ssh_command_transform(`ssh> "$SSH_LOG"`, "ssh"), `ssh> "$SSH_LOG" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh > "$SSH_LOG"`, "ssh"), `ssh -o BatchMode=yes > "$SSH_LOG"`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh> "$SSH_LOG" -o BatchMode=no host`, "ssh"), `ssh> "$SSH_LOG" -o BatchMode=yes -o BatchMode=yes host`)
+	testing.expect_value(t, tap_ssh_command_transform(`plink> "$LOG"`, "plink"), `plink> "$LOG" -batch`)
+	testing.expect_value(t, tap_ssh_command_transform(`sh -c 'exec ssh> "$LOG" "$@"' sh`, "ssh"), `sh -c 'exec ssh> "$LOG" -o BatchMode=yes "$@"' sh`)
 	// A redirection between a consuming option and its operand:
 	// the shell removes it before SSH runs, so the operand is
 	// still the option's and enforced options insert before

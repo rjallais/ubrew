@@ -4865,3 +4865,35 @@ test_queue_deferred_recovery_foreign_standalone_payload :: proc(t: ^testing.T) {
 	}
 	sync.mutex_unlock(&deferred_install_reap_mu)
 }
+
+// A standalone attempt reusing a PID has an empty result_file
+// but a unique history_event_id: identity comparison must
+// reject it for the expected supervised attempt even at the
+// same version, while the expected attempt's own payload
+// (derived identity) and legacy identity-less payloads pass.
+@(test)
+test_deferred_attempt_event_identity_mismatch :: proc(t: ^testing.T) {
+	expected_file := "/tmp/ubrew-result-abc.json"
+	standalone := Deferred_Recovery_Payload{
+		name = "foo", pid = 4242, version = "1.0",
+		result_file = "", history_event_id = "deferred:foo:4242:attempt-123-1",
+		target_committed = true,
+	}
+	testing.expect(t, deferred_attempt_identity_mismatch(standalone, "foo", 4242, expected_file),
+		"standalone payload at recycled PID is a different attempt")
+	own := Deferred_Recovery_Payload{
+		name = "foo", pid = 4242, version = "1.0",
+		result_file = expected_file,
+		history_event_id = deferred_history_event_id("foo", 4242, expected_file),
+	}
+	testing.expect(t, !deferred_attempt_identity_mismatch(own, "foo", 4242, expected_file),
+		"own payload matches derived identity")
+	legacy := Deferred_Recovery_Payload{name = "foo", pid = 4242, version = "1.0"}
+	testing.expect(t, !deferred_attempt_identity_mismatch(legacy, "foo", 4242, expected_file),
+		"identity-less legacy payload is unknown, not mismatch")
+	entry := Deferred_Install_Reap{name = "foo", pid = 4242, attempt_result_file = expected_file}
+	testing.expect(t, deferred_payload_identity_mismatch(standalone, entry),
+		"drain entry derives expected identity from attempt report")
+	testing.expect(t, !deferred_payload_identity_mismatch(own, entry),
+		"drain entry accepts own payload")
+}

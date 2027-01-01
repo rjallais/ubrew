@@ -1032,6 +1032,27 @@ deferred_entry_attempt_result_file :: proc(entry: Deferred_Install_Reap) -> stri
 	return entry.result_file
 }
 
+// deferred_attempt_identity_mismatch reports whether a payload
+// provably belongs to a different attempt than the expected
+// result report: the recorded reports differ, or the payload
+// carries a persisted per-attempt history identity that is not
+// the identity derived from the expected report. The second
+// form catches a standalone attempt reusing the PID: its
+// result_file is empty (no report mismatch is possible) but
+// its history_event_id is unique, and merging or recovering it
+// under the expected attempt would adopt its target_committed
+// fact and record its installation under both identities. A
+// payload with no persisted identity is unknown, not a
+// mismatch (legacy records).
+@(private)
+deferred_attempt_identity_mismatch :: proc(payload: Deferred_Recovery_Payload, name: string, pid: posix.pid_t, expected_result_file: string) -> bool {
+	if deferred_attempt_report_mismatch(payload.result_file, expected_result_file) {
+		return true
+	}
+	return len(payload.history_event_id) > 0 && len(expected_result_file) > 0 &&
+		payload.history_event_id != deferred_history_event_id(name, pid, expected_result_file)
+}
+
 // deferred_payload_identity_mismatch reports whether a deferred
 // record provably belongs to a different attempt than entry: the
 // recorded result reports differ, or both sides carry a persisted
@@ -1046,8 +1067,18 @@ deferred_payload_identity_mismatch :: proc(payload: Deferred_Recovery_Payload, e
 	if deferred_attempt_report_mismatch(payload.result_file, deferred_entry_attempt_result_file(entry)) {
 		return true
 	}
-	return len(payload.history_event_id) > 0 && len(entry.history_event_id) > 0 &&
-		payload.history_event_id != entry.history_event_id
+	if len(payload.history_event_id) == 0 {
+		return false
+	}
+	// The entry's expected identity is its persisted ID, or
+	// the derivation from its attempt report when none was
+	// persisted yet: a standalone payload at a recycled PID
+	// (empty report, unique ID) must not merge into it.
+	expected := entry.history_event_id
+	if len(expected) == 0 && len(deferred_entry_attempt_result_file(entry)) > 0 {
+		expected = deferred_history_event_id(entry.name, entry.pid, deferred_entry_attempt_result_file(entry))
+	}
+	return len(expected) > 0 && payload.history_event_id != expected
 }
 
 // deferred_supplement_identity_mismatch is the record-vs-record
@@ -1058,9 +1089,14 @@ deferred_supplement_identity_mismatch :: proc(supplement, main: Deferred_Recover
 	if deferred_attempt_report_mismatch(supplement.result_file, main.result_file) {
 		return true
 	}
-	if len(supplement.history_event_id) > 0 && len(main.history_event_id) > 0 &&
-		supplement.history_event_id != main.history_event_id {
-		return true
+	if len(supplement.history_event_id) > 0 {
+		expected := main.history_event_id
+		if len(expected) == 0 && len(main.result_file) > 0 {
+			expected = deferred_history_event_id(main.name, posix.pid_t(main.pid), main.result_file)
+		}
+		if len(expected) > 0 && supplement.history_event_id != expected {
+			return true
+		}
 	}
 	// An empty recorded report is unknown identity only when
 	// the versions agree: a supplement for a different version
@@ -2877,7 +2913,14 @@ queue_deferred_recovery :: proc(
 			return
 		}
 		if existing_ok && len(existing.result_file) == 0 &&
-		   len(existing.version) > 0 && len(version) > 0 && existing.version != version {
+		   ((len(existing.version) > 0 && len(version) > 0 && existing.version != version) ||
+		    deferred_attempt_identity_mismatch(existing, name, pid, expected_attempt_file)) {
+			// A standalone attempt's payload at this recycled
+			// PID: empty report, but a unique history identity
+			// that is not this attempt's derived identity —
+			// foreign even when both attempts target the same
+			// version, so its commitment/identity are never
+			// merged into this attempt's queueing.
 			existing_foreign = true
 		}
 		if existing_ok && !existing_foreign && len(effective_history_event_id) == 0 {
@@ -2895,7 +2938,7 @@ queue_deferred_recovery :: proc(
 			if deferred_supplement_standalone_obligation(src) {
 				continue
 			}
-			if deferred_attempt_report_mismatch(src.result_file, expected_attempt_file) {
+			if deferred_attempt_identity_mismatch(src, name, pid, expected_attempt_file) {
 				// Another attempt's supplement at this recycled
 				// PID: leave it for its own consumer.
 				continue
@@ -2959,7 +3002,7 @@ queue_deferred_recovery :: proc(
 						}
 						for supplement in supplements {
 							if !deferred_supplement_standalone_obligation(supplement.payload) &&
-						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
+						   !deferred_attempt_identity_mismatch(supplement.payload, name, pid, expected_attempt_file) {
 								_ = os.remove(supplement.path)
 							}
 						}
@@ -2983,7 +3026,7 @@ queue_deferred_recovery :: proc(
 				}
 				for supplement in supplements {
 					if !deferred_supplement_standalone_obligation(supplement.payload) &&
-						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
+						   !deferred_attempt_identity_mismatch(supplement.payload, name, pid, expected_attempt_file) {
 						_ = os.remove(supplement.path)
 					}
 				}
@@ -3158,7 +3201,7 @@ queue_deferred_recovery :: proc(
 			// were not merged and stay for their own settlement.
 			for supplement in supplements {
 				if !deferred_supplement_standalone_obligation(supplement.payload) &&
-						   !deferred_attempt_report_mismatch(supplement.payload.result_file, expected_attempt_file) {
+						   !deferred_attempt_identity_mismatch(supplement.payload, name, pid, expected_attempt_file) {
 					_ = os.remove(supplement.path)
 				}
 			}
@@ -3174,6 +3217,8 @@ queue_deferred_recovery :: proc(
 		// version/identity and this attempt queues separately.
 		if entry.pid == pid && entry.name == name &&
 		   !deferred_attempt_report_mismatch(deferred_entry_attempt_result_file(entry), expected_attempt_file) &&
+		   !(len(entry.history_event_id) > 0 && len(expected_attempt_file) > 0 &&
+		     entry.history_event_id != deferred_history_event_id(name, pid, expected_attempt_file)) &&
 		   (entry.version == version ||
 		    deferred_attempt_report_matches(deferred_entry_attempt_result_file(entry), expected_attempt_file)) {
 			if entry.has_recovery {
@@ -4189,16 +4234,36 @@ drain_deferred_install_reaps :: proc() {
 	for reaped in reaped_entries {
 		entry := reaped.entry
 		stage_cleanup_failed := false
+		// Stage cleanup is bound to this attempt by the formula
+		// lock, not by PID+version alone: a new installer that
+		// reused the child's PID and is extracting the same
+		// version holds the lock, and cleaning its active stage
+		// by name would delete the extraction in progress.
+		// Acquire the lock before cleaning and reuse it for
+		// recovery below; when it is busy, treat cleanup as
+		// failed so recovery requeues/persists instead of
+		// dropping the entry with the stage unexamined.
+		stage_lock_fd: posix.FD = -1
+		stage_lock_acquired := false
+		stage_lock_tried := false
 		if !entry.child_reaped {
 			// Group cleanup already happened pre-reap in
 			// install_reap_child; signalling here, after the
 			// leader was reaped, could hit a reused group ID.
 			if len(entry.version) > 0 {
-				stage_cleanup_failed = !installer.cleanup_bottle_stages(
-					fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
-					entry.version,
-					fmt.tprintf("%d", entry.pid),
-				)
+				stage_lock_tried = true
+				fd, acquired, _ := try_acquire_formula_lock(entry.name)
+				if acquired {
+					stage_lock_fd = fd
+					stage_lock_acquired = true
+					stage_cleanup_failed = !installer.cleanup_bottle_stages(
+						fmt.tprintf("%s/%s", installer.CELLAR_DIR, entry.name),
+						entry.version,
+						fmt.tprintf("%d", entry.pid),
+					)
+				} else {
+					stage_cleanup_failed = true
+				}
 			}
 		}
 		// Retry recovery skipped while the formula lock was held, now
@@ -4213,7 +4278,10 @@ drain_deferred_install_reaps :: proc() {
 		needs_recovery := (entry.has_recovery || stage_cleanup_failed ||
 			 install_outcome_of_status(reaped.status) == .Failed)
 		if needs_recovery {
-			lock_fd, lock_acquired, _ := try_acquire_formula_lock(entry.name)
+			lock_fd, lock_acquired := stage_lock_fd, stage_lock_acquired
+			if !stage_lock_tried {
+				lock_fd, lock_acquired, _ = try_acquire_formula_lock(entry.name)
+			}
 			if !lock_acquired {
 				// Lock still busy: make recovery durable before
 				// requeueing or giving up, or command exit loses
@@ -4826,6 +4894,9 @@ drain_deferred_install_reaps :: proc() {
 			}
 			posix.close(lock_fd)
 			destroy_retained_report(&report)
+		}
+		if stage_lock_acquired && !needs_recovery {
+			posix.close(stage_lock_fd)
 		}
 		destroy_deferred_entry(&entry)
 	}
@@ -5798,20 +5869,23 @@ run_parallel_install_tina :: proc(
 		if install_parent_recovery_needed(outcomes[i], jobs[i].child_pid, jobs[i].name) {
 			expected_pid := fmt.tprintf("%d", jobs[i].child_pid)
 			cellar_dir := fmt.tprintf("%s/%s", installer.CELLAR_DIR, jobs[i].name)
-			// A failed stage removal here is retried by the
-			// recovery pass below (recover_marker_owned_kegs
-			// under the lock, keeping recovery incomplete
-			// while it fails) or, when the lock is busy, by
-			// the queued deferred recovery's consume.
-			_ = installer.cleanup_bottle_stages(cellar_dir, jobs[i].version, expected_pid)
+			// No stage cleanup before the lock: PID+version do
+			// not bind a stage to this attempt (a new installer
+			// reusing the child's PID may be extracting the
+			// same version under the lock), so cleaning by
+			// name here could delete its active stage. The
+			// recovery pass below retries stage removal under
+			// the lock (recover_marker_owned_kegs, keeping
+			// recovery incomplete while it fails), or, when
+			// the lock is busy, the queued deferred
+			// recovery's consume does.
 
 			// Recovery mutates the rack (target deletion, parked restore,
 			// link repair), so it needs the same per-formula lock the
 			// kernel holds: without it, a competitor that took the lock
 			// after this child exited could have its in-progress keg
 			// deleted here. Try-lock only: a still-alive deferred child
-			// or competitor must not hang batch return. Stage cleanup
-			// above is PID-scoped and stays outside the lock.
+			// or competitor must not hang batch return.
 			lock_fd, lock_acquired, _ := try_acquire_formula_lock(jobs[i].name)
 			if !lock_acquired {
 				// Retain recovery for the next batch's drain instead of
@@ -5884,7 +5958,7 @@ run_parallel_install_tina :: proc(
 				// ownership is PID-scoped too, so recovery itself
 				// is skipped, not just the merge.
 				identity_mismatch := existing_ok &&
-					deferred_attempt_report_mismatch(existing.result_file, jobs[i].result_file)
+					deferred_attempt_identity_mismatch(existing, jobs[i].name, jobs[i].child_pid, jobs[i].result_file)
 				if existing_ok && !identity_mismatch {
 					payload_removed_version = strings.clone(existing.removed_version, context.temp_allocator)
 					payload_removed_owned = existing.removed_ubrew_owned

@@ -2988,3 +2988,65 @@ test_claim_entry_name_reserves_metadata_suffix :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, saw_bounded, "near-NAME_MAX basenames use the bounded claim form")
 }
+
+// A generic directory recorded before a later artifact copy
+// lands inside it must carry the completed tree's digest in
+// the receipt, or manifest cleanup preserves the installation
+// as changed content. Finalizing recomputes from final
+// contents; an uninspectable artifact loses its identity.
+@(test)
+test_finalize_cask_artifact_digests_after_nested_copy :: proc(t: ^testing.T) {
+	base := test_cellar(t, "finalize-digests")
+	defer os.remove_all(base)
+	tree := fmt.tprintf("%s/app-data", base)
+	mkdir_p(t, tree)
+	write_test_file(t, fmt.tprintf("%s/first.txt", tree), "first")
+	records := make([dynamic]Cask_Artifact_Record, context.temp_allocator)
+	record_cask_artifact(&records, tree, true)
+	testing.expect_value(t, len(records), 1)
+	stale_digest := records[0].digest
+	testing.expect(t, len(stale_digest) > 0, "tree digest recorded at copy time")
+	// Later artifact copy inside the recorded tree.
+	write_test_file(t, fmt.tprintf("%s/second.txt", tree), "second")
+	record_cask_artifact(&records, fmt.tprintf("%s/second.txt", tree))
+	finalize_cask_artifact_digests(records[:])
+	final_digest, digest_ok := cask_artifact_digest(tree, true)
+	testing.expect(t, digest_ok, "final tree digest computed")
+	testing.expect(t, records[0].digest != stale_digest, "stale tree digest replaced")
+	testing.expect_value(t, records[0].digest, final_digest)
+	// Manifest cleanup now removes the completed tree.
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	complete, _ := remove_cask_artifact_records(records[:], cask_dir)
+	testing.expect(t, complete, "manifest cleanup completes")
+	testing.expect(t, !os.exists(tree), "completed tree removed, not preserved as changed")
+}
+
+// A reserved partial-removal marker (empty remainder digest,
+// written before destructive removal) keeps a changed
+// remainder retryable: the next pass deletes it instead of
+// judging its digest a foreign replacement and completing.
+@(test)
+test_partial_remove_marker_reservation_retries_remainder :: proc(t: ^testing.T) {
+	base := test_cellar(t, "partial-marker-reserve")
+	defer os.remove_all(base)
+	tree := fmt.tprintf("%s/app-fonts", base)
+	mkdir_p(t, tree)
+	write_test_file(t, fmt.tprintf("%s/a.ttf", tree), "a")
+	write_test_file(t, fmt.tprintf("%s/b.ttf", tree), "b")
+	digest, digest_ok := cask_artifact_digest(tree, true)
+	testing.expect(t, digest_ok, "tree digest computed")
+	// Simulate the partial removal: one file gone, remainder
+	// digest no longer matches the record.
+	testing.expect(t, os.remove(fmt.tprintf("%s/a.ttf", tree)) == nil, "partial removal simulated")
+	testing.expect(t, write_partial_remove_marker(tree, digest, ""), "reservation marker written")
+	got_record, got_remaining, marker_ok := read_partial_remove_marker(tree)
+	testing.expect(t, marker_ok && got_record == digest && got_remaining == "", "empty-remainder marker round-trips")
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	records := []Cask_Artifact_Record{{path = tree, tree = true, digest = digest}}
+	complete, _ := remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, complete, "reserved remainder removal completes")
+	testing.expect(t, !os.exists(tree), "remainder removed, not preserved as foreign")
+	testing.expect(t, !os.exists(partial_remove_marker_path(tree)), "marker retired")
+}

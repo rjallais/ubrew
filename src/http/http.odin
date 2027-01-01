@@ -676,6 +676,9 @@ Curlrc_Proxy :: struct {
 	// CURLOPT_HSTS_CTRL=CURLHSTS_ENABLE: the curl tool upgraded
 	// an HTTP URL with a matching unexpired cache entry to
 	// HTTPS before sending forwarded origin credentials.
+	// has_hsts is enablement, separate from the filename:
+	// `hsts = ""` enables in-memory HSTS (no cache file), while
+	// `no-hsts` disables it.
 	hsts:     string,
 	has_hsts: bool,
 	// SSH host-key verification (`knownhosts`, `hostpubmd5`,
@@ -1643,7 +1646,7 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 			cfg.has_hsts = true
 		case "no-hsts":
 			cfg.hsts = ""
-			cfg.has_hsts = true
+			cfg.has_hsts = false
 		case "knownhosts":
 			cfg.known_hosts = value
 			cfg.has_known_hosts = true
@@ -2643,17 +2646,25 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// forwarded origin credentials are sent, as the curl tool
 	// did. Fail closed when libcurl rejects either option
 	// (pre-7.74 has no HSTS): proceeding would send those
-	// credentials over plaintext HTTP. An empty value (cleared
-	// by no-hsts or `hsts = ""`) forwards nothing on a fresh
-	// handle. Loopback fixtures skip it like the protocol
+	// credentials over plaintext HTTP. An empty filename
+	// (`hsts = ""`) is in-memory HSTS in libcurl, not a clear:
+	// forward it directly, since apply_checked_string skips
+	// empty values. Only no-hsts (has_hsts=false) forwards
+	// nothing. Loopback fixtures skip it like the protocol
 	// restriction (see curlrc_ensure_loopback_bypass): a
 	// developer cache entry for localhost must not upgrade the
 	// plain-HTTP fixture server to TLS.
-	if cfg.has_hsts && len(cfg.hsts) > 0 && !loopback_fixture {
+	if cfg.has_hsts && !loopback_fixture {
 		if api.easy_setopt(h, .HSTS_CTRL, CURLHSTS_ENABLE) != .E_OK {
 			return false
 		}
-		if !apply_checked_string(api, h, .HSTS, cfg.hsts) {
+		hsts_c, hsts_err := strings.clone_to_cstring(cfg.hsts, context.allocator)
+		if hsts_err != nil {
+			return false
+		}
+		hsts_rc := api.easy_setopt(h, .HSTS, hsts_c)
+		delete(hsts_c, context.allocator)
+		if hsts_rc != .E_OK {
 			return false
 		}
 	}
