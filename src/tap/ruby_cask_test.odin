@@ -3151,7 +3151,8 @@ test_ruby_cask_global_variable_tokens :: proc(t: ^testing.T) {
 		)
 	}
 	// A '$' starting no global keeps the next byte's meaning.
-	for sample in ([]string{"$", "$%", "$#", "$-", "$- ", "$ /re/"}) {
+	non_global_samples := []string{"$", "$%", "$#", "$-", "$- ", "$ /re/"}
+	for sample in non_global_samples {
 		testing.expect_value(t, ruby_global_var_end(sample, 0), -1)
 	}
 

@@ -2432,16 +2432,65 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		if deferred_recovery_main_exists(installer.UBREW_ROOT, name, posix.pid_t(payload.pid)) {
 			continue
 		}
+		orphan_rec := Marker_Recovery{}
 		if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {
-			// Recovery for this attempt may still be owed;
-			// settling history or discarding evidence now could
-			// record an install recovery later removes.
-			complete = false
-			if payload.history_install_pending || payload.history_uninstall_pending {
-				history_barrier = true
+			if unknown || deferred_supplement_standalone_obligation(payload^) {
+				// Inspection inconclusive, or a history-only standalone
+				// obligation sharing a recycled PID: do not run
+				// marker recovery for it; retain until markers clear.
+				complete = false
+				if payload.history_install_pending || payload.history_uninstall_pending {
+					history_barrier = true
+				}
+				fmt.eprintf("Warning: deferred recovery supplement for %s retained while attempt markers remain\n", name)
+				continue
 			}
-			fmt.eprintf("Warning: deferred recovery supplement for %s retained while attempt markers remain\n", name)
-			continue
+			// Earlier main payload already retired; recover this
+			// orphan recovery supplement directly under the formula
+			// lock before settling its history so its markers can
+			// clear instead of stranding the formula forever.
+			orphan_rec = recover_marker_owned_kegs(
+				name, payload.version, payload.old_version,
+				fmt.tprintf("%d", payload.pid),
+				payload.target_retained, payload.target_committed,
+				payload, payload.target_retained,
+			)
+			attempt_mutated := payload.attempt_mutated || payload.removal_in_progress ||
+				orphan_rec.removed_target || orphan_rec.restored_backup ||
+				orphan_rec.target_marker_owned || orphan_rec.parked_marker_owned
+			repair_pending := false
+			if attempt_mutated && !orphan_rec.incomplete &&
+			   !install_committed_unless_removal(name, payload.version, "", orphan_rec, payload.removal_in_progress) {
+				repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
+					name = name,
+					failed_version = payload.snapshot_failed_version,
+					old_linked_version = payload.snapshot_old_linked_version,
+					old_prefix_opt_target = payload.snapshot_old_prefix_opt,
+					old_hb_opt_target = payload.snapshot_old_hb_opt,
+					old_version = payload.snapshot_old_version,
+					inspection_failed = payload.snapshot_inspection_failed,
+					selection_generation = payload.snapshot_selection_generation,
+				})
+			}
+			if orphan_rec.removed_target {
+				payload.target_retained = false
+				payload.target_committed = false
+			} else if orphan_rec.committed_target {
+				payload.target_committed = true
+				payload.target_retained = false
+			} else if orphan_rec.retained_target {
+				payload.target_retained = true
+			}
+			payload.attempt_mutated = attempt_mutated || repair_pending
+			if orphan_rec.incomplete || repair_pending {
+				_ = persist_payload_to_path(orphan.path, payload^)
+				complete = false
+				if payload.history_install_pending || payload.history_uninstall_pending {
+					history_barrier = true
+				}
+				fmt.eprintf("Warning: deferred recovery supplement for %s recovery incomplete; retaining for retry\n", name)
+				continue
+			}
 		}
 		if payload.removal_pending && deferred_supplement_standalone_obligation(payload^) {
 			// Published before its keg deletion: while the
@@ -2517,7 +2566,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 		}
 		install_settled, uninstall_settled := submit_pending_deferred_history(name, payload.version, payload.old_version,
 			payload.history_install_pending, payload.history_uninstall_pending,
-			report, report_present, Marker_Recovery{},
+			report, report_present, orphan_rec,
 			event_id_base, payload.target_committed, payload.removed_version, payload.removed_ubrew_owned, payload.removed_prior)
 		destroy_retained_report(&report)
 		if payload.history_install_pending && install_settled {
@@ -4123,8 +4172,9 @@ recover_marker_owned_kegs :: proc(
 				if marker_data, merr := os.read_entire_file(marker_path, context.temp_allocator); merr == nil {
 					if recorded := installer.marker_recorded_version(string(marker_data)); len(recorded) > 0 &&
 					   !strings.contains(recorded, "/") && recorded != "." && recorded != ".." {
-						ver = recorded
+						ver = strings.clone(recorded, context.temp_allocator)
 					}
+					delete(marker_data, context.temp_allocator)
 				}
 				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
 				// Only restore backups owned by this attempt's child PID,
@@ -4672,7 +4722,15 @@ drain_deferred_install_reaps :: proc() {
 						fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)
 						posix.close(lock_fd)
 						destroy_retained_report(&report)
-						destroy_deferred_entry(&entry)
+						if !entry.recovery_persisted && entry.attempts < 32 {
+							entry.attempts += 1
+							entry.child_reaped = true
+							sync.mutex_lock(&deferred_install_reap_mu)
+							append_deferred_install_reap(entry)
+							sync.mutex_unlock(&deferred_install_reap_mu)
+						} else {
+							destroy_deferred_entry(&entry)
+						}
 						continue
 					}
 				}
@@ -4887,7 +4945,15 @@ drain_deferred_install_reaps :: proc() {
 				fmt.eprintf("Warning: could not persist pending history for %s; retaining recovery for retry\n", entry.name)
 				posix.close(lock_fd)
 				destroy_retained_report(&report)
-				destroy_deferred_entry(&entry)
+				if !entry.recovery_persisted && entry.attempts < 32 {
+					entry.attempts += 1
+					entry.child_reaped = true
+					sync.mutex_lock(&deferred_install_reap_mu)
+					append_deferred_install_reap(entry)
+					sync.mutex_unlock(&deferred_install_reap_mu)
+				} else {
+					destroy_deferred_entry(&entry)
+				}
 				continue
 			}
 			if entry.has_recovery {

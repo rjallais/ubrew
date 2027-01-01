@@ -256,10 +256,7 @@ register_active_child_pid :: proc(pid: posix.pid_t) {
 }
 
 @(private)
-unregister_active_child_pid :: proc(pid: posix.pid_t) {
-	if pid <= 0 do return
-	sync.mutex_lock(&active_child_pids_mu)
-	defer sync.mutex_unlock(&active_child_pids_mu)
+unregister_active_child_pid_locked :: proc(pid: posix.pid_t) {
 	i := 0
 	for i < len(active_child_pids) {
 		if active_child_pids[i] == pid {
@@ -268,6 +265,14 @@ unregister_active_child_pid :: proc(pid: posix.pid_t) {
 		}
 		i += 1
 	}
+}
+
+@(private)
+unregister_active_child_pid :: proc(pid: posix.pid_t) {
+	if pid <= 0 do return
+	sync.mutex_lock(&active_child_pids_mu)
+	defer sync.mutex_unlock(&active_child_pids_mu)
+	unregister_active_child_pid_locked(pid)
 }
 
 // reset_active_child_registry_after_fork reinitializes the registry
@@ -961,6 +966,12 @@ try_reap_pid :: proc(pid: posix.pid_t) -> (done: bool, ok: bool) {
 // posix.WEXITSTATUS / posix.WIFSIGNALED.
 try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 	status = 0
+	// Serialize waitpid(WNOHANG)+unregister with
+	// forward_cancellation_to_children so cancellation forwarding
+	// cannot peek a child alive, pause, and signal its group after
+	// this thread reaps and releases the PID for reuse.
+	sync.mutex_lock(&active_child_pids_mu)
+	defer sync.mutex_unlock(&active_child_pids_mu)
 	res := posix.waitpid(pid, &status, {.NOHANG})
 	if res == 0 {
 		return false, 0
@@ -974,10 +985,10 @@ try_reap_pid_status :: proc(pid: posix.pid_t) -> (reaped: bool, status: c.int) {
 		if posix.errno() == .EINTR {
 			return false, 0
 		}
-		unregister_active_child_pid(pid)
+		unregister_active_child_pid_locked(pid)
 		return true, -1
 	}
-	unregister_active_child_pid(pid)
+	unregister_active_child_pid_locked(pid)
 	return true, status
 }
 

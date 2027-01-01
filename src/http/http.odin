@@ -507,6 +507,11 @@ Curlrc_Proxy :: struct {
 	cert_status:         bool,
 	has_cert_status:     bool,
 	invalid_cert_status: bool,
+	// invalid_auth_toggle: a valued auth toggle such as
+	// `proxy-digest = false` or `digest = false` is invalid in
+	// the curl tool (presence-only, never a boolean); apply
+	// refuses rather than silently leaving Basic auth enabled.
+	invalid_auth_toggle: bool,
 	// TLS version floor/ceiling (`tlsv1`/`-1`, `tlsv1.0` ..
 	// `tlsv1.3`, `tls-max`), forwarded as CURLOPT_SSLVERSION
 	// with the CURL_SSLVERSION_* encoding (floor in the low
@@ -599,8 +604,10 @@ Curlrc_Proxy :: struct {
 	// libcurl ignores netrc by default, so the mode (required vs
 	// optional) and any configured credential-file path must be
 	// forwarded or origins requiring those credentials fail.
-	netrc:           c.long, // CURLOPT_NETRC mode, when has_netrc
+	netrc:           c.long, // derived CURLOPT_NETRC mode, when has_netrc
 	has_netrc:       bool,
+	netrc_required:  bool,
+	netrc_optional:  bool,
 	netrc_file:      string,
 	has_netrc_file:  bool,
 	cacert:           string,
@@ -1105,11 +1112,12 @@ append_curlrc_header :: proc(cfg: ^Curlrc_Proxy, headers: ^[dynamic]string, valu
 		cfg.invalid_header_file = true
 		return
 	}
+	defer delete(data, context.temp_allocator)
 	for line in strings.split_lines(string(data), context.temp_allocator) {
 		if len(line) == 0 {
 			continue
 		}
-		append(headers, line)
+		append(headers, strings.clone(line, context.temp_allocator))
 	}
 }
 
@@ -1348,17 +1356,41 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		// when the mask empties, so apply forwards 0 (no
 		// method) instead of libcurl's Basic default.
 		case "basic", "no-basic":
-			set_http_auth(cfg, CURLAUTH_BASIC, name == "basic" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_BASIC, name == "basic")
+			}
 		case "digest", "no-digest":
-			set_http_auth(cfg, CURLAUTH_DIGEST, name == "digest" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_DIGEST, name == "digest")
+			}
 		case "negotiate", "no-negotiate":
-			set_http_auth(cfg, CURLAUTH_NEGOTIATE, name == "negotiate" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_NEGOTIATE, name == "negotiate")
+			}
 		case "ntlm", "no-ntlm":
-			set_http_auth(cfg, CURLAUTH_NTLM, name == "ntlm" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_NTLM, name == "ntlm")
+			}
 		case "ntlm-wb", "no-ntlm-wb":
-			set_http_auth(cfg, CURLAUTH_NTLM_WB, name == "ntlm-wb" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_NTLM_WB, name == "ntlm-wb")
+			}
 		case "anyauth", "no-anyauth":
-			set_http_auth(cfg, CURLAUTH_ANY, name == "anyauth" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_http_auth(cfg, CURLAUTH_ANY, name == "anyauth")
+			}
 		case "aws-sigv4":
 			// Not a boolean toggle (no no-aws-sigv4 form in
 			// the tool): the value is the provider string,
@@ -1513,15 +1545,35 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		// receive reusable credentials under a configuration
 		// where the tool required Digest.
 		case "proxy-anyauth", "no-proxy-anyauth":
-			set_proxy_auth(cfg, CURLAUTH_ANY, name == "proxy-anyauth" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_proxy_auth(cfg, CURLAUTH_ANY, name == "proxy-anyauth")
+			}
 		case "proxy-basic", "no-proxy-basic":
-			set_proxy_auth(cfg, CURLAUTH_BASIC, name == "proxy-basic" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_proxy_auth(cfg, CURLAUTH_BASIC, name == "proxy-basic")
+			}
 		case "proxy-digest", "no-proxy-digest":
-			set_proxy_auth(cfg, CURLAUTH_DIGEST, name == "proxy-digest" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_proxy_auth(cfg, CURLAUTH_DIGEST, name == "proxy-digest")
+			}
 		case "proxy-negotiate", "no-proxy-negotiate":
-			set_proxy_auth(cfg, CURLAUTH_NEGOTIATE, name == "proxy-negotiate" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_proxy_auth(cfg, CURLAUTH_NEGOTIATE, name == "proxy-negotiate")
+			}
 		case "proxy-ntlm", "no-proxy-ntlm":
-			set_proxy_auth(cfg, CURLAUTH_NTLM, name == "proxy-ntlm" && curlrc_bool_value(raw_value, true))
+			if len(raw_value) > 0 {
+				cfg.invalid_auth_toggle = true
+			} else {
+				set_proxy_auth(cfg, CURLAUTH_NTLM, name == "proxy-ntlm")
+			}
 		case "cacert":
 			cfg.cacert = value
 			cfg.has_cacert = true
@@ -1661,14 +1713,21 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "header":
 			append_curlrc_header(cfg, &cfg.headers, value)
 		case "netrc":
-			cfg.netrc = CURL_NETRC_REQUIRED if curlrc_bool_value(raw_value, true) else CURL_NETRC_IGNORED
+			cfg.netrc_required = curlrc_bool_value(raw_value, true)
 			cfg.has_netrc = true
+			cfg.netrc = CURL_NETRC_OPTIONAL if cfg.netrc_optional else (CURL_NETRC_REQUIRED if cfg.netrc_required else CURL_NETRC_IGNORED)
 		case "no-netrc":
-			cfg.netrc = CURL_NETRC_IGNORED
+			cfg.netrc_required = false
 			cfg.has_netrc = true
+			cfg.netrc = CURL_NETRC_OPTIONAL if cfg.netrc_optional else CURL_NETRC_IGNORED
 		case "netrc-optional":
-			cfg.netrc = CURL_NETRC_OPTIONAL if curlrc_bool_value(raw_value, true) else CURL_NETRC_IGNORED
+			cfg.netrc_optional = curlrc_bool_value(raw_value, true)
 			cfg.has_netrc = true
+			cfg.netrc = CURL_NETRC_OPTIONAL if cfg.netrc_optional else (CURL_NETRC_REQUIRED if cfg.netrc_required else CURL_NETRC_IGNORED)
+		case "no-netrc-optional":
+			cfg.netrc_optional = false
+			cfg.has_netrc = true
+			cfg.netrc = CURL_NETRC_REQUIRED if cfg.netrc_required else CURL_NETRC_IGNORED
 		case "netrc-file":
 			cfg.netrc_file = value
 			cfg.has_netrc_file = true
@@ -1700,6 +1759,7 @@ load_curlrc_proxy_into :: proc(path: string, cfg: ^Curlrc_Proxy, depth: int) {
 	if err != nil {
 		return
 	}
+	defer delete(data, context.temp_allocator)
 	chunk_start := 0
 	content := string(data)
 	lines := strings.split_lines(content, context.temp_allocator)
@@ -2213,7 +2273,7 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
 	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status ||
-	   cfg.invalid_header_file || cfg.invalid_aws_sigv4 || cfg.invalid_max_time {
+	   cfg.invalid_auth_toggle || cfg.invalid_header_file || cfg.invalid_aws_sigv4 || cfg.invalid_max_time {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to
@@ -2320,7 +2380,11 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	if cfg.has_netrc_file && len(cfg.netrc_file) > 0 {
 		set_string_option(api, h, .NETRC_FILE, cfg.netrc_file)
 	}
-	if cfg.has_netrc {
+	if cfg.netrc_optional {
+		api.easy_setopt(h, .NETRC, CURL_NETRC_OPTIONAL)
+	} else if cfg.netrc_required {
+		api.easy_setopt(h, .NETRC, CURL_NETRC_REQUIRED)
+	} else if cfg.has_netrc {
 		api.easy_setopt(h, .NETRC, cfg.netrc)
 	} else if cfg.has_netrc_file && len(cfg.netrc_file) > 0 {
 		api.easy_setopt(h, .NETRC, CURL_NETRC_REQUIRED)
@@ -2552,22 +2616,32 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 			return false
 		}
 	}
+	apply_checked_string_allow_empty :: proc(api: ^Curl_API, h: ^CURL, opt: option, value: string) -> bool {
+		value_c, value_err := strings.clone_to_cstring(value, context.allocator)
+		if value_err != nil {
+			return false
+		}
+		value_rc := api.easy_setopt(h, opt, value_c)
+		delete(value_c, context.allocator)
+		return value_rc == .E_OK
+	}
 	// Cipher restrictions fail closed like the pins: a list
 	// libcurl rejects (unknown suite, TLS backend without
 	// cipher control) must refuse rather than negotiate a
-	// suite the operator excluded. Empty values clear
-	// (forward nothing on a fresh handle, like cacert).
-	if cfg.has_ciphers && !apply_checked_string(api, h, .SSL_CIPHER_LIST, cfg.ciphers) {
+	// suite the operator excluded. Empty values are forwarded
+	// explicitly so a configured empty list is not dropped in
+	// favor of defaults.
+	if cfg.has_ciphers && !apply_checked_string_allow_empty(api, h, .SSL_CIPHER_LIST, cfg.ciphers) {
 		return false
 	}
-	if cfg.has_tls13_ciphers && !apply_checked_string(api, h, .TLS13_CIPHERS, cfg.tls13_ciphers) {
+	if cfg.has_tls13_ciphers && !apply_checked_string_allow_empty(api, h, .TLS13_CIPHERS, cfg.tls13_ciphers) {
 		return false
 	}
-	if cfg.has_proxy_ciphers && !apply_checked_string(api, h, .PROXY_SSL_CIPHER_LIST, cfg.proxy_ciphers) {
+	if cfg.has_proxy_ciphers && !apply_checked_string_allow_empty(api, h, .PROXY_SSL_CIPHER_LIST, cfg.proxy_ciphers) {
 		return false
 	}
 	if cfg.has_proxy_tls13_ciphers &&
-	   !apply_checked_string(api, h, .PROXY_TLS13_CIPHERS, cfg.proxy_tls13_ciphers) {
+	   !apply_checked_string_allow_empty(api, h, .PROXY_TLS13_CIPHERS, cfg.proxy_tls13_ciphers) {
 		return false
 	}
 	if cfg.has_cacert && len(cfg.cacert) > 0 {
@@ -2582,8 +2656,16 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	if cfg.has_proxy_cacert && len(cfg.proxy_cacert) > 0 {
 		set_string_option(api, h, .PROXY_CAINFO, cfg.proxy_cacert)
 	}
-	if cfg.has_proxy_capath && len(cfg.proxy_capath) > 0 {
-		set_string_option(api, h, .PROXY_CAPATH, cfg.proxy_capath)
+	// Proxy CA settings verify an HTTPS proxy itself; when
+	// proxy-capath is unset, capath covers the proxy connection
+	// too (matching curl's fallback), while an explicit empty
+	// proxy-capath overrides it without forwarding.
+	proxy_capath := cfg.capath
+	if cfg.has_proxy_capath {
+		proxy_capath = cfg.proxy_capath
+	}
+	if len(proxy_capath) > 0 {
+		set_string_option(api, h, .PROXY_CAPATH, proxy_capath)
 	}
 	// CRL revocation lists fail closed like the pins: a list
 	// libcurl cannot apply must refuse rather than accept a

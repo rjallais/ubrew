@@ -653,7 +653,8 @@ ruby_os_cond_parse_atom :: proc(st: ^Ruby_OS_Cond_State) -> Ruby_Guard_Branch {
 ruby_os_condition_branch :: proc(cond: string) -> Ruby_Guard_Branch {
 	c := strings.trim_space(cond)
 	// A trailing `then`/`do` keyword introduces the branch body.
-	for kw in ([]string{"then", "do"}) {
+	keywords := []string{"then", "do"}
+	for kw in keywords {
 		if strings.has_suffix(c, kw) {
 			before := c[:len(c) - len(kw)]
 			if len(before) == 0 || before[len(before) - 1] == ' ' || before[len(before) - 1] == '\t' {
@@ -941,6 +942,25 @@ ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string
 	offset := len(stripped) - len(strings.trim_left(stripped, " \t\r"))
 	excluded_out = excluded_from
 	segment_excluded := make([]bool, len(segments), context.temp_allocator)
+	segment_has_heredoc := make([]bool, len(segments), context.temp_allocator)
+	keep_all_same_line := false
+	if tracker != nil && tracker.heredoc_count > 0 {
+		for k in 0 ..< tracker.heredoc_count {
+			pos_idx := tracker.heredoc_head + k
+			if pos_idx >= len(tracker.heredoc_opener_positions) {
+				keep_all_same_line = true
+				break
+			}
+			pos := tracker.heredoc_opener_positions[pos_idx]
+			for seg, idx in segments {
+				if pos >= offset + seg.start && pos < offset + seg.end {
+					segment_has_heredoc[idx] = true
+					break
+				}
+			}
+		}
+	}
+	in_heredoc_line := false
 	for seg, idx in segments {
 		depth_after := depth_before + seg.cumulative
 		if excluded_out >= 0 {
@@ -970,9 +990,20 @@ ruby_write_live_segments :: proc(builder: ^strings.Builder, code, masked: string
 			}
 			continue
 		}
-		strings.write_string(builder, seg_text)
-		strings.write_byte(builder, '\n')
+		if keep_all_same_line || segment_has_heredoc[idx] || in_heredoc_line {
+			if in_heredoc_line {
+				strings.write_string(builder, "; ")
+			}
+			strings.write_string(builder, seg_text)
+			in_heredoc_line = true
+		} else {
+			strings.write_string(builder, seg_text)
+			strings.write_byte(builder, '\n')
+		}
 		wrote = true
+	}
+	if in_heredoc_line {
+		strings.write_byte(builder, '\n')
 	}
 	if tracker != nil && tracker.heredoc_count > 0 {
 		heredoc_owners = make([]bool, tracker.heredoc_count, context.temp_allocator)

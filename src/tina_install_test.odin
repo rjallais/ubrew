@@ -3937,12 +3937,13 @@ test_queue_deferred_recovery_lock_ownership :: proc(t: ^testing.T) {
 
 	// lock_refused_in_child reports whether a forked child is
 	// refused the lock at path (another process — this one —
-	// holds it). Exit 0 = refused, 1 = acquired, 2 = open failed.
-	lock_refused_in_child :: proc(path: string) -> bool {
+	// Exit 0 = refused, 1 = acquired, 2 = open failed; ok=false
+	// on fork/waitpid failure, abnormal exit, or open failure.
+	lock_refused_in_child :: proc(path: string) -> (status: int, ok: bool) {
 		path_cstr := strings.clone_to_cstring(path, context.temp_allocator)
 		pid := posix.fork()
 		if pid < 0 {
-			return false
+			return -1, false
 		}
 		if pid == 0 {
 			child_fd := posix.open(path_cstr, {.RDWR}, {})
@@ -3958,11 +3959,15 @@ test_queue_deferred_recovery_lock_ownership :: proc(t: ^testing.T) {
 			}
 			posix._exit(0 if posix.fcntl(child_fd, posix.FCNTL_Cmd.SETLK, &fl) != 0 else 1)
 		}
-		status: c.int
-		if posix.waitpid(pid, &status, nil) != pid {
-			return false
+		wstatus: c.int
+		if posix.waitpid(pid, &wstatus, nil) != pid || !posix.WIFEXITED(wstatus) {
+			return -1, false
 		}
-		return status == 0
+		code := int(posix.WEXITSTATUS(wstatus))
+		if code == 2 {
+			return code, false
+		}
+		return code, true
 	}
 
 	// Acquired by queueing: released on return.
@@ -3970,7 +3975,8 @@ test_queue_deferred_recovery_lock_ownership :: proc(t: ^testing.T) {
 		4242, "foo", "1.0", "0.9", false, true,
 		Keg_Repair_Snapshots{name = "foo", failed_version = "1.0"},
 	)
-	testing.expect(t, !lock_refused_in_child(formula_lock_path("foo")),
+	foo_status, foo_ok := lock_refused_in_child(formula_lock_path("foo"))
+	testing.expect(t, foo_ok && foo_status == 1,
 		"queue-acquired formula lock released on return")
 
 	// Caller-owned: queueing must not close the caller's lock.
@@ -3983,7 +3989,8 @@ test_queue_deferred_recovery_lock_ownership :: proc(t: ^testing.T) {
 		Keg_Repair_Snapshots{name = "bar", failed_version = "1.0"},
 		lock_held = true,
 	)
-	testing.expect(t, lock_refused_in_child(formula_lock_path("bar")),
+	bar_status, bar_ok := lock_refused_in_child(formula_lock_path("bar"))
+	testing.expect(t, bar_ok && bar_status == 0,
 		"caller-owned formula lock still held after queueing")
 }
 

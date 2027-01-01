@@ -905,11 +905,27 @@ Cask_Receipt_State :: enum {
 // too. Legacy ubrew receipts recorded neither.
 cask_receipt_source :: proc(cask_dir: string) -> (tap, token: string, state: Cask_Receipt_State) {
 	path := fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", cask_dir)
-	data, rerr := os.read_entire_file(path, context.temp_allocator)
-	if rerr != nil {
-		if rerr == .Not_Exist {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	fd := posix.open(cpath, {.NONBLOCK, .NOFOLLOW})
+	if fd < 0 {
+		if posix.errno() == .ENOENT {
 			return "", "", .Absent
 		}
+		return "", "", .Unreadable
+	}
+	f := os.new_file(uintptr(fd), path)
+	defer os.close(f)
+	fi, fi_err := os.fstat(f, context.temp_allocator)
+	if fi_err != nil {
+		return "", "", .Unreadable
+	}
+	is_regular := fi.type == .Regular
+	os.file_info_delete(fi, context.temp_allocator)
+	if !is_regular {
+		return "", "", .Unreadable
+	}
+	data, rerr := os.read_entire_file(f, context.temp_allocator)
+	if rerr != nil {
 		return "", "", .Unreadable
 	}
 	defer delete(data, context.temp_allocator)
@@ -3409,11 +3425,12 @@ run_remove :: proc(args: []string) {
 		}
 
 		if is_cask {
-			// Pass the original request, not the fetched
-			// cask's bare token: a qualified request must
-			// only remove a cask whose receipt matches it,
-			// never a same-named cask from another tap.
-			if !remove_cask_by_token(t, force) {
+			// Pass the original request when qualified (a qualified
+			// request must only remove a cask whose receipt matches
+			// it); for a bare registry request, pass the resolved
+			// identity so e.g. `app` removes installed `alice/app`.
+			target_token := t if strings.contains(t, "/") else resolved_token
+			if !remove_cask_by_token(target_token, force) {
 				failed = true
 			}
 		} else {
@@ -3557,10 +3574,12 @@ cask_installed_removal_metadata :: proc(requested_token, recorded_tap, recorded_
 // removal aborts on mismatch. Temp-allocated.
 cask_installed_fingerprint :: proc(cask_dir: string) -> string {
 	tap, token, receipt_state := cask_receipt_source(cask_dir)
+	allocator := context.allocator
 	names := make([dynamic]string, context.temp_allocator)
-	if infos, err := os.read_directory_by_path(cask_dir, -1, context.temp_allocator); err == nil {
+	if infos, err := os.read_directory_by_path(cask_dir, -1, allocator); err == nil {
+		defer os.file_info_slice_delete(infos, allocator)
 		for info in infos {
-			append(&names, info.name)
+			append(&names, strings.clone(info.name, context.temp_allocator))
 		}
 	}
 	slice.sort(names[:])
@@ -3570,11 +3589,12 @@ cask_installed_fingerprint :: proc(cask_dir: string) -> string {
 	}
 	meta_versions := make([dynamic]string, context.temp_allocator)
 	meta_dir := fmt.tprintf("%s/.metadata", cask_dir)
-	if infos, err := os.read_directory_by_path(meta_dir, -1, context.temp_allocator); err == nil {
+	if infos, err := os.read_directory_by_path(meta_dir, -1, allocator); err == nil {
+		defer os.file_info_slice_delete(infos, allocator)
 		for info in infos {
 			if os.is_dir(info.fullpath) && !strings.has_prefix(info.name, ".") &&
 			   cask_metadata_dir_has_caskfile(info.fullpath, flat) {
-				append(&meta_versions, info.name)
+				append(&meta_versions, strings.clone(info.name, context.temp_allocator))
 			}
 		}
 	}

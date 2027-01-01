@@ -882,7 +882,8 @@ test_bottle_stage_prefix_bounded_for_long_versions :: proc(t: ^testing.T) {
 	// extraction fails with ENAMETOOLONG before tar runs.
 	long_version := strings.repeat("1", 228, context.temp_allocator)
 	other_version := strings.concatenate({long_version[:227], "2"}, context.temp_allocator)
-	for fallback in ([2]bool{false, true}) {
+	fallbacks := [2]bool{false, true}
+	for fallback in fallbacks {
 		prefix := bottle_stage_prefix(long_version, "12345", fallback)
 		testing.expectf(t, len(prefix) + 10 <= 255,
 			"stage basename within NAME_MAX (fallback=%v, prefix %d bytes)", fallback, len(prefix))
@@ -1068,6 +1069,7 @@ test_relocate_single_file_elf_without_dynamic_skips_patchelf :: proc(t: ^testing
 	data64, rerr64 := os.read_entire_file(interp64_path, context.temp_allocator)
 	testing.expect(t, rerr64 == nil, "read synthetic ELF64")
 	if rerr64 == nil {
+		defer delete(data64, context.temp_allocator)
 		when ODIN_ARCH == .arm64 {
 			data64[18] = 183
 		} else {
@@ -2406,6 +2408,7 @@ test_cask_artifact_manifest_read_and_remove :: proc(t: ^testing.T) {
 	mime_data, mime_err := os.read_entire_file(mimeapps, context.temp_allocator)
 	testing.expect(t, mime_err == nil, "read seeded mimeapps.list")
 	if mime_err == nil {
+		defer delete(mime_data, context.temp_allocator)
 		testing.expect(t, !strings.contains(string(mime_data), "tool-old.desktop"), "removed desktop association cleared")
 		testing.expect(t, strings.contains(string(mime_data), "other.desktop"), "unrelated association preserved")
 	}
@@ -2522,6 +2525,9 @@ test_cask_artifact_manifest_recovers_stranded_copied_claim :: proc(t: ^testing.T
 	testing.expect(t, !os.exists(recreated_claim), "matching claim beside replacement deleted")
 	recreated_data, recreated_err := os.read_entire_file(recreated, context.temp_allocator)
 	testing.expect(t, recreated_err == nil && string(recreated_data) == "user replacement", "replacement preserved")
+	if recreated_err == nil {
+		delete(recreated_data, context.temp_allocator)
+	}
 
 	// A foreign claim blocked by the replacement cannot be
 	// settled: removal stays incomplete (receipt retained)
@@ -2538,6 +2544,9 @@ test_cask_artifact_manifest_recovers_stranded_copied_claim :: proc(t: ^testing.T
 	testing.expect(t, os.is_file(blocked_claim), "blocked foreign claim retained")
 	blocked_data, blocked_err := os.read_entire_file(blocked, context.temp_allocator)
 	testing.expect(t, blocked_err == nil && string(blocked_data) == "user replacement", "blocking replacement preserved")
+	if blocked_err == nil {
+		delete(blocked_data, context.temp_allocator)
+	}
 }
 
 // A recorded copied file replaced by a directory (and a
@@ -2593,6 +2602,9 @@ test_cask_artifact_manifest_type_replacement_and_claim :: proc(t: ^testing.T) {
 	raced_data, raced_err := os.read_entire_file(raced, context.temp_allocator)
 	testing.expect(t, raced_err == nil && string(raced_data) == "app-b-new-copy",
 		"another cask's newly copied file restored, not deleted")
+	if raced_err == nil {
+		delete(raced_data, context.temp_allocator)
+	}
 
 	// Claimed removal of the exact recorded content deletes it.
 	write_test_file(t, raced, "app-a")
@@ -2779,6 +2791,7 @@ test_cask_artifact_manifest_unclean_and_symlink_records :: proc(t: ^testing.T) {
 	mime_data, mime_err := os.read_entire_file(mimeapps, context.temp_allocator)
 	testing.expect(t, mime_err == nil, "read seeded mimeapps.list")
 	if mime_err == nil {
+		defer delete(mime_data, context.temp_allocator)
 		testing.expect(t, strings.contains(string(mime_data), "tool-old.desktop"), "foreign desktop association preserved")
 	}
 

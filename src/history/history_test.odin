@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -343,4 +344,28 @@ test_load_checked_rejects_nonintegral_float_revisions :: proc(t: ^testing.T) {
     names3, entries3, ok3 := load_checked()
     testing.expect(t, !ok3, "fractional from_revision refused")
     destroy(&names3, &entries3)
+}
+
+@(test)
+test_sync_history_file_full_sync_failure_propagates :: proc(t: ^testing.T) {
+    ordinary_called := false
+    // Helper cannot capture a local variable; use a package-local flag.
+    _ = ordinary_called
+    test_ordinary_sync_ok :: proc(f: ^os.File) -> os.Error {
+        _ = f
+        return nil
+    }
+    test_ordinary_sync_err :: proc(f: ^os.File) -> os.Error {
+        _ = f
+        return os.Platform_Error(i32(posix.Errno.EACCES))
+    }
+    // A real I/O error from F_FULLFSYNC must propagate even though
+    // ordinary fsync would succeed.
+    eio_res := sync_history_file_after_full_failure(nil, .EIO, test_ordinary_sync_ok)
+    testing.expect(t, eio_res != nil, "EIO from F_FULLFSYNC must not be masked by successful fsync")
+    // Unsupported-operation errors fall back to ordinary sync.
+    enotty_res := sync_history_file_after_full_failure(nil, .ENOTTY, test_ordinary_sync_ok)
+    testing.expect(t, enotty_res == nil, "ENOTTY falls back to ordinary sync")
+    einval_res := sync_history_file_after_full_failure(nil, .EINVAL, test_ordinary_sync_err)
+    testing.expect(t, einval_res == os.Platform_Error(i32(posix.Errno.EACCES)), "EINVAL returns ordinary sync result")
 }

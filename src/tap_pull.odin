@@ -1454,7 +1454,8 @@ tap_shell_script_forwards_zero :: proc(script_word: string) -> bool {
 		plink = true
 	case:
 		body := tap_shell_decode(inner[invocation])
-		for prefix in ([]string{"--split-string=", "-S"}) {
+		prefixes := []string{"--split-string=", "-S"}
+		for prefix in prefixes {
 			if strings.has_prefix(body, prefix) {
 				body = body[len(prefix):]
 				break

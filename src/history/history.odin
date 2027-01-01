@@ -403,10 +403,35 @@ save :: proc(names: [dynamic]string, entries_map: map[string][dynamic]Entry) -> 
 	return true
 }
 
+@(private)
+history_full_sync_unsupported :: proc(err: posix.Errno) -> bool {
+	return err == .EINVAL ||
+	       err == .ENOTSUP ||
+	       err == .EOPNOTSUPP ||
+	       err == .ENOTTY ||
+	       err == .ENOSYS
+}
+
+@(private)
+sync_history_file_after_full_failure :: proc(
+	f: ^os.File,
+	full_err: posix.Errno,
+	ordinary_sync: proc(f: ^os.File) -> os.Error,
+) -> os.Error {
+	if history_full_sync_unsupported(full_err) {
+		return ordinary_sync(f)
+	}
+	if full_err == .NONE {
+		return os.Platform_Error(i32(posix.Errno.EIO))
+	}
+	return os.Platform_Error(i32(full_err))
+}
+
 // sync_history_file flushes f to stable storage. On macOS a
 // plain fsync does not guarantee the data reaches the drive on
 // power loss, so F_FULLFSYNC is used where the filesystem
-// supports it, falling back to fsync when it does not.
+// supports it, falling back to fsync only for unsupported-op
+// errors so real I/O failures still propagate.
 @(private)
 sync_history_file :: proc(f: ^os.File) -> os.Error {
 	when ODIN_OS == .Darwin {
@@ -414,6 +439,8 @@ sync_history_file :: proc(f: ^os.File) -> os.Error {
 		if posix.fcntl(posix.FD(os.fd(f)), posix.FCNTL_Cmd(51)) == 0 {
 			return nil
 		}
+		full_err := posix.errno()
+		return sync_history_file_after_full_failure(f, full_err, os.sync)
 	}
 	return os.sync(f)
 }

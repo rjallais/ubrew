@@ -545,8 +545,35 @@ keg_receipt_keg_only_state :: proc(keg, name, version: string) -> Keg_Selection_
 					if versions, is_versions := versions_val.(json.Object); is_versions {
 						if stable_val, has_stable := versions["stable"]; has_stable {
 							stable, is_str := stable_val.(json.String)
-							if !is_str || string(stable) != version {
+							if !is_str {
 								contradiction = true
+							} else {
+								stable_str := string(stable)
+								matches := stable_str == version
+								if !matches {
+									if rev_val, has_rev := versions["revision"]; has_rev {
+										rev := 0
+										rev_ok := false
+										#partial switch rv in rev_val {
+										case json.Integer:
+											if rv > 0 {
+												rev = int(rv)
+												rev_ok = true
+											}
+										case json.Float:
+											if rv > 0 && rv == f64(int(rv)) {
+												rev = int(rv)
+												rev_ok = true
+											}
+										}
+										if rev_ok && fmt.tprintf("%s_%d", stable_str, rev) == version {
+											matches = true
+										}
+									}
+								}
+								if !matches {
+									contradiction = true
+								}
 							}
 						}
 					}

@@ -297,7 +297,8 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_http_auth && cfg.http_auth == 0, "emptied mask still forwards")
 	cfg = {}
 	parse_curlrc_proxy_into("digest\ndigest = false\n", &cfg)
-	testing.expect(t, cfg.has_http_auth && cfg.http_auth == 0, "digest=false clears digest")
+	testing.expect(t, cfg.invalid_auth_toggle, "digest=false is invalid, not a disable")
+	testing.expect(t, cfg.has_http_auth && cfg.http_auth == CURLAUTH_DIGEST, "digest=false does not silently clear digest")
 	cfg = {}
 	parse_curlrc_proxy_into("ntlm-wb\nno-ntlm-wb\nnegotiate\nno-negotiate\nntlm\n", &cfg)
 	testing.expect(t, cfg.http_auth == CURLAUTH_NTLM, "ntlm-wb/negotiate exclusions clear their bits")
@@ -308,8 +309,9 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	// no-proxy-digest excludes Digest only and leaves the
 	// default Basic proxy authentication the operator never
 	// excluded, where PROXYAUTH=0 would disable it entirely.
-	// A valued disabling line (`proxy-digest = false`) clears
-	// the same way.
+	// A valued disabling line (`proxy-digest = false`) is invalid
+	// (presence-only, like ssl-reqd), never a silent disable that
+	// falls back to Basic auth.
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-basic\n", &cfg)
 	testing.expect(t, cfg.has_proxy_auth && cfg.proxy_auth == CURLAUTH_ANY, "no-proxy-basic keeps proxy-anyauth")
@@ -324,7 +326,8 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	testing.expect(t, !cfg.has_proxy_auth, "excluding the only proxy method forwards no PROXYAUTH")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-user = alice:secret\nproxy-digest = false\n", &cfg)
-	testing.expect(t, !cfg.has_proxy_auth, "proxy-digest=false forwards no PROXYAUTH")
+	testing.expect(t, cfg.invalid_auth_toggle, "proxy-digest=false is invalid, not a disable")
+	testing.expect(t, !cfg.has_proxy_auth, "proxy-digest=false does not enable any method")
 	cfg = {}
 	parse_curlrc_proxy_into("proxy-anyauth\nno-proxy-anyauth\n", &cfg)
 	testing.expect(t, !cfg.has_proxy_auth, "no-proxy-anyauth forwards no PROXYAUTH")
@@ -409,7 +412,15 @@ fake_reject_enabled: bool
 @(private)
 fake_netrc_seen: bool
 @(private)
+fake_netrc_value: c.long
+@(private)
 fake_netrc_file_seen: bool
+@(private)
+fake_proxy_capath_seen: bool
+@(private)
+fake_proxy_capath_value: [256]u8
+@(private)
+fake_proxy_capath_value_len: int
 @(private)
 fake_proxy_pin_seen: bool
 @(private)
@@ -568,9 +579,27 @@ fake_easy_setopt :: proc "c" (handle: ^CURL, opt: option, #c_vararg args: ..any)
 		return code(48) // CURLE_UNKNOWN_OPTION
 	}
 	if opt == .NETRC {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		fake_netrc_value = intrinsics.c_va_arg(&ap, c.long)
+		intrinsics.c_va_end(&ap)
 		fake_netrc_seen = true
 	} else if opt == .NETRC_FILE {
 		fake_netrc_file_seen = true
+	} else if opt == .PROXY_CAPATH {
+		ap: intrinsics.c_va_list
+		intrinsics.c_va_start(&ap, args)
+		value := intrinsics.c_va_arg(&ap, cstring)
+		intrinsics.c_va_end(&ap)
+		fake_proxy_capath_seen = true
+		fake_proxy_capath_value_len = 0
+		if value != nil {
+			bytes := ([^]u8)(value)
+			for fake_proxy_capath_value_len < len(fake_proxy_capath_value) && bytes[fake_proxy_capath_value_len] != 0 {
+				fake_proxy_capath_value[fake_proxy_capath_value_len] = bytes[fake_proxy_capath_value_len]
+				fake_proxy_capath_value_len += 1
+			}
+		}
 	} else if opt == .PROXY_PINNEDPUBLICKEY {
 		fake_proxy_pin_seen = true
 	} else if opt == .SSH_KNOWNHOSTS || opt == .SSH_HOST_PUBLIC_KEY_MD5 || opt == .SSH_HOST_PUBLIC_KEY_SHA256 {
@@ -963,6 +992,15 @@ test_apply_curlrc_config_rejected_auth_refuses :: proc(t: ^testing.T) {
 	fake_rejected_option = .PROXY_TLS13_CIPHERS
 	testing.expect(t, !apply_curlrc_config(&api, nil, &cfg), "rejected PROXY_TLS13_CIPHERS must refuse the transfer")
 	fake_reject_enabled = false
+	// Empty cipher lists must be forwarded explicitly instead of dropped.
+	cfg = {}
+	parse_curlrc_proxy_into("ciphers = \"\"\ntls13-ciphers = \"\"\nproxy-ciphers = \"\"\nproxy-tls13-ciphers = \"\"\n", &cfg)
+	fake_ciphers_seen = false
+	fake_tls13_ciphers_seen = false
+	fake_proxy_ciphers_seen = false
+	fake_proxy_tls13_ciphers_seen = false
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "empty cipher lists apply cleanly")
+	testing.expect(t, fake_ciphers_seen && fake_tls13_ciphers_seen && fake_proxy_ciphers_seen && fake_proxy_tls13_ciphers_seen, "empty cipher lists forwarded")
 	// max-redirs forwards verbatim as MAXREDIRS (68) from the
 	// shared apply (the only place it is set, so a stricter
 	// configured limit is not overwritten by the default cap
@@ -1530,15 +1568,35 @@ test_curlrc_origin_headers_and_netrc :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_netrc && cfg.netrc == CURL_NETRC_OPTIONAL, "netrc-optional parsed")
 	testing.expect(t, cfg.has_netrc_file && cfg.netrc_file == "/etc/custom.netrc", "netrc-file parsed")
 	fake_netrc_seen = false
+	fake_netrc_value = -1
 	fake_netrc_file_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "netrc config applies")
 	testing.expect(t, fake_netrc_seen && fake_netrc_file_seen, "netrc mode and file forwarded")
+	testing.expect_value(t, fake_netrc_value, CURL_NETRC_OPTIONAL)
+	// netrc-optional keeps precedence even when netrc follows it.
+	cfg = {}
+	parse_curlrc_proxy_into("netrc-optional\nnetrc\n", &cfg)
+	fake_netrc_seen = false
+	fake_netrc_value = -1
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "netrc-optional then netrc applies")
+	testing.expect(t, fake_netrc_seen, "netrc forwarded")
+	testing.expect_value(t, fake_netrc_value, CURL_NETRC_OPTIONAL)
+	// capath falls back to PROXY_CAPATH when proxy-capath is absent.
+	cfg = {}
+	parse_curlrc_proxy_into("capath = /etc/origin-certs\n", &cfg)
+	fake_proxy_capath_seen = false
+	fake_proxy_capath_value_len = 0
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "capath fallback applies")
+	testing.expect(t, fake_proxy_capath_seen, "PROXY_CAPATH forwarded from capath fallback")
+	testing.expect_value(t, string(fake_proxy_capath_value[:fake_proxy_capath_value_len]), "/etc/origin-certs")
 	cfg = {}
 	parse_curlrc_proxy_into("netrc-file = /etc/custom.netrc\n", &cfg)
 	fake_netrc_seen = false
+	fake_netrc_value = -1
 	fake_netrc_file_seen = false
 	testing.expect(t, apply_curlrc_config(&api, nil, &cfg), "netrc-file config applies")
 	testing.expect(t, fake_netrc_seen && fake_netrc_file_seen, "netrc-file alone forwards mode and file")
+	testing.expect_value(t, fake_netrc_value, CURL_NETRC_REQUIRED)
 	cfg = {}
 	parse_curlrc_proxy_into("-n\n", &cfg)
 	testing.expect(t, cfg.has_netrc && cfg.netrc == CURL_NETRC_REQUIRED, "-n parses as required netrc")

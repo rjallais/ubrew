@@ -1214,24 +1214,85 @@ link_belongs_to_formula :: proc(link_path, formula_dir: string) -> bool {
 	return strings.has_prefix(abs, canon_dir)
 }
 
+// path_has_dotdot reports whether path contains a ".." segment.
+@(private)
+path_has_dotdot :: proc(path: string) -> bool {
+	for seg in strings.split(path, "/", context.temp_allocator) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// canonical_path_with_tail resolves path physically even when
+// leaf components do not exist yet, by calling realpath(3) on the
+// longest existing ancestor and appending the remaining tail only
+// when the tail contains no ".." segments. Temp-allocated.
+@(private)
+canonical_path_with_tail :: proc(path: string) -> (string, bool) {
+	if canon_c := canonical_realpath(path); canon_c != nil {
+		defer posix.free(canon_c)
+		return strings.clone(string(canon_c), context.temp_allocator), true
+	}
+	cur := strings.trim_right(path, "/")
+	tail := make([dynamic]string, context.temp_allocator)
+	for len(cur) > 0 && cur != "/" {
+		slash := strings.last_index_byte(cur, '/')
+		if slash < 0 {
+			break
+		}
+		seg := cur[slash + 1:]
+		if seg == ".." {
+			// Cannot safely resolve ".." past a missing component.
+			return "", false
+		}
+		if len(seg) > 0 && seg != "." {
+			append(&tail, seg)
+		}
+		parent := cur[:slash]
+		if len(parent) == 0 {
+			parent = "/"
+		}
+		if canon_c := canonical_realpath(parent); canon_c != nil {
+			defer posix.free(canon_c)
+			b := strings.builder_make(context.temp_allocator)
+			strings.write_string(&b, strings.trim_right(string(canon_c), "/"))
+			for i := len(tail) - 1; i >= 0; i -= 1 {
+				strings.write_byte(&b, '/')
+				strings.write_string(&b, tail[i])
+			}
+			res := strings.to_string(b)
+			if len(res) == 0 {
+				return "/", true
+			}
+			return res, true
+		}
+		cur = parent
+	}
+	return "", false
+}
+
 // link_targets_keg reports whether an absolute, cleaned symlink target
-// belongs to the exact keg dir, matching either the configured spelling or
-// the canonical one.
+// belongs to the exact keg dir, matching either the configured spelling
+// (when free of ".." segments) or the physically resolved one.
 link_targets_keg :: proc(abs_target, keg_dir: string) -> bool {
 	if len(abs_target) == 0 || len(keg_dir) == 0 {
 		return false
 	}
-	// Normalize the keg spelling the same way targets are cleaned,
-	// so a keg_dir carrying .. or . segments still matches.
-	cleaned_keg, _ := filepath.clean(keg_dir, context.temp_allocator)
-	trimmed_keg := strings.trim_right(cleaned_keg, "/")
-	dir := fmt.tprintf("%s/", trimmed_keg)
-	if abs_target == trimmed_keg || strings.has_prefix(abs_target, dir) {
-		return true
+	// Lexical normalization is safe only when keg_dir has no ".."
+	// segments; across symlink components, "symlink/.." does not
+	// equal the lexical parent.
+	if !path_has_dotdot(keg_dir) {
+		cleaned_keg, _ := filepath.clean(keg_dir, context.temp_allocator)
+		trimmed_keg := strings.trim_right(cleaned_keg, "/")
+		dir := fmt.tprintf("%s/", trimmed_keg)
+		if abs_target == trimmed_keg || strings.has_prefix(abs_target, dir) {
+			return true
+		}
 	}
-	if canon_c := canonical_realpath(keg_dir); canon_c != nil {
-		defer posix.free(canon_c)
-		canon_trimmed := strings.trim_right(string(canon_c), "/")
+	if canon_path, ok := canonical_path_with_tail(keg_dir); ok {
+		canon_trimmed := strings.trim_right(canon_path, "/")
 		canon_dir := fmt.tprintf("%s/", canon_trimmed)
 		return abs_target == canon_trimmed || strings.has_prefix(abs_target, canon_dir)
 	}
@@ -1657,6 +1718,46 @@ read_partial_claim_metadata :: proc(meta_path: string) -> (base, record_digest, 
 // basename (an encoded claim for a basename ending in ".meta"
 // can occupy that name): the caller then falls back to
 // restoring the remainder. Returns the metadata path.
+// write_file_atomic_sync writes content to a unique short temp
+// sibling in target_path's directory, syncs it, and renames it
+// over target_path so any existing recovery record stays intact
+// if writing the replacement fails.
+@(private)
+write_file_atomic_sync :: proc(target_path, content: string) -> bool {
+	dir, _ := claim_destination_dir(target_path)
+	f, ferr := os.create_temp_file(dir, ".ubrew-meta-*")
+	if ferr != nil {
+		return false
+	}
+	tmp_path := strings.clone(os.name(f), context.allocator)
+	defer delete(tmp_path, context.allocator)
+	closed := false
+	promoted := false
+	defer if !closed {
+		_ = os.close(f)
+	}
+	defer if !promoted {
+		_ = os.remove(tmp_path)
+	}
+	if _, werr := os.write_string(f, content); werr != nil {
+		return false
+	}
+	if serr := os.sync(f); serr != nil {
+		return false
+	}
+	if cerr := os.close(f); cerr != nil {
+		closed = true
+		return false
+	}
+	closed = true
+	if rerr := os.rename(tmp_path, target_path); rerr != nil {
+		return false
+	}
+	promoted = true
+	_ = sync_claim_dir(dir)
+	return true
+}
+
 @(private)
 write_partial_claim_metadata :: proc(claim_path, base, record_digest, remaining_digest: string) -> (string, bool) {
 	meta_path := fmt.tprintf("%s%s", claim_path, CLAIM_METADATA_SUFFIX)
@@ -1673,11 +1774,9 @@ write_partial_claim_metadata :: proc(claim_path, base, record_digest, remaining_
 		return "", false
 	}
 	content := fmt.tprintf("%s%d\n%s\n%s\n%s\n", CLAIM_METADATA_V2_HEADER, len(base), base, record_digest, remaining_digest)
-	if os.write_entire_file_from_string(meta_path, content) != nil {
+	if !write_file_atomic_sync(meta_path, content) {
 		return "", false
 	}
-	dir, _ := claim_destination_dir(claim_path)
-	_ = sync_claim_dir(dir)
 	return meta_path, true
 }
 
@@ -1719,12 +1818,7 @@ write_partial_remove_marker :: proc(path, record_digest, remaining_digest: strin
 		return false
 	}
 	content := fmt.tprintf("%s%s\n%s\n", CLAIM_METADATA_V2_HEADER, record_digest, remaining_digest)
-	if os.write_entire_file_from_string(marker_path, content) != nil {
-		return false
-	}
-	dir, _ := claim_destination_dir(path)
-	_ = sync_claim_dir(dir)
-	return true
+	return write_file_atomic_sync(marker_path, content)
 }
 
 @(private)
@@ -2170,11 +2264,12 @@ unregister_claim_publication :: proc(claim_path: string) {
 // mtime to decide whether the cached scan is stale.
 @(private)
 registry_unknown_claim_for :: proc(index: ^Stranded_Claim_Index, dir, base: string) -> (found, conclusive: bool) {
-	infos, err := os.read_directory_by_path(claim_registry_dir(dir), -1, context.temp_allocator)
+	allocator := context.allocator
+	infos, err := os.read_directory_by_path(claim_registry_dir(dir), -1, allocator)
 	if err != nil {
 		return false, err == .Not_Exist
 	}
-	defer os.file_info_slice_delete(infos, context.temp_allocator)
+	defer os.file_info_slice_delete(infos, allocator)
 	for info in infos {
 		content, rerr := os.read_entire_file(fmt.tprintf("%s/%s", claim_registry_dir(dir), info.name), context.temp_allocator)
 		if rerr != nil {
@@ -2191,6 +2286,7 @@ registry_unknown_claim_for :: proc(index: ^Stranded_Claim_Index, dir, base: stri
 			}
 			return false, false
 		}
+		defer delete(content, context.temp_allocator)
 		if string(content) != base {
 			continue
 		}
@@ -5719,6 +5815,7 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 	switch kind {
 	case "binary":
 		declared := 0
+		prior_records, prior_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flatten_token(c.token)))
 		for art in c.artifacts {
 			if ba, ok := art.(cask.Binary_Artifact); ok {
 				declared += 1
@@ -5737,17 +5834,37 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 			if ga, ok := art.(cask.Generic_Artifact); ok {
 				declared += 1
 				src_rel := resolve_arch_placeholders(ga.source)
-				if present(stage_dir, src_rel, true) {
-					continue
-				}
-				// ASAR icon fallback, as in install.
-				if strings.has_suffix(strings.to_lower(src_rel, context.temp_allocator), ".png") {
-					if _, asar_ok := find_file_by_basename(stage_dir, "app.asar"); asar_ok {
-						continue
+				src_is_dir := os.is_dir(fmt.tprintf("%s/%s", stage_dir, src_rel))
+				if !src_is_dir && !os.is_file(fmt.tprintf("%s/%s", stage_dir, src_rel)) {
+					if p, found := find_file_by_basename(stage_dir, os.base(src_rel)); found {
+						src_is_dir = os.is_dir(p)
+					} else if strings.has_suffix(strings.to_lower(src_rel, context.temp_allocator), ".png") {
+						if _, asar_ok := find_file_by_basename(stage_dir, "app.asar"); asar_ok {
+							continue
+						}
+						fmt.printf("Error: replacement cask %s archive is missing artifact %s\n", c.token, src_rel)
+						return false
+					} else {
+						fmt.printf("Error: replacement cask %s archive is missing artifact %s\n", c.token, src_rel)
+						return false
 					}
 				}
-				fmt.printf("Error: replacement cask %s archive is missing artifact %s\n", c.token, src_rel)
-				return false
+				if src_is_dir {
+					if prior_state == .Malformed {
+						fmt.printf("Error: replacement cask %s installed manifest is malformed; leaving existing installation in place\n", c.token)
+						return false
+					}
+					target_path := resolve_arch_placeholders(ga.target)
+					if target_path == "" {
+						target_path = fmt.tprintf("~/%s", os.base(src_rel))
+					}
+					resolved_target := expand_home(target_path, context.temp_allocator)
+					if action, allowed := generic_dir_destination_check(resolved_target, prior_records, nil); !allowed {
+						_ = action
+						fmt.printf("Error: replacement cask %s generic directory destination %s cannot be replaced safely; leaving existing installation in place\n", c.token, resolved_target)
+						return false
+					}
+				}
 			}
 		}
 		return declared > 0
@@ -6038,6 +6155,7 @@ read_cask_artifact_manifest :: proc(cask_dir: string) -> ([]Cask_Artifact_Record
 	if err != nil {
 		return nil, .Absent if err == .Not_Exist else .Malformed
 	}
+	defer delete(data, context.temp_allocator)
 	val, perr := json.parse(data, allocator = context.temp_allocator)
 	if perr != nil {
 		return nil, .Malformed
@@ -7060,32 +7178,41 @@ materialize_preflight_files :: proc(extract_dir: string, preflight_files: []cask
 // recorded earlier in this install) proves this cask owns
 // its exact current content — a reinstall of its own tree.
 // Anything else refuses, preserving the user's files.
+Generic_Dir_Action :: enum {
+	Proceed,
+	Remove_Empty,
+	Remove_Tree,
+}
+
+// generic_dir_destination_check enforces the destination safety
+// rules for generic directory artifacts without modifying disk so
+// replacement validation and install_cask_locked share one policy.
 @(private)
-generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
+generic_dir_destination_check :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> (action: Generic_Dir_Action, allowed: bool) {
 	fi, ferr := os.lstat(dest, context.temp_allocator)
 	if ferr != nil {
-		return ferr == .Not_Exist
+		return .Proceed, ferr == .Not_Exist
 	}
 	type := fi.type
 	os.file_info_delete(fi, context.temp_allocator)
 	if type != .Directory {
-		return false
+		return .Proceed, false
 	}
 	infos, rerr := os.read_directory_by_path(dest, -1, context.allocator)
 	if rerr != nil {
-		return false
+		return .Proceed, false
 	}
 	empty := len(infos) == 0
 	os.file_info_slice_delete(infos, context.allocator)
 	if empty {
-		return os.remove(dest) == nil
+		return .Remove_Empty, true
 	}
 	if !is_safe_to_remove_dir(dest) {
-		return false
+		return .Proceed, false
 	}
 	normalized := normalize_cask_artifact_path(dest)
 	if len(normalized) == 0 {
-		return false
+		return .Proceed, false
 	}
 	proven_ours :: proc(records: []Cask_Artifact_Record, normalized, dest: string) -> bool {
 		for record in records {
@@ -7098,6 +7225,23 @@ generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Arti
 	}
 	if proven_ours(prior_records, normalized, dest) ||
 	   (current_records != nil && proven_ours(current_records[:], normalized, dest)) {
+		return .Remove_Tree, true
+	}
+	return .Proceed, false
+}
+
+@(private)
+generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
+	action, allowed := generic_dir_destination_check(dest, prior_records, current_records)
+	if !allowed {
+		return false
+	}
+	switch action {
+	case .Proceed:
+		return true
+	case .Remove_Empty:
+		return os.remove(dest) == nil
+	case .Remove_Tree:
 		return os.remove_all(dest) == nil
 	}
 	return false
