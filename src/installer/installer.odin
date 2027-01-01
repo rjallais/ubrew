@@ -1299,6 +1299,73 @@ link_targets_keg :: proc(abs_target, keg_dir: string) -> bool {
 	return false
 }
 
+// resolve_link_physical resolves link_path's raw symlink target
+// against the link's own directory, preserving raw ".." segments
+// until physical resolution (via realpath on existing prefixes)
+// completes. Returns ok=false if resolution cannot complete.
+@(private)
+resolve_link_physical :: proc(link_path, raw_target: string) -> (string, bool) {
+	raw_abs := raw_target if strings.has_prefix(raw_target, "/") else fmt.tprintf("%s/%s", dir_name(link_path), raw_target)
+	if !path_has_dotdot(raw_abs) {
+		return canonical_path_with_tail(raw_abs)
+	}
+	if canon_c := canonical_realpath(raw_abs); canon_c != nil {
+		defer posix.free(canon_c)
+		return strings.clone(string(canon_c), context.temp_allocator), true
+	}
+	// Resolve left-to-right so "symlink/.." collapses physically even
+	// when trailing components (e.g. a deleted keg) do not exist.
+	cur := "/"
+	parts := strings.split(raw_abs, "/", context.temp_allocator)
+	for part in parts {
+		if len(part) == 0 || part == "." {
+			continue
+		}
+		if part == ".." {
+			if canon_c := canonical_realpath(cur); canon_c != nil {
+				cur = strings.clone(string(canon_c), context.temp_allocator)
+				posix.free(canon_c)
+			}
+			if cur == "/" {
+				continue
+			}
+			slash := strings.last_index_byte(cur, '/')
+			if slash <= 0 {
+				cur = "/"
+			} else {
+				cur = cur[:slash]
+			}
+			continue
+		}
+		next := fmt.tprintf("/%s", part) if cur == "/" else fmt.tprintf("%s/%s", cur, part)
+		if canon_c := canonical_realpath(next); canon_c != nil {
+			cur = strings.clone(string(canon_c), context.temp_allocator)
+			posix.free(canon_c)
+		} else {
+			cur = next
+		}
+	}
+	return cur, true
+}
+
+// link_target_owned evaluates symlink ownership using raw targets so
+// both target and keg path are physically resolved whenever either
+// carries ".." segments (avoiding mismatches or false matches across
+// symlinked ancestors).
+@(private)
+link_target_owned :: proc(link_path, raw_target, owner_dir, canon_dir: string, exact_keg: bool) -> bool {
+	if exact_keg {
+		raw_abs := raw_target if strings.has_prefix(raw_target, "/") else fmt.tprintf("%s/%s", dir_name(link_path), raw_target)
+		if path_has_dotdot(raw_abs) || path_has_dotdot(owner_dir) {
+			if phys_target, ok := resolve_link_physical(link_path, raw_target); ok {
+				return link_targets_keg(phys_target, owner_dir)
+			}
+			return false
+		}
+	}
+	return owned_link_target(resolve_link_absolute(link_path, raw_target), owner_dir, canon_dir, exact_keg)
+}
+
 // link_points_to_keg reports whether the symlink at link_path resolves into
 // the exact keg dir (spelling-agnostic).
 link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
@@ -1306,8 +1373,7 @@ link_points_to_keg :: proc(link_path, keg_dir: string) -> bool {
 	if lerr != nil {
 		return false
 	}
-	abs := resolve_link_absolute(link_path, target)
-	return link_targets_keg(abs, keg_dir)
+	return link_target_owned(link_path, target, keg_dir, "", true)
 }
 
 // remove_owned_link_claim_counter makes claim names unique within
@@ -1742,7 +1808,7 @@ write_file_atomic_sync :: proc(target_path, content: string) -> bool {
 	if _, werr := os.write_string(f, content); werr != nil {
 		return false
 	}
-	if serr := os.sync(f); serr != nil {
+	if serr := os.sync(f); serr != nil && !claim_sync_unsupported(serr) {
 		return false
 	}
 	if cerr := os.close(f); cerr != nil {
@@ -2704,12 +2770,12 @@ vanished_claim_destination :: proc(
 	repair_failed_dir, repair_canon: string,
 ) -> (complete, restored: bool) {
 	if target, lerr := os.read_link(path, context.temp_allocator); lerr == nil {
-		abs := resolve_link_absolute(path, target)
 		deletable := false
 		switch mode {
 		case .Owned_Remove:
-			deletable = owned_link_target(abs, owner_dir, canon_dir, exact_keg)
+			deletable = link_target_owned(path, target, owner_dir, canon_dir, exact_keg)
 		case .Replaceable:
+			abs := resolve_link_absolute(path, target)
 			_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
 		}
 		return !deletable, true
@@ -2788,8 +2854,7 @@ active_claim_complete :: proc(
 		if mode == .Replaceable {
 			return false, false
 		}
-		abs := resolve_link_absolute(path, target)
-		return !owned_link_target(abs, owner_dir, canon_dir, exact_keg), false
+		return !link_target_owned(path, target, owner_dir, canon_dir, exact_keg), false
 	}
 	if fi, ferr := os.lstat(claim.claim_path, context.temp_allocator); ferr == nil {
 		is_symlink := fi.type == .Symlink
@@ -2870,10 +2935,9 @@ recover_stranded_claims :: proc(
 	// cleared destination that was refilled is preserved, not
 	// linked over.
 	if target, lerr := os.read_link(path, context.temp_allocator); lerr == nil {
-		abs := resolve_link_absolute(path, target)
 		switch mode {
 		case .Owned_Remove:
-			if owned_link_target(abs, owner_dir, canon_dir, exact_keg) {
+			if link_target_owned(path, target, owner_dir, canon_dir, exact_keg) {
 				complete = false
 				restored = true
 			}
@@ -2966,12 +3030,12 @@ recover_stranded_claims_locked :: proc(
 		}
 		target, lerr := os.read_link(claim_path, context.temp_allocator)
 		if lerr == nil {
-			abs := resolve_link_absolute(path, target)
 			deletable := false
 			switch mode {
 			case .Owned_Remove:
-				deletable = owned_link_target(abs, owner_dir, canon_dir, exact_keg)
+				deletable = link_target_owned(path, target, owner_dir, canon_dir, exact_keg)
 			case .Replaceable:
+				abs := resolve_link_absolute(path, target)
 				_, deletable = link_target_replaceable(abs, owner_dir, canon_dir, repair_failed_dir, repair_canon)
 			}
 			if deletable {
@@ -3258,7 +3322,7 @@ remove_owned_link_unsupported_fallback :: proc(link_path, owner_dir, canon_dir: 
 	warn_rename_no_replace_unsupported(index)
 	target, lerr := os.read_link(link_path, context.temp_allocator)
 	if lerr == nil {
-		if !owned_link_target(resolve_link_absolute(link_path, target), owner_dir, canon_dir, exact_keg) {
+		if !link_target_owned(link_path, target, owner_dir, canon_dir, exact_keg) {
 			return true // foreign link: preserved
 		}
 		if rerr := os.remove(link_path); rerr != nil && rerr != .Not_Exist {
@@ -3318,7 +3382,7 @@ remove_owned_link_claimed_locked :: proc(link_path, owner_dir, canon_dir: string
 	// would be indistinguishable from foreign ownership, returning true
 	// with this keg's link still in place. A foreign link needs no
 	// claim: nothing is removed, so a racing replacement is safe.
-	if !owned_link_target(resolve_link_absolute(link_path, target), owner_dir, canon_dir, exact_keg) {
+	if !link_target_owned(link_path, target, owner_dir, canon_dir, exact_keg) {
 		return true
 	}
 	claim_path, meta_path, claim_result := claim_destination(index, ".ubrew-remove-", link_path)
@@ -3332,7 +3396,7 @@ remove_owned_link_claimed_locked :: proc(link_path, owner_dir, canon_dir: string
 		// absence or foreign ownership is complete, anything
 		// else retains the keg for retry.
 		if current, cerr := os.read_link(link_path, context.temp_allocator); cerr == nil {
-			if !owned_link_target(resolve_link_absolute(link_path, current), owner_dir, canon_dir, exact_keg) {
+			if !link_target_owned(link_path, current, owner_dir, canon_dir, exact_keg) {
 				return true
 			}
 		} else if _, ferr := os.lstat(link_path, context.temp_allocator); ferr == .Not_Exist {
@@ -3350,7 +3414,7 @@ remove_owned_link_claimed_locked :: proc(link_path, owner_dir, canon_dir: string
 	defer note_claim_operation_complete(claim_path, meta_path)
 	claimed_target, claimed_err := os.read_link(claim_path, context.temp_allocator)
 	if claimed_err == nil &&
-	   owned_link_target(resolve_link_absolute(link_path, claimed_target), owner_dir, canon_dir, exact_keg) {
+	   link_target_owned(link_path, claimed_target, owner_dir, canon_dir, exact_keg) {
 		if rerr := os.remove(claim_path); rerr != nil {
 			fmt.eprintf("Warning: could not remove link %s (claimed at %s): %v\n", link_path, claim_path, rerr)
 			// Restore the owned link to link_path so the retry
@@ -5859,10 +5923,12 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 						target_path = fmt.tprintf("~/%s", os.base(src_rel))
 					}
 					resolved_target := expand_home(target_path, context.temp_allocator)
-					if action, allowed := generic_dir_destination_check(resolved_target, prior_records, nil); !allowed {
-						_ = action
-						fmt.printf("Error: replacement cask %s generic directory destination %s cannot be replaced safely; leaving existing installation in place\n", c.token, resolved_target)
-						return false
+					if !prior_manifest_removes_target(resolved_target, prior_records) {
+						if action, allowed := generic_dir_destination_check(resolved_target, prior_records, nil); !allowed {
+							_ = action
+							fmt.printf("Error: replacement cask %s generic directory destination %s cannot be replaced safely; leaving existing installation in place\n", c.token, resolved_target)
+							return false
+						}
 					}
 				}
 			}
@@ -7182,6 +7248,39 @@ Generic_Dir_Action :: enum {
 	Proceed,
 	Remove_Empty,
 	Remove_Tree,
+}
+
+// prior_manifest_removes_target reports whether uninstalling the
+// currently installed cask manifest will verify and safely remove
+// the existing entry at dest (exact file/tree match or an unchanged
+// recorded ancestor tree), leaving dest absent for the replacement.
+@(private)
+prior_manifest_removes_target :: proc(dest: string, prior_records: []Cask_Artifact_Record) -> bool {
+	normalized := normalize_cask_artifact_path(dest)
+	if len(normalized) == 0 {
+		return false
+	}
+	for record in prior_records {
+		is_exact := record.path == normalized
+		is_ancestor := record.tree && strings.has_prefix(normalized, fmt.tprintf("%s/", record.path))
+		if !is_exact && !is_ancestor {
+			continue
+		}
+		if record.symlink {
+			continue
+		}
+		if len(record.digest) == 0 {
+			continue
+		}
+		if record.tree && os.is_dir(record.path) && !is_safe_to_remove_dir(record.path) {
+			continue
+		}
+		current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
+		if digest_ok && current_digest == record.digest {
+			return true
+		}
+	}
+	return false
 }
 
 // generic_dir_destination_check enforces the destination safety
