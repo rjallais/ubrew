@@ -284,8 +284,17 @@ tap_ssh_command_resolved :: proc(configured, git_ssh, variant: string) -> string
 	if len(command) == 0 && len(git_ssh) > 0 {
 		// GIT_SSH is a program path, not a shell command; quote it so a
 		// path with spaces or shell characters survives core.sshCommand's
-		// shell invocation.
+		// shell invocation. A bare name matching a shell builtin
+		// (GIT_SSH=command) needs external-program lookup: quoting
+		// does not bypass builtins, so `command -o BatchMode=yes`
+		// would invoke the shell's command builtin instead of the
+		// PATH executable Git would have exec'd. Prefixing env
+		// forces the external lookup (env itself is unwrapped by
+		// the program scan when options are inserted).
 		command = tap_shell_quote(git_ssh)
+		if tap_shell_builtin_name(git_ssh) {
+			command = strings.concatenate({"env ", command}, context.temp_allocator)
+		}
 	}
 	if len(command) == 0 {
 		// Default to plain ssh and fall through variant dispatch: an
@@ -1270,6 +1279,19 @@ tap_shell_word_expandable :: proc(word: string) -> bool {
 	quote: u8 = 0
 	for i := 0; i < len(word); i += 1 {
 		c := word[i]
+		if quote == 0 && c == '$' && i + 1 < len(word) && word[i + 1] == '\'' {
+			// ANSI-C span is literal text, never an expansion:
+			// skip to its closing quote (backslash escapes the
+			// next byte, so \' does not close it).
+			i += 2
+			for i < len(word) && word[i] != '\'' {
+				if word[i] == '\\' {
+					i += 1
+				}
+				i += 1
+			}
+			continue
+		}
 		if quote == '\'' {
 			if c == '\'' {
 				quote = 0
@@ -1315,6 +1337,19 @@ tap_shell_word_references_zero :: proc(word: string) -> bool {
 	quote: u8 = 0
 	for i := 0; i < len(word); i += 1 {
 		c := word[i]
+		if quote == 0 && c == '$' && i + 1 < len(word) && word[i + 1] == '\'' {
+			// ANSI-C span is literal text, never an expansion:
+			// skip to its closing quote (backslash escapes the
+			// next byte, so \' does not close it).
+			i += 2
+			for i < len(word) && word[i] != '\'' {
+				if word[i] == '\\' {
+					i += 1
+				}
+				i += 1
+			}
+			continue
+		}
 		if quote == '\'' {
 			if c == '\'' {
 				quote = 0
@@ -4861,13 +4896,21 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 		quote: u8 = 0
 		for i < len(command) {
 			c := command[i]
-			if quote != '\'' {
+			if quote != '\'' && quote != '$' {
 				if end := tap_shell_skip_substitution(command, i); end > i {
 					i = end
 					continue
 				}
 			}
-			if quote == '\'' {
+			if quote == '$' {
+				// ANSI-C $'...': backslash escapes the next
+				// byte (so \' does not close the span).
+				if c == '\\' && i + 1 < len(command) {
+					i += 1
+				} else if c == '\'' {
+					quote = 0
+				}
+			} else if quote == '\'' {
 				if c == '\'' {
 					quote = 0
 				}
@@ -4877,6 +4920,9 @@ tap_shell_words :: proc(command: string) -> [dynamic]string {
 				} else if c == '"' {
 					quote = 0
 				}
+			} else if c == '$' && i + 1 < len(command) && command[i + 1] == '\'' {
+				quote = '$'
+				i += 1 // consume the opening quote too
 			} else if c == '\'' || c == '"' {
 				quote = c
 			} else if c == '\\' && i + 1 < len(command) {
@@ -4905,6 +4951,24 @@ tap_shell_decode :: proc(word: string) -> string {
 	i := 0
 	for i < len(word) {
 		c := word[i]
+		if c == '$' && i + 1 < len(word) && word[i + 1] == '\'' {
+			// ANSI-C quoting: $'-i' decodes as -i, so the
+			// option scan recognizes the consuming option
+			// instead of inserting between it and its operand.
+			// Escapes decode through the same decoder heredoc
+			// delimiters use.
+			i += 2
+			for i < len(word) && word[i] != '\'' {
+				if word[i] == '\\' && i + 1 < len(word) {
+					i = tap_shell_write_ansi_c_escape(&builder, word, i)
+				} else {
+					strings.write_byte(&builder, word[i])
+					i += 1
+				}
+			}
+			i += 1 // closing quote, or past the end if unterminated
+			continue
+		}
 		switch c {
 		case '\'':
 			i += 1
@@ -4976,6 +5040,27 @@ tap_shell_decode_mapped :: proc(word: string) -> (string, []int, []int, []u8) {
 	i := 0
 	for i < len(word) {
 		c := word[i]
+		if c == '$' && i + 1 < len(word) && word[i + 1] == '\'' {
+			// ANSI-C span: bytes carry the single-quote context,
+			// so in-place edits land inside the quotes as for a
+			// plain single-quoted span.
+			i += 2
+			for i < len(word) && word[i] != '\'' {
+				if word[i] == '\\' && i + 1 < len(word) {
+					builder := strings.builder_make(context.temp_allocator)
+					escape_end := tap_shell_write_ansi_c_escape(&builder, word, i)
+					for b in transmute([]u8)strings.to_string(builder) {
+						push(&bytes, &start_list, &end_list, &ctx_list, b, i, escape_end, '\'')
+					}
+					i = escape_end
+				} else {
+					push(&bytes, &start_list, &end_list, &ctx_list, word[i], i, i + 1, '\'')
+					i += 1
+				}
+			}
+			i += 1 // closing quote, or past the end if unterminated
+			continue
+		}
 		switch c {
 		case '\'':
 			i += 1
@@ -5033,6 +5118,36 @@ tap_shell_assignment_shaped :: proc(s: string) -> bool {
 		}
 	}
 	return true
+}
+
+// tap_shell_builtin_name reports whether s is a bare name (no
+// slash, so PATH lookup) that a POSIX/bash shell would resolve
+// to a builtin rather than an external program in command
+// position, quoted or not.
+@(private)
+tap_shell_builtin_name :: proc(s: string) -> bool {
+	if len(s) == 0 || strings.contains(s, "/") {
+		return false
+	}
+	builtins := []string{
+		".", ":", "alias", "bg", "bind", "break", "builtin",
+		"caller", "cd", "command", "compgen", "complete",
+		"compopt", "continue", "declare", "dirs", "disown",
+		"echo", "enable", "eval", "exec", "exit", "export",
+		"false", "fc", "fg", "getopts", "hash", "help",
+		"history", "jobs", "kill", "let", "local", "logout",
+		"mapfile", "popd", "printf", "pushd", "pwd", "read",
+		"readarray", "readonly", "return", "set", "shift",
+		"shopt", "source", "suspend", "test", "times", "trap",
+		"true", "type", "typeset", "ulimit", "umask", "unalias",
+		"unset", "wait", "[",
+	}
+	for builtin in builtins {
+		if s == builtin {
+			return true
+		}
+	}
+	return false
 }
 
 // tap_shell_quote returns s unchanged when it is a plain shell word,

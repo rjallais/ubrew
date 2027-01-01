@@ -1487,6 +1487,15 @@ test_apply_curlrc_config_protocol_mask_fallback :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake_protocols_mask, c.long(1 << 1)) // https only, restriction intact
 	testing.expect(t, cfg.proto == "https", "loopback adjustment does not mutate shared config")
 	fake_reject_protocol_str = false
+	// Loopback fixtures bypass the proxy, so .curlrc
+	// proxy-headers are not forwarded for them: forwarding
+	// populated the process-global proxy-header cache from a
+	// fixture test, leaving the entry allocated past its end.
+	cfg = {}
+	parse_curlrc_proxy_into("proxy-header = \"X-Proxy-Auth: token\"\n", &cfg)
+	testing.expect(t, len(cfg.proxy_headers) == 1, "proxy-header parsed for loopback check")
+	testing.expect(t, apply_curlrc_config(&api, nil, &cfg, "http://127.0.0.1:8123/listing.json"), "loopback proxy-header config applies")
+	testing.expect(t, cfg.borrowed_proxy_list == nil, "loopback fixture borrows no proxy-header list")
 }
 
 @(test)

@@ -3822,6 +3822,32 @@ test_ruby_regexp_capture_operand_rules :: proc(t: ^testing.T) {
 	testing.expect(t, !binds(`obj.check(/(?<total>\d+)/) =~ version`), "receiver method-argument regexp does not bind")
 	testing.expect(t, !binds(`/(?<total>\d+)#{suffix}/ =~ version`), "interpolated regexp does not bind")
 	testing.expect(t, !binds(`/(?<total>\d+)#@suffix/ =~ version`), "ivar-interpolated regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#@@suffix/ =~ version`), "class-var-interpolated regexp does not bind")
+	// Numbered and punctuation globals interpolate too: a
+	// dynamic regexp binds no capture locals.
+	testing.expect(t, !binds(`/(?<total>\d+)#$1/ =~ version`), "numbered-global-interpolated regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#$!/ =~ version`), "punctuation-global-interpolated regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#$$/ =~ version`), "pid-global-interpolated regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#$-x/ =~ version`), "option-global-interpolated regexp does not bind")
+
+	// A declared checksum survives dynamic-regexp syntax: with
+	// no false capture local, the percent literal after the
+	// method call masks its `end` content instead of closing
+	// the helper early and discarding the sha256.
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    /(?<total>\\d+)#$1/ =~ \"123\"\n" +
+		"    x = total %q+end+\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	testing.expect(t, ok, "cask with dynamic regexp parses")
+	defer destroy_ruby_cask(c)
+	testing.expect(t, c.sha256_declared, "dynamic regexp sha256 still declared")
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	// Extended-mode comment text creates no locals; the real
 	// capture before the comment still binds.

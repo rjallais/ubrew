@@ -5571,9 +5571,15 @@ ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, 
 		}
 		if c == '#' && i + 1 < len(literal) &&
 		   (literal[i + 1] == '{' ||
-		    (literal[i + 1] == '@' && i + 2 < len(literal) && is_ident_start(literal[i + 2])) ||
-		    (literal[i + 1] == '$' && i + 2 < len(literal) && is_ident_start(literal[i + 2]))) {
-			return // interpolated regexp: no capture locals
+		    (literal[i + 1] == '@' && i + 2 < len(literal) &&
+		     (is_ident_start(literal[i + 2]) ||
+		      (literal[i + 2] == '@' && i + 3 < len(literal) && is_ident_start(literal[i + 3])))) ||
+		    (literal[i + 1] == '$' && ruby_global_var_end(literal, i + 1) > i + 1)) {
+			// Interpolated regexp (#{...}, #@var/#@@var, or
+			// #$var including numbered and punctuation globals
+			// like #$1/#$!): Ruby binds no capture locals for a
+			// dynamic regexp.
+			return
 		}
 		if in_class {
 			if c == ']' && !class_first {

@@ -1551,3 +1551,108 @@ test_remove_cask_preserves_manifest_rejected_font_dir :: proc(t: ^testing.T) {
 	testing.expect(t, installer.remove_cask_locked(legacy, "legacy"), "legacy removal succeeds")
 	testing.expect(t, !os.exists(legacy_fonts), "legacy font tree removed without manifest")
 }
+
+// Definition-based artifact deletion is a legacy no-manifest
+// cover only: with a manifest present, a generic tree the
+// digest check preserves (user-added file) must not be deleted
+// by the fetched definition first, and a malformed manifest
+// must fail removal before anything is deleted.
+@(test)
+test_remove_cask_manifest_ownership_before_definition_cleanup :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	base := fmt.tprintf("%s/ubrew-cask-manifest-order-%d", strings.trim_right(tmp_dir, "/"), os.get_pid())
+	_ = os.remove_all(base)
+	defer os.remove_all(base)
+	old_root := installer.UBREW_ROOT
+	old_caskroom := installer.CASKROOM_DIR
+	old_bin := installer.BIN_DIR
+	old_home := os.get_env("HOME", context.temp_allocator)
+	installer.UBREW_ROOT = base
+	installer.CASKROOM_DIR = fmt.tprintf("%s/Caskroom", base)
+	installer.BIN_DIR = fmt.tprintf("%s/bin", base)
+	_ = os.set_env("HOME", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CASKROOM_DIR = old_caskroom
+		installer.BIN_DIR = old_bin
+		_ = os.set_env("HOME", old_home)
+	}
+	app_dir := fmt.tprintf("%s/Caskroom/app", base)
+	tree := fmt.tprintf("%s/share/app-data", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", app_dir), os.perm(0o755))
+	_ = os.make_directory_all(installer.BIN_DIR, os.perm(0o755))
+	_ = os.make_directory_all(tree, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/installed.txt", tree), "installed")
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/user-added.txt", tree), "mine")
+	receipt := fmt.tprintf(
+		`{{"source":{{"tap":"alice/tools","token":"app","version":"1.0"}},"ubrew_artifacts":[{{"path":%q,"tree":true,"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}`,
+		tree,
+	)
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", app_dir), receipt)
+	artifacts := []cask.Artifact{cask.Generic_Artifact{source = "app-data", target = tree}}
+	fetched := cask.Cask{token = "app", version = "2.0", url = "https://example.invalid/app.tar.gz", artifacts = artifacts}
+	testing.expect(t, installer.remove_cask_locked(fetched, "app"), "removal succeeds")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/user-added.txt", tree)), "user-added file in generic tree preserved")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/installed.txt", tree)), "modified generic tree preserved whole")
+
+	// Malformed manifest: removal fails and deletes nothing.
+	bad_dir := fmt.tprintf("%s/Caskroom/bad", base)
+	bad_tree := fmt.tprintf("%s/share/bad-data", base)
+	_ = os.make_directory_all(fmt.tprintf("%s/1.0", bad_dir), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/.metadata", bad_dir), os.perm(0o755))
+	_ = os.make_directory_all(bad_tree, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/keep.txt", bad_tree), "keep")
+	_ = os.write_entire_file_from_string(
+		fmt.tprintf("%s/.metadata/INSTALL_RECEIPT.json", bad_dir),
+		`{"ubrew_artifacts":"not-a-list"}`,
+	)
+	bad_artifacts := []cask.Artifact{cask.Generic_Artifact{source = "bad-data", target = bad_tree}}
+	bad := cask.Cask{token = "bad", version = "2.0", url = "https://example.invalid/bad.tar.gz", artifacts = bad_artifacts}
+	testing.expect(t, !installer.remove_cask_locked(bad, "bad"), "malformed manifest removal fails")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/keep.txt", bad_tree)), "malformed manifest deletes no artifacts")
+	testing.expect(t, os.is_dir(bad_dir), "malformed manifest retains Caskroom entry")
+}
+
+// Linked-keg record cleanup claims the exact record: a newer
+// selection's record (replaced after any version check, e.g. by
+// Homebrew, which does not honor the formula lock) is preserved,
+// while the exact version's record is removed.
+@(test)
+test_remove_linked_keg_record_if_version_claims_exact :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	tmp_dir := os.get_env("TMPDIR", context.temp_allocator)
+	if tmp_dir == "" {
+		tmp_dir = "/tmp"
+	}
+	base := fmt.tprintf("%s/ubrew-linked-record-claim-%d", strings.trim_right(tmp_dir, "/"), os.get_pid())
+	_ = os.remove_all(base)
+	defer os.remove_all(base)
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+	_ = os.make_directory_all(fmt.tprintf("%s/Cellar/foo/1.0", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/Cellar/foo/2.0", base), os.perm(0o755))
+	testing.expect(t, installer.write_linked_keg_record("foo", "2.0"), "seed newer record")
+	testing.expect(t, installer.remove_linked_keg_record_if_version("foo", "1.0"), "foreign record cleanup completes")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "2.0")
+	testing.expect(t, installer.remove_linked_keg_record_if_version("foo", "2.0"), "exact record removal completes")
+	testing.expect_value(t, installer.linked_keg_record_version("foo"), "")
+	testing.expect(t, installer.remove_linked_keg_record_if_version("foo", "2.0"), "absent record completes")
+}

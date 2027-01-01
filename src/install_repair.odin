@@ -118,9 +118,14 @@ selection_generation_legacy_path :: proc(root, name: string) -> string {
 @(private)
 selection_generation_shared_marker_ambiguous :: proc(name: string, encoded_fallback: bool) -> bool {
 	if encoded_fallback {
-		// encode(name) is itself a valid formula name whose
-		// legacy marker would land on this exact file.
-		return installer.lock_key_encode(name, 255) != name
+		// Ambiguous only when encode(name) could itself be a
+		// distinct valid formula name whose legacy marker would
+		// land on this exact file (foo_bar -> foo_5fbar). A
+		// hash-truncated key contains "~h", which no valid
+		// legacy name can contain (package_name_safe rejects
+		// "~"), so such a marker is attributable to name alone.
+		encoded := installer.lock_key_encode(name, 255)
+		return encoded != name && package_name_safe(encoded)
 	}
 	// Legacy fallback: ambiguous when the flattened name is a
 	// valid encoding of a distinct valid formula name.

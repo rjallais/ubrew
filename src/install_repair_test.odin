@@ -349,6 +349,23 @@ test_selection_generation_bump_invalidates_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, bump_selection_generation(base, "prev-enc"), "bump over previous encoded marker succeeds")
 	gen, ok = read_selection_generation(base, "prev-enc")
 	testing.expect(t, ok && gen == 8, "bump continues from previous encoded generation")
+	// A hash-truncated encoded key contains "~h", which no valid
+	// legacy formula name can produce, so a previous shared
+	// marker for a maximum-length name is attributable to that
+	// name alone and must not read inconclusive.
+	max_name_builder := strings.builder_make(context.temp_allocator)
+	strings.write_string(&max_name_builder, "org/repo/")
+	for _ in 0 ..< 246 {
+		strings.write_byte(&max_name_builder, 'a')
+	}
+	strings.write_byte(&max_name_builder, 'c')
+	max_name := strings.to_string(max_name_builder)
+	_ = os.write_entire_file_from_string(selection_generation_prev_encoded_path(base, max_name), "9\n")
+	gen, ok = read_selection_generation(base, max_name)
+	testing.expect(t, ok && gen == 9, "hash-truncated previous encoded marker still read")
+	testing.expect(t, bump_selection_generation(base, max_name), "bump over hash-truncated marker succeeds")
+	gen, ok = read_selection_generation(base, max_name)
+	testing.expect(t, ok && gen == 10, "bump continues from hash-truncated marker generation")
 
 	legacy_path := selection_generation_legacy_path(base, "alice/tools/foo")
 	testing.expect(t, legacy_path != selection_generation_path(base, "alice/tools/foo"), "qualified name encodes differently")

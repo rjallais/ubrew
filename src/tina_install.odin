@@ -4020,10 +4020,16 @@ recover_marker_owned_kegs :: proc(
 						fmt.eprintf("Warning: could not remove all links for incomplete target keg %s; retaining keg and marker for retry\n", target_path)
 						rec.incomplete = true
 					} else {
-						record_removed := true
-						if installer.linked_keg_record_version(name) == version {
-							record_removed = installer.remove_linked_keg_record(name)
-						}
+						// Claimed exact-target removal: a
+						// version check followed by an
+						// unconditional remove races a
+						// Homebrew replacement of the record
+						// (it does not honor the formula lock)
+						// and would delete the newer
+						// selection's record. A foreign
+						// replacement is preserved and
+						// completes; failure retains recovery.
+						record_removed := installer.remove_linked_keg_record_if_version(name, version)
 						if !record_removed {
 							fmt.eprintf("Warning: could not remove linked record for %s; retaining keg and marker for retry\n", name)
 							rec.incomplete = true

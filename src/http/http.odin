@@ -2668,7 +2668,12 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 			return false
 		}
 	}
-	if len(cfg.proxy_headers) > 0 {
+	// Loopback fixtures bypass the proxy (see
+	// curlrc_ensure_loopback_bypass), so proxy headers are
+	// meaningless for them; forwarding them also populated the
+	// process-global proxy-header cache from a fixture test,
+	// leaving its entry allocated past the test's end.
+	if len(cfg.proxy_headers) > 0 && !loopback_fixture {
 		if list := proxy_header_list(api, cfg.proxy_headers[:]); list != nil {
 			api.easy_setopt(h, .PROXYHEADER, list)
 			cfg.borrowed_proxy_list = list

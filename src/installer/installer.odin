@@ -2851,6 +2851,23 @@ recover_stranded_claims_locked :: proc(
 			continue
 		}
 		claim_path := claim.claim_path
+		// A v2 partial-removal claim is a copied artifact's
+		// remainder, owned by copied-artifact recovery: its
+		// metadata is the only record tying the remainder to
+		// the manifest digest. Settling it here as a foreign
+		// symlink claim would restore the remainder and delete
+		// that metadata, so the next manifest pass would judge
+		// the remainder foreign and drop the receipt with owned
+		// files still on disk. Leave it pending (incomplete)
+		// for recover_copied_artifact_claims. A vanished claim
+		// entry falls through to the orphan handling below.
+		if partial_base, _, _, partial_ok := read_partial_claim_metadata(claim.meta_path);
+		   partial_ok && partial_base == claim.base {
+			if _, ferr := os.lstat(claim_path, context.temp_allocator); ferr == nil {
+				complete = false
+				continue
+			}
+		}
 		target, lerr := os.read_link(claim_path, context.temp_allocator)
 		if lerr == nil {
 			abs := resolve_link_absolute(path, target)
@@ -4331,6 +4348,21 @@ remove_linked_keg_record :: proc(name: string) -> bool {
 	return os.remove(link_path) == nil
 }
 
+// remove_linked_keg_record_if_version drops brew's linked-keg
+// record for name only when it still points at the exact keg
+// name/version, through the claimed owned-link removal: checking
+// the version and then removing unconditionally races an
+// external replacement (Homebrew does not honor the formula
+// lock) and would delete a newer selection's record while its
+// keg remains installed. A foreign replacement, a non-symlink
+// entry, or confirmed absence completes (preserved); a removal
+// or inspection failure returns false so recovery is retained.
+remove_linked_keg_record_if_version :: proc(name, version: string) -> bool {
+	link_path := fmt.tprintf("%s/var/homebrew/linked/%s", HOMEBREW_PREFIX, name)
+	keg_dir := fmt.tprintf("%s/%s/%s", CELLAR_DIR, name, version)
+	return remove_owned_link(link_path, keg_dir)
+}
+
 // Linked_Keg_Record_State classifies brew's linked-keg record:
 // Absent (confirmed missing), Symlink (readable, version known),
 // External (a non-symlink entry someone else placed there), or
@@ -5606,9 +5638,11 @@ prefetch_cask_archive :: proc(c: cask.Cask) -> bool {
 // otherwise removed the prior cask and then failed with
 // nothing installed and no rollback. Binary/generic artifacts
 // must all be present (basename fallback and ASAR icon
-// extraction as in install_binary_cask); font/wallpaper need
-// at least one matching file; an AppImage archive is itself
-// the artifact. Unsupported artifact sets fail here, before
+// extraction as in install_binary_cask); fonts need at least
+// one declared artifact present (as install_font_cask copies
+// only those), wallpaper at least one matching file; an
+// AppImage archive is itself the artifact. Unsupported
+// artifact sets fail here, before
 // removal, instead of after it.
 validate_cask_replacement :: proc(c: cask.Cask) -> bool {
 	return validate_cask_replacement_at(c, cask_download_path(c), CACHE_DIR)
@@ -5718,27 +5752,23 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 		}
 		return declared > 0
 	case "font":
+		// Match install_font_cask's selection exactly: it copies
+		// only declared font artifacts (skipping suspicious
+		// paths) and fails when none were installed, so an
+		// archive holding only undeclared fonts must not
+		// validate — upgrade would remove the working cask and
+		// then fail to install the replacement.
 		for art in c.artifacts {
 			if fa, ok := art.(cask.Font_Artifact); ok {
+				if strings.has_prefix(fa.name, "/") || strings.contains(fa.name, "..") {
+					continue
+				}
 				if present(stage_dir, fa.name, false) {
 					return true
 				}
 			}
 		}
-		// Font installs also copy font files found in the tree.
-		w := os.walker_create(stage_dir)
-		defer os.walker_destroy(&w)
-		for info in os.walker_walk(&w) {
-			if info.type != .Regular {
-				continue
-			}
-			lower := strings.to_lower(info.name, context.temp_allocator)
-			if strings.has_suffix(lower, ".ttf") || strings.has_suffix(lower, ".otf") ||
-			   strings.has_suffix(lower, ".ttc") {
-				return true
-			}
-		}
-		fmt.printf("Error: replacement cask %s archive contains no fonts\n", c.token)
+		fmt.printf("Error: replacement cask %s archive contains no declared fonts\n", c.token)
 		return false
 	case "wallpaper":
 		globs := make([dynamic]string, context.temp_allocator)
@@ -8251,13 +8281,14 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	}
 
 	// The installed manifest's state, read before any artifact
-	// removal: font-directory deletion below is a legacy
-	// (pre-manifest) cover only. With a manifest present, its
-	// digest-checked cleanup owns the font tree — a modified
-	// directory it preserves (user-added files) must not be
-	// deleted recursively by the fetched definition's font or
-	// non-font fallback — and a malformed manifest must not
-	// guess either.
+	// removal: every definition-based deletion below (fonts,
+	// wallpaper, AppImage, binary, generic, generated desktop)
+	// is a legacy (pre-manifest) cover only. With a manifest
+	// present, its digest/ownership-checked cleanup owns those
+	// artifacts — a modified tree it preserves (user-added
+	// files) must not be deleted recursively by the fetched
+	// definition first — and a malformed manifest must not
+	// guess either: removal fails below with nothing deleted.
 	_, early_manifest_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flat))
 	fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
 	had_fonts := os.is_dir(fonts_dir)
@@ -8272,7 +8303,7 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		// them with no later refresh for font casks.
 	}
 
-	if is_wallpaper {
+	if is_wallpaper && early_manifest_state == .Absent {
 		de := detect_desktop()
 		product := wallpaper_product_name(c.token)
 		wallpaper_dir := wallpaper_install_dir(home_dir, product, de)
@@ -8293,7 +8324,7 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		}
 	}
 
-	if is_appimage {
+	if is_appimage && early_manifest_state == .Absent {
 		appimage_dir := BIN_DIR
 		for art in c.artifacts {
 			#partial switch a in art {
@@ -8323,7 +8354,7 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		}
 	}
 
-	if is_binary {
+	if is_binary && early_manifest_state == .Absent {
 		bin_dir := BIN_DIR
 		for art in c.artifacts {
 			if ba, ok := art.(cask.Binary_Artifact); ok {
@@ -8341,10 +8372,13 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 		}
 	}
 
-	// Clean up generic artifacts target paths
+	// Clean up generic artifacts target paths (legacy only:
+	// manifest-backed generic artifacts are digest-checked
+	// below, and deleting the declared target first would
+	// destroy user-added files the manifest would preserve).
 	removed_desktop := false
 	for art in c.artifacts {
-		if ga, ok := art.(cask.Generic_Artifact); ok {
+		if ga, ok := art.(cask.Generic_Artifact); ok && early_manifest_state == .Absent {
 			target_resolved := resolve_arch_placeholders(ga.target)
 			resolved_target := expand_home(target_resolved, context.temp_allocator)
 			if strings.has_suffix(resolved_target, ".desktop") {
@@ -8369,7 +8403,8 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	}
 
 	// Clean up VS Code dynamically generated desktop files
-	if strings.contains(c.token, "visual-studio-code") {
+	// (legacy only; manifest records own them otherwise).
+	if strings.contains(c.token, "visual-studio-code") && early_manifest_state == .Absent {
 		apps_dir := fmt.tprintf("%s/.local/share/applications", home_dir)
 		artifacts_ok = remove_cask_artifact(fmt.tprintf("%s/code.desktop", apps_dir)) && artifacts_ok
 		artifacts_ok = remove_cask_artifact(fmt.tprintf("%s/code-url-handler.desktop", apps_dir)) && artifacts_ok
@@ -8405,6 +8440,20 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	case .Absent:
 	}
 	artifacts_ok = remove_owned_cask_links(BIN_DIR, caskroom_cask_dir, &claim_index) && artifacts_ok
+	if is_wallpaper && manifest_state == .Present {
+		// Manifest records own the wallpaper files; the
+		// install directory itself is unrecorded. Remove it
+		// only when now empty (os.remove refuses a non-empty
+		// directory, preserving anything user-added).
+		wallpaper_dir := wallpaper_install_dir(home_dir, wallpaper_product_name(c.token), detect_desktop())
+		if fi, ferr := os.lstat(wallpaper_dir, context.temp_allocator); ferr == nil {
+			is_dir := fi.type == .Directory
+			os.file_info_delete(fi, context.temp_allocator)
+			if is_dir {
+				_ = os.remove(wallpaper_dir)
+			}
+		}
+	}
 	if !is_font && manifest_state == .Absent {
 		// Legacy cover only (see early_manifest_state): with a
 		// manifest, cleanup above already judged this tree by

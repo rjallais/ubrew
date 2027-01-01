@@ -294,6 +294,25 @@ test_tap_ssh_command_resolved :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_resolved("", "", "simple"), "core.sshCommand=ssh")
 	testing.expect_value(t, tap_ssh_command_resolved("", "", "plink"), "core.sshCommand=ssh -batch")
 	testing.expect_value(t, tap_ssh_command_resolved("", "", "ssh"), "core.sshCommand=ssh -o BatchMode=yes")
+	// GIT_SSH naming a shell builtin: quoting does not bypass
+	// builtins, so external lookup is forced through env or the
+	// shell's command builtin would swallow the inserted -o.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "command", "ssh"),
+		"core.sshCommand=env command -o BatchMode=yes",
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "echo", "ssh"),
+		"core.sshCommand=env echo -o BatchMode=yes",
+	)
+	// A path is never a builtin, even with a builtin basename.
+	testing.expect_value(
+		t,
+		tap_ssh_command_resolved("", "/usr/bin/command", "ssh"),
+		"core.sshCommand=/usr/bin/command -o BatchMode=yes",
+	)
 	// Configured core.sshCommand is preserved with BatchMode appended.
 	testing.expect_value(
 		t,
@@ -1067,6 +1086,13 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	// assignment-shaped word behind exec is the program exec
 	// tries to run.
 	testing.expect_value(t, tap_ssh_command_transform(`'NAME=value' -i "$REVIEW_KEY"`, "ssh"), `'NAME=value' -o BatchMode=yes -i "$REVIEW_KEY"`)
+	// ANSI-C-quoted option words decode as the option they name:
+	// $'-i' consumes the next word, so enforced options insert
+	// after its operand, never between -i and the key (SSH would
+	// consume -o as the identity filename).
+	testing.expect_value(t, tap_ssh_command_transform(`ssh $'-i' "$REVIEW_KEY"`, "ssh"), `ssh -o BatchMode=yes $'-i' "$REVIEW_KEY"`)
+	testing.expect_value(t, tap_ssh_command_transform(`ssh $'-o' $'BatchMode=no'`, "ssh"), `ssh $'-o' BatchMode=yes`)
+	testing.expect_value(t, tap_shell_decode(`$'a\tb\'c\x41'`), "a\tb'cA")
 	testing.expect_value(t, tap_ssh_command_transform(`"NAME=value" -i key`, "ssh"), `"NAME=value" -i key -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform("NAME='a b' ssh", ""), "NAME='a b' ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("env 'NAME=value' ssh", ""), "env 'NAME=value' ssh -o BatchMode=yes")

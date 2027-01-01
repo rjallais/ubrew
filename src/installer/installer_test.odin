@@ -2685,6 +2685,40 @@ test_remove_owned_cask_links_recovers_stranded_claims :: proc(t: ^testing.T) {
 	testing.expect(t, os.exists(fmt.tprintf("%s/%s", bin_dir, long_base)), "metadata claim restored to original destination")
 }
 
+// A v2 partial-removal claim under BIN_DIR is a copied tree's
+// remainder: the link sweep must not settle it as a foreign
+// symlink claim (restoring the remainder and deleting the v2
+// metadata that ties it to the manifest digest), or the next
+// manifest pass preserves the remainder as foreign and drops
+// the receipt. Copied-artifact recovery settles it instead.
+@(test)
+test_remove_owned_cask_links_preserves_v2_copied_claim :: proc(t: ^testing.T) {
+	base := test_cellar(t, "cask-v2-claim-sweep")
+	defer os.remove_all(base)
+	bin_dir := fmt.tprintf("%s/bin", base)
+	cask_dir := fmt.tprintf("%s/Caskroom/app", base)
+	mkdir_p(t, bin_dir)
+	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
+	claim_path := fmt.tprintf("%s/.ubrew-remove-%d-1-tool-tree", bin_dir, dead_claim_pid())
+	mkdir_p(t, claim_path)
+	write_test_file(t, fmt.tprintf("%s/kept.txt", claim_path), "remainder")
+	digest, digest_ok := cask_artifact_digest(claim_path, true)
+	testing.expect(t, digest_ok, "remainder digest computed")
+	meta_path, meta_ok := write_partial_claim_metadata(claim_path, "tool-tree", digest, digest)
+	testing.expect(t, meta_ok, "v2 claim metadata written")
+	testing.expect(t, !remove_owned_cask_links(bin_dir, cask_dir), "sweep leaves v2 copied claim pending")
+	testing.expect(t, os.is_dir(claim_path), "v2 claim remainder not restored by sweep")
+	testing.expect(t, os.exists(meta_path), "v2 claim metadata preserved by sweep")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/tool-tree", bin_dir)), "destination stays absent after sweep")
+	index: Stranded_Claim_Index
+	stranded_claim_index_init(&index)
+	defer stranded_claim_index_destroy(&index)
+	record := Cask_Artifact_Record{path = fmt.tprintf("%s/tool-tree", bin_dir), tree = true, digest = digest}
+	testing.expect(t, recover_copied_artifact_claims(&index, record), "copied recovery settles v2 claim")
+	testing.expect(t, !os.exists(claim_path), "v2 claim remainder removed by copied recovery")
+	testing.expect(t, !os.exists(meta_path), "v2 claim metadata retired by copied recovery")
+}
+
 @(test)
 test_cask_artifact_manifest_unclean_and_symlink_records :: proc(t: ^testing.T) {
 	// A trailing-slash UBREW_BIN recorded //tool: the reader
@@ -3087,4 +3121,30 @@ test_validate_cask_replacement_missing_binary :: proc(t: ^testing.T) {
 	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive recreated")
 	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
 		"archive containing declared binary validates")
+}
+
+// Font replacement validation matches install_font_cask, which
+// copies only declared artifacts: an archive holding only an
+// undeclared font must not validate, or upgrade removes the
+// working cask and then fails to install the replacement.
+@(test)
+test_validate_cask_replacement_undeclared_font :: proc(t: ^testing.T) {
+	base := test_cellar(t, "validate-font-replacement")
+	defer os.remove_all(base)
+	payload := fmt.tprintf("%s/payload", base)
+	mkdir_p(t, payload)
+	write_test_file(t, fmt.tprintf("%s/Other.ttf", payload), "font")
+	archive := fmt.tprintf("%s/font.tar.gz", base)
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive created")
+	replacement := cask.Cask{
+		token = "font-app",
+		url = "https://example.invalid/font.tar.gz",
+		artifacts = []cask.Artifact{cask.Font_Artifact{name = "Missing.ttf"}},
+	}
+	testing.expect(t, !validate_cask_replacement_at(replacement, archive, base),
+		"archive with only an undeclared font does not validate")
+	write_test_file(t, fmt.tprintf("%s/Missing.ttf", payload), "font")
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive recreated")
+	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
+		"archive containing the declared font validates")
 }
