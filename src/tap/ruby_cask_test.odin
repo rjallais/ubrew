@@ -2718,6 +2718,388 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	testing.expect(t, cer.sha256_declared, "sha256 after end=> helper remains declared")
 	testing.expect_value(t, cer.sha256, sha)
 
+	// Compound :no_check expressions must not opt out of verification.
+	testing.expect(t, !ruby_sha256_no_check("sha256 :no_check || \"" + sha + "\"\n", nil), "compound || opt-out rejected")
+	testing.expect(t, !ruby_sha256_no_check("sha256(:no_check) if true\n", nil), "conditional opt-out rejected")
+	testing.expect(t, !ruby_sha256_no_check("sha256 x86_64_linux: :no_check.to_s, intel: :no_check\n", []string{"x86_64_linux:"}), "chained method on :no_check rejected")
+	picked_compound := pick_sha256_for_host("sha256 x86_64_linux: :no_check.to_s, intel: :no_check\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_compound)
+	testing.expect_value(t, picked_compound, "")
+
+	// Shorthand punctuation global interpolation (#$") inside a multiline
+	// string in a helper must not prematurely close the string or hide
+	// the cask's sha256 directive.
+	shorthand_interp_cask := "cask \"shorthand-interp\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    \"line1\n" +
+		"#$\"\n" +
+		"\"\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	csi, oksi := parse_ruby_cask(shorthand_interp_cask, "shorthand-interp")
+	defer destroy_ruby_cask(csi)
+	testing.expect(t, oksi, "shorthand punctuation global helper cask parses")
+	testing.expect(t, csi.sha256_declared, "sha256 after #$\" helper remains declared")
+	testing.expect_value(t, csi.sha256, sha)
+
+	// Explicitly braced hash syntax after a keyed digest or :no_check.
+	picked_braced := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\" })\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_braced)
+	testing.expect_value(t, picked_braced, sha)
+	testing.expect(t, ruby_sha256_no_check("sha256({ x86_64_linux: :no_check })\n", []string{"x86_64_linux:"}), "braced :no_check recognized")
+	testing.expect(t, !ruby_sha256_no_check("sha256({ x86_64_linux: :no_check }) || \"" + sha + "\"\n", []string{"x86_64_linux:"}), "braced :no_check with trailing || rejected")
+	if current_cask_host().os == "linux" {
+		testing.expect(t, ruby_sha256_no_check("sha256 :no_check if OS.linux?\n", nil), "host-active OS.linux? postfix conditional accepted")
+		testing.expect(t, ruby_sha256_no_check("sha256 :no_check if (OS.linux?)\n", nil), "parenthesized host-active OS.linux? postfix conditional accepted")
+		testing.expect(t, ruby_sha256_no_check("sha256 :no_check if(OS.linux?)\n", nil), "if(OS.linux?) without space accepted")
+		testing.expect(t, ruby_sha256_no_check("sha256(:no_check,)\n", nil), "trailing comma in parenthesized :no_check accepted")
+		testing.expect(t, !ruby_sha256_no_check("sha256 :no_check if OS.mac?\n", nil), "inactive OS.mac? postfix conditional rejected")
+	}
+	// Transformed hash expressions must remain unresolved instead of
+	// accepting the first hash literal's value before .merge; static
+	// hashes with an active OS guard stay resolved.
+	picked_merged := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\" }.merge(x86_64_linux: \"other\"))\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_merged)
+	testing.expect_value(t, picked_merged, "")
+	picked_guarded_hash := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\", arm64_linux: \"other\" }) if OS.linux?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_guarded_hash)
+	testing.expect_value(t, picked_guarded_hash, sha)
+	picked_trailing_hash := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\", arm64_linux: \"other\" },)\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_trailing_hash)
+	testing.expect_value(t, picked_trailing_hash, sha)
+	picked_semicolon_hash := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\", arm64_linux: \"other\" }); name \"App\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_semicolon_hash)
+	testing.expect_value(t, picked_semicolon_hash, sha)
+	picked_semicolon_merged := pick_sha256_for_host("sha256({ x86_64_linux: \"" + sha + "\" }.merge(x86_64_linux: \"other\")); name \"App\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_semicolon_merged)
+	testing.expect_value(t, picked_semicolon_merged, "")
+	picked_semicolon_second := pick_sha256_for_host("sha256 arm64_linux: \"a;b\"; sha256 x86_64_linux: \"" + sha + "\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_semicolon_second)
+	testing.expect_value(t, picked_semicolon_second, sha)
+
+	// Compact single-line platform blocks must retain scope so an inactive
+	// on_macos checksum never matches a Linux cask download.
+	compact_scope_cask := "cask \"compact-scope\" do\n" +
+		"  url \"https://example.com/linux.tar.gz\"\n" +
+		"  on_macos do; sha256 x86_64_linux: \"mac-digest\"; end\n" +
+		"  on_linux do; sha256 x86_64_linux: \"" + sha + "\"; end\n" +
+		"end\n"
+	ccs, okcs := parse_ruby_cask(compact_scope_cask, "compact-scope")
+	defer destroy_ruby_cask(ccs)
+	testing.expect(t, okcs, "compact platform block cask parses")
+	if current_cask_host().arch == "x64" {
+		testing.expect_value(t, ccs.sha256, sha)
+	}
+
+	// Same-segment conditional inside on_macos has net depth 0, and nested
+	// blocks inside an unrelated sha256 value must not discard the directive.
+	picked_nested_block := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: (checksums.fetch(:arm64_linux) do \"other\" end)\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_nested_block)
+	testing.expect_value(t, picked_nested_block, sha)
+	picked_inactive_guard := pick_sha256_for_host("sha256(x86_64_linux: \"" + sha + "\") if OS.mac?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_inactive_guard)
+	testing.expect_value(t, picked_inactive_guard, "")
+
+	inline_cond_src := "on_macos do\n  if true then nil end\nend\nsha256 x86_64_linux: \"" + sha + "\"\n"
+	picked_inline_cond := find_sha256_value_for_key(inline_cond_src, "x86_64_linux:")
+	defer delete(picked_inline_cond)
+	testing.expect_value(t, picked_inline_cond, sha)
+
+	inline_cond_cask := fmt.tprintf("cask \"inline-cond\" do\n  url \"https://example.com/linux.tar.gz\"\n%send\n", inline_cond_src)
+	cic, okic := parse_ruby_cask(inline_cond_cask, "inline-cond")
+	defer destroy_ruby_cask(cic)
+	testing.expect(t, okic, "inline cond inside on_macos cask parses")
+	if current_cask_host().arch == "x64" {
+		testing.expect_value(t, cic.sha256, sha)
+	}
+
+	// Receiver-qualified `obj. do` inside on_macos must not keep inactive_depth
+	// open, and multiline parenthesized sha256 calls must buffer until balanced.
+	recv_do_src := "on_macos do; obj. do; end\nsha256 x86_64_linux: \"" + sha + "\"\n"
+	picked_recv_do := find_sha256_value_for_key(recv_do_src, "x86_64_linux:")
+	defer delete(picked_recv_do)
+	testing.expect_value(t, picked_recv_do, sha)
+
+	def_in_macos_src := "on_macos do\n  def helper\n    1\n  end\nend\nsha256 x86_64_linux: \"" + sha + "\"\n"
+	picked_def_in_macos := find_sha256_value_for_key(def_in_macos_src, "x86_64_linux:")
+	defer delete(picked_def_in_macos)
+	testing.expect_value(t, picked_def_in_macos, sha)
+
+	multiline_paren_sha := "sha256(x86_64_linux: \"" + sha + "\",\n       arm64_linux: \"other\"\n)\n"
+	picked_ml_paren := pick_sha256_for_host(multiline_paren_sha, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ml_paren)
+	testing.expect_value(t, picked_ml_paren, sha)
+	testing.expect(t, ruby_sha256_no_check("sha256(x86_64_linux: :no_check,\n       arm64_linux: :no_check\n)\n", []string{"x86_64_linux:"}), "multiline parenthesized keyed opt-out stays buffered until closing paren")
+
+	// Sigil-qualified names (`@rescue`, `@@rescue`) and conditional value
+	// expressions (`arm64_linux: if true ... end`) are not postfix guards.
+	picked_ivar_rescue := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: @rescue\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ivar_rescue)
+	testing.expect_value(t, picked_ivar_rescue, sha)
+	picked_cvar_rescue := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: @@rescue\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_cvar_rescue)
+	testing.expect_value(t, picked_cvar_rescue, sha)
+	picked_cond_value := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: if true then \"other\" else \"fallback\" end\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_cond_value)
+	testing.expect_value(t, picked_cond_value, sha)
+	picked_cond_value_guarded := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: if true then \"other\" else \"fallback\" end if OS.mac?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_cond_value_guarded)
+	testing.expect_value(t, picked_cond_value_guarded, "")
+	picked_loop_do := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: while true do break \"other\" end\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_loop_do)
+	testing.expect_value(t, picked_loop_do, sha)
+	picked_begin_semicolon := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: begin; \"other\"; end\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_begin_semicolon)
+	testing.expect_value(t, picked_begin_semicolon, sha)
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, arm64_linux: begin; \"other\"; end\n", []string{"x86_64_linux:"}), "semicolons inside begin/end value do not split opt-out statement")
+	testing.expect(t, ruby_source_declares_sha256("(nil; sha256(checksum))\n"), "grouped sha256 call remains declared")
+	picked_block_kw := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: begin; checksum_for x86_64_linux: \"other\"; end\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_block_kw)
+	testing.expect_value(t, picked_block_kw, sha)
+	ml_begin_src := "sha256 x86_64_linux: \"" + sha + "\", arm64_linux: begin\n  \"other\"\nend\n"
+	picked_ml_begin := pick_sha256_for_host(ml_begin_src, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ml_begin)
+	testing.expect_value(t, picked_ml_begin, sha)
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, arm64_linux: begin\n  \"other\"\nend\n", []string{"x86_64_linux:"}), "multiline begin/end value stays buffered in opt-out check")
+	ml_begin_cask := fmt.tprintf("cask \"ml-begin\" do\n  url \"https://example.com/linux.tar.gz\"\n%send\n", ml_begin_src)
+	cmb, okmb := parse_ruby_cask(ml_begin_cask, "ml-begin")
+	defer destroy_ruby_cask(cmb)
+	testing.expect(t, okmb, "multiline begin/end sha256 cask parses")
+	if current_cask_host().arch == "x64" {
+		testing.expect_value(t, cmb.sha256, sha)
+	}
+	picked_final_guard := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\" if OS.linux?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_final_guard)
+	if current_cask_host().os == "linux" {
+		testing.expect_value(t, picked_final_guard, sha)
+	}
+	picked_end_neq := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: begin 1 end!=nil\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_end_neq)
+	testing.expect_value(t, picked_end_neq, sha)
+	picked_pred_guard := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: ready? if OS.linux?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_pred_guard)
+	if current_cask_host().os == "linux" {
+		testing.expect_value(t, picked_pred_guard, sha)
+	}
+	picked_pred_inactive := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: ready? if OS.mac?\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_pred_inactive)
+	testing.expect_value(t, picked_pred_inactive, "")
+	picked_ternary_if := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: cond ? if true then \"a\" else \"b\" end : \"c\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ternary_if)
+	testing.expect_value(t, picked_ternary_if, sha)
+	picked_merged_optout := pick_sha256_for_host("sha256({\n  x86_64_linux: :no_check,\n  arm64_linux: :no_check\n}.merge(x86_64_linux: \"" + sha + "\"))\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_merged_optout)
+	testing.expect_value(t, picked_merged_optout, "")
+
+	// `%Q$#$ # do` closes the percent literal at the second `$` when no
+	// global token follows, so `# do` stays a comment and does not hide
+	// the cask header.
+	pct_dollar_src := "note = %Q$#$ # do\ncask \"real-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct, okpct := parse_ruby_cask(pct_dollar_src, "fallback")
+	defer destroy_ruby_cask(cpct)
+	testing.expect(t, okpct, "%Q$#$ comment cask parses")
+	testing.expect_value(t, cpct.token, "real-token")
+	testing.expect(t, cpct.sha256_declared, "sha256 declared after %Q$#$")
+	testing.expect_value(t, cpct.sha256, sha)
+
+	// `%Q$#$-(1) # do` and `%Q-#$-(1) # do` both close before `(` because
+	// `$-(` is not shorthand interpolation; `%Q$#$-0` also closes at `$`
+	// because shorthand interpolation rejects digit-only option names after `$-`.
+	pct_dash_src := "note = %Q$#$-(1) # do\ncask \"dash-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_dash, okpct_dash := parse_ruby_cask(pct_dash_src, "fallback")
+	defer destroy_ruby_cask(cpct_dash)
+	testing.expect(t, okpct_dash, "%Q$#$-(1) comment cask parses")
+	testing.expect_value(t, cpct_dash.token, "dash-token")
+	testing.expect(t, cpct_dash.sha256_declared, "sha256 declared after %Q$#$-(1)")
+	testing.expect_value(t, cpct_dash.sha256, sha)
+
+	pct_hyphen_src := "note = %Q-#$-(1) # do\ncask \"hyphen-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_hyphen, okpct_hyphen := parse_ruby_cask(pct_hyphen_src, "fallback")
+	defer destroy_ruby_cask(cpct_hyphen)
+	testing.expect(t, okpct_hyphen, "%Q-#$-(1) comment cask parses")
+	testing.expect_value(t, cpct_hyphen.token, "hyphen-token")
+	testing.expect(t, cpct_hyphen.sha256_declared, "sha256 declared after %Q-#$-(1)")
+	testing.expect_value(t, cpct_hyphen.sha256, sha)
+
+	pct_dash_zero_cask := "cask \"dash-zero\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  def helper\n    note = %Q$#$-0\n  end\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_dz, okpct_dz := parse_ruby_cask(pct_dash_zero_cask, "dash-zero")
+	defer destroy_ruby_cask(cpct_dz)
+	testing.expect(t, okpct_dz, "%Q$#$-0 helper cask parses")
+	testing.expect(t, cpct_dz.sha256_declared, "sha256 after %Q$#$-0 remains declared")
+	testing.expect_value(t, cpct_dz.sha256, sha)
+
+	// Reprocessed `%` after delayed `$` or `-` close sees completed-operand state
+	// (modulo operator, not `%q+...+`), keeping trailing `# do` as a comment.
+	pct_mod_src := "note = %Q$#$%q+1 # do\ncask \"mod-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_mod, okpct_mod := parse_ruby_cask(pct_mod_src, "fallback")
+	defer destroy_ruby_cask(cpct_mod)
+	testing.expect(t, okpct_mod, "%Q$#$%q+1 comment cask parses")
+	testing.expect_value(t, cpct_mod.token, "mod-token")
+	testing.expect(t, cpct_mod.sha256_declared, "sha256 declared after %Q$#$%q+1")
+	testing.expect_value(t, cpct_mod.sha256, sha)
+
+	pct_dash_mod_src := "note = %Q-#$-%q+1 # do\ncask \"dash-mod-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_dm, okpct_dm := parse_ruby_cask(pct_dash_mod_src, "fallback")
+	defer destroy_ruby_cask(cpct_dm)
+	testing.expect(t, okpct_dm, "%Q-#$-%q+1 comment cask parses")
+	testing.expect_value(t, cpct_dm.token, "dash-mod-token")
+	testing.expect(t, cpct_dm.sha256_declared, "sha256 declared after %Q-#$-%q+1")
+	testing.expect_value(t, cpct_dm.sha256, sha)
+
+	// Reprocessed `%` must not inherit literal_completed_at_byte so a following
+	// regexp opener `/a#b/` is recognized and does not drop `; end`.
+	pct_mod_re_src := "def helper; note = %Q$#$%/a#b/; end\ncask \"mod-re-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_mr, okpct_mr := parse_ruby_cask(pct_mod_re_src, "fallback")
+	defer destroy_ruby_cask(cpct_mr)
+	testing.expect(t, okpct_mr, "%Q$#$%/a#b/ helper cask parses")
+	testing.expect_value(t, cpct_mr.token, "mod-re-token")
+	testing.expect(t, cpct_mr.sha256_declared, "sha256 declared after %Q$#$%/a#b/")
+	testing.expect_value(t, cpct_mr.sha256, sha)
+
+	pct_dash_mod_re_src := "def helper; note = %Q-#$-%/a#b/; end\ncask \"dash-mod-re-token\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 \"" + sha + "\"\nend\n"
+	cpct_dmr, okpct_dmr := parse_ruby_cask(pct_dash_mod_re_src, "fallback")
+	defer destroy_ruby_cask(cpct_dmr)
+	testing.expect(t, okpct_dmr, "%Q-#$-%/a#b/ helper cask parses")
+	testing.expect_value(t, cpct_dmr.token, "dash-mod-re-token")
+	testing.expect(t, cpct_dmr.sha256_declared, "sha256 declared after %Q-#$-%/a#b/")
+	testing.expect_value(t, cpct_dmr.sha256, sha)
+
+	// Brace-free keyed opt-outs must still honor postfix guards and reject
+	// duplicate selected keys so later digests or inactive guards cannot bypass verification.
+	testing.expect(t, !ruby_sha256_no_check("sha256 x86_64_linux: :no_check, intel: :no_check if OS.mac?\n", []string{"x86_64_linux:"}), "inactive postfix guard rejects brace-free keyed opt-out")
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, intel: :no_check if OS.linux?\n", []string{"x86_64_linux:"}), "active postfix guard keeps brace-free keyed opt-out")
+	testing.expect(t, !ruby_sha256_no_check("sha256 x86_64_linux: :no_check, x86_64_linux: \"" + sha + "\", intel: :no_check\n", []string{"x86_64_linux:"}), "duplicate selected key rejects opt-out")
+	picked_dup_key := pick_sha256_for_host("sha256 x86_64_linux: :no_check, x86_64_linux: \"" + sha + "\", intel: :no_check\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_dup_key)
+	testing.expect_value(t, picked_dup_key, "")
+	picked_dup_digests := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", x86_64_linux: \"other\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_dup_digests)
+	testing.expect_value(t, picked_dup_digests, "")
+	picked_nested_computed := pick_sha256_for_host("sha256({ x86_64_linux: { x86_64_linux: \"" + sha + "\" }.fetch(:x86_64_linux).reverse })\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_nested_computed)
+	testing.expect_value(t, picked_nested_computed, "")
+	picked_other_nested := pick_sha256_for_host("sha256({ arm64_linux: { x86_64_linux: \"other\" }, x86_64_linux: \"" + sha + "\" })\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_other_nested)
+	testing.expect_value(t, picked_other_nested, sha)
+	picked_bracefree_nested := pick_sha256_for_host("sha256 arm64_linux: { metadata: \"other\" }, x86_64_linux: \"" + sha + "\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_bracefree_nested)
+	testing.expect_value(t, picked_bracefree_nested, sha)
+	picked_nested_call := pick_sha256_for_host("sha256 arm64_linux: checksum_for(x86_64_linux: pending), x86_64_linux: \"" + sha + "\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_nested_call)
+	testing.expect_value(t, picked_nested_call, sha)
+	picked_nested_array := pick_sha256_for_host("sha256 arm64_linux: [x86_64_linux: pending], x86_64_linux: \"" + sha + "\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_nested_array)
+	testing.expect_value(t, picked_nested_array, sha)
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, arm64_linux: { x86_64_linux: \"other\" }\n", []string{"x86_64_linux:"}), "nested duplicate key does not override outer opt-out")
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, arm64_linux: checksum_for(x86_64_linux: other)\n", []string{"x86_64_linux:"}), "nested call keyword does not override outer opt-out")
+	testing.expect(t, ruby_sha256_no_check("sha256({ x86_64_linux: :no_check, arm64_linux: { x86_64_linux: \"other\" } })\n", []string{"x86_64_linux:"}), "nested duplicate key in explicit hash does not override outer opt-out")
+	testing.expect(t, ruby_sha256_no_check("sha256({ x86_64_linux: :no_check },)\n", []string{"x86_64_linux:"}), "trailing comma after braced opt-out accepted")
+	testing.expect(t, ruby_sha256_no_check("sha256(({ x86_64_linux: :no_check }))\n", []string{"x86_64_linux:"}), "double-parenthesized keyed opt-out accepted")
+	testing.expect(t, ruby_sha256_no_check("sha256 x86_64_linux: :no_check, arm64_linux: false ? @x86_64_linux: \"other\"\n", []string{"x86_64_linux:"}), "ternary ivar reference not mistaken for duplicate key opt-out")
+	picked_ternary_ivar := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: false ? @x86_64_linux: \"other\"\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_ternary_ivar)
+	testing.expect_value(t, picked_ternary_ivar, sha)
+	nested_paren_begin := "sha256 x86_64_linux: \"" + sha + "\", arm64_linux: begin\n  checksum_for(begin\n    \"other\"\n  end)\nend\n"
+	picked_npb := pick_sha256_for_host(nested_paren_begin, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_npb)
+	testing.expect_value(t, picked_npb, sha)
+	npb_cask := fmt.tprintf("cask \"npb\" do\n  url \"https://example.com/linux.tar.gz\"\n%send\n", nested_paren_begin)
+	cnpb, oknpb := parse_ruby_cask(npb_cask, "npb")
+	defer destroy_ruby_cask(cnpb)
+	testing.expect(t, oknpb, "nested paren begin/end sha256 cask parses")
+	if current_cask_host().arch == "x64" {
+		testing.expect_value(t, cnpb.sha256, sha)
+	}
+	picked_nested_then := pick_sha256_for_host("sha256 x86_64_linux: \"" + sha + "\", arm64_linux: if true then if false then \"a\" end if OS.mac?; \"arm\" end\n", "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_nested_then)
+	testing.expect_value(t, picked_nested_then, sha)
+	cont_close_cask := "cask \"cont-close\" do\n" +
+		"  on_linux do\n" +
+		"    url \"https://example.com/linux.tar.gz\"\n" +
+		"    sha256 x86_64_linux: \"" + sha + "\", arm64_linux: [\n" +
+		"      \"arm-digest\"\n" +
+		"    ].first; end\n" +
+		"  on_macos do\n" +
+		"    url \"https://example.com/mac.zip\"\n" +
+		"  end\n" +
+		"end\n"
+	ccc, okcc := parse_ruby_cask(cont_close_cask, "cont-close")
+	defer destroy_ruby_cask(ccc)
+	testing.expect(t, okcc, "continuation closing delimiter + ; end parses")
+	testing.expect_value(t, ccc.url, "https://example.com/linux.tar.gz")
+	if current_cask_host().arch == "x64" {
+		testing.expect_value(t, ccc.sha256, sha)
+	}
+	testing.expect(t, !ruby_sha256_no_check("sha256({ x86_64_linux: :no_check },) if OS.mac?\n", []string{"x86_64_linux:"}), "inactive guard after trailing comma rejected")
+
+	// Whole-line percent and regexp scanners must consume shorthand interpolation
+	// (`#$!`, `#$/`) before treating the punctuation byte as a closing delimiter.
+	shorthand_punct_cask := "cask \"shorthand-punct\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    note = %Q!#$!#text!\n" +
+		"    pattern = /#$/#x/\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	csp, oksp := parse_ruby_cask(shorthand_punct_cask, "shorthand-punct")
+	defer destroy_ruby_cask(csp)
+	testing.expect(t, oksp, "shorthand punct percent/regexp helper cask parses")
+	testing.expect(t, csp.sha256_declared, "sha256 after #$! and #$/ remains declared")
+	testing.expect_value(t, csp.sha256, sha)
+
+	// Whole-line quote, comment, and continuation scanners must agree on
+	// #$" followed by '#' so the digest after it is not swallowed.
+	quote_hash_cask := "cask \"quote-hash\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  binary \"app\"\n" +
+		"  note = \"#$\"#\"\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	cqh, okqh := parse_ruby_cask(quote_hash_cask, "quote-hash")
+	defer destroy_ruby_cask(cqh)
+	testing.expect(t, okqh, "quote-hash cask parses")
+	testing.expect(t, cqh.sha256_declared, "sha256 after #$\"# stays declared")
+	testing.expect_value(t, cqh.sha256, sha)
+
+	// Shorthand @/@@ variables stop before ! and ? delimiters.
+	shorthand_delim_cask := "cask \"shorthand-delim\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    %Q!#@name!\n" +
+		"    %Q? #@@cls?\n" +
+		"    \"#{'/'}#{\"/\"}\"\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	csd, oksd := parse_ruby_cask(shorthand_delim_cask, "shorthand-delim")
+	defer destroy_ruby_cask(csd)
+	testing.expect(t, oksd, "shorthand !/? delimiter helper cask parses")
+	testing.expect(t, csd.sha256_declared, "sha256 after !/? shorthand vars remains declared")
+	testing.expect_value(t, csd.sha256, sha)
+
+	// Braced interpolation remains active inside regexp character classes.
+	regexp_class_interp_cask := "cask \"regexp-class-interp\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    pattern = /[#{\"]/\" ; \"a\"}\n" +
+		"]/\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	crci, okrci := parse_ruby_cask(regexp_class_interp_cask, "regexp-class-interp")
+	defer destroy_ruby_cask(crci)
+	testing.expect(t, okrci, "regexp class interp helper cask parses")
+	testing.expect(t, crci.sha256_declared, "sha256 after regexp class interp helper remains declared")
+	testing.expect_value(t, crci.sha256, sha)
+
 	// Valid Ruby whitespace (\f, \v, \r) separates sha256 from its args.
 	ws_optout := "sha256\f:no_check\n"
 	testing.expect(t, ruby_sha256_no_check(ws_optout, nil), "form-feed sha256 :no_check recognized")

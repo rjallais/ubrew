@@ -3194,3 +3194,84 @@ test_validate_cask_replacement_asar_icon :: proc(t: ^testing.T) {
 	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
 		"app.asar containing declared PNG validates")
 }
+
+// Symlinked parent directories must yield the same tree digest as the
+// resolved physical path so unchanged trees reinstall cleanly, while
+// modified content produces a different digest.
+@(test)
+test_cask_artifact_digest_symlinked_parent_matches_and_detects_change :: proc(t: ^testing.T) {
+	base := test_cellar(t, "digest-symlink-parent")
+	defer os.remove_all(base)
+	real_parent := fmt.tprintf("%s/real", base)
+	tree := fmt.tprintf("%s/app-data", real_parent)
+	mkdir_p(t, tree)
+	write_test_file(t, fmt.tprintf("%s/file.txt", tree), "original")
+	alias_parent := fmt.tprintf("%s/alias", base)
+	testing.expect(t, os.symlink(real_parent, alias_parent) == nil, "symlink parent created")
+	alias_tree := fmt.tprintf("%s/app-data", alias_parent)
+
+	real_digest, rok := cask_artifact_digest(tree, true)
+	alias_digest, aok := cask_artifact_digest(alias_tree, true)
+	testing.expect(t, rok && aok, "both tree digests computed")
+	testing.expect_value(t, alias_digest, real_digest)
+
+	write_test_file(t, fmt.tprintf("%s/file.txt", tree), "changed")
+	changed_digest, cok := cask_artifact_digest(alias_tree, true)
+	testing.expect(t, cok, "changed tree digest computed")
+	testing.expect(t, changed_digest != real_digest, "changed content changes digest")
+}
+
+// finalize_cask_artifact_digests must re-digest only directory trees so a
+// concurrent writer to a shared regular file (e.g. a .desktop file) cannot
+// cause this install's receipt to adopt the other install's digest.
+@(test)
+test_finalize_cask_artifact_digests_keeps_regular_file_digest :: proc(t: ^testing.T) {
+	base := test_cellar(t, "finalize-shared-desktop")
+	defer os.remove_all(base)
+	desktop_path := fmt.tprintf("%s/code.desktop", base)
+	write_test_file(t, desktop_path, "[Desktop Entry]\nName=InstallA\n")
+	records := make([dynamic]Cask_Artifact_Record, context.temp_allocator)
+	record_cask_artifact(&records, desktop_path)
+	testing.expect_value(t, len(records), 1)
+	digest_a := records[0].digest
+	testing.expect(t, len(digest_a) > 0, "install A digest recorded")
+
+	// Simulate install B overwriting the shared desktop file before finalize.
+	write_test_file(t, desktop_path, "[Desktop Entry]\nName=InstallB\n")
+	finalize_cask_artifact_digests(records[:])
+	testing.expect_value(t, records[0].digest, digest_a)
+}
+
+// AppImage replacement validation extracts in a temp staging dir and
+// requires a declared binary before upgrade removes the working cask.
+@(test)
+test_validate_cask_replacement_appimage_extracted_binary :: proc(t: ^testing.T) {
+	base := test_cellar(t, "validate-appimage")
+	defer os.remove_all(base)
+	fake_appimage := fmt.tprintf("%s/tool.AppImage", base)
+	script := "#!/bin/sh\nif [ \"$1\" = \"--appimage-extract\" ]; then\n  mkdir -p squashfs-root/usr/bin\n  printf '#!/bin/sh\\n' > squashfs-root/usr/bin/other\n  exit 0\nfi\nexit 1\n"
+	write_test_file(t, fake_appimage, script)
+	testing.expect(t, os.chmod(fake_appimage, os.perm(0o755)) == nil, "chmod fake appimage")
+	c := cask.Cask{
+		token = "tool",
+		url = "https://example.invalid/tool.AppImage",
+		artifacts = []cask.Artifact{cask.AppImage_Artifact{source = "usr/bin/tool", target = "tool"}},
+	}
+	testing.expect(t, !validate_cask_replacement_at(c, fake_appimage, base),
+		"extracted AppImage missing declared binary must fail validation")
+
+	script_ok := "#!/bin/sh\nif [ \"$1\" = \"--appimage-extract\" ]; then\n  mkdir -p squashfs-root/usr/bin\n  printf '#!/bin/sh\\n' > squashfs-root/usr/bin/tool\n  exit 0\nfi\nexit 1\n"
+	write_test_file(t, fake_appimage, script_ok)
+	testing.expect(t, os.chmod(fake_appimage, os.perm(0o755)) == nil, "chmod valid fake appimage")
+	testing.expect(t, validate_cask_replacement_at(c, fake_appimage, base),
+		"extracted AppImage containing declared binary validates")
+
+	placeholder_cask := cask.Cask{
+		token = "tool",
+		url = "https://example.invalid/tool.AppImage",
+		artifacts = []cask.Artifact{cask.AppImage_Artifact{source = "tool-{arch}", target = ""}},
+	}
+	resolved_name, rok := first_appimage_standalone_target(placeholder_cask)
+	testing.expect(t, rok, "standalone target resolved")
+	testing.expect(t, !strings.contains(resolved_name, "{arch}"), "standalone target resolves arch placeholder")
+}

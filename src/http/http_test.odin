@@ -171,6 +171,15 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	parse_curlrc_proxy_into("-E /etc/first.pem:one\npass = two\n--cert /etc/second.pem\n", &cfg)
 	testing.expect(t, cfg.has_cert && cfg.cert == "/etc/second.pem", "later cert wins over -E")
 	testing.expect(t, cfg.has_key_passwd && cfg.key_passwd == "two", "later pass wins, bare cert keeps password")
+	// Single-pass decoding of escaped backslashes and colons applies
+	// only to the cert filename; passwords stay verbatim for both
+	// cert and proxy-cert.
+	cfg = {}
+	parse_curlrc_proxy_into("cert = '/etc/a\\\\b\\:c.pem:p\\\\w\\:1'\nproxy-cert = '/etc/d\\\\\\:e.pem:s\\\\ec'\n", &cfg)
+	testing.expect_value(t, cfg.cert, "/etc/a\\b:c.pem")
+	testing.expect_value(t, cfg.key_passwd, "p\\\\w\\:1")
+	testing.expect_value(t, cfg.proxy_cert, "/etc/d\\:e.pem")
+	testing.expect_value(t, cfg.proxy_key_passwd, "s\\\\ec")
 	// A PKCS#11 cert URI stays whole (no file:password split)
 	// and selects type ENG, as in the curl tool; an explicit
 	// cert-type wins in either order, and a later file cert

@@ -1056,8 +1056,21 @@ tap_ssh_expose_split_pending_option :: proc(words: ^[dynamic]string, idx: int, p
 	if !pending || len(body) == 0 || tap_shell_word_expandable(words[idx]) {
 		return
 	}
+	if tap_shell_word_expandable(token) {
+		return
+	}
+	decoded := tap_shell_decode(token)
+	if is_redir, _ := tap_shell_redirection(decoded); is_redir {
+		return
+	}
+	for i := 0; i < len(decoded); i += 1 {
+		b := decoded[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') {
+			return
+		}
+	}
 	words[idx] = tap_shell_quote(strings.concatenate({prefix, body}, context.temp_allocator))
-	inject_at(words, idx + 1, token)
+	inject_at(words, idx + 1, decoded)
 }
 
 // tap_ssh_scan walks the option words after the program,

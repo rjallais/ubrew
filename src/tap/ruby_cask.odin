@@ -1775,19 +1775,95 @@ ruby_sha256_key_after :: proc(stmt, key: string) -> int {
 		return -1
 	}
 	base := len(stmt) - len(trimmed) + len("sha256")
-	rest := trimmed[len("sha256"):]
-	start := 0
-	for {
-		idx := strings.index(rest[start:], key)
-		if idx < 0 {
-			return -1
-		}
-		at := start + idx
-		if at == 0 || !is_ident_cont(rest[at - 1]) {
-			return base + at + len(key)
-		}
-		start = at + len(key)
+	return ruby_sha256_key_after_from(stmt, key, base)
+}
+
+@(private)
+ruby_sha256_arg_depths :: proc(masked: string) -> (paren_depth, brace_depth, bracket_depth: int) {
+	args := ruby_trim_ws(masked)
+	if ruby_is_directive(args, "sha256") {
+		args = ruby_trim_ws(args[len("sha256"):])
 	}
+	for len(args) > 0 && args[0] == '(' {
+		paren_depth += 1
+		args = ruby_trim_ws(args[1:])
+	}
+	if len(args) > 0 && args[0] == '{' {
+		brace_depth = 1
+	}
+	return paren_depth, brace_depth, bracket_depth
+}
+
+@(private)
+ruby_is_sha256_key_at :: proc(stmt, key: string, i: int) -> bool {
+	if !strings.has_prefix(stmt[i:], key) {
+		return false
+	}
+	if i > 0 && is_ident_cont(stmt[i - 1]) {
+		return false
+	}
+	if ruby_word_qualified_before(stmt, i) {
+		return false
+	}
+	p := i - 1
+	for p >= 0 && is_ruby_ws(stmt[p]) {
+		p -= 1
+	}
+	if p < 0 {
+		return false
+	}
+	if stmt[p] == ',' || stmt[p] == '(' || stmt[p] == '{' {
+		return true
+	}
+	return ruby_trim_ws(stmt[:p + 1]) == "sha256"
+}
+
+@(private)
+ruby_sha256_key_after_from :: proc(stmt, key: string, start_offset: int) -> int {
+	want_paren, want_brace, want_bracket := ruby_sha256_arg_depths(stmt)
+	paren, brace, bracket := 0, 0, 0
+	block_depth, loop_do_pending := 0, 0
+	for i := 0; i < len(stmt); i += 1 {
+		switch stmt[i] {
+		case '(':
+			paren += 1
+			continue
+		case ')':
+			if paren > 0 {
+				paren -= 1
+			}
+			continue
+		case '{':
+			brace += 1
+			continue
+		case '}':
+			if brace > 0 {
+				brace -= 1
+			}
+			continue
+		case '[':
+			bracket += 1
+			continue
+		case ']':
+			if bracket > 0 {
+				bracket -= 1
+			}
+			continue
+		case ';':
+			if paren == 0 && brace == 0 && bracket == 0 {
+				loop_do_pending = 0
+			}
+			continue
+		}
+		if paren == want_paren && brace == want_brace && bracket == want_bracket {
+			if block_depth == 0 && i >= start_offset && ruby_is_sha256_key_at(stmt, key, i) {
+				return i + len(key)
+			}
+			next_i, _, _ := ruby_block_keyword_step(stmt, i, &block_depth, &loop_do_pending, false)
+			i = next_i
+		}
+	}
+	return -1
 }
 
 // ruby_sha256_has_key reports whether any sha256 directive in src
@@ -1804,7 +1880,7 @@ ruby_sha256_has_key :: proc(src, key: string) -> bool {
 			continue
 		}
 		masked := ruby_masked_code_line(code_line, noncode.line_locals)
-		for segment in strings.split(masked, ";", context.temp_allocator) {
+		for segment in ruby_split_top_level_stmts(masked, nil, true) {
 			trimmed := ruby_trim_ws(segment)
 			if !in_stmt {
 				if ruby_is_directive(trimmed, "sha256") {
@@ -1829,6 +1905,318 @@ ruby_sha256_has_key :: proc(src, key: string) -> bool {
 	return in_stmt && ruby_sha256_key_after(stmt, key) >= 0
 }
 
+@(private)
+ruby_postfix_os_cond_active :: proc(s: string) -> bool {
+	t := ruby_trim_ws(s)
+	negate := false
+	if strings.has_prefix(t, "if") && len(t) > 2 && (is_ruby_ws(t[2]) || t[2] == '(') {
+		t = ruby_trim_ws(t[2:])
+	} else if strings.has_prefix(t, "unless") && len(t) > 6 && (is_ruby_ws(t[6]) || t[6] == '(') {
+		negate = true
+		t = ruby_trim_ws(t[6:])
+	} else {
+		return false
+	}
+	for len(t) >= 2 && t[0] == '(' && t[len(t) - 1] == ')' {
+		depth := 0
+		wraps_all := true
+		for idx := 0; idx < len(t) - 1; idx += 1 {
+			if t[idx] == '(' {
+				depth += 1
+			} else if t[idx] == ')' {
+				depth -= 1
+				if depth == 0 {
+					wraps_all = false
+					break
+				}
+			}
+		}
+		if !wraps_all {
+			break
+		}
+		t = ruby_trim_ws(t[1:len(t) - 1])
+	}
+	host_os := current_cask_host().os
+	is_linux := host_os == "linux"
+	is_mac := host_os == "macos" || host_os == "darwin"
+	cond_active := false
+	switch t {
+	case "OS.linux?":
+		cond_active = is_linux
+	case "OS.posix?":
+		cond_active = is_linux || is_mac
+	case "OS.mac?", "OS.macos?":
+		cond_active = is_mac
+	case "OS.windows?":
+		cond_active = host_os == "windows"
+	case:
+		return false
+	}
+	return !cond_active if negate else cond_active
+}
+
+@(private)
+ruby_stmt_hash_is_static :: proc(m: string) -> bool {
+	_, brace_depth, _ := ruby_sha256_arg_depths(m)
+	if brace_depth == 0 {
+		return true
+	}
+	brace := 0
+	for i := 0; i < len(m); i += 1 {
+		if m[i] == '{' {
+			brace += 1
+		} else if m[i] == '}' && brace > 0 {
+			brace -= 1
+			if brace == 0 {
+				tail := ruby_trim_ws(m[i + 1:])
+				if len(tail) > 0 && tail[0] == ',' {
+					after_comma := ruby_trim_ws(tail[1:])
+					if len(after_comma) > 0 && after_comma[0] == ')' {
+						tail = after_comma
+					}
+				}
+				for len(tail) > 0 && tail[0] == ')' {
+					tail = ruby_trim_ws(tail[1:])
+				}
+				return len(tail) == 0 || ruby_postfix_os_cond_active(tail)
+			}
+		}
+	}
+	return true
+}
+
+// ruby_block_keyword_step advances block_depth and loop_do_pending for a
+// keyword at masked[i] (already checked at delim depth 0). Returns
+// (next_i, saw_guard_reject) where saw_guard_reject is true when an
+// unguarded postfix keyword (`if`, `unless`, `while`, `until`, `rescue`)
+// appears outside a value expression at block_depth 0.
+@(private)
+ruby_block_keyword_step :: proc(
+	masked: string,
+	i: int,
+	block_depth, loop_do_pending: ^int,
+	check_postfix_guards: bool,
+) -> (next_i: int, is_postfix_cond: bool, reject_guard: bool) {
+	c := masked[i]
+	if !is_ident_start(c) || (i > 0 && is_ident_cont(masked[i - 1])) || ruby_word_qualified_before(masked, i) {
+		return i, false, false
+	}
+	j := i + 1
+	for j < len(masked) && is_ident_cont(masked[j]) {
+		// Do not consume `!=` (comparison operator) as a bang-method suffix.
+		if masked[j] == '!' && j + 1 < len(masked) && masked[j + 1] == '=' {
+			break
+		}
+		j += 1
+	}
+	if j == len(masked) || masked[j] != ':' {
+		word := masked[i:j]
+		p := i - 1
+		for p >= 0 && is_ruby_ws(masked[p]) {
+			p -= 1
+		}
+		prev_is_value_pos := false
+		if p >= 0 {
+			if masked[p] == ':' ||
+			   (masked[p] == '?' && !ruby_question_is_predicate_suffix(masked, p)) ||
+			   (block_depth^ > 0 && masked[p] == ';') ||
+			   (masked[p] == '>' && p > 0 && masked[p - 1] == '=') ||
+			   (masked[p] == '=' && (p == 0 || (masked[p - 1] != '=' && masked[p - 1] != '!' && masked[p - 1] != '<' && masked[p - 1] != '>'))) {
+				prev_is_value_pos = true
+			} else if is_ident_cont(masked[p]) {
+				ws := p
+				for ws >= 0 && is_ident_cont(masked[ws]) {
+					ws -= 1
+				}
+				if !ruby_word_qualified_before(masked, ws + 1) {
+					switch masked[ws + 1:p + 1] {
+					case "then", "else", "elsif", "when", "do":
+						prev_is_value_pos = true
+					}
+				}
+			}
+		}
+		switch word {
+		case "end":
+			if block_depth^ > 0 {
+				block_depth^ -= 1
+			}
+			loop_do_pending^ = 0
+		case "do":
+			if loop_do_pending^ > 0 {
+				loop_do_pending^ -= 1
+			} else {
+				block_depth^ += 1
+			}
+		case "begin", "case", "def", "class", "module":
+			block_depth^ += 1
+		case "if", "unless":
+			if block_depth^ > 0 {
+				if prev_is_value_pos {
+					block_depth^ += 1
+				}
+			} else if prev_is_value_pos {
+				block_depth^ += 1
+			} else if check_postfix_guards {
+				return j - 1, true, false
+			}
+		case "while", "until":
+			if block_depth^ > 0 {
+				if prev_is_value_pos {
+					block_depth^ += 1
+					loop_do_pending^ += 1
+				}
+			} else if prev_is_value_pos {
+				block_depth^ += 1
+				loop_do_pending^ += 1
+			} else if check_postfix_guards {
+				return j - 1, false, true
+			}
+		case "rescue":
+			if block_depth^ == 0 && check_postfix_guards {
+				return j - 1, false, true
+			}
+		}
+	}
+	return j - 1, false, false
+}
+
+@(private)
+Ruby_Stmt_Scan_State :: struct {
+	paren:           int,
+	brace:           int,
+	bracket:         int,
+	block_depth:     int,
+	loop_do_pending: int,
+}
+
+@(private)
+ruby_stmt_state_open :: proc(s: Ruby_Stmt_Scan_State) -> bool {
+	return s.paren > 0 || s.brace > 0 || s.bracket > 0 || s.block_depth > 0
+}
+
+@(private)
+ruby_stmt_block_advance :: proc(masked: string, state: ^Ruby_Stmt_Scan_State) {
+	for i := 0; i < len(masked); i += 1 {
+		switch masked[i] {
+		case '(':
+			state.paren += 1
+		case ')':
+			if state.paren > 0 {
+				state.paren -= 1
+			}
+		case '{':
+			state.brace += 1
+		case '}':
+			if state.brace > 0 {
+				state.brace -= 1
+			}
+		case '[':
+			state.bracket += 1
+		case ']':
+			if state.bracket > 0 {
+				state.bracket -= 1
+			}
+		case ';':
+			if state.paren == 0 && state.brace == 0 && state.bracket == 0 {
+				state.loop_do_pending = 0
+			}
+		case:
+			if state.paren == 0 && state.brace == 0 && state.bracket == 0 {
+				next_i, _, _ := ruby_block_keyword_step(masked, i, &state.block_depth, &state.loop_do_pending, false)
+				i = next_i
+			}
+		}
+	}
+}
+
+// ruby_stmt_postfix_guard_ok rejects statements with inactive or
+// unresolved postfix conditionals (including brace-free keyed
+// sha256 directives like `sha256 a: :no_check, b: :no_check if OS.mac?`).
+@(private)
+ruby_stmt_postfix_guard_ok :: proc(stmt: string) -> bool {
+	trimmed := ruby_trim_ws(stmt)
+	if !ruby_is_directive(trimmed, "sha256") {
+		return false
+	}
+	bare := ruby_trim_ws(trimmed[len("sha256"):])
+	if len(bare) == 0 {
+		return true
+	}
+	if bare[0] == '(' {
+		paren := 0
+		brace := 0
+		bracket := 0
+		for i := 0; i < len(bare); i += 1 {
+			switch bare[i] {
+			case '(':
+				paren += 1
+			case ')':
+				paren -= 1
+				if paren == 0 && brace == 0 && bracket == 0 {
+					tail := ruby_trim_ws(bare[i + 1:])
+					return len(tail) == 0 || ruby_postfix_os_cond_active(tail)
+				}
+			case '{':
+				brace += 1
+			case '}':
+				if brace > 0 {
+					brace -= 1
+				}
+			case '[':
+				bracket += 1
+			case ']':
+				if bracket > 0 {
+					bracket -= 1
+				}
+			}
+		}
+		return false
+	}
+	paren := 0
+	brace := 0
+	bracket := 0
+	block_depth := 0
+	loop_do_pending := 0
+	for i := 0; i < len(bare); i += 1 {
+		c := bare[i]
+		switch c {
+		case '(':
+			paren += 1
+		case ')':
+			if paren > 0 {
+				paren -= 1
+			}
+		case '{':
+			brace += 1
+		case '}':
+			if brace > 0 {
+				brace -= 1
+			}
+		case '[':
+			bracket += 1
+		case ']':
+			if bracket > 0 {
+				bracket -= 1
+			}
+		case ';':
+			loop_do_pending = 0
+		}
+		if paren != 0 || brace != 0 || bracket != 0 {
+			continue
+		}
+		next_i, is_postfix_cond, reject_guard := ruby_block_keyword_step(bare, i, &block_depth, &loop_do_pending, true)
+		if is_postfix_cond {
+			return ruby_postfix_os_cond_active(bare[i:])
+		}
+		if reject_guard {
+			return false
+		}
+		i = next_i
+	}
+	return paren == 0 && brace == 0 && bracket == 0 && block_depth == 0
+}
+
 // ruby_sha256_no_check reports whether a sha256 directive in
 // src explicitly opts out with :no_check, bare or under one
 // of the host candidate keys. Judged on masked code, so a
@@ -1837,7 +2225,7 @@ ruby_sha256_has_key :: proc(src, key: string) -> bool {
 // not mask this host's opt-out.
 @(private)
 ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
-	no_check_at :: proc(s: string, allow_rocket := false) -> bool {
+	no_check_at :: proc(s: string, allow_rocket := false, allow_comma := false, max_close_parens := 0, allow_trailing_comma := false) -> bool {
 		trimmed := ruby_trim_ws(s)
 		if allow_rocket && strings.has_prefix(trimmed, "=>") {
 			trimmed = ruby_trim_ws(trimmed[2:])
@@ -1845,18 +2233,56 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 		if !strings.has_prefix(trimmed, ":no_check") {
 			return false
 		}
-		rest := trimmed[len(":no_check"):]
-		return len(rest) == 0 || !is_ident_cont(rest[0])
+		rest := ruby_trim_ws(trimmed[len(":no_check"):])
+		if len(rest) == 0 {
+			return true
+		}
+		if allow_comma && rest[0] == ',' {
+			return true
+		}
+		if allow_trailing_comma && rest[0] == ',' && max_close_parens > 0 {
+			after_comma := ruby_trim_ws(rest[1:])
+			if len(after_comma) > 0 && after_comma[0] == ')' {
+				rest = after_comma
+			}
+		}
+		closed_brace := false
+		if allow_comma && rest[0] == '}' {
+			closed_brace = true
+			rest = ruby_trim_ws(rest[1:])
+			if len(rest) == 0 {
+				return true
+			}
+			if max_close_parens > 0 && rest[0] == ',' {
+				after_comma := ruby_trim_ws(rest[1:])
+				if len(after_comma) > 0 && after_comma[0] == ')' {
+					rest = after_comma
+				}
+			}
+		}
+		closed := 0
+		for len(rest) > 0 && rest[0] == ')' && closed < max_close_parens {
+			closed += 1
+			rest = ruby_trim_ws(rest[1:])
+		}
+		if (closed > 0 || closed_brace) && (len(rest) == 0 || (allow_comma && !closed_brace && rest[0] == ',')) {
+			return true
+		}
+		return ruby_postfix_os_cond_active(rest)
 	}
 	stmt_is_no_check :: proc(stmt: string, candidates: []string) -> bool {
 		trimmed := ruby_trim_ws(stmt)
 		if !ruby_is_directive(trimmed, "sha256") {
 			return false
 		}
+		if !ruby_stmt_hash_is_static(trimmed) || !ruby_stmt_postfix_guard_ok(trimmed) {
+			return false
+		}
 		rest := trimmed[len("sha256"):]
-		// Parenthesized call form: sha256(:no_check).
-		if bare := ruby_trim_ws(rest); strings.has_prefix(bare, "(") {
-			if no_check_at(bare[1:]) {
+		bare := ruby_trim_ws(rest)
+		open_parens, _, _ := ruby_sha256_arg_depths(trimmed)
+		if strings.has_prefix(bare, "(") {
+			if no_check_at(bare[1:], max_close_parens = 1, allow_trailing_comma = true) {
 				return true
 			}
 		}
@@ -1864,9 +2290,15 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 			return true
 		}
 		for cand in candidates {
-			if after_idx := ruby_sha256_key_after(trimmed, cand); after_idx >= 0 &&
-			   no_check_at(trimmed[after_idx:], true) {
-				return true
+			if after_idx := ruby_sha256_key_after(trimmed, cand); after_idx >= 0 {
+				// Reject duplicate selected keys so a later binding cannot
+				// override :no_check (e.g. `k: :no_check, k: "<digest>"`).
+				if ruby_sha256_key_after_from(trimmed, cand, after_idx) >= 0 {
+					return false
+				}
+				if no_check_at(trimmed[after_idx:], allow_rocket = true, allow_comma = true, max_close_parens = open_parens) {
+					return true
+				}
 			}
 		}
 		return false
@@ -1874,25 +2306,31 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
 	stmt := ""
 	in_stmt := false
+	stmt_state: Ruby_Stmt_Scan_State
 	for line in strings.split(src, "\n", context.temp_allocator) {
 		code_line, is_code := ruby_effective_code_line(&noncode, line)
 		if !is_code {
 			continue
 		}
 		masked := ruby_masked_code_line(code_line, noncode.line_locals)
-		for segment in strings.split(masked, ";", context.temp_allocator) {
+		for segment in ruby_split_top_level_stmts(masked, nil, true) {
 			trimmed := ruby_trim_ws(segment)
+			if len(trimmed) == 0 {
+				continue
+			}
 			if !in_stmt {
 				if ruby_is_directive(trimmed, "sha256") {
 					stmt = trimmed
 					in_stmt = true
+					stmt_state = {}
 				} else {
 					continue
 				}
 			} else {
 				stmt = fmt.tprintf("%s %s", stmt, trimmed)
 			}
-			if strings.has_suffix(trimmed, ",") {
+			ruby_stmt_block_advance(trimmed, &stmt_state)
+			if ruby_stmt_state_open(stmt_state) || strings.has_suffix(trimmed, ",") {
 				continue // statement continues on the next line
 			}
 			if stmt_is_no_check(stmt, candidates) {
@@ -1900,6 +2338,7 @@ ruby_sha256_no_check :: proc(src: string, candidates: []string) -> bool {
 			}
 			in_stmt = false
 			stmt = ""
+			stmt_state = {}
 		}
 	}
 	return in_stmt && stmt_is_no_check(stmt, candidates)
@@ -1919,6 +2358,9 @@ ruby_source_declares_sha256 :: proc(src: string) -> bool {
 			continue
 		}
 		masked := ruby_masked_code_line(code_line, noncode.line_locals)
+		// Split raw masked segments (not ruby_split_top_level_stmts) so
+		// executable calls inside grouped statements like `(nil; sha256(x))`
+		// are still recognized as declarations (fail closed).
 		for segment in strings.split(masked, ";", context.temp_allocator) {
 			trimmed := ruby_trim_ws(segment)
 			if ruby_is_directive(trimmed, "sha256") {
@@ -1969,7 +2411,7 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 	in_sha_cont := false
 	sha_stmt := strings.builder_make(context.temp_allocator)
 	defer strings.builder_destroy(&sha_stmt)
-	sha_paren_depth := 0
+	sha_state: Ruby_Stmt_Scan_State
 	sha_ignore := false
 	sha_in_linux := false
 	sha_active := false
@@ -2033,26 +2475,64 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 		}
 		unquoted_masked := strip_quoted_literals(masked, context.temp_allocator, noncode.line_locals)
 		if in_sha_cont {
-			if is_ruby_block_closer(ruby_trim_ws(unquoted_masked)) {
-				if semi := strings.index(unquoted_masked, ";"); semi >= 0 &&
-				   ruby_end_token_count(unquoted_masked[semi + 1:]) > 0 {
-					pending_block_close = ruby_end_token_count(unquoted_masked[semi + 1:])
-					masked = ruby_trim_ws(masked[:semi])
-					unquoted_masked = ruby_trim_ws(unquoted_masked[:semi])
+			// Scan delimiters/blocks across the line first so a continuation
+			// like `].first; end` or `end; end` closes the continuation state
+			// before separating the trailing enclosing-block closure.
+			probe := sha_state
+			split_at := -1
+			for k := 0; k < len(unquoted_masked); k += 1 {
+				switch unquoted_masked[k] {
+				case '(':
+					probe.paren += 1
+				case ')':
+					if probe.paren > 0 {
+						probe.paren -= 1
+					}
+				case '{':
+					probe.brace += 1
+				case '}':
+					if probe.brace > 0 {
+						probe.brace -= 1
+					}
+				case '[':
+					probe.bracket += 1
+				case ']':
+					if probe.bracket > 0 {
+						probe.bracket -= 1
+					}
+				case ';':
+					if !ruby_stmt_state_open(probe) &&
+					   ruby_end_token_count(unquoted_masked[k + 1:]) > 0 {
+						split_at = k
+					}
+					if probe.paren == 0 && probe.brace == 0 && probe.bracket == 0 {
+						probe.loop_do_pending = 0
+					}
+				case:
+					if probe.paren == 0 && probe.brace == 0 && probe.bracket == 0 {
+						next_k, _, _ := ruby_block_keyword_step(unquoted_masked, k, &probe.block_depth, &probe.loop_do_pending, false)
+						k = next_k
+					}
 				}
+				if split_at >= 0 {
+					break
+				}
+			}
+			if split_at >= 0 {
+				pending_block_close = ruby_end_token_count(unquoted_masked[split_at + 1:])
+				masked = ruby_trim_ws(masked[:split_at])
+				unquoted_masked = ruby_trim_ws(unquoted_masked[:split_at])
 			}
 			if len(masked) > 0 {
 				strings.write_byte(&sha_stmt, ' ')
 				strings.write_string(&sha_stmt, masked)
 			}
-			sha_paren_depth += ruby_paren_delta(unquoted_masked)
-			if sha_paren_depth < 0 {
-				sha_paren_depth = 0
-			}
-			if !strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") && sha_paren_depth == 0 {
+			ruby_stmt_block_advance(unquoted_masked, &sha_state)
+			if !strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") && !ruby_stmt_state_open(sha_state) {
 				flush_sha_stmt(strings.to_string(sha_stmt), sha_ignore, sha_in_linux, sha_active, &picked_sha, &toplevel_sha)
 				strings.builder_reset(&sha_stmt)
 				in_sha_cont = false
+				sha_state = {}
 			}
 			continue
 		}
@@ -2171,14 +2651,11 @@ extract_active_cask_fields :: proc(src: string) -> (url_line, sha256_line: strin
 					active = true
 				}
 			}
-			paren_delta := ruby_paren_delta(unquoted_masked)
-			if paren_delta < 0 {
-				paren_delta = 0
-			}
-			if strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") || paren_delta > 0 {
+			sha_state = {}
+			ruby_stmt_block_advance(unquoted_masked, &sha_state)
+			if strings.has_suffix(ruby_trim_ws(unquoted_masked), ",") || ruby_stmt_state_open(sha_state) {
 				strings.builder_reset(&sha_stmt)
 				strings.write_string(&sha_stmt, masked)
-				sha_paren_depth = paren_delta
 				sha_ignore = in_livecheck || in_macos
 				sha_in_linux = in_linux
 				sha_active = active
@@ -3608,6 +4085,8 @@ Ruby_Comment_Scan_State :: struct {
 	regexp_class_first:     bool,
 	regexp_pending_hash:    bool, // '#' seen in Regexp, '{' would open interpolation
 	pending_hash:           bool, // '#' seen in Quote/Percent, '{' would open interpolation
+	pending_hash_dollar:    bool, // '#$' seen in Quote/Percent/Regexp
+	pending_hash_dash:      bool, // '#$-' seen in Quote/Percent/Regexp
 	percent_letter:         byte, // Percent: type letter, 0 for the bare form
 	// stack: interpolation nesting inside the current literal
 	// (see Ruby_Interp_Frame). While it is non-empty its top
@@ -4336,6 +4815,22 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				reprocess = true
 			}
 		case .Quote:
+			if state.pending_hash_dash {
+				state.pending_hash_dash = false
+				if is_ident_start(c) {
+					break
+				}
+			}
+			if state.pending_hash_dollar {
+				state.pending_hash_dollar = false
+				if c == '-' {
+					state.pending_hash_dash = true
+					break
+				}
+				if ruby_is_global_punct(c) {
+					break
+				}
+			}
 			if state.pending_hash {
 				state.pending_hash = false
 				if c == '{' {
@@ -4344,6 +4839,10 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 						&state.stack_count,
 						Ruby_Interp_Frame{kind = 'i', depth = 1},
 					)
+					break
+				}
+				if c == '$' {
+					state.pending_hash_dollar = true
 					break
 				}
 				// Not interpolation: scan c as content below.
@@ -4359,6 +4858,44 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				literal_completed_at_byte = true
 			}
 		case .Percent:
+			if state.pending_hash_dash {
+				state.pending_hash_dash = false
+				if is_ident_start(c) {
+					break
+				}
+				if state.percent_close == '$' || state.percent_close == '-' {
+					// `$-` did not form shorthand interpolation, so the saved
+					// `$` or `-` closed the percent literal before c. Set
+					// literal_completed_at_byte only for `-` (immediately before
+					// c); for `$`, `-` acted as an operator before c.
+					state.percent_depth -= 1
+					if state.percent_depth <= 0 {
+						state.kind = .Normal
+						state.prev_literal_operand = state.percent_close == '-'
+					}
+					reprocess = true
+					break
+				}
+			}
+			if state.pending_hash_dollar {
+				state.pending_hash_dollar = false
+				if c == '-' {
+					state.pending_hash_dash = true
+					break
+				}
+				if ruby_is_global_punct(c) {
+					break
+				}
+				if state.percent_close == '$' && !is_ident_start(c) && !(c >= '1' && c <= '9') {
+					state.percent_depth -= 1
+					if state.percent_depth <= 0 {
+						state.kind = .Normal
+						state.prev_literal_operand = true
+					}
+					reprocess = true
+					break
+				}
+			}
 			if state.pending_hash {
 				state.pending_hash = false
 				if c == '{' {
@@ -4367,6 +4904,10 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 						&state.stack_count,
 						Ruby_Interp_Frame{kind = 'i', depth = 1},
 					)
+					break
+				}
+				if c == '$' {
+					state.pending_hash_dollar = true
 					break
 				}
 				// Not interpolation: scan c as content below.
@@ -4452,7 +4993,22 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				}
 			}
 			interp_open := false
-			if state.regexp_pending_hash {
+			if state.pending_hash_dash {
+				state.pending_hash_dash = false
+				if is_ident_start(c) {
+					interp_open = true
+				}
+			}
+			if !interp_open && state.pending_hash_dollar {
+				state.pending_hash_dollar = false
+				if c == '-' {
+					state.pending_hash_dash = true
+					interp_open = true
+				} else if ruby_is_global_punct(c) {
+					interp_open = true
+				}
+			}
+			if !interp_open && state.regexp_pending_hash {
 				state.regexp_pending_hash = false
 				if c == '{' {
 					_ = ruby_interp_stack_push(
@@ -4460,6 +5016,9 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 						&state.stack_count,
 						Ruby_Interp_Frame{kind = 'i', depth = 1},
 					)
+					interp_open = true
+				} else if !state.regexp_in_class && c == '$' {
+					state.pending_hash_dollar = true
 					interp_open = true
 				}
 				// Otherwise not interpolation: scan c as
@@ -5026,24 +5585,67 @@ pick_sha256_for_host :: proc(src, arch_key, os_key: string, host: Cask_Host) -> 
 }
 
 eval_sha256_stmt :: proc(body, key: string) -> (val: string, ok: bool) {
+	first_seg := ruby_split_top_level_stmts(body)[0]
+	body := first_seg
 	masked := strip_quoted_literals(body, context.temp_allocator)
-	start_idx := 0
-	for {
-		idx := strings.index(masked[start_idx:], key)
-		if idx < 0 {
-			break
-		}
-		actual_idx := start_idx + idx
-		// Make sure it matches as a whole word/symbol (not a substring of a larger identifier)
-		if actual_idx > 0 && is_ident_cont(masked[actual_idx - 1]) {
-			start_idx = actual_idx + 1
+	if !ruby_stmt_hash_is_static(masked) || !ruby_stmt_postfix_guard_ok(masked) {
+		return "", false
+	}
+	want_paren, want_brace, want_bracket := ruby_sha256_arg_depths(masked)
+	paren, brace, bracket := 0, 0, 0
+	block_depth, loop_do_pending := 0, 0
+	for i := 0; i < len(masked); i += 1 {
+		switch masked[i] {
+		case '(':
+			paren += 1
+			continue
+		case ')':
+			if paren > 0 {
+				paren -= 1
+			}
+			continue
+		case '{':
+			brace += 1
+			continue
+		case '}':
+			if brace > 0 {
+				brace -= 1
+			}
+			continue
+		case '[':
+			bracket += 1
+			continue
+		case ']':
+			if bracket > 0 {
+				bracket -= 1
+			}
+			continue
+		case ';':
+			if paren == 0 && brace == 0 && bracket == 0 {
+				loop_do_pending = 0
+			}
 			continue
 		}
-		after := ruby_trim_ws(body[actual_idx + len(key):])
+		if paren != want_paren || brace != want_brace || bracket != want_bracket {
+			continue
+		}
+		if block_depth == 0 && ruby_is_sha256_key_at(masked, key, i) {
+			// Fall through to parse key value below.
+		} else {
+			next_i, _, _ := ruby_block_keyword_step(masked, i, &block_depth, &loop_do_pending, false)
+			i = next_i
+			continue
+		}
+		// Reject duplicate selected keys at this argument depth to mirror
+		// ruby_sha256_no_check (fail closed instead of first-wins).
+		if ruby_sha256_key_after_from(masked, key, i + len(key)) >= 0 {
+			return "", false
+		}
+		after := ruby_trim_ws(body[i + len(key):])
 		// Skip whitespace and optional `=>` (Ruby hash rocket); only accept a
 		// static quoted value (optionally wrapped in balanced parentheses)
 		// directly bound to this key so an unresolved expression cannot
-		// borrow a later key's quoted digest.
+		// borrow a later or nested key's quoted digest.
 		if strings.has_prefix(after, "=>") {
 			after = ruby_trim_ws(after[2:])
 		}
@@ -5064,15 +5666,69 @@ eval_sha256_stmt :: proc(body, key: string) -> (val: string, ok: bool) {
 					depth -= 1
 					rest = ruby_trim_ws(rest[1:])
 				}
-				if balanced && (len(rest) == 0 || rest[0] == ',' || rest[0] == ')') {
+				if balanced && (len(rest) == 0 || rest[0] == ',' || rest[0] == ')' || rest[0] == '}' || ruby_postfix_os_cond_active(rest)) {
 					return v, true
 				}
 				delete(v)
 			}
 		}
-		start_idx = actual_idx + len(key)
+		// Selected key's value failed static parsing; stop instead of
+		// searching into nested hashes or later keys.
+		return "", false
 	}
 	return "", false
+}
+
+@(private)
+ruby_split_top_level_stmts :: proc(s: string, locals: []string = nil, already_masked := false) -> []string {
+	masked := s if already_masked else strip_quoted_literals(s, context.temp_allocator, locals)
+	parts := make([dynamic]string, 0, 1, context.temp_allocator)
+	p, b, br := 0, 0, 0
+	block_depth := 0
+	loop_do_pending := 0
+	start := 0
+	in_sha256 := ruby_is_directive(ruby_trim_ws(masked), "sha256")
+	for i := 0; i < len(masked); i += 1 {
+		switch masked[i] {
+		case '(':
+			p += 1
+		case ')':
+			if p > 0 {
+				p -= 1
+			}
+		case '{':
+			b += 1
+		case '}':
+			if b > 0 {
+				b -= 1
+			}
+		case '[':
+			br += 1
+		case ']':
+			if br > 0 {
+				br -= 1
+			}
+		case ';':
+			if p == 0 && b == 0 && br == 0 {
+				if in_sha256 && block_depth > 0 {
+					loop_do_pending = 0
+				} else {
+					append(&parts, s[start:i])
+					start = i + 1
+					block_depth = 0
+					loop_do_pending = 0
+					in_sha256 = ruby_is_directive(ruby_trim_ws(masked[start:]), "sha256")
+				}
+			}
+		case:
+			if in_sha256 && p == 0 && b == 0 && br == 0 {
+				next_i, _, _ := ruby_block_keyword_step(masked, i, &block_depth, &loop_do_pending, false)
+				i = next_i
+			}
+		}
+	}
+	append(&parts, s[start:])
+	return parts[:]
 }
 
 // find_sha256_value_for_key scans the entire source for `sha256 ... <key>
@@ -5084,6 +5740,9 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 	lines := strings.split(src, "\n", context.temp_allocator)
 	defer delete(lines, context.temp_allocator)
 	in_sha256 := false
+	stmt_state: Ruby_Stmt_Scan_State
+	scope_depth := 0
+	inactive_depth := 0
 	stmt := strings.builder_make(context.temp_allocator)
 	defer strings.builder_destroy(&stmt)
 	noncode := Ruby_Noncode_Tracker{track_quotes = true}
@@ -5099,34 +5758,73 @@ find_sha256_value_for_key :: proc(src, key: string) -> string {
 		if len(trimmed) == 0 {
 			continue
 		}
-		unquoted := ruby_trim_ws(strip_quoted_literals(trimmed, context.temp_allocator, noncode.line_locals))
-		if in_sha256 {
-			// Continue appending until we hit a line that doesn't end with
-			// a comma (the statement is finished).
-			strings.write_string(&stmt, " ")
-			strings.write_string(&stmt, trimmed)
-			if !strings.has_suffix(unquoted, ",") {
-				body := strings.to_string(stmt)
-				if val, ok := eval_sha256_stmt(body, key); ok {
-					return val
-				}
-				strings.builder_reset(&stmt)
-				in_sha256 = false
+		for raw_seg in ruby_split_top_level_stmts(trimmed, noncode.line_locals) {
+			seg := ruby_trim_ws(raw_seg)
+			if len(seg) == 0 {
+				continue
 			}
-			continue
-		}
-		if ruby_is_directive(trimmed, "sha256") {
-			strings.builder_reset(&stmt)
-			strings.write_string(&stmt, trimmed)
-			if !strings.has_suffix(unquoted, ",") {
-				body := strings.to_string(stmt)
-				if val, ok := eval_sha256_stmt(body, key); ok {
-					return val
+			seg_unquoted := ruby_trim_ws(strip_quoted_literals(seg, context.temp_allocator, noncode.line_locals))
+			if !in_sha256 {
+				is_sha256 := ruby_is_directive(seg, "sha256")
+				if !is_sha256 {
+					delta := ruby_block_depth_delta(seg_unquoted)
+					if delta > 0 {
+						scope_depth += delta
+						if inactive_depth == 0 &&
+						   (ruby_is_directive(seg_unquoted, "on_macos") || ruby_is_directive(seg_unquoted, "livecheck")) {
+							inactive_depth = scope_depth
+						}
+						continue
+					}
+					if delta < 0 {
+						for _ in 0 ..< (-delta) {
+							if scope_depth == inactive_depth && inactive_depth > 0 {
+								inactive_depth = 0
+							}
+							if scope_depth > 0 {
+								scope_depth -= 1
+							}
+						}
+						continue
+					}
 				}
+				if inactive_depth > 0 {
+					continue
+				}
+			}
+			if in_sha256 {
+				// Continue appending until delimiters and blocks balance and no
+				// trailing comma remains (the statement is finished).
+				strings.write_string(&stmt, " ")
+				strings.write_string(&stmt, seg)
+				ruby_stmt_block_advance(seg_unquoted, &stmt_state)
+				if !ruby_stmt_state_open(stmt_state) && !strings.has_suffix(seg_unquoted, ",") {
+					body := strings.to_string(stmt)
+					if val, ok := eval_sha256_stmt(body, key); ok {
+						return val
+					}
+					strings.builder_reset(&stmt)
+					in_sha256 = false
+					stmt_state = {}
+				}
+				continue
+			}
+			if ruby_is_directive(seg, "sha256") {
 				strings.builder_reset(&stmt)
-				in_sha256 = false
-			} else {
-				in_sha256 = true
+				strings.write_string(&stmt, seg)
+				stmt_state = {}
+				ruby_stmt_block_advance(seg_unquoted, &stmt_state)
+				if !ruby_stmt_state_open(stmt_state) && !strings.has_suffix(seg_unquoted, ",") {
+					body := strings.to_string(stmt)
+					if val, ok := eval_sha256_stmt(body, key); ok {
+						return val
+					}
+					strings.builder_reset(&stmt)
+					in_sha256 = false
+					stmt_state = {}
+				} else {
+					in_sha256 = true
+				}
 			}
 		}
 	}
@@ -5314,10 +6012,16 @@ ruby_quoted_literal_end_depth :: proc(s: string, i, depth: int, locals: []string
 			j += 2 // escaped byte cannot delimit or interpolate
 			continue
 		}
-		if interpolating && c == '#' && j + 1 < len(s) && s[j + 1] == '{' {
-			end, _ := ruby_interp_end_depth(s, j, depth + 1, locals)
-			j = end
-			continue
+		if interpolating && c == '#' {
+			if j + 1 < len(s) && s[j + 1] == '{' {
+				end, _ := ruby_interp_end_depth(s, j, depth + 1, locals)
+				j = end
+				continue
+			}
+			if end := ruby_shorthand_interp_end(s, j); end > j {
+				j = end
+				continue
+			}
 		}
 		if c == quote {
 			return j + 1, true
@@ -7319,6 +8023,12 @@ percent_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, op
 			k = end - 1 // loop adds one more
 			continue
 		}
+		if ruby_percent_interpolating(letter_byte) && c == '#' {
+			if end := ruby_shorthand_interp_end(s, k); end > k {
+				k = end - 1 // loop adds one more
+				continue
+			}
+		}
 		if close != open && c == open {
 			delim_depth += 1
 		} else if c == close {
@@ -7427,6 +8137,13 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, ope
 			j = end - 1 // loop adds one more
 			class_first = false
 			continue
+		}
+		if !in_class && c == '#' {
+			if end := ruby_shorthand_interp_end(s, j); end > j {
+				j = end - 1 // loop adds one more
+				class_first = false
+				continue
+			}
 		}
 		if in_class {
 			if c == ']' && !class_first {
@@ -8125,6 +8842,11 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 			)
 			return i + 1
 		}
+		if i > 0 {
+			if end := ruby_shorthand_interp_end(s, i - 1); end > i {
+				return end
+			}
+		}
 		// Not interpolation: scan c as frame content below.
 	}
 	switch f.kind {
@@ -8281,6 +9003,41 @@ ruby_literal_stack_scan :: proc(state: ^Ruby_Literal_State, s: string, i: int) -
 // span by the interpolation state at that byte: a `#{` opening
 // mid-line makes the following bytes code, which a single
 // whole-line scan judged by the line-start state missed.
+// ruby_shorthand_interp_end returns the index just past a Ruby
+// shorthand interpolation (`#@var`, `#@@var`, or `#$global`) starting
+// at '#', or 0 when s[i:] is not shorthand interpolation. Uses
+// ruby_global_var_end so punctuation globals like `#$"` or `#$/`
+// consume their punctuation byte instead of closing the literal.
+@(private)
+ruby_shorthand_interp_end :: proc(s: string, i: int) -> int {
+	if i + 1 >= len(s) || s[i] != '#' {
+		return 0
+	}
+	switch s[i + 1] {
+	case '$':
+		// Ruby shorthand interpolation requires an identifier-start byte
+		// after `$-` (unlike standalone `$-0`).
+		if i + 3 < len(s) && s[i + 2] == '-' && !is_ident_start(s[i + 3]) {
+			return 0
+		}
+		if end := ruby_global_var_end(s, i + 1); end > i + 1 {
+			return end
+		}
+	case '@':
+		j := i + 2
+		if j < len(s) && s[j] == '@' {
+			j += 1
+		}
+		if j < len(s) && is_ident_start(s[j]) {
+			for j < len(s) && (is_ident_start(s[j]) || (s[j] >= '0' && s[j] <= '9')) {
+				j += 1
+			}
+			return j
+		}
+	}
+	return 0
+}
+
 @(private)
 ruby_literal_continuation_step :: proc(state: ^Ruby_Literal_State, s: string, i: int) -> (int, bool) {
 	{
@@ -8304,6 +9061,12 @@ ruby_literal_continuation_step :: proc(state: ^Ruby_Literal_State, s: string, i:
 				)
 				state.class_first = false
 				return i + 2, false
+			}
+			if !state.in_class && c == '#' {
+				if end := ruby_shorthand_interp_end(s, i); end > i {
+					state.class_first = false
+					return end, false
+				}
 			}
 			if state.in_class {
 				if c == ']' && !state.class_first {
@@ -8336,13 +9099,18 @@ ruby_literal_continuation_step :: proc(state: ^Ruby_Literal_State, s: string, i:
 		if c == '\\' {
 			return i + 2, false // escaped byte cannot delimit
 		}
-		if state.interpolating && c == '#' && i + 1 < len(s) && s[i + 1] == '{' {
-			_ = ruby_interp_stack_push(
-				&state.stack,
-				&state.stack_count,
-				Ruby_Interp_Frame{kind = 'i', depth = 1},
-			)
-			return i + 2, false
+		if state.interpolating && c == '#' {
+			if i + 1 < len(s) && s[i + 1] == '{' {
+				_ = ruby_interp_stack_push(
+					&state.stack,
+					&state.stack_count,
+					Ruby_Interp_Frame{kind = 'i', depth = 1},
+				)
+				return i + 2, false
+			}
+			if end := ruby_shorthand_interp_end(s, i); end > i {
+				return end, false
+			}
 		}
 		if !state.quoted && state.close != state.open && c == state.open {
 			state.depth += 1

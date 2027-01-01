@@ -10178,7 +10178,7 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 	// declared artifacts) before removing the working
 	// installation, so a replacement that cannot install
 	// leaves the prior cask usable instead of removed.
-	if !installer.validate_cask_replacement(replacement) {
+	if !installer.validate_cask_replacement(replacement, pkg.cask_installed_name) {
 		fmt.printf("Error: Replacement for cask %s did not validate; leaving installed cask in place\n", pkg.name)
 		return false
 	}

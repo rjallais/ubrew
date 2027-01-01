@@ -5804,12 +5804,66 @@ prefetch_cask_archive :: proc(c: cask.Cask) -> bool {
 // AppImage archive is itself the artifact. Unsupported
 // artifact sets fail here, before
 // removal, instead of after it.
-validate_cask_replacement :: proc(c: cask.Cask) -> bool {
-	return validate_cask_replacement_at(c, cask_download_path(c), CACHE_DIR)
+validate_cask_replacement :: proc(c: cask.Cask, installed_name := "") -> bool {
+	return validate_cask_replacement_at(c, cask_download_path(c), CACHE_DIR, installed_name)
 }
 
 @(private)
-validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string) -> bool {
+shell_single_quote :: proc(s: string) -> string {
+	quoted, _ := strings.replace_all(s, "'", "'\\''", context.temp_allocator)
+	return fmt.tprintf("'%s'", quoted)
+}
+
+@(private)
+appimage_find_binary_src :: proc(squashfs_dir, src_rel: string) -> (string, bool) {
+	src := fmt.tprintf("%s/%s", squashfs_dir, src_rel)
+	if os.is_file(src) {
+		return src, true
+	}
+	return find_file_by_basename(squashfs_dir, os.base(src_rel))
+}
+
+@(private)
+first_appimage_standalone_target :: proc(c: cask.Cask) -> (string, bool) {
+	for art in c.artifacts {
+		if ai, ok := art.(cask.AppImage_Artifact); ok {
+			target := resolve_arch_placeholders(ai.target)
+			if target == "" {
+				target = resolve_arch_placeholders(ai.source)
+			}
+			target_base := os.base(target)
+			if len(target_base) > 0 && target_base != "." && target_base != "/" {
+				return target_base, true
+			}
+		}
+	}
+	return "", false
+}
+
+@(private)
+appimage_stage_has_binary :: proc(c: cask.Cask, squashfs_dir: string) -> bool {
+	for art in c.artifacts {
+		#partial switch a in art {
+		case cask.AppImage_Artifact:
+			src_rel := resolve_arch_placeholders(a.source)
+			if _, ok := appimage_find_binary_src(squashfs_dir, src_rel); ok {
+				return true
+			}
+		case cask.Binary_Artifact:
+			if a.source == "" {
+				continue
+			}
+			src_rel := resolve_arch_placeholders(a.source)
+			if os.is_file(fmt.tprintf("%s/%s", squashfs_dir, src_rel)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string, installed_name := "") -> bool {
 	kind := ""
 	for art in c.artifacts {
 		if _, ok := art.(cask.Font_Artifact); ok {
@@ -5828,9 +5882,12 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 	if kind == "" {
 		for art in c.artifacts {
 			if _, ok := art.(cask.AppImage_Artifact); ok {
-				return true // the archive itself installs
+				kind = "appimage"
+				break
 			}
 		}
+	}
+	if kind == "" {
 		for art in c.artifacts {
 			if _, ok := art.(cask.Binary_Artifact); ok {
 				kind = "binary"
@@ -5853,6 +5910,32 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 		return false
 	}
 	defer os.remove_all(stage_dir)
+	if kind == "appimage" {
+		if !os.is_file(dl_path) {
+			fmt.printf("Error: replacement AppImage %s is missing\n", c.token)
+			return false
+		}
+		stage_app := fmt.tprintf("%s/app.AppImage", stage_dir)
+		if err := os.copy_file(stage_app, dl_path); err != nil {
+			fmt.printf("Error: could not stage replacement AppImage %s: %v\n", c.token, err)
+			return false
+		}
+		_ = os.chmod(stage_app, os.perm(0o755))
+		cmd := fmt.tprintf("cd %s && %s --appimage-extract >/dev/null 2>&1", shell_single_quote(stage_dir), shell_single_quote(stage_app))
+		squashfs_dir := fmt.tprintf("%s/squashfs-root", stage_dir)
+		if platform.exec_cmd("sh", []string{"sh", "-c", cmd}) && os.is_dir(squashfs_dir) {
+			if !appimage_stage_has_binary(c, squashfs_dir) {
+				fmt.printf("Error: replacement AppImage %s extracted no declared binary\n", c.token)
+				return false
+			}
+			return true
+		}
+		if _, ok := first_appimage_standalone_target(c); !ok {
+			fmt.printf("Error: replacement AppImage %s declares no standalone fallback target\n", c.token)
+			return false
+		}
+		return true
+	}
 	format := detect_package_format(dl_path)
 	if format == .Unknown {
 		stage_dst := fmt.tprintf("%s/%s", stage_dir, url_basename(c.url))
@@ -5879,7 +5962,8 @@ validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string
 	switch kind {
 	case "binary":
 		declared := 0
-		prior_records, prior_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flatten_token(c.token)))
+		manifest_flat := installed_name if len(installed_name) > 0 else flatten_token(c.token)
+		prior_records, prior_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, manifest_flat))
 		for art in c.artifacts {
 			if ba, ok := art.(cask.Binary_Artifact); ok {
 				declared += 1
@@ -6072,11 +6156,15 @@ cask_artifact_digest :: proc(path: string, tree: bool) -> (string, bool) {
 	if type != .Directory {
 		return "", false
 	}
+	walk_root := normalize_cask_artifact_path(path)
+	if len(walk_root) == 0 {
+		walk_root = path
+	}
 	entries := make([dynamic]string, context.temp_allocator)
-	w := os.walker_create(path)
+	w := os.walker_create(walk_root)
 	defer os.walker_destroy(&w)
 	for info in os.walker_walk(&w) {
-		rel := strings.trim_prefix(info.fullpath, path)
+		rel := strings.trim_prefix(info.fullpath, walk_root)
 		rel = strings.trim_prefix(rel, "/")
 		if rel == "" {
 			continue
@@ -6146,7 +6234,17 @@ normalize_cask_artifact_path :: proc(path: string) -> string {
 }
 
 @(private)
-record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: string, tree := false, symlink := false) {
+cask_artifact_bytes_digest :: proc(data: []u8) -> (string, bool) {
+	digest := hash.hash_bytes(hash.Algorithm.SHA256, data, context.temp_allocator)
+	encoded, enc_err := hex.encode(digest, context.temp_allocator)
+	if enc_err != nil {
+		return "", false
+	}
+	return strings.to_lower(string(encoded), context.temp_allocator), true
+}
+
+@(private)
+record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: string, tree := false, symlink := false, expected_digest := "") {
 	if records == nil || len(path) == 0 {
 		return
 	}
@@ -6156,7 +6254,9 @@ record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: stri
 	}
 	digest := ""
 	if !symlink {
-		if computed, digest_ok := cask_artifact_digest(normalized, tree); digest_ok {
+		if len(expected_digest) > 0 {
+			digest = expected_digest
+		} else if computed, digest_ok := cask_artifact_digest(normalized, tree); digest_ok {
 			digest = computed
 		}
 	}
@@ -6190,7 +6290,11 @@ record_cask_artifact :: proc(records: ^[dynamic]Cask_Artifact_Record, path: stri
 @(private)
 finalize_cask_artifact_digests :: proc(records: []Cask_Artifact_Record) {
 	for &record in records {
-		if record.symlink {
+		// Only directory trees are re-digested (a later artifact copy may
+		// land inside an already-recorded tree). Regular files retain the
+		// digest of the content this install wrote so a concurrent writer
+		// to a shared path (e.g. a .desktop file) cannot donate its digest.
+		if record.symlink || !record.tree {
 			continue
 		}
 		if digest, digest_ok := cask_artifact_digest(record.path, record.tree); digest_ok {
@@ -7593,7 +7697,8 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 		)
 		desktop_path := fmt.tprintf("%s/code.desktop", apps_dir)
 		if os.write_entire_file_from_string(desktop_path, desktop_content) == nil {
-			record_cask_artifact(records, desktop_path)
+			desktop_digest, _ := cask_artifact_bytes_digest(transmute([]u8)desktop_content)
+			record_cask_artifact(records, desktop_path, expected_digest = desktop_digest)
 		}
 		append(&installed_desktop_files, desktop_path)
 
@@ -7604,7 +7709,8 @@ install_binary_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Recor
 		)
 		url_handler_path := fmt.tprintf("%s/code-url-handler.desktop", apps_dir)
 		if os.write_entire_file_from_string(url_handler_path, url_handler_content) == nil {
-			record_cask_artifact(records, url_handler_path)
+			url_handler_digest, _ := cask_artifact_bytes_digest(transmute([]u8)url_handler_content)
+			record_cask_artifact(records, url_handler_path, expected_digest = url_handler_digest)
 		}
 		append(&installed_desktop_files, url_handler_path)
 
@@ -8079,25 +8185,16 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 	squashfs_dir := fmt.tprintf("%s/squashfs-root", extract_dir)
 	if extract_ok != 0 || !os.is_dir(squashfs_dir) {
 		fmt.println("==> AppImage extraction failed, installing as standalone binary")
-		for art in c.artifacts {
-			if ai, ok := art.(cask.AppImage_Artifact); ok {
-				target := ai.target
-				if target == "" {
-					target = ai.source
-				}
-				target_base := os.base(target)
-				dst := fmt.tprintf("%s/%s", appimage_dir, target_base)
-				if err := os.copy_file(dst, dl_path); err != nil {
-					fmt.printf("Error: failed copying AppImage to %s\n", dst)
-					return false
-				}
-				record_cask_artifact(records, dst)
-				chmod2 := fmt.tprintf("chmod +x \"%s\"", dst)
-				chmod2_cstr := strings.clone_to_cstring(chmod2, context.temp_allocator)
-				_ = libc.system(chmod2_cstr)
-				fmt.printf("==> Installed AppImage: %s\n", dst)
-				return true
+		if target_base, ok := first_appimage_standalone_target(c); ok {
+			dst := fmt.tprintf("%s/%s", appimage_dir, target_base)
+			if err := os.copy_file(dst, dl_path); err != nil {
+				fmt.printf("Error: failed copying AppImage to %s\n", dst)
+				return false
 			}
+			record_cask_artifact(records, dst)
+			_ = os.chmod(dst, os.perm(0o755))
+			fmt.printf("==> Installed AppImage: %s\n", dst)
+			return true
 		}
 		fmt.println("Error: No AppImage artifact target found.")
 		return false
@@ -8113,15 +8210,10 @@ install_appimage_cask :: proc(c: cask.Cask, records: ^[dynamic]Cask_Artifact_Rec
 				target_name = os.base(src_rel)
 			}
 
-			src := fmt.tprintf("%s/%s", squashfs_dir, src_rel)
-			if !os.is_file(src) {
-				base := os.base(src_rel)
-				if p, ok := find_file_by_basename(squashfs_dir, base); ok {
-					src = p
-				} else {
-					fmt.printf("==> Missing AppImage artifact: %s\n", src_rel)
-					continue
-				}
+			src, ok := appimage_find_binary_src(squashfs_dir, src_rel)
+			if !ok {
+				fmt.printf("==> Missing AppImage artifact: %s\n", src_rel)
+				continue
 			}
 
 			dst := fmt.tprintf("%s/%s", appimage_dir, target_name)

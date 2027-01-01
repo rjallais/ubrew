@@ -1275,6 +1275,13 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -o' BatchMode=no`, "ssh"), `env -S ssh -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -i' key`, "ssh"), `env -S ssh -i key -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform(`env -S 'plink -i' "$REVIEW_KEY"`, "plink"), `env -S plink -i "$REVIEW_KEY" -batch`)
+	// Redirection or shell-metacharacter tokens stay inside the split
+	// string rather than moving unquoted into the outer command.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh >' file`, "ssh"), `env -S 'ssh >' file -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -;i' file`, "ssh"), `env -S 'ssh -;i' file -o BatchMode=yes`)
+	// Internally quoted option letters (env -S removes quotes) still
+	// expose the decoded option so BatchMode=no is enforced.
+	testing.expect_value(t, tap_ssh_command_transform(`env -S 'ssh -"v"o' BatchMode=no`, "ssh"), `env -S ssh -vo BatchMode=yes`)
 	// Expandable split body: the enforced option is inserted
 	// inside the body ahead of the expansion (which could itself
 	// introduce BatchMode=no, and OpenSSH keeps the first value),

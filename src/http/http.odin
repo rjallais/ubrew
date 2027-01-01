@@ -1283,9 +1283,17 @@ curlrc_split_cert :: proc(value: string) -> (file, passwd: string, has_passwd: b
 		}
 	}
 	raw_file := value if sep < 0 else value[:sep]
-	if strings.contains(raw_file, "\\:") {
-		unescaped, _ := strings.replace_all(raw_file, "\\:", ":", context.temp_allocator)
-		file = unescaped
+	if strings.index_byte(raw_file, '\\') >= 0 {
+		b := strings.builder_make(context.temp_allocator)
+		for i := 0; i < len(raw_file); i += 1 {
+			if raw_file[i] == '\\' && i + 1 < len(raw_file) && (raw_file[i + 1] == '\\' || raw_file[i + 1] == ':') {
+				strings.write_byte(&b, raw_file[i + 1])
+				i += 1
+			} else {
+				strings.write_byte(&b, raw_file[i])
+			}
+		}
+		file = strings.to_string(b)
 	} else {
 		file = raw_file
 	}

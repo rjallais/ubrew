@@ -279,6 +279,12 @@ Deferred_Recovery_Payload :: struct {
 	// satisfies every committed check. Payloads persisted before
 	// this field existed unmarshal it as false.
 	target_retained:              bool   `json:"target_retained"`,
+	// repair_pending: link/record repair failed on an earlier
+	// recovery pass after ownership markers may already have
+	// cleared; orphan supplement retry must keep retrying repair
+	// until repair succeeds or a newer selection supersedes it.
+	// Absent in older payloads (false).
+	repair_pending:               bool   `json:"repair_pending"`,
 	// target_committed: the parent validated attempt-owned
 	// committed evidence for the target keg (the kernel's
 	// committed_version report, or the post-success version
@@ -2433,8 +2439,9 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			continue
 		}
 		orphan_rec := Marker_Recovery{}
-		if owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid)); owned || unknown {
-			if unknown || deferred_supplement_standalone_obligation(payload^) {
+		owned, unknown := deferred_recovery_markers_owned(name, posix.pid_t(payload.pid))
+		if owned || unknown || payload.repair_pending {
+			if unknown || ((owned) && deferred_supplement_standalone_obligation(payload^)) {
 				// Inspection inconclusive, or a history-only standalone
 				// obligation sharing a recycled PID: do not run
 				// marker recovery for it; retain until markers clear.
@@ -2448,29 +2455,37 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 			// Earlier main payload already retired; recover this
 			// orphan recovery supplement directly under the formula
 			// lock before settling its history so its markers can
-			// clear instead of stranding the formula forever.
-			orphan_rec = recover_marker_owned_kegs(
-				name, payload.version, payload.old_version,
-				fmt.tprintf("%d", payload.pid),
-				payload.target_retained, payload.target_committed,
-				payload, payload.target_retained,
-			)
+			// clear instead of stranding the formula forever. When
+			// markers are already gone and only repair_pending
+			// remains, skip marker recovery (PID may be recycled)
+			// and retry only prefix link repair.
+			if owned {
+				orphan_rec = recover_marker_owned_kegs(
+					name, payload.version, payload.old_version,
+					fmt.tprintf("%d", payload.pid),
+					payload.target_retained, payload.target_committed,
+					payload, payload.target_retained,
+				)
+			}
 			attempt_mutated := payload.attempt_mutated || payload.removal_in_progress ||
 				orphan_rec.removed_target || orphan_rec.restored_backup ||
 				orphan_rec.target_marker_owned || orphan_rec.parked_marker_owned
-			repair_pending := false
-			if attempt_mutated && !orphan_rec.incomplete &&
-			   !install_committed_unless_removal(name, payload.version, "", orphan_rec, payload.removal_in_progress) {
-				repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
-					name = name,
-					failed_version = payload.snapshot_failed_version,
-					old_linked_version = payload.snapshot_old_linked_version,
-					old_prefix_opt_target = payload.snapshot_old_prefix_opt,
-					old_hb_opt_target = payload.snapshot_old_hb_opt,
-					old_version = payload.snapshot_old_version,
-					inspection_failed = payload.snapshot_inspection_failed,
-					selection_generation = payload.snapshot_selection_generation,
-				})
+			repair_pending := payload.repair_pending
+			if (attempt_mutated || payload.repair_pending) && !orphan_rec.incomplete {
+				if install_committed_unless_removal(name, payload.version, "", orphan_rec, payload.removal_in_progress) {
+					repair_pending = false
+				} else {
+					repair_pending = !repair_prefix_links_after_failure(Keg_Repair_Snapshots{
+						name = name,
+						failed_version = payload.snapshot_failed_version,
+						old_linked_version = payload.snapshot_old_linked_version,
+						old_prefix_opt_target = payload.snapshot_old_prefix_opt,
+						old_hb_opt_target = payload.snapshot_old_hb_opt,
+						old_version = payload.snapshot_old_version,
+						inspection_failed = payload.snapshot_inspection_failed,
+						selection_generation = payload.snapshot_selection_generation,
+					})
+				}
 			}
 			if orphan_rec.removed_target {
 				payload.target_retained = false
@@ -2482,6 +2497,7 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 				payload.target_retained = true
 			}
 			payload.attempt_mutated = attempt_mutated || repair_pending
+			payload.repair_pending = repair_pending
 			if orphan_rec.incomplete || repair_pending {
 				_ = persist_payload_to_path(orphan.path, payload^)
 				complete = false
@@ -2490,6 +2506,9 @@ consume_deferred_recovery :: proc(name: string, committed_version := "", committ
 				}
 				fmt.eprintf("Warning: deferred recovery supplement for %s recovery incomplete; retaining for retry\n", name)
 				continue
+			}
+			if !payload.history_install_pending && !payload.history_uninstall_pending {
+				_ = persist_payload_to_path(orphan.path, payload^)
 			}
 		}
 		if payload.removal_pending && deferred_supplement_standalone_obligation(payload^) {
@@ -5471,7 +5490,7 @@ install_spawn_wave :: proc(self: ^InstallSupervisor) {
 		}
 		job := &self.batch.jobs[i]
 		argv := install_child_argv(self.batch.exe, job, self.batch.build_from_source, context.temp_allocator)
-		pid, fork_ok := platform.exec_cmd_async(self.batch.exe, argv)
+		pid, fork_ok := platform.exec_cmd_async_env(self.batch.exe, argv, nil, detach_from_terminal = true)
 		if !fork_ok {
 			install_note_completion(self.batch, i, .Failed, true)
 			self.done_count += 1
