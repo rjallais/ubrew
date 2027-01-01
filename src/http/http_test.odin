@@ -2556,6 +2556,15 @@ test_cookie_jar_easy_reset_preserves_domainless_and_deletions :: proc(t: ^testin
 	}
 	testing.expect(t, persist_cookie_jar_from_handle(api, empty_h, absent_path, false), "skip nonexistent jar")
 	testing.expect(t, !os.exists(absent_path), "nonexistent jar not created for empty store")
+
+	// Loopback fixtures must never touch a developer's configured
+	// cookie-jar, while live non-loopback transfers keep it intact.
+	loop_cfg := Curlrc_Proxy{cookie_jar = "/tmp/dev-cookies.txt", has_cookie_jar = true}
+	isolate_cookie_jar_for_loopback(&loop_cfg, "http://127.0.0.1:8080/cached.json")
+	testing.expect(t, !loop_cfg.has_cookie_jar && len(loop_cfg.cookie_jar) == 0, "loopback fixture clears cookie-jar")
+	live_cfg := Curlrc_Proxy{cookie_jar = "/tmp/dev-cookies.txt", has_cookie_jar = true}
+	isolate_cookie_jar_for_loopback(&live_cfg, "https://example.com/pkg.tar.gz")
+	testing.expect(t, live_cfg.has_cookie_jar && live_cfg.cookie_jar == "/tmp/dev-cookies.txt", "live transfer preserves cookie-jar")
 }
 
 // oauth2-bearer forwards the token as CURLOPT_XOAUTH2_BEARER

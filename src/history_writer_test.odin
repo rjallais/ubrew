@@ -514,12 +514,20 @@ test_history_cancel_deadline_shared_and_skips_wait :: proc(t: ^testing.T) {
 		"subsequent call does not reset grace period")
 
 	// Pre-expired shared deadline with cancellation active must refuse
-	// before creating or opening the lock file.
+	// before creating or opening the lock file. Set a known capturable
+	// SIGINT disposition first in case the test runner inherited SIG_IGN,
+	// preserving and restoring the original disposition on cleanup.
+	prev_int: posix.sigaction_t
+	has_prev_int := posix.sigaction(.SIGINT, nil, &prev_int) == .OK
+	_ = posix.signal(.SIGINT, auto_cast posix.SIG_DFL)
 	guard := platform.install_cancellation_handler()
 	defer {
 		_, _ = platform.restore_cancellation_handler(guard)
 		reset_guard := platform.install_cancellation_handler()
 		_, _ = platform.restore_cancellation_handler(reset_guard)
+		if has_prev_int {
+			_ = posix.sigaction(.SIGINT, &prev_int, nil)
+		}
 	}
 	posix.raise(.SIGINT)
 	_, cancelled := platform.cancellation_requested()

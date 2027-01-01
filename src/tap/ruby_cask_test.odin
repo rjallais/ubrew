@@ -1,5 +1,6 @@
 package tap
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "../cask"
@@ -2648,24 +2649,24 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	// Multi-line continuation preserves the full sha256 statement and
 	// platform scope so host opt-outs and host digests both reach the
 	// parsed cask (even alongside an inactive intel: :no_check).
-	multiline_optout := "cask \"ml-optout\" do\n" +
-		"  version \"1.0.0\"\n" +
-		"  url \"https://example.com/app.tar.gz\"\n" +
-		"  sha256 arm:          \"" + sha + "\",\n" +
-		"         x86_64_linux: :no_check\n" +
-		"end\n"
+	host := current_cask_host()
+	host_key := fmt.tprintf("%s_%s:", "x86_64" if host.arch == "x64" else host.arch, host.os)
+	inactive_key := "intel:" if host.os == "linux" || host.arch != "x64" else "arm:"
+
+	multiline_optout := fmt.tprintf(
+		"cask \"ml-optout\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 %s \"%s\",\n         %s :no_check\nend\n",
+		inactive_key, sha, host_key,
+	)
 	cmlo, okmlo := parse_ruby_cask(multiline_optout, "ml-optout")
 	defer destroy_ruby_cask(cmlo)
 	testing.expect(t, okmlo, "multiline opt-out cask parses")
 	testing.expect(t, cmlo.sha256_declared, "multiline opt-out declared")
 	testing.expect_value(t, cmlo.sha256, "no_check")
 
-	multiline_digest := "cask \"ml-digest\" do\n" +
-		"  version \"1.0.0\"\n" +
-		"  url \"https://example.com/app.tar.gz\"\n" +
-		"  sha256 intel:        :no_check,\n" +
-		"         x86_64_linux: \"" + sha + "\"\n" +
-		"end\n"
+	multiline_digest := fmt.tprintf(
+		"cask \"ml-digest\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 %s :no_check,\n         %s \"%s\"\nend\n",
+		inactive_key, host_key, sha,
+	)
 	cmld, okmld := parse_ruby_cask(multiline_digest, "ml-digest")
 	defer destroy_ruby_cask(cmld)
 	testing.expect(t, okmld, "multiline host digest cask parses")
@@ -2674,12 +2675,10 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 
 	// An unresolved host checksum must not fall back to an inactive
 	// platform's :no_check or borrow a later key's quoted digest.
-	unresolved_optout := "cask \"unresolved-optout\" do\n" +
-		"  version \"1.0.0\"\n" +
-		"  url \"https://example.com/app.tar.gz\"\n" +
-		"  sha256 x86_64_linux: ENV[\"APP_SHA\"],\n" +
-		"         intel:        :no_check\n" +
-		"end\n"
+	unresolved_optout := fmt.tprintf(
+		"cask \"unresolved-optout\" do\n  version \"1.0.0\"\n  url \"https://example.com/app.tar.gz\"\n  sha256 %s ENV[\"APP_SHA\"],\n         %s :no_check\nend\n",
+		host_key, inactive_key,
+	)
 	cuo, okuo := parse_ruby_cask(unresolved_optout, "unresolved-optout")
 	defer destroy_ruby_cask(cuo)
 	testing.expect(t, okuo, "unresolved host checksum cask parses")
@@ -2690,6 +2689,34 @@ test_sha256_locals_same_line_multiline_params_and_interpolation :: proc(t: ^test
 	picked_unresolved := pick_sha256_for_host(unresolved_digest, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
 	defer delete(picked_unresolved)
 	testing.expect_value(t, picked_unresolved, "")
+
+	// Redundant balanced parentheses around a static quoted checksum
+	// literal remain valid, while grouped expressions are rejected.
+	grouped_digest := "sha256 linux: (\"" + sha + "\"), intel: :no_check\n"
+	picked_grouped := pick_sha256_for_host(grouped_digest, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_grouped)
+	testing.expect_value(t, picked_grouped, sha)
+	grouped_expr := "sha256 linux: (\"" + sha + "\" + \"x\"), intel: :no_check\n"
+	picked_grouped_expr := pick_sha256_for_host(grouped_expr, "intel", "linux", Cask_Host{arch = "x64", os = "linux"})
+	defer delete(picked_grouped_expr)
+	testing.expect_value(t, picked_grouped_expr, "")
+
+	// `end=>` inside a helper hash literal is a closing `end` followed
+	// by a hash rocket, not a setter name; it must not unbalance nesting
+	// and hide the following sha256 directive.
+	end_rocket_cask := "cask \"end-rocket\" do\n" +
+		"  version \"1.0.0\"\n" +
+		"  url \"https://example.com/app.tar.gz\"\n" +
+		"  def helper\n" +
+		"    { begin 1 end=>2 }\n" +
+		"  end\n" +
+		"  sha256 \"" + sha + "\"\n" +
+		"end\n"
+	cer, oker := parse_ruby_cask(end_rocket_cask, "end-rocket")
+	defer destroy_ruby_cask(cer)
+	testing.expect(t, oker, "end=> helper cask parses")
+	testing.expect(t, cer.sha256_declared, "sha256 after end=> helper remains declared")
+	testing.expect_value(t, cer.sha256, sha)
 
 	// Valid Ruby whitespace (\f, \v, \r) separates sha256 from its args.
 	ws_optout := "sha256\f:no_check\n"

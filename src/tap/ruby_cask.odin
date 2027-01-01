@@ -3282,8 +3282,8 @@ ruby_end_closer_count :: proc(s: string) -> int {
 		if i < len(s) && s[i] == ':' && !(i + 1 < len(s) && s[i + 1] == ':') {
 			continue // label (`end: 1`), not a closer
 		}
-		if i < len(s) && s[i] == '=' && !(i + 1 < len(s) && s[i + 1] == '=') {
-			continue // setter name (`def end=(v)`), not a closer
+		if i < len(s) && s[i] == '=' && !(i + 1 < len(s) && (s[i + 1] == '=' || s[i + 1] == '>')) {
+			continue // setter name (`def end=(v)`), not a closer or `end=>` hash rocket
 		}
 		count += 1
 	}
@@ -5041,14 +5041,33 @@ eval_sha256_stmt :: proc(body, key: string) -> (val: string, ok: bool) {
 		}
 		after := ruby_trim_ws(body[actual_idx + len(key):])
 		// Skip whitespace and optional `=>` (Ruby hash rocket); only accept a
-		// quoted value directly bound to this key so an unresolved expression
-		// cannot borrow a later key's quoted digest.
+		// static quoted value (optionally wrapped in balanced parentheses)
+		// directly bound to this key so an unresolved expression cannot
+		// borrow a later key's quoted digest.
 		if strings.has_prefix(after, "=>") {
 			after = ruby_trim_ws(after[2:])
 		}
+		depth := 0
+		for len(after) > 0 && after[0] == '(' {
+			depth += 1
+			after = ruby_trim_ws(after[1:])
+		}
 		if len(after) > 0 && (after[0] == '"' || after[0] == '\'') {
-			if v, _ := read_quoted_string(after, 0); len(v) > 0 {
-				return v, true
+			if v, next_idx := read_quoted_string(after, 0); len(v) > 0 && next_idx > 0 {
+				rest := ruby_trim_ws(after[next_idx:])
+				balanced := true
+				for depth > 0 {
+					if !strings.has_prefix(rest, ")") {
+						balanced = false
+						break
+					}
+					depth -= 1
+					rest = ruby_trim_ws(rest[1:])
+				}
+				if balanced && (len(rest) == 0 || rest[0] == ',' || rest[0] == ')') {
+					return v, true
+				}
+				delete(v)
 			}
 		}
 		start_idx = actual_idx + len(key)

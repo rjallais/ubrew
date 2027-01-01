@@ -2392,8 +2392,17 @@ persist_cookie_jar_from_handle :: proc(api: ^Curl_API, h: ^CURL, target_path: st
 }
 
 @(private)
-begin_curlrc_transfer :: proc() -> (cfg: Curlrc_Proxy, cookie_jar_target: string, saw_nonempty_cookie_file: bool, locked: bool) {
+isolate_cookie_jar_for_loopback :: proc(cfg: ^Curlrc_Proxy, url: string) {
+	if curlrc_ensure_loopback_bypass && is_loopback_http_url(url) {
+		cfg.has_cookie_jar = false
+		cfg.cookie_jar = ""
+	}
+}
+
+@(private)
+begin_curlrc_transfer :: proc(url := "") -> (cfg: Curlrc_Proxy, cookie_jar_target: string, saw_nonempty_cookie_file: bool, locked: bool) {
 	cfg = load_curlrc()
+	isolate_cookie_jar_for_loopback(&cfg, url)
 	if is_cookie_jar_file(cfg) {
 		sync.mutex_lock(&cookie_jar_mu)
 		cookie_jar_target = cfg.cookie_jar
@@ -3096,7 +3105,7 @@ fetch_to_file :: proc(
 	if h == nil {
 		return false
 	}
-	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer()
+	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer(url)
 	defer if cj_locked {
 		sync.mutex_unlock(&cookie_jar_mu)
 	}
@@ -3189,7 +3198,7 @@ fetch_buffer :: proc(
 	if h == nil {
 		return 0, false
 	}
-	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer()
+	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer(url)
 	defer if cj_locked {
 		sync.mutex_unlock(&cookie_jar_mu)
 	}
@@ -3235,7 +3244,7 @@ head_status :: proc(
 	if h == nil {
 		return 0
 	}
-	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer()
+	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer(url)
 	defer if cj_locked {
 		sync.mutex_unlock(&cookie_jar_mu)
 	}
@@ -3367,6 +3376,19 @@ fetch_parallel_outcomes :: proc(
 	// Rereading the config per slot could pair the batch's
 	// snapshotted credentials with a rotated trust policy.
 	curlrc_cfg := load_curlrc()
+	if curlrc_ensure_loopback_bypass && len(urls) > 0 {
+		all_loopback := true
+		for u in urls {
+			if !is_loopback_http_url(u) {
+				all_loopback = false
+				break
+			}
+		}
+		if all_loopback {
+			curlrc_cfg.has_cookie_jar = false
+			curlrc_cfg.cookie_jar = ""
+		}
+	}
 	if curlrc_cfg.invalid_header_file {
 		// An unreadable header/proxy-header `@file`: refuse the
 		// batch up front (every slot's apply_curlrc_config would
@@ -3863,7 +3885,7 @@ head_content_length :: proc(
 	if h == nil {
 		return 0
 	}
-	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer()
+	curlrc_cfg, cj_target, cj_force, cj_locked := begin_curlrc_transfer(url)
 	defer if cj_locked {
 		sync.mutex_unlock(&cookie_jar_mu)
 	}
