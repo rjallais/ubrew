@@ -1,0 +1,22 @@
+src/history_writer_test.odin
+  h_5f9163df4afaee 517-522,528-530
+src/http/http.odin
+  h_5f9163df4afaee 2395-2403,2405,3108,3201,3247,3379-3391,3888
+src/http/http_test.odin
+  h_5f9163df4afaee 2559-2567
+src/tap/ruby_cask.odin
+  h_5f9163df4afaee 3285-3286,5044-5046,5050-5054,5056-5070
+src/tap/ruby_cask_test.odin
+  h_5f9163df4afaee 3,2652-2659,2666-2669,2678-2681,2693-2720
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2c077bb95eb013e4b40eae3665cc961f67ddd9d4",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
