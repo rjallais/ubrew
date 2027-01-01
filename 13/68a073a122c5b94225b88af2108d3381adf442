@@ -1,0 +1,16 @@
+.github/workflows/ci.yml
+  h_5f9163df4afaee 62
+src/installer/installer.odin
+  h_5f9163df4afaee 1302-1368,1376,1811,2776,2778,2857,2940,3036,3038,3325,3385,3399,3417,5926-5931,7253-7285
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1368a073a122c5b94225b88af2108d3381adf442",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
