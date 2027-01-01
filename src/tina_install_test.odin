@@ -3746,9 +3746,11 @@ test_installed_unknown_removal_defers_history :: proc(t: ^testing.T) {
 	// records Uninstall + Install itself, nothing defers.
 	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, true, "0.9", 4242, "foo"),
 		"named removal records at batch end")
-	// Foreign removal owes no Uninstall; no removal owes nothing.
-	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, true, false, "", 4242, "foo"),
-		"foreign removal does not defer")
+	// Foreign removal owes no Uninstall, but still decides
+	// Install vs Upgrade, so it defers like an owned removal;
+	// no removal owes nothing.
+	testing.expect(t, installed_unknown_removal_history_deferred(.Installed, true, true, false, "", 4242, "foo"),
+		"unnamed foreign removal defers classification")
 	testing.expect(t, !installed_unknown_removal_history_deferred(.Installed, true, false, false, "", 4242, "foo"),
 		"no removal does not defer")
 	// Without a protocol failure the readable report names the

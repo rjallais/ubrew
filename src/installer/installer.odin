@@ -5598,6 +5598,176 @@ prefetch_cask_archive :: proc(c: cask.Cask) -> bool {
 	return download_cask_archive(c, cask_download_path(c))
 }
 
+// validate_cask_replacement stages the prefetched replacement
+// archive in a throwaway directory and verifies extraction and
+// declared-artifact availability before upgrade removes the
+// working installation: prefetch alone proves only download
+// and checksum, so an archive missing its declared binary
+// otherwise removed the prior cask and then failed with
+// nothing installed and no rollback. Binary/generic artifacts
+// must all be present (basename fallback and ASAR icon
+// extraction as in install_binary_cask); font/wallpaper need
+// at least one matching file; an AppImage archive is itself
+// the artifact. Unsupported artifact sets fail here, before
+// removal, instead of after it.
+validate_cask_replacement :: proc(c: cask.Cask) -> bool {
+	return validate_cask_replacement_at(c, cask_download_path(c), CACHE_DIR)
+}
+
+@(private)
+validate_cask_replacement_at :: proc(c: cask.Cask, dl_path, stage_parent: string) -> bool {
+	kind := ""
+	for art in c.artifacts {
+		if _, ok := art.(cask.Font_Artifact); ok {
+			kind = "font"
+			break
+		}
+	}
+	if kind == "" {
+		for art in c.artifacts {
+			if _, ok := art.(cask.Wallpaper_Artifact); ok {
+				kind = "wallpaper"
+				break
+			}
+		}
+	}
+	if kind == "" {
+		for art in c.artifacts {
+			if _, ok := art.(cask.AppImage_Artifact); ok {
+				return true // the archive itself installs
+			}
+		}
+		for art in c.artifacts {
+			if _, ok := art.(cask.Binary_Artifact); ok {
+				kind = "binary"
+				break
+			}
+			if _, ok := art.(cask.Generic_Artifact); ok {
+				kind = "binary"
+				break
+			}
+		}
+	}
+	if kind == "" {
+		fmt.printf("Error: replacement cask %s declares no supported artifacts\n", c.token)
+		return false
+	}
+	_ = os.make_directory_all(stage_parent, os.perm(0o755))
+	stage_dir, stage_err := os.make_directory_temp(stage_parent, "ubrew-validate-*", context.temp_allocator)
+	if stage_err != nil {
+		fmt.printf("Error: could not stage replacement cask %s for validation\n", c.token)
+		return false
+	}
+	defer os.remove_all(stage_dir)
+	format := detect_package_format(dl_path)
+	if format == .Unknown {
+		stage_dst := fmt.tprintf("%s/%s", stage_dir, url_basename(c.url))
+		if err := os.copy_file(stage_dst, dl_path); err != nil {
+			fmt.printf("Error: could not stage replacement cask %s: %v\n", c.token, err)
+			return false
+		}
+	} else if !extract_package(dl_path, stage_dir, format) {
+		fmt.printf("Error: replacement cask %s archive does not extract\n", c.token)
+		return false
+	}
+	if !materialize_preflight_files(stage_dir, c.preflight_files) {
+		fmt.printf("Error: replacement cask %s preflight files do not materialize\n", c.token)
+		return false
+	}
+	present :: proc(stage_dir, src_rel: string, dir_ok: bool) -> bool {
+		src := fmt.tprintf("%s/%s", stage_dir, src_rel)
+		if os.is_file(src) || (dir_ok && os.is_dir(src)) {
+			return true
+		}
+		_, found := find_file_by_basename(stage_dir, os.base(src_rel))
+		return found
+	}
+	switch kind {
+	case "binary":
+		declared := 0
+		for art in c.artifacts {
+			if ba, ok := art.(cask.Binary_Artifact); ok {
+				declared += 1
+				src_rel := resolve_arch_placeholders(ba.source)
+				if src_rel == "" {
+					src_rel = resolve_arch_placeholders(ba.target)
+				}
+				if src_rel == "" {
+					src_rel = url_basename(c.url)
+				}
+				if !present(stage_dir, src_rel, false) {
+					fmt.printf("Error: replacement cask %s archive is missing binary artifact %s\n", c.token, src_rel)
+					return false
+				}
+			}
+			if ga, ok := art.(cask.Generic_Artifact); ok {
+				declared += 1
+				src_rel := resolve_arch_placeholders(ga.source)
+				if present(stage_dir, src_rel, true) {
+					continue
+				}
+				// ASAR icon fallback, as in install.
+				if strings.has_suffix(strings.to_lower(src_rel, context.temp_allocator), ".png") {
+					if _, asar_ok := find_file_by_basename(stage_dir, "app.asar"); asar_ok {
+						continue
+					}
+				}
+				fmt.printf("Error: replacement cask %s archive is missing artifact %s\n", c.token, src_rel)
+				return false
+			}
+		}
+		return declared > 0
+	case "font":
+		for art in c.artifacts {
+			if fa, ok := art.(cask.Font_Artifact); ok {
+				if present(stage_dir, fa.name, false) {
+					return true
+				}
+			}
+		}
+		// Font installs also copy font files found in the tree.
+		w := os.walker_create(stage_dir)
+		defer os.walker_destroy(&w)
+		for info in os.walker_walk(&w) {
+			if info.type != .Regular {
+				continue
+			}
+			lower := strings.to_lower(info.name, context.temp_allocator)
+			if strings.has_suffix(lower, ".ttf") || strings.has_suffix(lower, ".otf") ||
+			   strings.has_suffix(lower, ".ttc") {
+				return true
+			}
+		}
+		fmt.printf("Error: replacement cask %s archive contains no fonts\n", c.token)
+		return false
+	case "wallpaper":
+		globs := make([dynamic]string, context.temp_allocator)
+		for art in c.artifacts {
+			if wa, ok := art.(cask.Wallpaper_Artifact); ok {
+				append(&globs, wa.glob)
+			}
+		}
+		w := os.walker_create(stage_dir)
+		defer os.walker_destroy(&w)
+		for info in os.walker_walk(&w) {
+			if info.type != .Regular || !is_image_file(info.name) {
+				continue
+			}
+			if len(globs) == 0 {
+				return true
+			}
+			for g in globs {
+				if glob_matches(info.name, g) {
+					return true
+				}
+			}
+		}
+		fmt.printf("Error: replacement cask %s archive contains no matching wallpapers\n", c.token)
+		return false
+	}
+	return false
+}
+
 // install_cask serializes same-cask installs/removals on the
 // per-cask lock (see acquire_cask_lock) for the whole install,
 // including the font snapshot/metadata/rollback sequence.
@@ -5716,6 +5886,9 @@ cask_artifact_digest :: proc(path: string, tree: bool) -> (string, bool) {
 		case:
 			append(&entries, fmt.tprintf("%s\x00other", rel))
 		}
+	}
+	if _, walk_err := os.walker_error(&w); walk_err != nil {
+		return "", false // incomplete walk: no partial digest
 	}
 	slice.sort(entries[:])
 	joined := strings.join(entries[:], "\n", context.temp_allocator)
@@ -6119,18 +6292,30 @@ recover_copied_artifact_claims :: proc(index: ^Stranded_Claim_Index, record: Cas
 			}
 			continue
 		}
-		// A partial-removal obligation (v2 metadata) proves
-		// the claim is owned remainder from a failed removal,
-		// whatever its current digest: retry deleting it
-		// until gone, updating the remainder digest on each
-		// failure. A remainder matching neither recorded
-		// digest was changed by someone else since and is
-		// preserved as foreign below.
+		// A partial-removal obligation (v2 metadata) records a
+		// failed removal, but only a digest matching the
+		// original record or the recorded remainder proves the
+		// claim is still that owned remainder: an empty
+		// remainder digest (reserved before deletion, then
+		// interrupted) cannot distinguish a partial remainder
+		// from a replacement populated after the original was
+		// deleted, so that ambiguous claim stays pending,
+		// preserved with its metadata. A remainder matching
+		// neither recorded digest (with a recorded remainder)
+		// was changed by someone else and is preserved as
+		// foreign below.
 		if partial_base, partial_record_digest, partial_remaining, partial_ok := read_partial_claim_metadata(claim.meta_path); partial_ok && partial_base == claim.base {
 			claimed_digest, digest_ok := cask_artifact_digest(claim.claim_path, record.tree)
-			foreign_change := digest_ok && len(partial_remaining) > 0 &&
-				claimed_digest != partial_remaining && claimed_digest != partial_record_digest
-			if !foreign_change {
+			owned_remainder := digest_ok &&
+				(claimed_digest == partial_record_digest ||
+					(len(partial_remaining) > 0 && claimed_digest == partial_remaining))
+			foreign_change := digest_ok && len(partial_remaining) > 0 && !owned_remainder
+			if !owned_remainder && !foreign_change &&
+			   !cask_artifact_type_mismatch(claim.claim_path, record.tree) {
+				complete = false // ambiguous or uninspectable: keep pending
+				continue
+			}
+			if owned_remainder {
 				// Refresh the obligation to an empty
 				// remainder before deleting, so a further
 				// partial removal whose update write fails
@@ -6307,13 +6492,24 @@ remove_cask_artifact_records :: proc(records: []Cask_Artifact_Record, cask_dir: 
 					continue
 				}
 				current_digest, digest_ok := cask_artifact_digest(record.path, record.tree)
-				foreign_change := digest_ok && len(marker_remaining) > 0 &&
-					current_digest != marker_remaining && current_digest != marker_record_digest
-				if !foreign_change {
-					if !digest_ok {
-						ok = false
-						continue
-					}
+				// Only a match against the original or recorded
+				// remainder digest proves ownership. An empty
+				// remainder (reserved before deletion, then
+				// interrupted before the marker cleared) cannot
+				// distinguish a partial remainder from a
+				// replacement installed after the original was
+				// deleted: preserve it and keep cleanup pending
+				// rather than authorizing deletion on a guess.
+				owned_remainder := digest_ok &&
+					(current_digest == marker_record_digest ||
+						(len(marker_remaining) > 0 && current_digest == marker_remaining))
+				foreign_change := digest_ok && len(marker_remaining) > 0 && !owned_remainder
+				if !owned_remainder && !foreign_change {
+					ok = false
+					clear_desktop_if_gone(record.path, is_desktop, mime_dirs, &removed_desktop)
+					continue
+				}
+				if owned_remainder {
 					effective := record
 					effective.digest = current_digest
 					if remove_copied_cask_artifact_claimed(effective, idx) {
@@ -8063,14 +8259,17 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	// non-font fallback — and a malformed manifest must not
 	// guess either.
 	_, early_manifest_state := read_cask_artifact_manifest(fmt.tprintf("%s/%s", CASKROOM_DIR, flat))
+	fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
+	had_fonts := os.is_dir(fonts_dir)
 
 	if is_font {
-		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
 		if early_manifest_state == .Absent {
 			artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
 		}
-		// Refresh font cache
-		platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
+		// Font cache refresh is deferred until after manifest
+		// cleanup below: with a manifest, the fonts still exist
+		// here, and refreshing now would rebuild the cache over
+		// them with no later refresh for font casks.
 	}
 
 	if is_wallpaper {
@@ -8206,19 +8405,15 @@ remove_cask_locked :: proc(c: cask.Cask, installed_name := "") -> bool {
 	case .Absent:
 	}
 	artifacts_ok = remove_owned_cask_links(BIN_DIR, caskroom_cask_dir, &claim_index) && artifacts_ok
-	if !is_font {
-		fonts_dir := fmt.tprintf("%s/.local/share/fonts/ubrew/%s", home_dir, flat)
-		had_fonts := os.is_dir(fonts_dir)
+	if !is_font && manifest_state == .Absent {
 		// Legacy cover only (see early_manifest_state): with a
 		// manifest, cleanup above already judged this tree by
 		// digest, and deleting what it preserved or could not
 		// inspect would destroy user-added font files.
-		if manifest_state == .Absent {
-			artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
-		}
-		if had_fonts {
-			platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
-		}
+		artifacts_ok = remove_cask_artifact(fonts_dir, true) && artifacts_ok
+	}
+	if is_font || had_fonts {
+		platform.exec_cmd("fc-cache", []string{"fc-cache", "-f"})
 	}
 
 	if removed_desktop {

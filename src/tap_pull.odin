@@ -536,7 +536,7 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 					after_terminator = true
 				case is_assignment(w):
 					i += 1
-				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-":
+				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-" || w == "-v" || w == "--debug":
 					i += 1
 				case w == "-u" || w == "--unset" || w == "-C" || w == "--chdir":
 					i += 2
@@ -549,7 +549,7 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 					valid := true
 					for j := 1; j < len(w); j += 1 {
 						switch w[j] {
-						case 'i', '0':
+						case 'i', '0', 'v':
 						case 'u', 'C':
 							consumed_next = j == len(w) - 1
 							j = len(w)

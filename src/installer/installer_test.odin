@@ -2665,16 +2665,17 @@ test_remove_owned_cask_links_recovers_stranded_claims :: proc(t: ^testing.T) {
 	mkdir_p(t, fmt.tprintf("%s/Caskroom/other/1.0", base))
 	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/tool-old", base), "other")
 	// Encoded claim, dead claimer PID, foreign target.
+	dead_pid := dead_claim_pid()
 	_ = os.symlink(
 		fmt.tprintf("%s/Caskroom/other/1.0/tool-old", base),
-		fmt.tprintf("%s/.ubrew-remove-999999-1-tool-old", bin_dir),
+		fmt.tprintf("%s/.ubrew-remove-%d-1-tool-old", bin_dir, dead_pid),
 	)
 	testing.expect(t, remove_owned_cask_links(bin_dir, cask_dir), "sweep recovers encoded claim")
 	testing.expect(t, os.exists(fmt.tprintf("%s/tool-old", bin_dir)), "competitor link restored to original destination")
 	// Metadata-backed claim for a long basename.
 	long_base := "tool-with-a-very-long-name-that-needs-metadata"
 	write_test_file(t, fmt.tprintf("%s/Caskroom/other/1.0/%s", base, long_base), "other")
-	stem := ".ubrew-remove-999999-2"
+	stem := fmt.tprintf(".ubrew-remove-%d-2", dead_pid)
 	_ = os.symlink(
 		fmt.tprintf("%s/Caskroom/other/1.0/%s", base, long_base),
 		fmt.tprintf("%s/%s", bin_dir, stem),
@@ -3023,9 +3024,12 @@ test_finalize_cask_artifact_digests_after_nested_copy :: proc(t: ^testing.T) {
 }
 
 // A reserved partial-removal marker (empty remainder digest,
-// written before destructive removal) keeps a changed
-// remainder retryable: the next pass deletes it instead of
-// judging its digest a foreign replacement and completing.
+// written before destructive removal) does not prove ownership
+// of a changed tree: it is indistinguishable from a
+// replacement populated after the original was deleted and
+// before the marker cleared, so cleanup stays pending and
+// preserves it. A recorded remainder digest matching the
+// current tree does prove ownership and completes.
 @(test)
 test_partial_remove_marker_reservation_retries_remainder :: proc(t: ^testing.T) {
 	base := test_cellar(t, "partial-marker-reserve")
@@ -3046,7 +3050,41 @@ test_partial_remove_marker_reservation_retries_remainder :: proc(t: ^testing.T) 
 	mkdir_p(t, fmt.tprintf("%s/1.0", cask_dir))
 	records := []Cask_Artifact_Record{{path = tree, tree = true, digest = digest}}
 	complete, _ := remove_cask_artifact_records(records, cask_dir)
-	testing.expect(t, complete, "reserved remainder removal completes")
-	testing.expect(t, !os.exists(tree), "remainder removed, not preserved as foreign")
+	testing.expect(t, !complete, "unknown remainder keeps cleanup pending")
+	testing.expect(t, os.is_file(fmt.tprintf("%s/b.ttf", tree)), "ambiguous tree preserved, not deleted")
+	testing.expect(t, os.exists(partial_remove_marker_path(tree)), "marker retained while pending")
+	// Confirmed owned remainder: recorded remainder digest
+	// matches the current tree.
+	remaining_digest, remaining_ok := cask_artifact_digest(tree, true)
+	testing.expect(t, remaining_ok, "remainder digest computed")
+	testing.expect(t, write_partial_remove_marker(tree, digest, remaining_digest), "confirmed remainder marker written")
+	complete, _ = remove_cask_artifact_records(records, cask_dir)
+	testing.expect(t, complete, "confirmed remainder removal completes")
+	testing.expect(t, !os.exists(tree), "confirmed remainder removed")
 	testing.expect(t, !os.exists(partial_remove_marker_path(tree)), "marker retired")
+}
+
+// Replacement validation stages the archive before upgrade
+// removes the working cask: an archive missing its declared
+// binary fails validation, one containing it passes.
+@(test)
+test_validate_cask_replacement_missing_binary :: proc(t: ^testing.T) {
+	base := test_cellar(t, "validate-replacement")
+	defer os.remove_all(base)
+	payload := fmt.tprintf("%s/payload", base)
+	mkdir_p(t, payload)
+	write_test_file(t, fmt.tprintf("%s/README", payload), "no binary here")
+	archive := fmt.tprintf("%s/app.tar.gz", base)
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive created")
+	replacement := cask.Cask{
+		token = "app",
+		url = "https://example.invalid/app.tar.gz",
+		artifacts = []cask.Artifact{cask.Binary_Artifact{source = "app", target = "app"}},
+	}
+	testing.expect(t, !validate_cask_replacement_at(replacement, archive, base),
+		"archive missing declared binary does not validate")
+	write_test_file(t, fmt.tprintf("%s/app", payload), "#!/bin/sh\n")
+	testing.expect(t, platform.exec_cmd("tar", []string{"tar", "-czf", archive, "-C", payload, "."}), "archive recreated")
+	testing.expect(t, validate_cask_replacement_at(replacement, archive, base),
+		"archive containing declared binary validates")
 }

@@ -830,6 +830,16 @@ exec_cmd_async_env :: proc(bin: string, args: []string, env_overrides: []string,
 			_ = posix.setpgid(0, 0)
 		}
 		reset_child_signals()
+		if !detach_from_terminal {
+			// The child runs in its own (background) process
+			// group but inherits the controlling terminal:
+			// with TOSTOP set, its first write would stop it
+			// with SIGTTOU and the supervisor would wait on a
+			// stopped worker. Ignoring SIGTTOU (preserved
+			// across exec) keeps output working while keeping
+			// process-group isolation.
+			posix.signal(.SIGTTOU, auto_cast posix.SIG_IGN)
+		}
 		if envp != nil {
 			for candidate in candidates {
 				posix.execve(candidate, &argv[0], envp)

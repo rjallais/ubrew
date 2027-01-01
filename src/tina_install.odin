@@ -4981,21 +4981,26 @@ successful_report_history_deferred :: proc(outcome: Install_Outcome, report_read
 }
 
 // installed_unknown_removal_history_deferred reports whether an
-// installed child's report-write failure (exit 9) proved an owned
+// installed child's report-write failure (exit 9) proved a
 // removal the parent cannot name: the exit status carries
 // removal/ownership but not the removed version, and no
 // corroborated early report supplies it (queue_removed_version
 // empty). The child's durable payload retains the exact removal
 // facts, so both history events defer to the deferred pass —
-// recording Install at batch end would settle the pair and the
+// recording at batch end would settle the pair and the
 // acknowledgement would delete the payload that could recover
-// the missing Uninstall. A known removed version records at
-// batch end as before; a foreign removal owes no Uninstall; a
-// failed child takes the recovery path, which queues its own
-// pending Uninstall.
+// the missing facts. A foreign removal owes no Uninstall, but
+// it still decides Install vs Upgrade (a removed prior keg
+// makes the replacement an Install), so ownership does not
+// gate deferral; the Uninstall submission itself stays
+// ownership-gated in submit_pending_deferred_history. A known
+// removed version records at batch end as before; a failed
+// child takes the recovery path, which queues its own pending
+// Uninstall.
 @(private)
 installed_unknown_removal_history_deferred :: proc(outcome: Install_Outcome, protocol_failed, removed_completed, removed_owned: bool, queue_removed_version: string, child_pid: posix.pid_t, name: string) -> bool {
-	return outcome == .Installed && protocol_failed && removed_completed && removed_owned &&
+	_ = removed_owned // ownership gates Uninstall, not deferral (see above)
+	return outcome == .Installed && protocol_failed && removed_completed &&
 		len(queue_removed_version) == 0 && child_pid > 0
 }
 

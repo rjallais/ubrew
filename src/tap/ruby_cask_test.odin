@@ -3803,3 +3803,57 @@ test_ruby_regexp_capture_binding :: proc(t: ^testing.T) {
 	defer destroy_ruby_cask(c2)
 	testing.expect_value(t, c2.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
+
+// Only a direct static regexp operand binds capture locals:
+// a method-argument regexp, an interpolated regexp, and
+// capture-like text in extended-mode comments bind nothing,
+// while transparent grouping still binds.
+@(test)
+test_ruby_regexp_capture_operand_rules :: proc(t: ^testing.T) {
+	binds :: proc(code: string) -> bool {
+		set: Ruby_Local_Set
+		ruby_local_set_seed(&set, nil)
+		ruby_record_regexp_capture_locals(code, nil, &set)
+		return ruby_local_set_contains(&set, "total")
+	}
+	testing.expect(t, binds(`/(?<total>\d+)/ =~ version`), "direct regexp binds")
+	testing.expect(t, binds(`(/(?<total>\d+)/) =~ version`), "grouped regexp binds")
+	testing.expect(t, !binds(`check(/(?<total>\d+)/) =~ version`), "method-argument regexp does not bind")
+	testing.expect(t, !binds(`obj.check(/(?<total>\d+)/) =~ version`), "receiver method-argument regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#{suffix}/ =~ version`), "interpolated regexp does not bind")
+	testing.expect(t, !binds(`/(?<total>\d+)#@suffix/ =~ version`), "ivar-interpolated regexp does not bind")
+
+	// Extended-mode comment text creates no locals; the real
+	// capture before the comment still binds.
+	set: Ruby_Local_Set
+	ruby_local_set_seed(&set, nil)
+	ruby_record_regexp_capture_names("/(?<real>.)\n  # (?<total>.)\n/x", &set, 0)
+	testing.expect(t, ruby_local_set_contains(&set, "real"), "capture before x comment binds")
+	testing.expect(t, !ruby_local_set_contains(&set, "total"), "x comment capture does not bind")
+	// Escaped hash and character-class hash are not comments.
+	set2: Ruby_Local_Set
+	ruby_local_set_seed(&set2, nil)
+	ruby_record_regexp_capture_names(`/(?<total>\#)[#]/x`, &set2, 0)
+	testing.expect(t, ruby_local_set_contains(&set2, "total"), "escaped/class hash keeps capture")
+}
+
+// A direct static multiline regexp binds captures like its
+// single-line form: the closing line's =~ must not lose the
+// binding recorded from the opening line.
+@(test)
+test_ruby_multiline_regexp_capture_binding :: proc(t: ^testing.T) {
+	fixture := "cask \"app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    /(?<total>\\d+)\n" +
+		"    / =~ \"123\"\n" +
+		"    x = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c, ok := parse_ruby_cask(fixture, "app")
+	testing.expect(t, ok, "cask with multiline regexp capture parses")
+	defer destroy_ruby_cask(c)
+	testing.expect_value(t, c.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

@@ -10154,6 +10154,14 @@ upgrade_one_cask :: proc(pkg: Upgrade_Item) -> bool {
 		fmt.printf("Error: Failed to download replacement for cask %s; leaving installed cask in place\n", pkg.name)
 		return false
 	}
+	// Stage and validate the replacement (extraction plus
+	// declared artifacts) before removing the working
+	// installation, so a replacement that cannot install
+	// leaves the prior cask usable instead of removed.
+	if !installer.validate_cask_replacement(replacement) {
+		fmt.printf("Error: Replacement for cask %s did not validate; leaving installed cask in place\n", pkg.name)
+		return false
+	}
 	// Remove exactly the directory selected for upgrade,
 	// revalidating its receipt provenance/entries: the
 	// bare name could now resolve to a concurrent

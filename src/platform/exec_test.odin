@@ -914,6 +914,43 @@ test_exec_cmd_async_detached_has_no_controlling_terminal :: proc(t: ^testing.T) 
 }
 
 @(test)
+test_exec_cmd_async_ignores_sigttou :: proc(t: ^testing.T) {
+	// A supervised child in its own background process group
+	// inherits the controlling terminal; with TOSTOP set its
+	// writes would SIGTTOU-stop it. The child must ignore
+	// SIGTTOU (disposition survives exec) so output keeps
+	// flowing: it signals itself and must still run to write
+	// the result. Poll with a deadline so a regression stops
+	// the test instead of hanging it.
+	dir, derr := os.make_directory_temp("", "ubrew-sigttou-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp")
+	if derr != nil do return
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	result_file := fmt.tprintf("%s/result", dir)
+	script := `kill -TTOU $$; printf alive > "$1"`
+	pid, fork_ok := exec_cmd_async("sh", []string{"sh", "-c", script, "sh", result_file})
+	testing.expect(t, fork_ok, "fork must succeed")
+	if !fork_ok do return
+	result := ""
+	for _ in 0 ..< 2000 {
+		if data, rerr := os.read_entire_file(result_file, context.allocator); rerr == nil && len(data) > 0 {
+			result = strings.clone(string(data), context.temp_allocator)
+			delete(data, context.allocator)
+			break
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+	if result == "" {
+		_ = kill_live_process_group(pid, .SIGKILL)
+	}
+	testing.expect(t, wait_pid_ok(pid), "child completes")
+	testing.expect_value(t, result, "alive")
+}
+
+@(test)
 test_reset_after_fork_clears_deferred_capture_reaps :: proc(t: ^testing.T) {
 	// Simulate a concurrent thread holding the deferred-reap mutex
 	// at fork time: the child inherits it locked (the holder does

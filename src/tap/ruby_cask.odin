@@ -5433,24 +5433,87 @@ Ruby_Local_Scan_Result :: struct {
 	pending_param_depth: int,
 }
 
+// ruby_paren_is_grouping reports whether the `(` at open in s
+// is a grouping parenthesis rather than a method-call argument
+// list: a method name, receiver, or operand directly before it
+// (`check(/.../)`, `obj.check(/.../)`) makes it a call, while
+// an operator, opener, separator, or expression keyword
+// (`= (/.../)`, `if (/.../)`) makes it transparent grouping.
+@(private)
+ruby_paren_is_grouping :: proc(s: string, open: int) -> bool {
+	j := open - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j -= 1
+	}
+	if j < 0 {
+		return true
+	}
+	c := s[j]
+	if is_ident_start(c) || (c >= '0' && c <= '9') || c == '?' || c == '!' {
+		start := j
+		for start >= 0 && (is_ident_start(s[start]) || (s[start] >= '0' && s[start] <= '9')) {
+			start -= 1
+		}
+		word := s[start + 1:j + 1]
+		keywords := []string{"if", "elsif", "unless", "while", "until", "when", "case", "and", "or", "not", "return", "then", "do", "begin", "rescue", "ensure"}
+		for kw in keywords {
+			if word == kw {
+				return true
+			}
+		}
+		return false // method call argument list
+	}
+	if c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' || c == '`' {
+		return false // call on a completed operand
+	}
+	return true
+}
+
 // ruby_regexp_literal_binds_captures reports whether the
-// regexp literal ending at end in s is the left operand of
+// regexp literal at s[start:end] is the direct left operand of
 // =~, the one form where Ruby binds named captures to local
 // variables (`/(?<total>\d+)/ =~ version` binds total; the
-// reversed form and Regexp#match bind nothing). Modifiers and
-// closing parentheses may intervene (`(%r{(?<x>.)}i) =~ y`).
+// reversed form and Regexp#match bind nothing). Transparent
+// grouping parentheses may wrap it (`(%r{(?<x>.)}i) =~ y`),
+// but a regexp passed as a method argument does not bind even
+// when the call result is matched (`check(/(?<x>.)/) =~ y`):
+// each closing parenthesis after the literal must match a
+// grouping opener directly wrapping it.
 @(private)
-ruby_regexp_literal_binds_captures :: proc(s: string, end: int) -> bool {
+ruby_regexp_literal_binds_captures :: proc(s: string, start, end: int) -> bool {
+	// Grouping openers directly wrapping the literal, innermost
+	// first.
+	opens := make([dynamic]int, 0, 4, context.temp_allocator)
+	pos := start
+	for {
+		j := pos - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+			j -= 1
+		}
+		if j < 0 || s[j] != '(' {
+			break
+		}
+		append(&opens, j)
+		pos = j
+	}
 	i := end
 	for i < len(s) && (s[i] == 'i' || s[i] == 'm' || s[i] == 'x' || s[i] == 'o' ||
 	    s[i] == 'u' || s[i] == 'n' || s[i] == 's' || s[i] == 'e') {
 		i += 1
 	}
+	closed := 0
 	for {
 		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 			i += 1
 		}
 		if i < len(s) && s[i] == ')' {
+			if closed >= len(opens) {
+				return false // closes a call/tuple, not grouping
+			}
+			if !ruby_paren_is_grouping(s, opens[closed]) {
+				return false // method argument, not the operand
+			}
+			closed += 1
 			i += 1
 			continue
 		}
@@ -5461,25 +5524,56 @@ ruby_regexp_literal_binds_captures :: proc(s: string, end: int) -> bool {
 
 // ruby_record_regexp_capture_names records the named captures
 // in a regexp literal's text (`(?<name>...)`, `(?'name'...)`,
-// `(?P<name>...)`) into set at base_pos. Escaped and
-// character-class text binds nothing; interpolation bodies
-// are code whose own bindings the interpolation scanners own.
+// `(?P<name>...)`) into set at base_pos. Escaped,
+// character-class, \Q...\E, (?#...) comment, and extended-mode
+// comment text binds nothing. An interpolated regexp binds
+// nothing at all: Ruby only introduces capture locals for a
+// static regexp, so any #{...}/#@var/#$var interpolation
+// discards every name collected from the literal.
 @(private)
 ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, base_pos: int) {
+	// Extended mode from the trailing option letters (the
+	// literal text includes its closing delimiter, so trailing
+	// option letters are modifiers).
+	extended := false
+	for i := len(literal) - 1; i >= 0; i -= 1 {
+		c := literal[i]
+		if c == 'x' {
+			extended = true
+		} else if !(c == 'i' || c == 'm' || c == 'o' || c == 'u' ||
+		           c == 'n' || c == 's' || c == 'e') {
+			break
+		}
+	}
+	names := make([dynamic]string, 0, 4, context.temp_allocator)
 	in_class := false
 	class_first := false
+	// Saved extended state per open group, restored at its
+	// close so (?x:...) does not leak past the group.
+	saved_extended: [64]bool
+	group_depth := 0
 	for i := 0; i < len(literal); i += 1 {
 		c := literal[i]
 		if c == '\\' {
+			if i + 1 < len(literal) && literal[i + 1] == 'Q' && !in_class {
+				// \Q...\E quotes literal text.
+				end := strings.index(literal[i + 2:], "\\E")
+				if end < 0 {
+					break
+				}
+				i = i + 2 + end + 1 // loop adds one more
+				class_first = false
+				continue
+			}
 			i += 1
 			class_first = false
 			continue
 		}
-		if c == '#' && i + 1 < len(literal) && literal[i + 1] == '{' {
-			end, _ := ruby_interp_end(literal, i)
-			i = end - 1
-			class_first = false
-			continue
+		if c == '#' && i + 1 < len(literal) &&
+		   (literal[i + 1] == '{' ||
+		    (literal[i + 1] == '@' && i + 2 < len(literal) && is_ident_start(literal[i + 2])) ||
+		    (literal[i + 1] == '$' && i + 2 < len(literal) && is_ident_start(literal[i + 2]))) {
+			return // interpolated regexp: no capture locals
 		}
 		if in_class {
 			if c == ']' && !class_first {
@@ -5489,9 +5583,79 @@ ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, 
 			}
 			continue
 		}
+		if extended && c == '#' {
+			// Extended-mode comment runs to end of line;
+			// capture-like text in it binds nothing. Escaped
+			// hashes and character classes were handled above.
+			for i < len(literal) && literal[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
 		if c == '[' {
 			in_class = true
 			class_first = true
+			continue
+		}
+		if c == '(' {
+			if group_depth < len(saved_extended) {
+				saved_extended[group_depth] = extended
+			}
+			group_depth += 1
+			if i + 2 < len(literal) && literal[i + 1] == '?' && literal[i + 2] == '#' {
+				// (?#...) comment: skip to its close.
+				end := strings.index_byte(literal[i + 3:], ')')
+				if end < 0 {
+					break
+				}
+				group_depth -= 1
+				i = i + 3 + end
+				continue
+			}
+			// Inline option directive/group: (?x), (?-x),
+			// (?ix:...), (?i-x:...) adjust extended state.
+			if i + 2 < len(literal) && literal[i + 1] == '?' {
+				j := i + 2
+				negate := false
+				saw_flag := false
+				for j < len(literal) {
+					f := literal[j]
+					if f == '-' && !negate {
+						negate = true
+						j += 1
+						continue
+					}
+					if !(f == 'i' || f == 'm' || f == 'x' || f == 'o' ||
+					     f == 'u' || f == 'n' || f == 's' || f == 'e') {
+						break
+					}
+					saw_flag = true
+					if f == 'x' {
+						extended = !negate
+					}
+					j += 1
+				}
+				if saw_flag && j < len(literal) && literal[j] == ')' {
+					group_depth -= 1 // directive, not a group
+					i = j
+					continue
+				}
+				if !(saw_flag && j < len(literal) && literal[j] == ':') {
+					// Not an option group; restore the state
+					// the flag scan may have toggled.
+					if group_depth - 1 < len(saved_extended) {
+						extended = saved_extended[group_depth - 1]
+					}
+				}
+			}
+		}
+		if c == ')' {
+			if group_depth > 0 {
+				group_depth -= 1
+				if group_depth < len(saved_extended) {
+					extended = saved_extended[group_depth]
+				}
+			}
 			continue
 		}
 		if c != '(' || i + 2 >= len(literal) || literal[i + 1] != '?' {
@@ -5530,9 +5694,12 @@ ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, 
 			}
 		}
 		if valid {
-			ruby_local_set_add(set, name, base_pos)
+			append(&names, name)
 		}
 		i = name_end
+	}
+	for name in names {
+		ruby_local_set_add(set, name, base_pos)
 	}
 }
 
@@ -5563,14 +5730,14 @@ ruby_record_regexp_capture_locals :: proc(s: string, locals: []string, set: ^Rub
 				if i + 1 < len(s) && is_ident_start(s[i + 1]) {
 					letter = s[i + 1]
 				}
-				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], set, base_pos + i)
 				}
 				i = end - 1
 			}
 		case c == '/':
 			if end := regexp_literal_end(s, i, locals); end > i {
-				if ruby_regexp_literal_binds_captures(s, end) {
+				if ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], set, base_pos + i)
 				}
 				i = end - 1
@@ -7291,7 +7458,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					}
 					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				}
-				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], &interp, i)
 				}
 				for k := i; k < end; k += 1 {
@@ -7316,7 +7483,7 @@ find_unquoted_comment_index :: proc(s: string, locals: []string = nil) -> int {
 					return comment_at
 				}
 				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
-				if ruby_regexp_literal_binds_captures(s, end) {
+				if ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], &interp, i)
 				}
 				for k := i; k < end; k += 1 {
@@ -7427,7 +7594,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 				if ruby_percent_interpolating(letter) {
 					ruby_record_interpolation_bodies(s[i:end], locals, &interp)
 				}
-				if letter == 'r' && ruby_regexp_literal_binds_captures(s, end) {
+				if letter == 'r' && ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], &interp, i)
 				}
 				for k := i; k < end; k += 1 {
@@ -7449,7 +7616,7 @@ strip_quoted_literals :: proc(s: string, allocator := context.temp_allocator, lo
 			override := ruby_operand_local_override(s, i, string(bytes[:i]), locals, &interp)
 			if end := regexp_literal_end_depth(s, i, 0, locals, override); end > i {
 				ruby_record_interpolation_bodies(s[i:end], locals, &interp)
-				if ruby_regexp_literal_binds_captures(s, end) {
+				if ruby_regexp_literal_binds_captures(s, i, end) {
 					ruby_record_regexp_capture_names(s[i:end], &interp, i)
 				}
 				for k := i; k < end; k += 1 {
@@ -7601,6 +7768,17 @@ Ruby_Literal_State :: struct {
 	// so a `%` after one inside interpolation
 	// ("#{total %q+1}") is modulo, not a nested literal opener.
 	locals: []string,
+	// regexp_pending_prefix/text: for an unterminated regexp
+	// (slash or %r), the code before it on its opening line and
+	// the literal text accumulated so far. A direct static
+	// multiline regexp binds named captures exactly like its
+	// single-line form, but the =~ that proves it only appears
+	// on the closing line, after the literal state would
+	// otherwise be cleared: retaining both lets the closing
+	// line judge the whole operand (grouping vs method
+	// argument included) and record the captures.
+	regexp_pending_prefix: string,
+	regexp_pending_text:   string,
 }
 
 // Ruby_Interp_Frame is one level of interpolation nesting inside
@@ -8058,11 +8236,13 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 				candidate := Ruby_Literal_State{active = true, open = '/', close = '/', depth = 1, regexp = true, interpolating = true, locals = locals}
 				rest, closed := ruby_literal_continuation(&candidate, code[i + 1:])
 				if !closed {
+					candidate.regexp_pending_prefix = code[:i]
+					candidate.regexp_pending_text = fmt.tprintf("%s\n", code[i:])
 					state^ = candidate
 					return
 				}
 				last_literal_end = i + 1 + rest
-				if ruby_regexp_literal_binds_captures(code, end) {
+				if ruby_regexp_literal_binds_captures(code, i, end) {
 					before := len(capture_set.entries)
 					ruby_record_regexp_capture_names(code[i:end], &capture_set, i)
 					for entry in capture_set.entries[before:] {
@@ -8089,11 +8269,15 @@ ruby_scan_line_literals :: proc(code: string, state: ^Ruby_Literal_State, track_
 		}
 		rest, closed := ruby_literal_continuation(&candidate, code[j + 1:])
 		if !closed {
+			if letter == 'r' {
+				candidate.regexp_pending_prefix = code[:i]
+				candidate.regexp_pending_text = fmt.tprintf("%s\n", code[i:])
+			}
 			state^ = candidate
 			return
 		}
 		last_literal_end = j + 1 + rest
-		if letter == 'r' && ruby_regexp_literal_binds_captures(code, last_literal_end) {
+		if letter == 'r' && ruby_regexp_literal_binds_captures(code, i, last_literal_end) {
 			before := len(capture_set.entries)
 			ruby_record_regexp_capture_names(code[i:last_literal_end], &capture_set, i)
 			for entry in capture_set.entries[before:] {
@@ -8621,12 +8805,50 @@ ruby_effective_code_line :: proc(tracker: ^Ruby_Noncode_Tracker, line: string) -
 	}
 	if tracker.literal.active {
 		ruby_tracker_record_literal_continuation(tracker, line)
+		pending_prefix := tracker.literal.regexp_pending_prefix
+		pending_text := tracker.literal.regexp_pending_text
 		rest, closed := ruby_literal_continuation(&tracker.literal, line)
 		if !closed {
+			if len(pending_text) > 0 {
+				tracker.literal.regexp_pending_text = fmt.tprintf("%s%s\n", pending_text, line)
+			}
 			return "", false
 		}
 		tracker.literal = {}
 		remainder := line[rest:]
+		if len(pending_text) > 0 {
+			// Judge the completed multiline regexp as one
+			// operand: prefix + literal + closing suffix, so
+			// a direct static match binds its captures and a
+			// method-argument regexp does not.
+			full_text := fmt.tprintf("%s%s", pending_text, line[:rest])
+			synthetic := fmt.tprintf("%s%s%s", pending_prefix, full_text, remainder)
+			if ruby_regexp_literal_binds_captures(synthetic, len(pending_prefix), len(pending_prefix) + len(full_text)) {
+				// Percent-regexp modifiers sit at the start of
+				// the remainder; carry them into the literal
+				// text so extended-mode comments are judged.
+				mod_end := 0
+				for mod_end < len(remainder) &&
+				    (remainder[mod_end] == 'i' || remainder[mod_end] == 'm' ||
+				     remainder[mod_end] == 'x' || remainder[mod_end] == 'o' ||
+				     remainder[mod_end] == 'u' || remainder[mod_end] == 'n' ||
+				     remainder[mod_end] == 's' || remainder[mod_end] == 'e') {
+					mod_end += 1
+				}
+				set: Ruby_Local_Set
+				ruby_local_set_seed(&set, ruby_tracker_visible_locals(tracker))
+				ruby_record_regexp_capture_names(
+					fmt.tprintf("%s%s", full_text, remainder[:mod_end]), &set, 0)
+				for entry in set.entries {
+					if entry.pos < 0 {
+						continue
+					}
+					ruby_tracker_frame_add(
+						&tracker.local_frames[len(tracker.local_frames) - 1], entry.name)
+				}
+				tracker.line_locals = ruby_tracker_visible_locals(tracker)
+			}
+		}
 		if len(strings.trim_space(remainder)) > 0 {
 			// The suffix follows a completed literal operand,
 			// and must keep that context from the first scan:

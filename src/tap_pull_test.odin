@@ -1047,6 +1047,13 @@ test_tap_ssh_command_transform_env_command :: proc(t: ^testing.T) {
 	testing.expect_value(t, tap_ssh_command_transform(`env -- FOO=bar BAR="$VALUE" ssh`, "ssh"), `env -- FOO=bar BAR="$VALUE" ssh -o BatchMode=yes`)
 	testing.expect_value(t, tap_ssh_command_transform("env -- ssh", ""), "env -- ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("env -i -u HOME ssh -oBatchMode=no", ""), "env -i -u HOME ssh -oBatchMode=yes")
+	// env diagnostic flags are env's own options, not the
+	// transport: selecting env (or -v) inserted -o into env's
+	// argument list, which env rejects. Clusters and an
+	// expandable executable keep the program position.
+	testing.expect_value(t, tap_ssh_command_transform(`env -v "$MY_SSH"`, "ssh"), `env -v "$MY_SSH" -o BatchMode=yes`)
+	testing.expect_value(t, tap_ssh_command_transform("env --debug ssh", ""), "env --debug ssh -o BatchMode=yes")
+	testing.expect_value(t, tap_ssh_command_transform("env -iv ssh", ""), "env -iv ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("/usr/bin/env -- ssh --", ""), "/usr/bin/env -- ssh -o BatchMode=yes --")
 	testing.expect_value(t, tap_ssh_command_transform("FOO=bar ssh -o BatchMode=no", ""), "FOO=bar ssh -o BatchMode=yes")
 	testing.expect_value(t, tap_ssh_command_transform("command ssh", ""), "command ssh -o BatchMode=yes")
