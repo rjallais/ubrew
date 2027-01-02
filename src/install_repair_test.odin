@@ -127,6 +127,22 @@ test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(orig), "absent discard backup never restored")
 	testing.expect(t, installer.marker_is_discard_owned(installer.discard_backup_marker_text("4242", "1.0", true)), "owned discard marker parsed")
 	testing.expect(t, !installer.marker_is_discard_owned(installer.discard_backup_marker_text("4242", "1.0", false)), "unowned discard marker parsed")
+
+	// Failed directory sync before deleting a discard-marked backup retains
+	// both backup and marker until a later retry succeeds in syncing.
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/partial", bak), transmute([]u8)string("half-deleted"))
+	_ = os.write_entire_file(marker, transmute([]u8)installer.discard_backup_marker_text("4242", "1.0", true))
+	fail_sync :: proc(dir: string) -> os.Error { return .Permission_Denied }
+	discard_sync_dir_hook = fail_sync
+	defer discard_sync_dir_hook = nil
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Failed)
+	testing.expect(t, os.is_dir(bak), "backup retained when discard marker dir sync fails")
+	testing.expect(t, os.exists(marker), "marker retained when discard marker dir sync fails")
+	discard_sync_dir_hook = nil
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Discarded)
+	testing.expect(t, !os.exists(bak), "backup removed once discard marker dir sync succeeds")
+	testing.expect(t, !os.exists(marker), "marker removed once discard marker dir sync succeeds")
 }
 
 @(test)

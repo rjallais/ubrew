@@ -666,6 +666,9 @@ Parked_Keg_Restore :: enum {
 // The rename itself is no-replace (renameat2/renameatx_np via platform),
 // so a destination recreated after the exists-check is preserved too; the
 // check is only an early exit for the common occupied case.
+@(private)
+discard_sync_dir_hook: proc(dir: string) -> os.Error
+
 restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string, defer_discard_marker := false) -> Parked_Keg_Restore {
 	data, merr := os.read_entire_file(marker_path, context.allocator)
 	if merr != nil {
@@ -686,6 +689,20 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		return .Not_Owned
 	}
 	if is_discard {
+		// Re-confirm the discard marker's directory entry is durable before
+		// deleting any files: write_file_atomic_sync may have renamed the
+		// marker over the old one and then failed its directory fsync.
+		marker_dir, _ := installer.claim_destination_dir(marker_path)
+		sync_err: os.Error
+		if discard_sync_dir_hook != nil {
+			sync_err = discard_sync_dir_hook(marker_dir)
+		} else {
+			sync_err = installer.sync_claim_dir(marker_dir)
+		}
+		if sync_err != nil && !installer.claim_sync_unsupported(sync_err) {
+			fmt.eprintf("Warning: could not sync discard marker directory %s: %v; backup and marker retained for retry\n", marker_dir, sync_err)
+			return .Failed
+		}
 		// Commit already persisted before deletion began: finish removing
 		// the backup (if still present) and marker, and never restore its
 		// potentially partial contents over a committed install.
