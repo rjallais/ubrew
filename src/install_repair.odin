@@ -666,7 +666,7 @@ Parked_Keg_Restore :: enum {
 // The rename itself is no-replace (renameat2/renameatx_np via platform),
 // so a destination recreated after the exists-check is preserved too; the
 // check is only an early exit for the common occupied case.
-restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string) -> Parked_Keg_Restore {
+restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: string, defer_discard_marker := false) -> Parked_Keg_Restore {
 	data, merr := os.read_entire_file(marker_path, context.allocator)
 	if merr != nil {
 		if merr == .Not_Exist {
@@ -701,9 +701,11 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 				return .Failed
 			}
 		}
-		if merr := os.remove(marker_path); merr != nil && merr != .Not_Exist {
-			fmt.eprintf("Warning: removed discard-marked backup %s but could not remove marker %s: %v\n", bak_path, marker_path, merr)
-			return .Failed
+		if !defer_discard_marker {
+			if merr := os.remove(marker_path); merr != nil && merr != .Not_Exist {
+				fmt.eprintf("Warning: removed discard-marked backup %s but could not remove marker %s: %v\n", bak_path, marker_path, merr)
+				return .Failed
+			}
 		}
 		return .Discarded
 	}

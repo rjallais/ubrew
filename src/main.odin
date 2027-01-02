@@ -5478,12 +5478,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         if idx := strings.last_index_byte(bak_version, '/'); idx >= 0 {
             bak_version = bak_version[idx + 1:]
         }
-        if !installer.write_file_atomic_sync(b.marker_path, installer.discard_backup_marker_text(owner_pid, bak_version)) {
+        bak_owned := is_ubrew_owned(b.bak_path)
+        if !installer.write_file_atomic_sync(b.marker_path, installer.discard_backup_marker_text(owner_pid, bak_version, bak_owned)) {
             parked_cleanup_pending = true
             fmt.eprintf("Warning: could not persist discard state for parked keg %s; retaining backup for recovery\n", b.bak_path)
             continue
         }
-        bak_owned := is_ubrew_owned(b.bak_path)
         if rerr := os.remove_all(b.bak_path); rerr != nil {
             // Keep the discard marker so recovery finishes deleting the
             // backup instead of restoring partial contents.

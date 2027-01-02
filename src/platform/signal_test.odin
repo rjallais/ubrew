@@ -448,12 +448,21 @@ test_cancellation_guard_preserves_mask_and_flags :: proc(t: ^testing.T) {
 		// Exact restore: handler, mask members, and flags.
 		// (Flag membership, not equality: the kernel may
 		// report extra bits such as SA_RESTORER on Linux.)
-		if posix.sigaction(.SIGINT, nil, &act) != .OK ||
-		   transmute(rawptr)act.sa_handler != transmute(rawptr)dummy ||
+		if posix.sigaction(.SIGINT, nil, &act) != .OK {
+			posix._exit(7)
+		}
+		// Darwin's sigaction query omits SA_RESETHAND from
+		// oact.sa_flags even when installed, so check RESETHAND
+		// only on platforms that report it.
+		resethand_ok := true
+		when ODIN_OS != .Darwin {
+			resethand_ok = .RESETHAND in act.sa_flags
+		}
+		if transmute(rawptr)act.sa_handler != transmute(rawptr)dummy ||
 		   posix.sigismember(&act.sa_mask, .SIGTERM) != 1 ||
 		   posix.sigismember(&act.sa_mask, .SIGUSR1) != 1 ||
 		   posix.sigismember(&act.sa_mask, .SIGUSR2) != 0 ||
-		   !(.RESETHAND in act.sa_flags) ||
+		   !resethand_ok ||
 		   !(.RESTART in act.sa_flags) {
 			posix._exit(7)
 		}

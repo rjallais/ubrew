@@ -3605,6 +3605,81 @@ test_recovery_preserves_committed_target_on_partial_discard_backup :: proc(t: ^t
 }
 
 @(test)
+test_consume_deferred_recovery_records_discarded_owned_backup_uninstall :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-discard-hist-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	old_hist := history.HISTORY_FILE
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	history.HISTORY_FILE = fmt.tprintf("%s/db/history.json", base)
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+		history.HISTORY_FILE = old_hist
+	}
+
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/2.0", foo_cellar)
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar)
+	bak_marker := fmt.tprintf("%s.active", bak)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/partial", bak), "half-deleted")
+	_ = os.write_entire_file_from_string(bak_marker, installer.discard_backup_marker_text("4242", "1.0", true))
+
+	payload := Deferred_Recovery_Payload{
+		pid = 4242,
+		name = "foo",
+		version = "2.0",
+		old_version = "1.0",
+		snapshot_name = "foo",
+		snapshot_failed_version = "2.0",
+		target_committed = true,
+		history_install_pending = true,
+		history_uninstall_pending = true,
+	}
+	testing.expect(t, persist_deferred_recovery(base, payload), "persist committed payload without removed_version")
+	testing.expect(t, consume_deferred_recovery("foo"), "consume finishes discarding backup and records history")
+	testing.expect(t, os.is_dir(keg), "committed replacement preserved")
+	testing.expect(t, !os.exists(bak), "partial discard-marked backup removed")
+	testing.expect(t, !os.exists(bak_marker), "discard marker removed after persisting removal fact")
+
+	names, entries := history.load(context.allocator)
+	defer history.destroy(&names, &entries)
+	foo_entries := entries["foo"]
+	testing.expect_value(t, len(foo_entries), 2)
+	if len(foo_entries) == 2 {
+		testing.expect(t, foo_entries[0].action == "uninstall" && foo_entries[0].version == "1.0", "discarded ubrew-owned backup records Uninstall first")
+		testing.expect(t, foo_entries[1].action == "install" && foo_entries[1].version == "2.0", "prior removal records Install")
+	}
+
+	testing.expect(t, consume_deferred_recovery("foo"), "second consume is a no-op")
+	names2, entries2 := history.load(context.allocator)
+	defer history.destroy(&names2, &entries2)
+	testing.expect_value(t, len(entries2["foo"]), 2)
+}
+
+@(test)
 test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)

@@ -125,6 +125,8 @@ test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
 	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Discarded)
 	testing.expect(t, !os.exists(marker), "absent discard backup marker removed")
 	testing.expect(t, !os.exists(orig), "absent discard backup never restored")
+	testing.expect(t, installer.marker_is_discard_owned(installer.discard_backup_marker_text("4242", "1.0", true)), "owned discard marker parsed")
+	testing.expect(t, !installer.marker_is_discard_owned(installer.discard_backup_marker_text("4242", "1.0", false)), "unowned discard marker parsed")
 }
 
 @(test)

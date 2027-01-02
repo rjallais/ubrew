@@ -4234,11 +4234,15 @@ recover_marker_owned_kegs :: proc(
 				// marker keeps the key spelling:
 				// restore_parked_keg then fails closed and
 				// retains both for retry.
+				marker_discard_owned := false
 				if marker_data, merr := os.read_entire_file(marker_path, context.temp_allocator); merr == nil {
-					if recorded := installer.marker_recorded_version(string(marker_data)); len(recorded) > 0 &&
+					marker_text := string(marker_data)
+					if recorded := installer.marker_recorded_version(marker_text); len(recorded) > 0 &&
 					   !strings.contains(recorded, "/") && recorded != "." && recorded != ".." {
 						ver = strings.clone(recorded, context.temp_allocator)
 					}
+					marker_discard_owned = installer.marker_is_discard(marker_text) &&
+						installer.marker_is_discard_owned(marker_text)
 					delete(marker_data, context.temp_allocator)
 				}
 				orig_path := fmt.tprintf("%s/%s", cellar_dir, ver)
@@ -4246,7 +4250,8 @@ recover_marker_owned_kegs :: proc(
 				// and never delete a keg recreated at orig_path meanwhile:
 				// the marker proves ownership of the backup, not of the
 				// destination (parked versions are never the target).
-				outcome := restore_parked_keg(bak_path, orig_path, marker_path, expected_pid)
+				defer_discard_marker := evidence_payload != nil
+				outcome := restore_parked_keg(bak_path, orig_path, marker_path, expected_pid, defer_discard_marker)
 				if outcome != .Not_Owned {
 					rec.parked_marker_owned = true
 				}
@@ -4301,8 +4306,46 @@ recover_marker_owned_kegs :: proc(
 					}
 				case .Discarded:
 					// Commit persisted before backup deletion began;
-					// recovery finished discarding the backup without
-					// restoring partial contents.
+					// persist the completed removal fact (including
+					// pre-deletion ownership captured in the marker)
+					// before dropping the discard marker so history
+					// settlement still records Uninstall.
+					if evidence_payload != nil {
+						persisted_ok := true
+						if len(ver) > 0 {
+							is_prior := len(old_version) > 0 && ver == old_version
+							updated := evidence_payload^
+							merged_version, merged_owned, merged_prior := merge_removed_facts(
+								updated.removed_version, updated.removed_ubrew_owned, updated.removed_prior,
+								ver, marker_discard_owned, is_prior, updated.old_version)
+							updated.removed_version = merged_version
+							updated.removed_ubrew_owned = merged_owned
+							updated.removed_prior = merged_prior
+							if merged_owned && !updated.history_uninstall_settled {
+								updated.history_uninstall_pending = true
+							}
+							if persist_deferred_recovery(installer.UBREW_ROOT, updated) {
+								prev_removed := evidence_payload.removed_version
+								if merged_version != prev_removed {
+									evidence_payload.removed_version = strings.clone(merged_version, context.allocator)
+									delete(prev_removed, context.allocator)
+								}
+								evidence_payload.removed_ubrew_owned = merged_owned
+								evidence_payload.removed_prior = merged_prior
+								evidence_payload.history_uninstall_pending = updated.history_uninstall_pending
+							} else {
+								persisted_ok = false
+								rec.incomplete = true
+								fmt.eprintf("Warning: could not persist discarded-backup removal evidence for %s %s; retaining marker %s for retry\n", name, ver, marker_path)
+							}
+						}
+						if persisted_ok {
+							if merr := os.remove(marker_path); merr != nil && merr != .Not_Exist {
+								rec.incomplete = true
+								fmt.eprintf("Warning: could not remove discard marker %s after persisting removal evidence; retaining recovery for retry\n", marker_path)
+							}
+						}
+					}
 				}
 			}
 		} else if rerr != .Not_Exist {

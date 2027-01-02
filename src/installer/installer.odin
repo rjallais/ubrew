@@ -4757,11 +4757,18 @@ marker_owner_pid :: proc(content: string) -> string {
 }
 
 DISCARD_MARKER_LINE :: "discard"
+DISCARD_OWNED_LINE  :: "owned"
 
-discard_backup_marker_text :: proc(pid, version: string) -> string {
+discard_backup_marker_text :: proc(pid, version: string, ubrew_owned := false) -> string {
 	key := recovery_version_key(version, 255 - len(".ubrew_bak_.active"))
 	if key == version {
+		if ubrew_owned {
+			return fmt.tprintf("%s\n%s\n%s\n", pid, DISCARD_MARKER_LINE, DISCARD_OWNED_LINE)
+		}
 		return fmt.tprintf("%s\n%s\n", pid, DISCARD_MARKER_LINE)
+	}
+	if ubrew_owned {
+		return fmt.tprintf("%s\n%s\n%s\n%s\n", pid, version, DISCARD_MARKER_LINE, DISCARD_OWNED_LINE)
 	}
 	return fmt.tprintf("%s\n%s\n%s\n", pid, version, DISCARD_MARKER_LINE)
 }
@@ -4769,6 +4776,15 @@ discard_backup_marker_text :: proc(pid, version: string) -> string {
 marker_is_discard :: proc(content: string) -> bool {
 	for line in strings.split_lines(content, context.temp_allocator) {
 		if strings.trim_space(line) == DISCARD_MARKER_LINE {
+			return true
+		}
+	}
+	return false
+}
+
+marker_is_discard_owned :: proc(content: string) -> bool {
+	for line in strings.split_lines(content, context.temp_allocator) {
+		if strings.trim_space(line) == DISCARD_OWNED_LINE {
 			return true
 		}
 	}
