@@ -48,18 +48,31 @@ is_safe_binary_name :: proc(name: string) -> bool {
 }
 
 is_safe_to_remove_dir :: proc(path: string) -> bool {
-	home := os.get_env("HOME", context.temp_allocator)
-	if path == "/" || path == "/opt" || path == "/usr" || path == "/usr/local" || path == "/home" || path == home {
+	if path == "/" || path == "/opt" || path == "/usr" || path == "/usr/local" || path == "/home" {
 		return false
 	}
+	norm := normalize_cask_artifact_path(path)
+	if len(norm) > 0 && (norm == "/opt" || norm == "/usr" || norm == "/usr/local" || norm == "/home") {
+		return false
+	}
+	home := os.get_env("HOME", context.temp_allocator)
 	if home != "" {
-		if path == fmt.tprintf("%s/Desktop", home) ||
-		   path == fmt.tprintf("%s/Downloads", home) ||
-		   path == fmt.tprintf("%s/Documents", home) ||
-		   path == fmt.tprintf("%s/.config", home) ||
-		   path == fmt.tprintf("%s/.local", home) ||
-		   path == fmt.tprintf("%s/.local/share", home) {
-			return false
+		protected := [7]string{
+			home,
+			fmt.tprintf("%s/Desktop", home),
+			fmt.tprintf("%s/Downloads", home),
+			fmt.tprintf("%s/Documents", home),
+			fmt.tprintf("%s/.config", home),
+			fmt.tprintf("%s/.local", home),
+			fmt.tprintf("%s/.local/share", home),
+		}
+		for p in protected {
+			if path == p || (len(norm) > 0 && norm == p) {
+				return false
+			}
+			if norm_p := normalize_cask_artifact_path(p); len(norm_p) > 0 && (path == norm_p || (len(norm) > 0 && norm == norm_p)) {
+				return false
+			}
 		}
 	}
 	return true
@@ -1788,7 +1801,6 @@ read_partial_claim_metadata :: proc(meta_path: string) -> (base, record_digest, 
 // sibling in target_path's directory, syncs it, and renames it
 // over target_path so any existing recovery record stays intact
 // if writing the replacement fails.
-@(private)
 write_file_atomic_sync :: proc(target_path, content: string) -> bool {
 	dir, _ := claim_destination_dir(target_path)
 	f, ferr := os.create_temp_file(dir, ".ubrew-meta-*")
@@ -4744,6 +4756,25 @@ marker_owner_pid :: proc(content: string) -> string {
 	return trimmed
 }
 
+DISCARD_MARKER_LINE :: "discard"
+
+discard_backup_marker_text :: proc(pid, version: string) -> string {
+	key := recovery_version_key(version, 255 - len(".ubrew_bak_.active"))
+	if key == version {
+		return fmt.tprintf("%s\n%s\n", pid, DISCARD_MARKER_LINE)
+	}
+	return fmt.tprintf("%s\n%s\n%s\n", pid, version, DISCARD_MARKER_LINE)
+}
+
+marker_is_discard :: proc(content: string) -> bool {
+	for line in strings.split_lines(content, context.temp_allocator) {
+		if strings.trim_space(line) == DISCARD_MARKER_LINE {
+			return true
+		}
+	}
+	return false
+}
+
 // marker_recorded_version returns the full version a marker
 // recorded on its second line, or "" when it recorded none
 // (the filename key spells the version in full).
@@ -4753,7 +4784,15 @@ marker_recorded_version :: proc(content: string) -> string {
 	if idx < 0 {
 		return ""
 	}
-	return strings.trim_space(trimmed[idx + 1:])
+	rest := trimmed[idx + 1:]
+	if next := strings.index_byte(rest, '\n'); next >= 0 {
+		rest = rest[:next]
+	}
+	second := strings.trim_space(rest)
+	if second == DISCARD_MARKER_LINE {
+		return ""
+	}
+	return second
 }
 
 // bottle_stage_prefix names an extraction stage directory inside the
@@ -7392,6 +7431,10 @@ prior_manifest_removes_target :: proc(dest: string, prior_records: []Cask_Artifa
 // replacement validation and install_cask_locked share one policy.
 @(private)
 generic_dir_destination_check :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> (action: Generic_Dir_Action, allowed: bool) {
+	normalized := normalize_cask_artifact_path(dest)
+	if len(normalized) == 0 || !is_safe_to_remove_dir(normalized) {
+		return .Proceed, false
+	}
 	fi, ferr := os.lstat(dest, context.temp_allocator)
 	if ferr != nil {
 		return .Proceed, ferr == .Not_Exist
@@ -7413,10 +7456,6 @@ generic_dir_destination_check :: proc(dest: string, prior_records: []Cask_Artifa
 	if !is_safe_to_remove_dir(dest) {
 		return .Proceed, false
 	}
-	normalized := normalize_cask_artifact_path(dest)
-	if len(normalized) == 0 {
-		return .Proceed, false
-	}
 	proven_ours :: proc(records: []Cask_Artifact_Record, normalized, dest: string) -> bool {
 		for record in records {
 			if record.path == normalized && record.tree && len(record.digest) > 0 {
@@ -7434,8 +7473,107 @@ generic_dir_destination_check :: proc(dest: string, prior_records: []Cask_Artifa
 }
 
 @(private)
+find_matching_tree_record :: proc(records: []Cask_Artifact_Record, normalized, target_path: string) -> (Cask_Artifact_Record, bool) {
+	if len(records) == 0 {
+		return {}, false
+	}
+	current_digest, digest_ok := cask_artifact_digest(target_path, true)
+	if !digest_ok {
+		return {}, false
+	}
+	for record in records {
+		if record.path == normalized && record.tree && !record.symlink && len(record.digest) > 0 && current_digest == record.digest {
+			return record, true
+		}
+	}
+	return {}, false
+}
+
+@(private)
+recover_generic_dir_claims :: proc(index: ^Stranded_Claim_Index, normalized: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record) -> bool {
+	seen := make([dynamic]string, context.temp_allocator)
+	recover_from := proc(index: ^Stranded_Claim_Index, normalized: string, records: []Cask_Artifact_Record, seen: ^[dynamic]string) -> bool {
+		for record in records {
+			if record.path != normalized || !record.tree || record.symlink || len(record.digest) == 0 {
+				continue
+			}
+			duplicate := false
+			for d in seen^ {
+				if d == record.digest {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
+			append(seen, record.digest)
+			if !recover_copied_artifact_claims(index, record) {
+				return false
+			}
+		}
+		return true
+	}
+	if !recover_from(index, normalized, prior_records, &seen) {
+		return false
+	}
+	if current_records != nil && !recover_from(index, normalized, current_records[:], &seen) {
+		return false
+	}
+	return true
+}
+
+@(private)
 generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Artifact_Record, current_records: ^[dynamic]Cask_Artifact_Record = nil) -> bool {
-	action, allowed := generic_dir_destination_check(dest, prior_records, current_records)
+	normalized := normalize_cask_artifact_path(dest)
+	if len(normalized) == 0 || !is_safe_to_remove_dir(normalized) {
+		return false
+	}
+	claim_index: Stranded_Claim_Index
+	stranded_claim_index_init(&claim_index)
+	defer stranded_claim_index_destroy(&claim_index)
+	// Settle any stranded .ubrew-remove- claim before accepting an absent
+	// destination or inspecting a present one (recover_copied_artifact_claims
+	// acquires the destination lock itself).
+	if !recover_generic_dir_claims(&claim_index, normalized, prior_records, current_records) {
+		return false
+	}
+	if marker_record_digest, marker_remaining, marker_ok := read_partial_remove_marker(normalized); marker_ok {
+		lock_fd, lock_ok := claim_dir_lock_guard(normalized)
+		if !lock_ok {
+			return false
+		}
+		defer release_claim_dir_lock(lock_fd)
+		if marker_record_digest, marker_remaining, marker_ok = read_partial_remove_marker(normalized); marker_ok {
+			if _, ferr := os.lstat(normalized, context.temp_allocator); ferr == .Not_Exist {
+				if !remove_partial_remove_marker(normalized) {
+					return false
+				}
+			} else if ferr != nil {
+				return false
+			} else {
+				current_digest, digest_ok := cask_artifact_digest(normalized, true)
+				owned_remainder := digest_ok &&
+					(current_digest == marker_record_digest ||
+						(len(marker_remaining) > 0 && current_digest == marker_remaining))
+				if !owned_remainder {
+					return false
+				}
+				if !write_partial_remove_marker(normalized, marker_record_digest, "") {
+					return false
+				}
+				if !remove_cask_artifact(normalized, true) {
+					remaining_digest, _ := cask_artifact_digest(normalized, true)
+					_ = write_partial_remove_marker(normalized, marker_record_digest, remaining_digest)
+					return false
+				}
+				if !remove_partial_remove_marker(normalized) {
+					return false
+				}
+			}
+		}
+	}
+	action, allowed := generic_dir_destination_check(normalized, prior_records, current_records)
 	if !allowed {
 		return false
 	}
@@ -7443,9 +7581,82 @@ generic_dir_destination_prepare :: proc(dest: string, prior_records: []Cask_Arti
 	case .Proceed:
 		return true
 	case .Remove_Empty:
-		return os.remove(dest) == nil
+		return os.remove(normalized) == nil
 	case .Remove_Tree:
-		return os.remove_all(dest) == nil
+		lock_fd, lock_ok := claim_dir_lock_guard(normalized)
+		if !lock_ok {
+			return false
+		}
+		defer release_claim_dir_lock(lock_fd)
+		// Re-check under the destination lock, then claim the tree under the
+		// shared .ubrew-remove- infrastructure and re-verify its digest before
+		// deleting so content added after the initial check is restored and
+		// interrupted deletions remain recoverable.
+		recheck_action, recheck_allowed := generic_dir_destination_check(normalized, prior_records, current_records)
+		if !recheck_allowed {
+			return false
+		}
+		switch recheck_action {
+		case .Proceed:
+			return true
+		case .Remove_Empty:
+			return os.remove(normalized) == nil
+		case .Remove_Tree:
+		}
+		claim_path, meta_path, claim_result := claim_destination(&claim_index, ".ubrew-remove-", normalized)
+		switch claim_result {
+		case .Claimed:
+		case .Unsupported:
+			warn_rename_no_replace_unsupported(&claim_index)
+			matched_record, matched_ok := find_matching_tree_record(prior_records, normalized, normalized)
+			if !matched_ok && current_records != nil {
+				matched_record, matched_ok = find_matching_tree_record(current_records[:], normalized, normalized)
+			}
+			if !matched_ok {
+				return false
+			}
+			if !write_partial_remove_marker(normalized, matched_record.digest, "") {
+				return false
+			}
+			if remove_cask_artifact(normalized, true) {
+				return remove_partial_remove_marker(normalized)
+			}
+			remaining_digest, _ := cask_artifact_digest(normalized, true)
+			_ = write_partial_remove_marker(normalized, matched_record.digest, remaining_digest)
+			return false
+		case .Failed, .Exhausted:
+			return false
+		}
+		defer note_claim_operation_complete(claim_path, meta_path)
+		matched_record, matched_ok := find_matching_tree_record(prior_records, normalized, claim_path)
+		if !matched_ok && current_records != nil {
+			matched_record, matched_ok = find_matching_tree_record(current_records[:], normalized, claim_path)
+		}
+		if !matched_ok {
+			if restore_claim(&claim_index, claim_path, normalized) {
+				_ = remove_claim_metadata(meta_path)
+			} else {
+				fmt.eprintf("Warning: destination %s changed during replacement; claimed tree retained at %s\n", normalized, claim_path)
+			}
+			return false
+		}
+		_, base := claim_destination_dir(normalized)
+		partial_meta_path, meta_ok := write_partial_claim_metadata(claim_path, base, matched_record.digest, "")
+		if !meta_ok {
+			if restore_claim(&claim_index, claim_path, normalized) {
+				_ = remove_claim_metadata(meta_path)
+			} else {
+				fmt.eprintf("Warning: could not persist partial-removal metadata for %s; claimed tree retained at %s\n", normalized, claim_path)
+			}
+			return false
+		}
+		if !remove_cask_artifact(claim_path, true) {
+			remaining_digest, _ := cask_artifact_digest(claim_path, true)
+			_, _ = write_partial_claim_metadata(claim_path, base, matched_record.digest, remaining_digest)
+			fmt.eprintf("Warning: partial removal of %s retained at %s for retry\n", normalized, claim_path)
+			return false
+		}
+		return remove_claim_metadata(partial_meta_path) && remove_claim_metadata(meta_path)
 	}
 	return false
 }

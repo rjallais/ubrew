@@ -9,6 +9,7 @@ package installer
 
 import "base:runtime"
 import "core:c"
+import "core:c/libc"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -509,6 +510,10 @@ test_cellar :: proc(t: ^testing.T, name: string) -> string {
 	os.remove_all(base)
 	if err := os.make_directory_all(base); err != nil {
 		testing.fail_now(t, "could not create test root")
+	}
+	if canon_c := canonical_realpath(base); canon_c != nil {
+		defer libc.free(rawptr(canon_c))
+		return strings.clone(string(canon_c), context.temp_allocator)
 	}
 	return base
 }
@@ -2659,6 +2664,66 @@ test_generic_dir_destination_prepare :: proc(t: ^testing.T) {
 	testing.expect(t, !generic_dir_destination_prepare(file_dest, nil),
 		"file destination refused")
 	testing.expect(t, os.is_file(file_dest), "file destination preserved")
+	testing.expect(t, !generic_dir_destination_prepare("/usr/local/", nil),
+		"protected normalized directory refused even before absent/empty check")
+
+	// Trailing-slash spelling computes the claim beside the normalized
+	// destination rather than inside the directory being renamed.
+	_ = os.remove_all(dest)
+	mkdir_p(t, dest)
+	write_test_file(t, fmt.tprintf("%s/user-settings", dest), "mine")
+	testing.expect(t, generic_dir_destination_prepare(fmt.tprintf("%s/", dest), prior),
+		"trailing-slash proven own tree cleared for reinstall")
+	testing.expect(t, !os.exists(dest), "trailing-slash own tree removed before copy")
+
+	// Stranded .ubrew-remove- claim with matching partial-removal metadata
+	// is settled before accepting an absent destination.
+	dead_pid := dead_claim_pid()
+	claim_dir := fmt.tprintf("%s/config", base)
+	claim_path := fmt.tprintf("%s/.ubrew-remove-%d-1", claim_dir, dead_pid)
+	mkdir_p(t, claim_path)
+	write_test_file(t, fmt.tprintf("%s/user-settings", claim_path), "mine")
+	testing.expect(t, write_claim_metadata(fmt.tprintf("%s%s", claim_path, CLAIM_METADATA_SUFFIX), claim_dir, "app") == nil,
+		"seed base claim metadata")
+	partial_meta, partial_ok := write_partial_claim_metadata(claim_path, "app", digest, digest)
+	testing.expect(t, partial_ok, "seed partial claim metadata")
+	testing.expect(t, generic_dir_destination_prepare(dest, prior),
+		"stranded matching claim settled before accepting absent destination")
+	testing.expect(t, !os.exists(claim_path), "stranded claim tree removed")
+	testing.expect(t, !os.exists(partial_meta), "partial claim metadata removed")
+
+	// Ambiguous empty-remainder partial claim keeps destination refused.
+	ambig_path := fmt.tprintf("%s/.ubrew-remove-%d-2", claim_dir, dead_pid)
+	mkdir_p(t, ambig_path)
+	write_test_file(t, fmt.tprintf("%s/user-settings", ambig_path), "changed")
+	testing.expect(t, write_claim_metadata(fmt.tprintf("%s%s", ambig_path, CLAIM_METADATA_SUFFIX), claim_dir, "app") == nil,
+		"seed ambiguous claim metadata")
+	ambig_meta, ambig_ok := write_partial_claim_metadata(ambig_path, "app", digest, "")
+	testing.expect(t, ambig_ok, "seed ambiguous empty-remainder metadata")
+	testing.expect(t, !generic_dir_destination_prepare(dest, prior),
+		"ambiguous empty-remainder claim blocks reinstall")
+	testing.expect(t, os.is_dir(ambig_path), "ambiguous claim retained")
+	testing.expect(t, os.exists(ambig_meta), "ambiguous metadata retained")
+	_ = os.remove_all(ambig_path)
+	_ = os.remove(ambig_meta)
+	_ = os.remove(fmt.tprintf("%s%s", ambig_path, CLAIM_METADATA_SUFFIX))
+
+	// Verified partial-removal marker (unsupported-claim fallback) resumes
+	// removal under the lock; ambiguous or changed trees stay refused.
+	mkdir_p(t, dest)
+	write_test_file(t, fmt.tprintf("%s/user-settings", dest), "mine")
+	testing.expect(t, write_partial_remove_marker(dest, digest, digest), "seed verified partial-remove marker")
+	testing.expect(t, generic_dir_destination_prepare(dest, prior), "verified partial removal resumed")
+	testing.expect(t, !os.exists(dest), "partial-remove tree deleted")
+	_, _, still_marked := read_partial_remove_marker(dest)
+	testing.expect(t, !still_marked, "partial-remove marker cleared")
+
+	mkdir_p(t, dest)
+	write_test_file(t, fmt.tprintf("%s/user-settings", dest), "changed")
+	testing.expect(t, write_partial_remove_marker(dest, digest, ""), "seed ambiguous partial-remove marker")
+	testing.expect(t, !generic_dir_destination_prepare(dest, prior), "ambiguous partial-remove marker refused")
+	testing.expect(t, os.is_dir(dest), "ambiguous partial-remove tree preserved")
+	_ = remove_partial_remove_marker(dest)
 }
 
 // An interrupted sweep's stranded claim hiding a competitor's

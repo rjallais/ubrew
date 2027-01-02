@@ -4102,6 +4102,8 @@ Ruby_Comment_Scan_State :: struct {
 	prev_word_len:          int,  // word ending at prev_nonspace, capped past the buffer
 	prev_word:              [128]byte,
 	prev_word_before:       byte, // prev_nonspace before prev_word started
+	prev_word_before_2:     byte, // prev_nonspace before prev_word_before
+	prev_nonspace_2:        byte, // nonspace byte before prev_nonspace
 	// locals/history: locals in scope at the logical line's start
 	// (seeded by the caller from the tracker) and the bytes fed so
 	// far, so a '%' after a local assigned earlier in the logical
@@ -4151,6 +4153,16 @@ ruby_comment_snapshot_record :: proc(stack: ^[dynamic]Ruby_Comment_Snapshot, pos
 	append(stack, Ruby_Comment_Snapshot{pos = pos, state = state})
 }
 
+@(private)
+ruby_comment_word_is_receiver :: proc(state: ^Ruby_Comment_Scan_State) -> bool {
+	return state.prev_word_before == '.' || (state.prev_word_before == ':' && state.prev_word_before_2 == ':')
+}
+
+@(private)
+ruby_comment_word_is_sigil :: proc(state: ^Ruby_Comment_Scan_State) -> bool {
+	return state.prev_word_before == '@' || state.prev_word_before == '$'
+}
+
 // ruby_comment_scan_regexp_opener reports whether a '/' at the
 // current scan position opens a regexp literal, mirroring
 // regexp_literal_end's lookbehind: after an operand end it is
@@ -4162,11 +4174,18 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 		return true
 	}
 	if is_ident_start(prev) || (prev >= '0' && prev <= '9') {
+		if ruby_comment_word_is_sigil(state) {
+			return false // @next / 2, $next / 2 are completed sigil operands
+		}
 		word := string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))])
-		switch word {
-		case "return", "if", "elsif", "unless", "while", "until",
-		     "when", "case", "and", "or", "not":
-			return state.prev_word_len <= 6
+		is_receiver := ruby_comment_word_is_receiver(state)
+		if !is_receiver {
+			switch word {
+			case "return", "yield", "super", "break", "next",
+			     "if", "elsif", "unless", "while", "until",
+			     "when", "case", "and", "or", "not":
+				return state.prev_word_len <= 6
+			}
 		}
 		// Command-style method call (`puts /{/`): a lowercase
 		// method name that is not a known local, separated
@@ -4179,10 +4198,10 @@ ruby_comment_scan_regexp_opener :: proc(state: ^Ruby_Comment_Scan_State) -> bool
 		if !(state.last_byte == ' ' || state.last_byte == '\t') {
 			return false
 		}
-		if word[0] < 'a' || word[0] > 'z' || ruby_is_keyword(word) {
+		if word[0] < 'a' || word[0] > 'z' || (!is_receiver && ruby_is_keyword(word)) {
 			return false
 		}
-		if state.prev_word_before == '.' {
+		if is_receiver {
 			return true // receiver-qualified method name
 		}
 		return !ruby_comment_percent_local_operand(state)
@@ -4303,11 +4322,16 @@ ruby_comment_stack_scan_byte :: proc(
 			if !state.prev_literal_operand && ruby_comment_scan_regexp_opener(state) {
 				command_pending := false
 				if is_ident_start(state.prev_nonspace) {
-					switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
-					case "return", "if", "elsif", "unless", "while", "until",
-					     "when", "case", "and", "or", "not":
-					case:
+					if ruby_comment_word_is_receiver(state) {
 						command_pending = true
+					} else {
+						switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
+						case "return", "yield", "super", "break", "next",
+						     "if", "elsif", "unless", "while", "until",
+						     "when", "case", "and", "or", "not":
+						case:
+							command_pending = true
+						}
 					}
 				}
 				_ = ruby_interp_stack_push(
@@ -4644,11 +4668,16 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 				state.kind = .Regexp
 				state.regexp_command_pending = false
 				if is_ident_start(state.prev_nonspace) {
-					switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
-					case "return", "if", "elsif", "unless", "while", "until",
-					     "when", "case", "and", "or", "not":
-					case:
+					if ruby_comment_word_is_receiver(state) {
 						state.regexp_command_pending = true
+					} else {
+						switch string(state.prev_word[:min(state.prev_word_len, len(state.prev_word))]) {
+						case "return", "yield", "super", "break", "next",
+						     "if", "elsif", "unless", "while", "until",
+						     "when", "case", "and", "or", "not":
+						case:
+							state.regexp_command_pending = true
+						}
 					}
 				}
 				state.escaped = false
@@ -5089,11 +5118,14 @@ ruby_comment_scan_byte :: proc(state: ^Ruby_Comment_Scan_State, c: byte) -> bool
 			}
 		} else {
 			state.prev_word_before = state.prev_nonspace
+			state.prev_word_before_2 = state.prev_nonspace_2
 			state.prev_word[0] = c
 			state.prev_word_len = 1
 		}
+		state.prev_nonspace_2 = state.prev_nonspace
 		state.prev_nonspace = c
 	} else {
+		state.prev_nonspace_2 = state.prev_nonspace
 		state.prev_nonspace = c
 		state.prev_word_len = 0
 	}
@@ -6512,16 +6544,6 @@ ruby_record_regexp_capture_names :: proc(literal: string, set: ^Ruby_Local_Set, 
 	for i := 0; i < len(literal); i += 1 {
 		c := literal[i]
 		if c == '\\' {
-			if i + 1 < len(literal) && literal[i + 1] == 'Q' && !in_class {
-				// \Q...\E quotes literal text.
-				end := strings.index(literal[i + 2:], "\\E")
-				if end < 0 {
-					break
-				}
-				i = i + 2 + end + 1 // loop adds one more
-				class_first = false
-				continue
-			}
 			i += 1
 			class_first = false
 			continue
@@ -8072,12 +8094,19 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, ope
 				start -= 1
 			}
 			word := s[start + 1:k + 1]
-			keywords := []string{"return", "if", "elsif", "unless", "while", "until", "when", "case", "and", "or", "not"}
+			recv_pos := start
+			for recv_pos >= 0 && (s[recv_pos] == ' ' || s[recv_pos] == '\t') {
+				recv_pos -= 1
+			}
+			receiver := recv_pos >= 0 && (s[recv_pos] == '.' || (recv_pos >= 1 && s[recv_pos] == ':' && s[recv_pos - 1] == ':'))
+			keywords := []string{"return", "yield", "super", "break", "next", "if", "elsif", "unless", "while", "until", "when", "case", "and", "or", "not"}
 			is_keyword := false
-			for kw in keywords {
-				if word == kw {
-					is_keyword = true
-					break
+			if !receiver {
+				for kw in keywords {
+					if word == kw {
+						is_keyword = true
+						break
+					}
 				}
 			}
 			if !is_keyword {
@@ -8092,9 +8121,8 @@ regexp_literal_end_depth :: proc(s: string, i, depth: int, locals: []string, ope
 				command_arg := k + 1 < i && i + 1 < len(s) &&
 					s[i + 1] != ' ' && s[i + 1] != '\t' && s[i + 1] != '=' &&
 					word[0] >= 'a' && word[0] <= 'z' &&
-					!ruby_is_keyword(word)
+					(receiver || !ruby_is_keyword(word))
 				if command_arg {
-					receiver := start >= 0 && s[start] == '.'
 					if receiver {
 						// fall through: regexp literal
 					} else if operand_local_override >= 0 {

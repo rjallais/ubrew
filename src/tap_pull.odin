@@ -453,6 +453,26 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		}
 		return i, false
 	}
+	// skip_option_operand advances past an option's separate operand word,
+	// skipping any intervening redirections and any separate target consumed
+	// by a redirection glued to the operand itself (e.g. `env -u FOO> "$LOG" ssh`).
+	skip_option_operand :: proc(words: []string, idx: int) -> int {
+		pos := idx
+		for pos < len(words) {
+			if is_redirection, attached := tap_shell_redirection(words[pos]); is_redirection {
+				if !attached && pos + 1 < len(words) {
+					pos += 2
+				} else {
+					pos += 1
+				}
+				continue
+			}
+			_, arg_redir := tap_shell_split_glued_redirection(words[pos])
+			arg_step := 2 if len(arg_redir) > 0 && tap_glued_redirection_needs_target(arg_redir) && pos + 1 < len(words) else 1
+			return pos + arg_step
+		}
+		return pos
+	}
 	i := 0
 	// Shell assignments are recognized only in leading command
 	// position. Behind env/command/exec an assignment-shaped
@@ -464,15 +484,18 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 			i = next
 			continue
 		}
-		word := tap_shell_decode(words[i])
-		if at_command_start && is_shell_assignment(words[i]) {
+		raw_word, glued_redir := tap_shell_split_glued_redirection(words[i])
+		skip_redir_target := len(glued_redir) > 0 && tap_glued_redirection_needs_target(glued_redir)
+		step := 2 if skip_redir_target && i + 1 < len(words) else 1
+		word := tap_shell_decode(raw_word)
+		if at_command_start && is_shell_assignment(raw_word) {
 			// An assignment value may expand; it cannot change
 			// which program follows.
-			i += 1
+			i += step
 			continue
 		}
 		at_command_start = false
-		if tap_shell_word_expandable(words[i]) {
+		if tap_shell_word_expandable(raw_word) {
 			if syntactic {
 				return i, false
 			}
@@ -480,14 +503,17 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 		}
 		switch basename(word) {
 		case "env", "env.exe":
-			i += 1
+			i += step
 			after_terminator := false
 			env_loop: for i < len(words) {
 				if next, skipped := skip_redirection(words, i); skipped {
 					i = next
 					continue
 				}
-				w := tap_shell_decode(words[i])
+				raw_w, w_redir := tap_shell_split_glued_redirection(words[i])
+				w_skip_target := len(w_redir) > 0 && tap_glued_redirection_needs_target(w_redir)
+				w_step := 2 if w_skip_target && i + 1 < len(words) else 1
+				w := tap_shell_decode(raw_w)
 				if after_terminator {
 					// `env -- FOO=bar ssh`: `--` ends env's
 					// options, but assignments after it are
@@ -499,7 +525,7 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 					// here; anything else (including -S) is
 					// the program.
 					if is_assignment(w) {
-						i += 1
+						i += w_step
 						continue
 					}
 					break env_loop
@@ -541,16 +567,16 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 				// (env "$MY_SSH").
 				switch {
 				case w == "--":
-					i += 1
+					i += w_step
 					after_terminator = true
 				case is_assignment(w):
-					i += 1
+					i += w_step
 				case w == "-i" || w == "--ignore-environment" || w == "-0" || w == "--null" || w == "-" || w == "-v" || w == "--debug" || w == "--list-signal-handling" || w == "--default-signal" || w == "--ignore-signal" || w == "--block-signal":
-					i += 1
+					i += w_step
 				case w == "-u" || w == "--unset" || w == "-C" || w == "--chdir":
-					i += 2
+					i = skip_option_operand(words, i + w_step)
 				case strings.has_prefix(w, "--unset=") || strings.has_prefix(w, "--chdir=") || strings.has_prefix(w, "--default-signal=") || strings.has_prefix(w, "--ignore-signal=") || strings.has_prefix(w, "--block-signal="):
-					i += 1
+					i += w_step
 				case len(w) > 2 && w[0] == '-' && w[1] != '-':
 					// Short-option cluster: -i/-0 are flags; -u/-C
 					// take the rest of the word or the next word.
@@ -568,7 +594,7 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 						}
 					}
 					if !valid {
-						if tap_shell_word_expandable(words[i]) {
+						if tap_shell_word_expandable(raw_w) {
 							// Not a proven env option: the
 							// expandable word may be the
 							// executable (env "$MY_SSH"
@@ -581,9 +607,9 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 						}
 						return -1, false
 					}
-					i += 2 if consumed_next else 1
+					i = skip_option_operand(words, i + w_step) if consumed_next else i + w_step
 				case strings.has_prefix(w, "-"):
-					if tap_shell_word_expandable(words[i]) {
+					if tap_shell_word_expandable(raw_w) {
 						if syntactic {
 							return i, false
 						}
@@ -595,15 +621,18 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 				}
 			}
 		case "command":
-			i += 1
+			i += step
 			for i < len(words) {
 				if next, skipped := skip_redirection(words, i); skipped {
 					i = next
 					continue
 				}
-				w := tap_shell_decode(words[i])
+				raw_w, w_redir := tap_shell_split_glued_redirection(words[i])
+				w_skip_target := len(w_redir) > 0 && tap_glued_redirection_needs_target(w_redir)
+				w_step := 2 if w_skip_target && i + 1 < len(words) else 1
+				w := tap_shell_decode(raw_w)
 				if w == "-p" || w == "--" {
-					i += 1
+					i += w_step
 					if w == "--" {
 						break
 					}
@@ -615,26 +644,29 @@ tap_ssh_program_index_detailed :: proc(words: []string, syntactic := false) -> (
 				break
 			}
 		case "exec":
-			i += 1
+			i += step
 			exec_loop: for i < len(words) {
 				if next, skipped := skip_redirection(words, i); skipped {
 					i = next
 					continue
 				}
-				w := tap_shell_decode(words[i])
+				raw_w, w_redir := tap_shell_split_glued_redirection(words[i])
+				w_skip_target := len(w_redir) > 0 && tap_glued_redirection_needs_target(w_redir)
+				w_step := 2 if w_skip_target && i + 1 < len(words) else 1
+				w := tap_shell_decode(raw_w)
 				switch {
 				case w == "-c" || w == "-l" || w == "-cl" || w == "-lc":
-					i += 1
+					i += w_step
 				case w == "--":
-					i += 1
+					i += w_step
 					// The program follows, but it may itself be a
 					// transparent prefix (`exec -- env ... ssh`):
 					// keep unwrapping instead of selecting it.
 					break exec_loop
 				case w == "-a":
-					i += 2
+					i = skip_option_operand(words, i + w_step)
 				case strings.has_prefix(w, "-a") && len(w) > 2:
-					i += 1
+					i += w_step
 				case strings.has_prefix(w, "-"):
 					return -1, false
 				case:

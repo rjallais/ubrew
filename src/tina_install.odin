@@ -3738,6 +3738,35 @@ inspect_dir :: proc(path: string) -> Dir_Inspection {
 // retained evidence already on disk does not cover it, since that
 // copy may still carry the commitment and pending Install.
 @(private)
+has_owned_discard_backup_marker :: proc(cellar_dir, expected_pid: string) -> (has_discard, unknown: bool) {
+	infos, rerr := os.read_directory_by_path(cellar_dir, 0, context.allocator)
+	if rerr != nil {
+		return false, rerr != .Not_Exist
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	prefix :: ".ubrew_bak_"
+	for info in infos {
+		if info.type != .Regular || !strings.has_prefix(info.name, prefix) || !strings.has_suffix(info.name, ".active") {
+			continue
+		}
+		data, merr := os.read_entire_file(fmt.tprintf("%s/%s", cellar_dir, info.name), context.allocator)
+		if merr != nil {
+			if merr != .Not_Exist {
+				unknown = true
+			}
+			continue
+		}
+		text := string(data)
+		matched := installer.marker_owner_pid(text) == expected_pid && installer.marker_is_discard(text)
+		delete(data, context.allocator)
+		if matched {
+			return true, false
+		}
+	}
+	return false, unknown
+}
+
+@(private)
 recover_marker_owned_kegs :: proc(
 	name, version, old_version, expected_pid: string,
 	target_retained := false,
@@ -3888,36 +3917,53 @@ recover_marker_owned_kegs :: proc(
 					// (conclusive Mismatch, or a distinct old
 					// keg still present to roll back to).
 					parked_state := inspect_path(parked_path)
-					if parked_state != .Present {
-						record_state := keg_record_or_keg_only_state(name, version, target_path)
-						opt_state := opt_links_point_to_keg_state(name, target_path)
-						// Retention matters when the target may be
-						// the sole copy: a fresh install, a
-						// same-version reinstall, or a forced
-						// replacement whose parked old keg is
-						// already deleted. When a distinct old keg
-						// is still present, cleanup is a rollback
-						// to it (retained-target evidence below
-						// still prevents a later miscommit), so
-						// an uninspectable opt link there keeps
-						// the existing partial-cleanup progress.
-						sole_copy := len(old_version) == 0 || old_version == version ||
-							inspect_dir(fmt.tprintf("%s/%s", cellar_dir, old_version)) != .Directory
-						if parked_state == .Absent {
-							signal_committed = record_state == .Match && opt_state == .Match
-							selection_unknown = sole_copy &&
-								record_state != .Mismatch && opt_state != .Mismatch &&
-								(record_state == .Unknown || opt_state == .Unknown)
-							if selection_unknown {
-								fmt.eprintf("Warning: could not inspect selection for %s %s; retaining recovery for retry\n", name, version)
-								rec.incomplete = true
-							}
+					if parked_state == .Present {
+						discard_committed, discard_unknown := has_owned_discard_backup_marker(cellar_dir, expected_pid)
+						if discard_committed {
+							// An owned discard-marked backup is only written after
+							// replacement succeeded and old-keg unlinking finished,
+							// so recovery must preserve the committed target and let
+							// the backup loop finish discarding the partial backup.
+							signal_committed = true
+						} else if discard_unknown {
+							parked_unknown = true
+							rec.incomplete = true
+						}
+					} else {
+						discard_committed, discard_unknown := has_owned_discard_backup_marker(cellar_dir, expected_pid)
+						if discard_committed {
+							signal_committed = true
 						} else {
-							parked_unknown = !committed_evidence && sole_copy &&
-								record_state != .Mismatch && opt_state != .Mismatch
-							if parked_unknown {
-								fmt.eprintf("Warning: could not inspect parked backup %s; retaining recovery for retry\n", parked_path)
-								rec.incomplete = true
+							record_state := keg_record_or_keg_only_state(name, version, target_path)
+							opt_state := opt_links_point_to_keg_state(name, target_path)
+							// Retention matters when the target may be
+							// the sole copy: a fresh install, a
+							// same-version reinstall, or a forced
+							// replacement whose parked old keg is
+							// already deleted. When a distinct old keg
+							// is still present, cleanup is a rollback
+							// to it (retained-target evidence below
+							// still prevents a later miscommit), so
+							// an uninspectable opt link there keeps
+							// the existing partial-cleanup progress.
+							sole_copy := len(old_version) == 0 || old_version == version ||
+								inspect_dir(fmt.tprintf("%s/%s", cellar_dir, old_version)) != .Directory
+							if parked_state == .Absent {
+								signal_committed = record_state == .Match && opt_state == .Match
+								selection_unknown = sole_copy &&
+									record_state != .Mismatch && opt_state != .Mismatch &&
+									(record_state == .Unknown || opt_state == .Unknown)
+								if selection_unknown {
+									fmt.eprintf("Warning: could not inspect selection for %s %s; retaining recovery for retry\n", name, version)
+									rec.incomplete = true
+								}
+							} else {
+								parked_unknown = !committed_evidence && (sole_copy || discard_unknown) &&
+									record_state != .Mismatch && opt_state != .Mismatch
+								if parked_unknown {
+									fmt.eprintf("Warning: could not inspect parked backup %s; retaining recovery for retry\n", parked_path)
+									rec.incomplete = true
+								}
 							}
 						}
 					}
@@ -4253,6 +4299,10 @@ recover_marker_owned_kegs :: proc(
 						rec.old_keg_preserved = true
 					rec.preserved_version = old_version
 					}
+				case .Discarded:
+					// Commit persisted before backup deletion began;
+					// recovery finished discarding the backup without
+					// restoring partial contents.
 				}
 			}
 		} else if rerr != .Not_Exist {

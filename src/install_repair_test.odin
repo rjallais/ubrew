@@ -108,6 +108,23 @@ test_restore_parked_keg_preserves_recreated_destination :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(marker, transmute([]u8)string("9999\n"))
 	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Not_Owned)
 	testing.expect(t, os.exists(marker), "foreign marker retained")
+
+	// Discard-marked backup after partial deletion: recovery finishes
+	// deleting backup and marker and never restores partial contents.
+	_ = os.remove_all(orig)
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file(fmt.tprintf("%s/partial", bak), transmute([]u8)string("half-deleted"))
+	_ = os.write_entire_file(marker, transmute([]u8)installer.discard_backup_marker_text("4242", "1.0"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Discarded)
+	testing.expect(t, !os.exists(bak), "discard-marked backup removed")
+	testing.expect(t, !os.exists(marker), "discard marker removed")
+	testing.expect(t, !os.exists(orig), "discard-marked partial backup never restored")
+
+	// Already-absent discard-marked backup: stale discard marker removed cleanly.
+	_ = os.write_entire_file(marker, transmute([]u8)installer.discard_backup_marker_text("4242", "1.0"))
+	testing.expect_value(t, restore_parked_keg(bak, orig, marker, "4242"), Parked_Keg_Restore.Discarded)
+	testing.expect(t, !os.exists(marker), "absent discard backup marker removed")
+	testing.expect(t, !os.exists(orig), "absent discard backup never restored")
 }
 
 @(test)

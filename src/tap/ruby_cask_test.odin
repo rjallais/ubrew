@@ -4325,6 +4325,113 @@ test_ruby_regexp_capture_operand_rules :: proc(t: ^testing.T) {
 	ruby_local_set_seed(&set2, nil)
 	ruby_record_regexp_capture_names(`/(?<total>\#)[#]/x`, &set2, 0)
 	testing.expect(t, ruby_local_set_contains(&set2, "total"), "escaped/class hash keeps capture")
+
+	// \Q...\E is not a quoting construct in Ruby's Onigmo engine, so captures
+	// between \Q and \E (or after an unmatched \Q) remain visible, matching
+	// the control without \Q and \E.
+	qe_fixture := "cask \"qe-app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    /\\Q(?<total>\\d+)\\E/ =~ \"123\"\n" +
+		"    x = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c_qe, ok_qe := parse_ruby_cask(qe_fixture, "qe-app")
+	testing.expect(t, ok_qe, "cask with \\Q...\\E capture parses")
+	defer destroy_ruby_cask(c_qe)
+	testing.expect(t, c_qe.sha256_declared, "\\Q...\\E sha256 declared")
+	testing.expect_value(t, c_qe.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	ctrl_fixture := "cask \"ctrl-app\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    /(?<total>\\d+)/ =~ \"123\"\n" +
+		"    x = total %q+1\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c_ctrl, ok_ctrl := parse_ruby_cask(ctrl_fixture, "ctrl-app")
+	testing.expect(t, ok_ctrl, "control cask without \\Q...\\E parses")
+	defer destroy_ruby_cask(c_ctrl)
+	testing.expect(t, c_ctrl.sha256_declared, "control sha256 declared")
+	testing.expect_value(t, c_ctrl.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	// yield, super, break, next take regexp operands in Ruby (and keep
+	// division after completed operands).
+	kw_regex_fixture := "cask \"kw-re\" do\n" +
+		"  version \"1.0\"\n" +
+		"  def helper\n" +
+		"    yield /a#b/\n" +
+		"    super /a#b/\n" +
+		"    break /a#b/\n" +
+		"    next /a#b/\n" +
+		"    x = 10 / 2\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"end\n"
+	c_kw, ok_kw := parse_ruby_cask(kw_regex_fixture, "kw-re")
+	testing.expect(t, ok_kw, "cask with keyword regexp operands parses")
+	defer destroy_ruby_cask(c_kw)
+	testing.expect(t, c_kw.sha256_declared, "keyword regexp sha256 declared")
+	testing.expect_value(t, c_kw.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	testing.expect(t, regexp_literal_end("yield /a#b/", 6) > 6, "yield opens regexp")
+	testing.expect(t, regexp_literal_end("super /a#b/", 6) > 6, "super opens regexp")
+	testing.expect(t, regexp_literal_end("break /a#b/", 6) > 6, "break opens regexp")
+	testing.expect(t, regexp_literal_end("next /a#b/", 5) > 5, "next opens regexp")
+	testing.expect(t, regexp_literal_end("total / 2", 6) == -1, "division after operand preserved")
+
+	// Receiver-qualified keyword method names stay on the method-call/division path.
+	recv_kw_fixture := "cask \"recv-kw\" do\n" +
+		"  version \"1.0\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"  def helper(values)\n" +
+		"    values.next / 2\n" +
+		"    values.yield / 2\n" +
+		"    values.break / 2\n" +
+		"    values.super / 2\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	c_recv, ok_recv := parse_ruby_cask(recv_kw_fixture, "recv-kw")
+	testing.expect(t, ok_recv, "cask with receiver-qualified keyword division parses")
+	defer destroy_ruby_cask(c_recv)
+	testing.expect(t, c_recv.sha256_declared, "receiver-qualified keyword division preserves sha256")
+	testing.expect_value(t, c_recv.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	testing.expect(t, regexp_literal_end("values.next / 2", 12) == -1, "values.next / 2 is division")
+	testing.expect(t, regexp_literal_end("values.next /a#b/", 12) > 12, "values.next /a#b/ is regexp argument")
+
+	// Spaced dot and :: receivers stay on the method-call/division path.
+	recv_spaced_fixture := "cask \"recv-spaced\" do\n" +
+		"  version \"1.0\"\n" +
+		"  url \"https://example.invalid/app.tar.gz\"\n" +
+		"  def helper(counter)\n" +
+		"    counter. next / 2\n" +
+		"    counter::next / 2\n" +
+		"  end\n" +
+		"  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+		"end\n"
+	c_spaced, ok_spaced := parse_ruby_cask(recv_spaced_fixture, "recv-spaced")
+	testing.expect(t, ok_spaced, "cask with spaced dot / :: receiver division parses")
+	defer destroy_ruby_cask(c_spaced)
+	testing.expect(t, c_spaced.sha256_declared, "spaced dot / :: receiver division preserves sha256")
+	testing.expect_value(t, c_spaced.sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	testing.expect(t, regexp_literal_end("counter. next / 2", 14) == -1, "counter. next / 2 is division")
+	testing.expect(t, regexp_literal_end("counter::next / 2", 14) == -1, "counter::next / 2 is division")
+	testing.expect(t, regexp_literal_end("counter.next /x/", 13) > 13, "counter.next /x/ is regexp argument")
+
+	// Sigil variables named after expression keywords (@next, $next) stay division.
+	sigil_kw_fixture := "def helper\n" +
+		"  @next / 2 # end\n" +
+		"  cask \"decoy\" do; end\n" +
+		"end\n" +
+		"cask \"real\" do; end\n"
+	sigil_tok, sigil_found := top_level_cask_token(sigil_kw_fixture)
+	testing.expect(t, sigil_found, "top-level cask found after @next / 2")
+	testing.expect_value(t, sigil_tok, "real")
 }
 
 // A direct static multiline regexp binds captures like its

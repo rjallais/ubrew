@@ -647,6 +647,7 @@ destroy_keg_repair_snapshots :: proc(snap: ^Keg_Repair_Snapshots, allocator := c
 Parked_Keg_Restore :: enum {
 	Restored,      // backup renamed back to orig_path, marker removed
 	Restored_Marker_Pending, // restored, but marker removal failed; retry must remove it
+	Discarded,     // discard-marked backup deleted (or already gone) and marker removed
 	Occupied,      // orig_path was recreated by someone else; backup+marker retained
 	Failed,        // rename failed; backup+marker retained
 	Not_Owned,     // marker missing or owned by another attempt; untouched
@@ -677,10 +678,34 @@ restore_parked_keg :: proc(bak_path, orig_path, marker_path, expected_pid: strin
 		fmt.eprintf("Warning: could not read ownership marker %s: %v\n", marker_path, merr)
 		return .Failed
 	}
-	owned := installer.marker_owner_pid(string(data)) == expected_pid
+	marker_text := string(data)
+	owned := installer.marker_owner_pid(marker_text) == expected_pid
+	is_discard := installer.marker_is_discard(marker_text)
 	delete(data, context.allocator)
 	if !owned {
 		return .Not_Owned
+	}
+	if is_discard {
+		// Commit already persisted before deletion began: finish removing
+		// the backup (if still present) and marker, and never restore its
+		// potentially partial contents over a committed install.
+		if bak_fi, bak_err := os.lstat(bak_path, context.temp_allocator); bak_err != nil {
+			if bak_err != .Not_Exist {
+				fmt.eprintf("Warning: could not inspect discard-marked backup %s: %v; marker retained for retry\n", bak_path, bak_err)
+				return .Failed
+			}
+		} else {
+			os.file_info_delete(bak_fi, context.temp_allocator)
+			if rerr := os.remove_all(bak_path); rerr != nil {
+				fmt.eprintf("Warning: failed to finish removing discard-marked backup %s: %v; marker retained for retry\n", bak_path, rerr)
+				return .Failed
+			}
+		}
+		if merr := os.remove(marker_path); merr != nil && merr != .Not_Exist {
+			fmt.eprintf("Warning: removed discard-marked backup %s but could not remove marker %s: %v\n", bak_path, marker_path, merr)
+			return .Failed
+		}
+		return .Discarded
 	}
 	// Error-bearing backup inspection: os.exists folds inspection
 	// errors into absence, and removing the marker on a transient

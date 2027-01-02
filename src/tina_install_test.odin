@@ -3550,6 +3550,61 @@ test_recovery_retains_when_parked_backup_inspection_unknown :: proc(t: ^testing.
 }
 
 @(test)
+test_recovery_preserves_committed_target_on_partial_discard_backup :: proc(t: ^testing.T) {
+	sync.guard(&installer_globals_test_mutex)
+	sync.guard(&hist_test_mutex)
+	tmp, tmp_err := os.create_temp_file("", "ubrew-partial-discard-*")
+	testing.expect(t, tmp_err == nil, "create temp file")
+	if tmp_err != nil do return
+	base := strings.clone(os.name(tmp), context.allocator)
+	_ = os.close(tmp)
+	_ = os.remove(base)
+	_ = os.make_directory_all(base, os.perm(0o755))
+	defer {
+		_ = os.remove_all(base)
+		delete(base, context.allocator)
+	}
+	old_root := installer.UBREW_ROOT
+	old_cellar := installer.CELLAR_DIR
+	old_prefix := installer.PREFIX
+	old_hb_prefix := installer.HOMEBREW_PREFIX
+	installer.UBREW_ROOT = base
+	installer.CELLAR_DIR = fmt.tprintf("%s/Cellar", base)
+	installer.PREFIX = fmt.tprintf("%s/prefix", base)
+	installer.HOMEBREW_PREFIX = installer.PREFIX
+	defer {
+		installer.UBREW_ROOT = old_root
+		installer.CELLAR_DIR = old_cellar
+		installer.PREFIX = old_prefix
+		installer.HOMEBREW_PREFIX = old_hb_prefix
+	}
+
+	foo_cellar := fmt.tprintf("%s/Cellar/foo", base)
+	keg := fmt.tprintf("%s/2.0", foo_cellar)
+	bak := fmt.tprintf("%s/.ubrew_bak_1.0", foo_cellar)
+	bak_marker := fmt.tprintf("%s.active", bak)
+	target_marker := fmt.tprintf("%s/.ubrew_target_2.0.active", foo_cellar)
+	_ = os.make_directory_all(keg, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/INSTALL_RECEIPT.json", keg), "{}")
+	_ = os.write_entire_file_from_string(target_marker, "4242\n")
+	_ = os.make_directory_all(bak, os.perm(0o755))
+	_ = os.write_entire_file_from_string(fmt.tprintf("%s/partial", bak), "half-deleted")
+	_ = os.write_entire_file_from_string(bak_marker, installer.discard_backup_marker_text("4242", "1.0"))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/opt", base), os.perm(0o755))
+	_ = os.make_directory_all(fmt.tprintf("%s/prefix/var/homebrew/linked", base), os.perm(0o755))
+	_ = os.symlink(keg, fmt.tprintf("%s/prefix/opt/foo", base))
+	_ = os.symlink("../../../Cellar/foo/2.0", fmt.tprintf("%s/prefix/var/homebrew/linked/foo", base))
+
+	rec := recover_marker_owned_kegs("foo", "2.0", "1.0", "4242")
+	testing.expect(t, rec.committed_target && !rec.removed_target && !rec.incomplete, "discard-marked backup commits target instead of deleting it")
+	testing.expect(t, os.is_dir(keg), "committed replacement preserved")
+	testing.expect(t, !os.exists(target_marker), "target marker removed")
+	testing.expect(t, !os.exists(bak), "partial discard-marked backup removed")
+	testing.expect(t, !os.exists(bak_marker), "discard marker removed")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/1.0", foo_cellar)), "discarded backup never restored")
+}
+
+@(test)
 test_drain_discards_superseded_in_memory_recovery :: proc(t: ^testing.T) {
 	sync.guard(&installer_globals_test_mutex)
 	sync.guard(&hist_test_mutex)

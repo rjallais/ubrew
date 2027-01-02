@@ -87,6 +87,7 @@ option :: enum c.int {
 	ACCEPT_ENCODING  = OPTTYPE_OBJECTPOINT   + 102,
 	XFERINFOFUNCTION = OPTTYPE_FUNCTIONPOINT + 219,
 	TIMEVALUE_LARGE  = OPTTYPE_OFF_T         + 270,
+	MAXFILESIZE_LARGE = OPTTYPE_OFF_T        + 117,
 	PROXY            = OPTTYPE_OBJECTPOINT   + 4,
 	USERPWD          = OPTTYPE_OBJECTPOINT   + 5,
 	PROXYUSERPWD     = OPTTYPE_OBJECTPOINT   + 6,
@@ -475,6 +476,9 @@ Curlrc_Proxy :: struct {
 	// captured and written out.
 	cookie_jar:     string,
 	has_cookie_jar: bool,
+	max_filesize:         i64,
+	has_max_filesize:     bool,
+	invalid_max_filesize: bool,
 	// Protocol restrictions (`proto`/`proto-redir`), expanded to
 	// the explicit comma-separated list CURLOPT_PROTOCOLS_STR /
 	// CURLOPT_REDIR_PROTOCOLS_STR accept (libcurl rejects the
@@ -1306,6 +1310,79 @@ curlrc_split_cert :: proc(value: string) -> (file, passwd: string, has_passwd: b
 	return file, "", false
 }
 
+// parse_curlrc_max_filesize parses curl's --max-filesize syntax: a
+// non-negative decimal integer with an optional case-insensitive binary
+// size suffix (b, k, m, g, t, p), including fractional limits (e.g. 2.5M).
+@(private)
+parse_curlrc_max_filesize :: proc(raw: string) -> (i64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	val: i64 = 0
+	int_digits := 0
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		digit := i64(raw[i] - '0')
+		if val > (max(i64) - digit) / 10 {
+			return 0, false
+		}
+		val = val * 10 + digit
+		i += 1
+		int_digits += 1
+	}
+	frac_num: u128 = 0
+	frac_den: u128 = 1
+	frac_digits := 0
+	if i < len(raw) && raw[i] == '.' {
+		i += 1
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			if frac_digits < 18 {
+				frac_num = frac_num * 10 + u128(raw[i] - '0')
+				frac_den *= 10
+				frac_digits += 1
+			}
+			i += 1
+		}
+		if frac_digits == 0 {
+			return 0, false
+		}
+	}
+	if int_digits == 0 && frac_digits == 0 {
+		return 0, false
+	}
+	mult: i64 = 1
+	if i < len(raw) {
+		if i + 1 != len(raw) {
+			return 0, false
+		}
+		switch raw[i] {
+		case 'b', 'B':
+			mult = 1
+		case 'k', 'K':
+			mult = 1024
+		case 'm', 'M':
+			mult = 1024 * 1024
+		case 'g', 'G':
+			mult = 1024 * 1024 * 1024
+		case 't', 'T':
+			mult = 1024 * 1024 * 1024 * 1024
+		case 'p', 'P':
+			mult = 1024 * 1024 * 1024 * 1024 * 1024
+		case:
+			return 0, false
+		}
+	}
+	if mult > 1 && val > max(i64) / mult {
+		return 0, false
+	}
+	int_bytes := u128(val) * u128(mult)
+	frac_bytes := (frac_num * u128(mult)) / frac_den if frac_digits > 0 else u128(0)
+	if frac_bytes > u128(max(i64)) - int_bytes {
+		return 0, false
+	}
+	return i64(int_bytes + frac_bytes), true
+}
+
 // parse_curlrc_proxy_into folds one config file's proxy and CA
 // options into cfg, in order (later options win, as in the curl
 // tool). Other options are ignored.
@@ -1371,6 +1448,15 @@ parse_curlrc_proxy_into :: proc(content: string, cfg: ^Curlrc_Proxy) {
 		case "cookie-jar":
 			cfg.cookie_jar = value
 			cfg.has_cookie_jar = true
+		case "max-filesize":
+			if limit, parse_ok := parse_curlrc_max_filesize(value); parse_ok {
+				cfg.max_filesize = limit
+				cfg.has_max_filesize = true
+				cfg.invalid_max_filesize = false
+			} else {
+				cfg.has_max_filesize = false
+				cfg.invalid_max_filesize = true
+			}
 		// Auth methods accumulate into the mask, as in the
 		// curl tool: `digest` then `basic` enables both,
 		// rather than the later option replacing the earlier.
@@ -2432,7 +2518,8 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	// config keeps the full restriction for non-loopback slots.
 	loopback_fixture := curlrc_ensure_loopback_bypass && is_loopback_http_url(url)
 	if cfg.invalid_max_redirs || cfg.invalid_ssl_version || cfg.invalid_ssl_reqd || cfg.invalid_cert_status ||
-	   cfg.invalid_auth_toggle || cfg.invalid_header_file || cfg.invalid_aws_sigv4 || cfg.invalid_max_time {
+	   cfg.invalid_auth_toggle || cfg.invalid_header_file || cfg.invalid_aws_sigv4 || cfg.invalid_max_time ||
+	   cfg.invalid_max_filesize {
 		// Fail closed before touching the handle: running with
 		// the default cap (or no TLS ceiling) would silently
 		// loosen (or tighten) a limit the operator tried to
@@ -2684,6 +2771,11 @@ apply_curlrc_config :: proc(api: ^Curl_API, h: ^CURL, cfg: ^Curlrc_Proxy, url :=
 	max_redirs := cfg.max_redirs if cfg.has_max_redirs else c.long(50)
 	if api.easy_setopt(h, .MAXREDIRS, max_redirs) != .E_OK {
 		return false
+	}
+	if cfg.has_max_filesize {
+		if api.easy_setopt(h, .MAXFILESIZE_LARGE, c.longlong(cfg.max_filesize)) != .E_OK {
+			return false
+		}
 	}
 	if cfg.has_preproxy {
 		set_string_option(api, h, .PRE_PROXY, cfg.preproxy)

@@ -5095,7 +5095,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
                 incomplete = true
             case .Failed, .Occupied:
                 incomplete = true
-            case .Not_Owned, .Stale_Cleaned:
+            case .Not_Owned, .Stale_Cleaned, .Discarded:
             }
         }
         return restored, incomplete
@@ -5421,6 +5421,8 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // slash enforces a directory boundary so 1.2 never matches 1.20), then
     // delete the parked backup directories.
     parked_cleanup_pending := false
+    commitment_persisted := !recovery_persisted_before_mutation
+    removed_facts_dirty := false
     for b in old_backups {
         unlinked, failed := 0, 0
         // Trailing slash on each spelling enforces the directory
@@ -5452,33 +5454,47 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // the hidden backup once history is acknowledged.
             fmt.eprintf("Warning: could not remove all links for old keg %s; restoring it instead of deleting\n", b.orig_path)
             switch restore_parked_keg(b.bak_path, b.orig_path, b.marker_path, owner_pid) {
-            case .Restored, .Stale_Cleaned:
+            case .Restored, .Stale_Cleaned, .Discarded:
             case .Restored_Marker_Pending, .Occupied, .Failed, .Not_Owned:
                 parked_cleanup_pending = true
                 fmt.eprintf("Warning: old keg retained at %s with marker %s for recovery\n", b.bak_path, b.marker_path)
             }
             continue
         }
+        // Persist durable commitment before marking/deleting any backup so
+        // recovery finishes deleting a partially removed backup instead of
+        // restoring it over the committed install.
+        if !commitment_persisted {
+            if persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
+                commitment_persisted = true
+                removed_facts_dirty = false
+            } else {
+                parked_cleanup_pending = true
+                fmt.eprintf("Warning: could not persist committed evidence for %s before deleting parked keg %s; retaining backup for recovery\n", f.name, b.bak_path)
+                continue
+            }
+        }
+        bak_version := b.orig_path
+        if idx := strings.last_index_byte(bak_version, '/'); idx >= 0 {
+            bak_version = bak_version[idx + 1:]
+        }
+        if !installer.write_file_atomic_sync(b.marker_path, installer.discard_backup_marker_text(owner_pid, bak_version)) {
+            parked_cleanup_pending = true
+            fmt.eprintf("Warning: could not persist discard state for parked keg %s; retaining backup for recovery\n", b.bak_path)
+            continue
+        }
         bak_owned := is_ubrew_owned(b.bak_path)
         if rerr := os.remove_all(b.bak_path); rerr != nil {
-            // Keep the marker: without it the parked keg is orphaned
-            // (recovery cannot prove ownership). Retain the payload
-            // below so the supervised ack cannot delete the only
-            // retry record while the backup and marker remain; the
-            // old keg is never restored over the committed new keg
-            // (its original version path is distinct, and recovery
-            // preserves the committed target).
+            // Keep the discard marker so recovery finishes deleting the
+            // backup instead of restoring partial contents.
             parked_cleanup_pending = true
             fmt.eprintf("Warning: failed to remove parked keg %s: %v; marker retained for recovery\n", b.bak_path, rerr)
         } else {
             // Install already completed: preserve the outcome even if the
             // early report write fails; the final write/exit code carries
             // the removal fact (rep.report_write_failed records it).
-            bak_version := b.orig_path
-            if idx := strings.last_index_byte(bak_version, '/'); idx >= 0 {
-                bak_version = bak_version[idx + 1:]
-            }
             _ = mark_removed_version(rep, bak_version, bak_owned)
+            removed_facts_dirty = true
             if merr := os.remove(b.marker_path); merr != nil && merr != .Not_Exist {
                 parked_cleanup_pending = true
             }
@@ -5494,6 +5510,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
             // removed, which may be an older keg while the prior
             // version was retained.
             _ = mark_removed_version(rep, removed_ver, removed_owned)
+            removed_facts_dirty = true
         }
     }
 
@@ -5510,8 +5527,7 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // install still leaves commit evidence. Outcome is preserved on
     // write failure (final report/exit code carries it), matching
     // mark_removed_existing after completion.
-    commitment_persisted := !recovery_persisted_before_mutation
-    if recovery_persisted_before_mutation {
+    if !commitment_persisted || (recovery_persisted_before_mutation && removed_facts_dirty) {
         // Durable commitment evidence in the payload itself,
         // standalone installs included, before the payload is
         // cleared below: persist_committed_evidence alone updates
@@ -5519,14 +5535,13 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
         // so a kill after commit but before payload removal left
         // a pre-mutation payload with target_committed=false and
         // no report reference, and recovery deleted the completed
-        // fresh keg. Updating the payload first makes that kill
-        // safe; the removal below then retires it. If this write
-        // itself fails and the process is killed before the payload
-        // removal, recovery's signal-based committed branch
-        // (receipt + linked record + opt links at the target, no
-        // old_version required) still preserves the completed keg.
+        // fresh keg. Also refresh the payload when backup deletion
+        // or old-keg cleanup updated removed_version after the
+        // early commitment write, so a failed retire below cannot
+        // leave an empty removed_version that drops Uninstall.
         if persist_standalone_recovery(f.name, f.version, old_version, force, keg_snap, target_committed = true, result_file = rep.result_file, history_event_id = rep.history_event_id, history_install_pending = history_obligation, history_uninstall_pending = history_obligation, removed_version = rep.removed_version if rep.removed_existing else "", removed_ubrew_owned = rep.removed_ubrew_owned, removed_prior = rep.removed_prior) {
             commitment_persisted = true
+            removed_facts_dirty = false
         } else {
             fmt.eprintf("Warning: could not persist committed evidence for %s in deferred recovery payload\n", f.name)
         }
@@ -5544,6 +5559,12 @@ install_formula_kernel :: proc(f: formula.Formula, build_from_source: bool, forc
     // retire_standalone_recovery). Unconditional: an attempt that
     // persisted nothing before mutation still owes the obligation.
     retire_ok := retire_standalone_recovery(f.name, f.version, old_version, force, keg_snap, rep, history_obligation, true, history_obligation, record_history, parked_cleanup_pending || !stage_cleanup_complete)
+    if record_history && history_obligation && !retire_ok && removed_facts_dirty &&
+       rep.removed_existing && rep.removed_ubrew_owned && len(rep.removed_version) > 0 {
+        // The early commitment write preceded backup deletion, so the
+        // surviving payload still carries stale/empty removal facts.
+        rep.history_failed = true
+    }
     if record_history && history_obligation && !commitment_persisted && !retire_ok {
         // Both final payload writes failed: the surviving
         // pre-mutation payload still reads target_committed=false
@@ -5788,6 +5809,10 @@ install_fetched_cask :: proc(c: cask.Cask, requested_token: string, force: bool)
             // rollback. The upgrade path orders it the same
             // way.
             fmt.printf("Error: Failed to download replacement for cask %s; leaving installed cask %s in place\n", requested_token, flat)
+            return false
+        }
+        if (conflict == .Replace || force) && !installer.validate_cask_replacement(c, flat) {
+            fmt.printf("Error: Replacement validation failed for cask %s; leaving installed cask %s in place\n", requested_token, flat)
             return false
         }
         if conflict == .Replace {

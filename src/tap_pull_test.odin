@@ -2074,3 +2074,72 @@ test_ssh_setup_timeout_shell_boundary :: proc(t: ^testing.T) {
 		`cd "$HOME" && timeout 10 sh -c 'exec plink "$@"' -- -batch`,
 	)
 }
+
+@(test)
+test_ssh_glued_redirection_on_wrapper :: proc(t: ^testing.T) {
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env>log ssh`, "ssh"),
+		`env>log ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env> "$LOG" ssh`, "ssh"),
+		`env> "$LOG" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`command>log ssh`, "ssh"),
+		`command>log ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`exec>log ssh`, "ssh"),
+		`exec>log ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -u> "$LOG" ssh /opt/simple-wrapper`, "auto"),
+		`env -u> "$LOG" ssh /opt/simple-wrapper`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -iu> "$LOG" ssh /opt/simple-wrapper`, "auto"),
+		`env -iu> "$LOG" ssh /opt/simple-wrapper`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -u NAME ssh`, "ssh"),
+		`env -u NAME ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`exec -a> "$LOG" ssh /opt/simple-wrapper`, "auto"),
+		`exec -a> "$LOG" ssh /opt/simple-wrapper`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`exec -a myssh env ssh`, "ssh"),
+		`exec -a myssh env ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -u FOO> "$LOG" ssh`, "ssh"),
+		`env -u FOO> "$LOG" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -iu FOO> "$LOG" ssh`, "ssh"),
+		`env -iu FOO> "$LOG" ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`env -u > "$LOG" FOO ssh`, "ssh"),
+		`env -u > "$LOG" FOO ssh -o BatchMode=yes`,
+	)
+	testing.expect_value(
+		t,
+		tap_ssh_command_transform(`exec -a myssh> "$LOG" env ssh`, "ssh"),
+		`exec -a myssh> "$LOG" env ssh -o BatchMode=yes`,
+	)
+}

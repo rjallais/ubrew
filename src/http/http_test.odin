@@ -153,6 +153,34 @@ test_parse_curlrc_proxy :: proc(t: ^testing.T) {
 	cfg = {}
 	parse_curlrc_proxy_into("verbose\n", &cfg)
 	testing.expect(t, !cfg.has_proxy_cacert && !cfg.has_proxy_capath, "no proxy CA options means nothing forwarded")
+	testing.expect_value(t, int(option.MAXFILESIZE_LARGE), 30117)
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 2k\n", &cfg)
+	testing.expect(t, cfg.has_max_filesize && !cfg.invalid_max_filesize && cfg.max_filesize == 2048, "max-filesize 2k parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 3M\n", &cfg)
+	testing.expect(t, cfg.has_max_filesize && !cfg.invalid_max_filesize && cfg.max_filesize == 3*1024*1024, "max-filesize 3M parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 512b\n", &cfg)
+	testing.expect(t, cfg.has_max_filesize && !cfg.invalid_max_filesize && cfg.max_filesize == 512, "max-filesize 512b parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = -1\n", &cfg)
+	testing.expect(t, !cfg.has_max_filesize && cfg.invalid_max_filesize, "negative max-filesize rejected")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 10kb\n", &cfg)
+	testing.expect(t, !cfg.has_max_filesize && cfg.invalid_max_filesize, "invalid max-filesize suffix rejected")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 2.5M\n", &cfg)
+	testing.expect(t, cfg.has_max_filesize && !cfg.invalid_max_filesize && cfg.max_filesize == 2*1024*1024+512*1024, "fractional max-filesize 2.5M parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 0.5k\n", &cfg)
+	testing.expect(t, cfg.has_max_filesize && !cfg.invalid_max_filesize && cfg.max_filesize == 512, "fractional max-filesize 0.5k parsed")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 2.M\n", &cfg)
+	testing.expect(t, !cfg.has_max_filesize && cfg.invalid_max_filesize, "trailing-dot max-filesize rejected")
+	cfg = {}
+	parse_curlrc_proxy_into("max-filesize = 8192P\n", &cfg)
+	testing.expect(t, !cfg.has_max_filesize && cfg.invalid_max_filesize, "overflowing max-filesize rejected")
 	// Client cert/key for mutual TLS must be parsed for
 	// SSLCERT/SSLKEY forwarding (25/87); cert file:password splits
 	// into KEYPASSWD (26), later pass/cert-password wins, and a
