@@ -1,0 +1,8 @@
+llm:
+  provider: openai
+  api_style: chat
+  base_url: http://127.0.0.1:20128/v1
+  api_key_env: NINEROUTER_KEY
+  model: mix
+  review_model: mix
+  security_model: mix

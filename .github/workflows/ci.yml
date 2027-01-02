@@ -59,7 +59,7 @@ jobs:
           echo "/opt/ubrew/prefix/bin" >> $GITHUB_PATH
 
       - name: Run unit tests
-        run: odin test src -define:SQLITE3_CUSTOM_FTS5=true
+        run: mise run test-unit
 
       - name: Run smoke tests
         env:

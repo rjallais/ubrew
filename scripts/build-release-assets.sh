@@ -68,7 +68,7 @@ OUT="build/release/${ASSET}"
 
 echo "==> ubrew release build ${UBREW_VERSION} (${TARGET})"
 
-# 1. Build with the release version baked in.
+# 1. Build with the release version baked in. (libcurl is lazy-loaded via core:dynlib.)
 odin build src -out:ubrew \
   -define:SQLITE3_CUSTOM_FTS5=true \
   -define:UBREW_VERSION="$UBREW_VERSION" \

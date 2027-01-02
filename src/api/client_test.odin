@@ -222,6 +222,33 @@ test_parse_tap_token_three_parts :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_fetch_cask_registry_provenance_distinct_from_tap :: proc(t: ^testing.T) {
+    // A three-part registry token's owner prefix spells a tap
+    // name; the recorded provenance must still distinguish the
+    // registry source from that Ruby tap. Explicit fixture:
+    // get_registry_path prefers an installed registry, whose
+    // contents must not decide this unit test.
+    fixture, ferr := os.create_temp_file("", "ubrew-registry-*.json")
+    testing.expect(t, ferr == nil, "create registry fixture")
+    if ferr != nil {
+        return
+    }
+    fixture_path := strings.clone(os.name(fixture))
+    defer delete(fixture_path)
+    defer os.remove(fixture_path)
+    _, _ = os.write_string(fixture, `{"records":[{"kind":"cask","token":"ublue-os/tap/bluefin-wallpapers","name":"Bluefin Wallpapers"}]}`)
+    _ = os.close(fixture)
+    c, err := fetch_cask_registry_from(fixture_path, "ublue-os/tap/bluefin-wallpapers")
+    testing.expect(t, err == nil, "registry cask resolves")
+    if err != nil {
+        return
+    }
+    defer destroy_cask(c)
+    testing.expect_value(t, c.token, "ublue-os/tap/bluefin-wallpapers")
+    testing.expect_value(t, c.tap, "registry:ublue-os/tap")
+}
+
+@(test)
 test_parse_tap_token_two_parts :: proc(t: ^testing.T) {
     tap_name, formula_name := parse_tap_token("homebrew/core")
     defer delete(tap_name)
@@ -237,4 +264,26 @@ test_parse_tap_token_one_part :: proc(t: ^testing.T) {
     defer delete(formula_name)
     testing.expect_value(t, tap_name,     "")
     testing.expect_value(t, formula_name, "wget")
+}
+
+@(test)
+test_tap_primary_candidates_owner_guard :: proc(t: ^testing.T) {
+	// Configured URL under a different owner: the convention repo
+	// (tap name's owner) is an unconfigured third source.
+	cands := tap_primary_candidates(tap.Tap{name = "vetted/tools", url = "https://github.com/alice/repo"})
+	testing.expect_value(t, len(cands), 1)
+	if len(cands) == 1 {
+		testing.expect_value(t, cands[0], "alice/repo")
+	}
+	// Same owner (any case): convention fallback preserved.
+	cands2 := tap_primary_candidates(tap.Tap{name = "alice/tools", url = "https://github.com/Alice/tools"})
+	testing.expect_value(t, len(cands2), 2)
+	if len(cands2) == 2 {
+		testing.expect_value(t, cands2[1], "alice/homebrew-tools")
+	}
+	// No configured URL: name + convention, as before.
+	cands3 := tap_primary_candidates(tap.Tap{name = "alice/tools"})
+	testing.expect_value(t, len(cands3), 2)
+	testing.expect(t, listing_convention_allowed("", "alice"), "unconfigured owner keeps fallback")
+	testing.expect(t, !listing_convention_allowed("alice/repo", "vetted"), "different owner excluded")
 }
