@@ -1,0 +1,38 @@
+src/http/http.odin
+  h_5f9163df4afaee 90,479-481,1313-1385,1451-1459,2521-2522,2775-2779
+src/http/http_test.odin
+  h_5f9163df4afaee 156-183
+src/install_repair.odin
+  h_5f9163df4afaee 650,681-683,688-709
+src/install_repair_test.odin
+  h_5f9163df4afaee 111-127
+src/installer/installer.odin
+  h_5f9163df4afaee 51-55,58,60-75,4759-4777,4787-4795,7434-7437,7475-7525,7528-7576,7584,7586-7659
+src/installer/installer_test.odin
+  h_5f9163df4afaee 12,514-517,2667-2726
+src/main.odin
+  h_5f9163df4afaee 5098,5424-5425,5457,5464-5485,5488-5489,5497,5513,5530,5538-5541,5544,5562-5567,5814-5817
+src/tap/ruby_cask.odin
+  h_5f9163df4afaee 4105-4106,4156-4165,4177-4179,4181-4188,4201,4204,4325,4327-4334,4671,4673-4680,5121,5125,5128,8097-8102,8104-8109,8124
+src/tap/ruby_cask_test.odin
+  h_5f9163df4afaee 4328-4434
+src/tap_pull.odin
+  h_5f9163df4afaee 456-475,487-491,494,498,506,513-516,528,570,573,575,577,579,597,610,612,624,630-633,635,647,653-656,659,661,667,669
+src/tap_pull_test.odin
+  h_5f9163df4afaee 2077-2145
+src/tina_install.odin
+  h_5f9163df4afaee 3740-3768,3920-3935,3937-3966,4302-4305
+src/tina_install_test.odin
+  h_5f9163df4afaee 3552-3606
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ee00c586bb56e5f39b294a0416337623836c2952",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
