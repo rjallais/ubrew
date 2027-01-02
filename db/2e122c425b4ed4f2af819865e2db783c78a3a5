@@ -1,0 +1,26 @@
+src/install_repair.odin
+  h_5f9163df4afaee 669,704-708
+src/install_repair_test.odin
+  h_5f9163df4afaee 128-129
+src/installer/installer.odin
+  h_5f9163df4afaee 4760,4762,4765-4767,4770-4772,4785-4793
+src/main.odin
+  h_5f9163df4afaee 5481-5482
+src/platform/signal_test.odin
+  h_5f9163df4afaee 451-461,465
+src/tina_install.odin
+  h_5f9163df4afaee 4237,4239-4240,4244-4245,4253-4254,4309-4348
+src/tina_install_test.odin
+  h_5f9163df4afaee 3607-3681
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "db2e122c425b4ed4f2af819865e2db783c78a3a5",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
