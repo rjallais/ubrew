@@ -1832,7 +1832,9 @@ write_file_atomic_sync :: proc(target_path, content: string) -> bool {
 		return false
 	}
 	promoted = true
-	_ = sync_claim_dir(dir)
+	if serr := sync_claim_dir(dir); serr != nil && !claim_sync_unsupported(serr) {
+		return false
+	}
 	return true
 }
 
